@@ -1062,6 +1062,14 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  // oxc skips both between tokens, and so did TypeScript until 7.1. `bun check` follows TypeScript 7.2, which does not.
+  test.each(["\u200b", "\u0085"])("treats %j between tokens as whitespace", async space => {
+    const text = `import { a }${space} from "./a";\nexport * as b from${space} "./b";\nouter: while (a) {\n  break${space} outer;\n}\n`;
+    const result = await format({ "a.ts": text }, [], { reads: ["a.ts"] });
+    expect(result.files).toEqual({ "a.ts": text.replaceAll(space, "") });
+    expect(result.exitCode).toBe(0);
+  });
+
   test.each(["\v", "\f"])("treats %j between a comment and a type as whitespace", async space => {
     const text = `let a: /* b */${space}C;\nfunction d(e: /* f */${space}G) {}\n`;
     const result = await format({ "a.ts": text }, [], { reads: ["a.ts"] });

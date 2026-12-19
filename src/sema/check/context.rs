@@ -1889,7 +1889,9 @@ impl<'p, 's> Checker<'p, 's> {
             })
         {
             let (actual, is_final) = self.context_free_discriminant_type(file, hir[p].value);
-            if let Some(&member) = constituents.get(&self.regular(actual))
+            // `getConstituentTypeForKeyType`
+            let key = self.discriminant_type_for_literal_type(actual);
+            if let Some(&member) = constituents.get(&key)
                 && member != TypeId::UNKNOWN
             {
                 return (member, is_final);
@@ -2814,6 +2816,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// the first optional one.
     fn required_own_params(&self, file: FileId, func: FnId) -> usize {
         let hir = self.hir(file);
+        // `target.Parameters()` starts with the `this` parameter. An optional one ends the count at 0, which is -1
+        // without `this`: no signature has fewer parameters.
+        let this = hir.params.get(hir[func].this_param.idx());
+        if this.is_some_and(|this| this.flags.contains(Flags::OPTIONAL)) {
+            return 0;
+        }
         hir[func]
             .params
             .iter()

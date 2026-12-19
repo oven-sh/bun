@@ -24,9 +24,10 @@ use crate::resolve::{
     CaseSensitivity, JsxEmit, ModuleResolutionKind, ObjectKind, Paths, ancestors, best_pattern,
     contains_path, ensure_path_is_non_module_name, equate_string_case_insensitive,
     get_base_file_name, get_declaration_file_extension, get_relative_path_from_directory,
-    get_root_length, has_ts_implementation_extension, inside, is_declaration_file_name,
-    is_relative, is_rooted_disk_path, join, known_extension, node_module_path_parts, object_kind,
-    parent_directory, path_is_relative, paths_of_types_versions, remove_file_extension,
+    get_root_length, has_trailing_directory_separator, has_ts_implementation_extension, inside,
+    is_declaration_file_name, is_relative, is_rooted_disk_path, join, known_extension,
+    node_module_path_parts, object_kind, parent_directory, path_is_relative,
+    paths_of_types_versions, remove_file_extension, resolve_path,
 };
 use crate::util::SharedSort;
 use crate::verify::relative_from_file;
@@ -3837,10 +3838,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     member.modifiers.insert(0, Flags::EXPORT);
                 }
             }
-            // TypeScript exports `_a` too, which no JavaScript has.
-            let is_hidden = added.len() > 1 && !files.options.build_files.inputs.is_empty();
+            // "A renamed local is only exposed through its `export { local as name }` alias, so it must stay private"
+            let is_renamed = added.len() > 1;
             if had_export
-                && !is_hidden
+                && !is_renamed
                 && let Some(first) = added.first_mut().filter(|it| !is_export(it))
             {
                 first.modifiers.push(Flags::EXPORT);
@@ -4478,6 +4479,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             statement.comments = comments;
             statement.text = self.with_comments((None, hir[s].loc.end), &statement.text);
         }
+        if let StmtKind::Class(c) = kind
+            && self.expando_members.contains_key(&s)
+        {
+            self.expando_class_host(s, hir[c].name, &mut emitted);
+        }
         Some(self.create_full_expando_block(s, emitted))
     }
 
@@ -4523,6 +4529,27 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         host
     }
 
+    /// `transformExpandoHost` for a class that's a default export: "emitted as `declare class C {}` followed by
+    /// `export default C;`, like functions are". `host` is what's emitted for the statement `s`, the class last.
+    fn expando_class_host(&mut self, s: StmtId, name: Atom, host: &mut Vec<Statement>) {
+        let Some(class) = host.last_mut() else {
+            return;
+        };
+        if !class.modifiers.contains(&Flags::DEFAULT) {
+            return;
+        }
+        let flags = (class.modifiers.iter()).fold(Flags::AMBIENT, |all, &it| all | it);
+        let flags = flags - (Flags::EXPORT | Flags::DEFAULT);
+        let created = MODIFIERS.iter().filter(|it| flags.contains(it.0));
+        class.modifiers = created.map(|it| it.0).collect();
+        let parent_is_file = self.c.bound(self.file()).parent_of_stmt(s) == Parent::File;
+        self.result_has_external_module_indicator |= parent_is_file;
+        self.result_has_scope_marker = true;
+        let name = self.name(name);
+        let text = [b"export default ", name, b";"].concat();
+        host.push(Statement::new(StatementKind::ExportAssignment, text));
+    }
+
     /// `createFullExpandoBlock`: `host`, which is emitted for the statement `s`, and a namespace with its assigned
     /// properties.
     fn create_full_expando_block(&mut self, s: StmtId, mut host: Vec<Statement>) -> Vec<Statement> {
@@ -4544,10 +4571,16 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             },
             _ => Atom::NONE,
         };
-        let Some(first) = host.first().filter(|_| name.is_some()) else {
+        // "find the first named syntax list element and use its' name & modifiers": the variable that a class extends,
+        // which comes before the class, has no name.
+        let named = match hir[s].kind {
+            StmtKind::Class(_) => host.iter().rfind(|it| it.kind == StatementKind::Other),
+            _ => host.first(),
+        };
+        let Some(named) = named.filter(|_| name.is_some()) else {
             return host;
         };
-        let modifiers = first.modifiers.clone();
+        let modifiers = named.modifiers.clone();
         host.push(self.namespace_declaration(modifiers, self.name(name), &members));
         host
     }
@@ -5079,8 +5112,20 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             let Some(members) = self.c.members(holder) else {
                 continue;
             };
-            let (infos, mapper) = (self.c.structured(members).index_infos(), members.mapper);
-            for &info in infos {
+            let (infos, mapper) = match side {
+                ClassSide::Static => {
+                    let infos = self.c.structured(members).index_infos().to_vec();
+                    (infos, members.mapper)
+                }
+                // `getIndexInfosOfIndexSymbol(instanceIndexSymbol, siblingSymbols)` of `container.Symbol()`, which
+                // `getMergedSymbol` isn't applied to.
+                ClassSide::Instance => {
+                    let symbol = self.c.bound(file).class_symbol[c.idx()];
+                    let infos = self.c.late_bound_index_infos(Sym { file, id: symbol });
+                    (infos, MapperId::IDENTITY)
+                }
+            };
+            for &info in &infos {
                 if info.declaration.is_some() {
                     continue;
                 }
@@ -5088,14 +5133,6 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 // `anyBaseTypeIndexInfo`: "inherited, but looks like a late-bound signature because it has no
                 // declarations"
                 if components.is_empty() {
-                    continue;
-                }
-                // `getIndexInfosOfIndexSymbol(instanceIndexSymbol, ..)`: only the class's own.
-                let is_own = |component: &IndexComponent| {
-                    matches!(*component, IndexComponent::Member(of, m)
-                        if of == file && self.c.bound(of).member_owner[m.idx()] == MemberOwner::Class(c))
-                };
-                if side == ClassSide::Instance && !components.iter().all(is_own) {
                     continue;
                 }
                 let modifiers: &[u8] = match (side, info.readonly) {
@@ -6352,10 +6389,18 @@ fn try_get_module_name_from_exports_or_imports(
 ) -> Vec<u8> {
     match exports {
         Json::String(value) => {
-            let path_or_pattern = join(package_directory, value);
+            // `ResolvePath` keeps a separator at the end of a pattern. `ResolveFile` and `ResolveDirectory` drop it.
+            let path_or_pattern = match matching {
+                Matching::Exact | Matching::Directory => join(package_directory, value),
+                Matching::Pattern => resolve_path(package_directory, value),
+            };
             let case_sensitivity = target.case_sensitivity;
             match matching {
                 Matching::Exact => {
+                    // `HasTrailingDirectorySeparator(strValue)`: the target names a directory.
+                    if has_trailing_directory_separator(value) {
+                        return Vec::new();
+                    }
                     let is_at_path = |candidate: &[u8]| {
                         !candidate.is_empty()
                             && compare_paths(candidate, &path_or_pattern, case_sensitivity).is_eq()
@@ -6713,8 +6758,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
         match allowed.first() {
             Some(Ending::Minimal) | None => match no_extension.strip_suffix(b"/index") {
-                // `index` is preserved if a file has the same name as the directory. Only the program's files are
-                // known.
+                // `tryGetAnyFileFromPath`: `index` is preserved if a file has the same name as the directory. The load
+                // has asked the host about the directory of each `index` file of the program.
+                Some(_)
+                    if (files.shadowed_directories)
+                        .binary_search(&parent_directory(source_file_name))
+                        .is_ok() =>
+                {
+                    no_extension.to_vec()
+                }
+                // Of any other path to such a file, only the program's files are known.
                 Some(without_index)
                     if ![
                         b".ts".as_slice(),

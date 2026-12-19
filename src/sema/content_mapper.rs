@@ -675,7 +675,7 @@ fn validate(
 // ───────────────────────────── the protocol ─────────────────────────────
 
 /// `initializeTimeoutSeconds`
-const INITIALIZE_TIMEOUT_SECONDS: u32 = 5;
+const INITIALIZE_TIMEOUT_SECONDS: u32 = 10;
 
 /// `maxContentMapperFailures`: after this many failed transforms in a program, a mapper isn't used anymore.
 const MAX_CONTENT_MAPPER_FAILURES: u32 = 5;

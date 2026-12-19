@@ -2097,7 +2097,7 @@ pub(crate) fn combine_paths(first_path: &[u8], trailing_path: &[u8]) -> Vec<u8> 
 
 /// `ResolvePath`, which is `NormalizePath(CombinePaths(dir, rest))`: `join`, but a separator at the
 /// end of `rest` is kept.
-fn resolve_path(dir: &[u8], rest: &[u8]) -> Vec<u8> {
+pub(crate) fn resolve_path(dir: &[u8], rest: &[u8]) -> Vec<u8> {
     let mut path = join(dir, rest);
     if has_trailing_directory_separator(rest) && !path.ends_with(b"/") {
         path.push(b'/');
@@ -2105,11 +2105,13 @@ fn resolve_path(dir: &[u8], rest: &[u8]) -> Vec<u8> {
     path
 }
 
-/// `normalizePathForCJSResolution`: a name that ends in dots can only be a directory.
+/// `normalizePathForCJSResolution`: a name that ends in dots can only be a directory, and so can a root.
 fn normalize_path_for_cjs_resolution(containing_directory: &[u8], module_name: &[u8]) -> Vec<u8> {
     let mut candidate = resolve_path(containing_directory, module_name);
     let last_part = strings::last_index_of_any(module_name, b"/\\").map_or(0, |at| at + 1);
-    if matches!(&module_name[last_part..], b"." | b"..") && !candidate.ends_with(b"/") {
+    let is_directory = matches!(&module_name[last_part..], b"." | b"..")
+        || candidate.len() == root_length(&candidate);
+    if is_directory && !candidate.ends_with(b"/") {
         candidate.push(b'/');
     }
     candidate
@@ -3284,6 +3286,13 @@ impl<'h> Resolver<'h> {
             .map(|package| std::sync::Arc::clone(&package.json))
     }
 
+    /// `tryGetAnyFileFromPath`: true if a file has the name of the directory at `path` and an extension that module
+    /// resolution chooses over the directory: `GetSupportedExtensions` with `allowJs`, `.node` and `.json`.
+    pub fn try_get_any_file_from_path(&self, path: &[u8]) -> bool {
+        (KNOWN_EXTENSIONS.into_iter().chain([&b".node"[..]]))
+            .any(|extension| self.host.is_file(&[path, extension].concat()))
+    }
+
     /// `Resolver.GetPackageScopeForPath`: the nearest `package.json` in `dir` or an ancestor
     /// directory, and its directory.
     fn package_scope<'d>(&self, dir: &'d [u8]) -> Option<(&'d [u8], &Package<'h>)> {
@@ -4410,6 +4419,13 @@ impl<'h> Resolver<'h> {
                 .or_else(|| aliased.find_map(named))
                 .or_else(|| extended.find_map(named));
         }
+        // A root has no `BaseName` and is its own `Directory`: its files are `C:/.ts` and so on.
+        if path.len() > 1 && path.len() == root_length(path) {
+            if look.mode == ModuleFormat::Esm || !self.is_dir(path) {
+                return None;
+            }
+            return self.with_extensions(&[path, b"/"].concat(), b"", look);
+        }
         if let Some(found) = self.load_module_from_file_no_implicit_extensions(candidate, look) {
             return Some(found);
         }
@@ -5281,7 +5297,14 @@ impl<'h> Resolver<'h> {
             if dir.is_empty() || !contains_path(dir, path, case_sensitivity) {
                 continue;
             }
-            let input = join(root_dir, path.get(dir.len() + 1..).unwrap_or(b""));
+            // `RelativeFilePathFromDirectory`, `ResolveRelativeFile`: the names after `dir` are
+            // appended to `root_dir` as they are. A directory called `^` or `c:` is no root there.
+            let rest = path.get(dir.len()..).unwrap_or(b"");
+            let fragment = rest.strip_prefix(b"/").unwrap_or(rest);
+            let input = match fragment {
+                b"" => root_dir.to_vec(),
+                _ => inside(root_dir, fragment),
+            };
             let output_extension = known_extension(&input);
             // `GetPossibleOriginalInputExtensionForExtension`
             let extensions: &[&[u8]] = match output_extension {
@@ -5750,15 +5773,15 @@ pub fn mangle_scoped(name: &[u8]) -> Vec<u8> {
 /// `typeScriptVersion`: `semver.MustParse(core.Version())`
 const TYPESCRIPT_VERSION: Version<'static> = Version {
     major: 7,
-    minor: 1,
-    patch: 2,
-    prerelease: b"",
+    minor: 2,
+    patch: 0,
+    prerelease: b"dev.20261217.1",
 };
 /// `core.Version`
-pub const VERSION_C: &core::ffi::CStr = c"7.1.2";
+pub const VERSION_C: &core::ffi::CStr = c"7.2.0-dev.20261217.1";
 const VERSION: &[u8] = VERSION_C.to_bytes();
 /// `core.VersionMajorMinor`
-const VERSION_MAJOR_MINOR: &[u8] = b"7.1";
+const VERSION_MAJOR_MINOR: &[u8] = b"7.2";
 
 /// `IsApplicableVersionedTypesKey`
 fn names_condition(target: &Json, condition: &[u8]) -> bool {

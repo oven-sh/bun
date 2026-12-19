@@ -48,6 +48,18 @@ impl<'p, 's> Checker<'p, 's> {
                     .has_constituent_with_other_instantiation(key, origin)
                 && !self.is_non_generic_top_level_alias(alias)
         });
+        // `instantiateTypeWorker` calls `getUnionTypeEx` again for a union that has an alias, and every template literal
+        // type could contain type variables.
+        let has_other_instantiation = has_other_instantiation
+            || alias.is_some_and(|(alias, type_arguments)| {
+                let members: &[TypeId] = match key {
+                    TypeKey::Data(TypeData::Union(members)) => &members[..],
+                    TypeKey::Union(members) => members,
+                    _ => return false,
+                };
+                !(type_arguments.is_empty() && self.is_non_generic_top_level_alias(alias))
+                    && self.compares_string_literals_with_tags(members)
+            });
         self.types().intern_key_with(
             key,
             &ProvenanceKey {

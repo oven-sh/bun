@@ -13,8 +13,8 @@ use super::explain::{Explained, NOWHERE};
 use super::sink::{MAX_SERIALIZATION_LEVEL, NO_DIRECTIVE, held};
 use super::*;
 use crate::bind::{
-    ClassOwner, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, Parent, PatParent, ScopeId,
-    ScopeKind,
+    ClassOwner, ConditionKind, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, Parent,
+    PatParent, ScopeId, ScopeKind,
 };
 use crate::content_mapper::Fidelity;
 use crate::program::SymbolTable;
@@ -2778,7 +2778,12 @@ impl Checker<'_, '_> {
                         open.extend(antecedents.first());
                         continue;
                     }
-                    Flow::Cond { expr, .. } => {
+                    // `getTypeAtFlowCondition` applies `FlowFlagsNonNullish` without `narrowType`.
+                    Flow::Cond {
+                        expr,
+                        kind: ConditionKind::True | ConditionKind::False,
+                        ..
+                    } => {
                         let condition = bound.symbol_of_expr(expr);
                         if matches!(hir[expr].kind, ExprKind::Ident(_))
                             && condition != symbol

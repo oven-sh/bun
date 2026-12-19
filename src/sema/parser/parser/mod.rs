@@ -27,7 +27,7 @@ use crate::token::T;
 use crate::{Language, Options, Parsed, Rejected, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern, known};
 use bun_sema::hir::*;
-use bun_sema::resolve::ScriptKind;
+use bun_sema::resolve::{ParserFamily, ScriptKind};
 use bun_sema::util::SharedSort;
 pub(crate) use declared::Declared;
 pub(crate) use recover::ListKind;
@@ -506,6 +506,7 @@ pub(crate) fn run<'a>(
     }
     f.comment_directives = comment_directives;
     f.ignore_comments = ignore_comments;
+    f.skips_irregular_white_space = lx.skips_irregular_white_space;
     if !options.ignores_pure_comments {
         pure_calls::mark_pure_calls(&mut f, text);
     }
@@ -545,6 +546,8 @@ fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     lx.recovers = options.recovers;
     lx.attach_comments = options.attach_comments;
     lx.family = options.dialect.family;
+    lx.skips_irregular_white_space = !lx.decodes_ill_formed_text
+        && (options.dialect.family != ParserFamily::Tsc || options.is_before_typescript_7_1);
     lx.records_html_opens =
         options.dialect.is_oxc() || lx.is_ecmascript && options.dialect.module_or_script;
     lx.accepts_legacy_octal = options.accepts_legacy_octal;

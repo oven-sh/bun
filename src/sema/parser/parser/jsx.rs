@@ -4,8 +4,7 @@ use super::{ListKind, Parser, oxc, take_span};
 use crate::Rejection;
 use crate::token::T;
 use bun_core::lexer::{
-    char_and_size, end_of_run, is_type_script_identifier_part, is_white_space_single_line,
-    peek_unicode_escape,
+    char_and_size, end_of_run, is_type_script_identifier_part, peek_unicode_escape,
 };
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
@@ -845,8 +844,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `ScanJsxAttributeValue` skips the whitespace after the `=` and leaves anything but a string to `Scan`, so
     /// `TokenFullStart()` is after that whitespace.
     fn skip_whitespace_after_equals(&mut self) {
-        let is_whitespace =
-            |c| is_white_space_single_line(c) || matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029);
+        let is_single_line = self.lx.white_space_single_line();
+        let is_whitespace = |c| is_single_line(c) || matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029);
         let from = self.lx.full_start as usize;
         self.lx.full_start = end_of_run(self.lx.src, from, is_whitespace) as u32;
     }

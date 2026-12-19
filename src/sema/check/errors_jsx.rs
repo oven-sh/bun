@@ -5,10 +5,10 @@
 //!
 //! Mirrors `checkJsxOpeningLikeElementOrOpeningFragment`, `checkJsxPreconditions`, `getIntrinsicTagSymbol`,
 //! `getJsxNamespace`, `getJsxFactoryEntity`, `getJSXFragmentType`, `resolveJsxOpeningLikeElement`,
-//! `elaborateJsxComponents` and `checkJsxReturnAssignableToAppropriateBound` in TypeScript 7.1's jsx.go, and
+//! `elaborateJsxComponents` and `checkJsxReturnAssignableToAppropriateBound` in TypeScript 7.2's jsx.go, and
 //! `markJsxAliasReferenced`, `checkSpreadPropOverrides`, `getTypeArgumentArityError` and
 //! `getCandidateForOverloadFailure` in its checker.go. `getJsxNamespaceContainerForImplicitImport` mirrors TypeScript
-//! 7.1.
+//! 7.2.
 
 use super::call::{CallLike, ExpectsReturn, ResolvedMeanwhile};
 use super::errors_names_and_exports::is_valid_type_only_alias_use_site;

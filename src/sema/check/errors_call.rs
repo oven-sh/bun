@@ -3,7 +3,7 @@
 //!
 //! The order of the checks, the messages and their positions mirror `resolveCallExpression`, `resolveNewExpression`,
 //! `resolveTaggedTemplateExpression`, `resolveCall`, `chooseOverload`, `isSignatureApplicable`,
-//! `reportCallResolutionErrors` and `getArgumentArityError` in TypeScript 7.1's checker.go. One difference: an
+//! `reportCallResolutionErrors` and `getArgumentArityError` in TypeScript 7.2's checker.go. One difference: an
 //! argument that isn't a literal has a single type here, the one computed when the call was resolved, whereas tsgo
 //! rechecks it for each candidate (`check_argument`). Whenever that leaves a candidate's applicability undecided,
 //! nothing is reported.
@@ -709,13 +709,22 @@ impl Checker<'_, '_> {
             }
             if modifiers.contains(Flags::PROTECTED)
                 && let Some(&containing) = enclosing.first()
-                && self.has_protected_accessible_base(declaring, containing, 0)
+                && let Some(target) = self.class_symbol_of_constructor(of, func)
+                && self.has_protected_accessible_base(target, containing, 0)
             {
                 continue;
             }
             return Some((modifiers, declaring));
         }
         None
+    }
+
+    /// `declaration.Parent.Symbol()` of the constructor `func`: the symbol the binder gave its class, not
+    /// `getMergedSymbol` of it. No type has it once `mergeSymbol` has merged the class with another file's declaration.
+    fn class_symbol_of_constructor(&self, file: FileId, func: FnId) -> Option<Sym> {
+        let class = self.class_of_member_fn(file, func)?;
+        let id = self.bound(file).class_symbol[class.idx()];
+        Some(Sym { file, id })
     }
 
     /// Returns the class, the file and the constructor that `sig` is declared by, if it's declared by a constructor.

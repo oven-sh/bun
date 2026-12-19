@@ -1440,7 +1440,8 @@ pub struct PlanOptions {
     pub prefers_project_typescript_libs: bool,
     /// `a + b as T * c`, `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named
     /// `#a`. `bun lint` reads the trees of the programs, and typescript-eslint's parser accepts all four. oxlint accepts
-    /// the second and the third.
+    /// the second and the third. U+0085 and U+200B are white space, which TypeScript takes them for until 7.1, and
+    /// which oxc skips.
     pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads
@@ -1859,8 +1860,9 @@ pub struct Request<'a> {
     pub libs: Libs<'a>,
     /// Updated during the check, for a caller that displays progress.
     pub progress: Option<&'a Progress>,
-    /// The order in which the files are queued. 1: the largest first. Any other odd number: by index * `order` (mod
-    /// 2^32), a fixed permutation. The output doesn't depend on it, and tests use this to verify that.
+    /// The order in which the files are queued while all threads check. 1: the largest first. Any other odd number: by
+    /// index * `order` (mod 2^32), a fixed permutation. The output doesn't depend on it, and tests use this to verify
+    /// that. The last round is in program order whatever it is.
     pub order: u32,
     pub plan_options: PlanOptions,
     /// Like `tsc`: if there are parse errors, only those are reported. Otherwise, if the options are inconsistent, only
@@ -6637,7 +6639,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let cost_ahead: usize = ahead.iter().map(|&file| size_of(file)).sum();
         queue.extend(ahead);
         queue.extend(light);
-        if request.order != 1 {
+        if request.order != 1 && round == Round::Parallel {
             queue.shared_sort_by_key(|&file| (file as u32 + 1).wrapping_mul(request.order));
             (heavy, ahead_of_heavy) = (0, 0);
         }

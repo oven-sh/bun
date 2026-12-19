@@ -423,9 +423,9 @@ impl Checker<'_, '_> {
             .members
             .iter()
             .filter(|&block| hir[block].kind == MemberKind::StaticBlock && hir[block].start <= end);
-        let mut ty = None;
+        // `isUsedInFunctionOrInstanceProperty` requests the type, also for a class without a static block.
+        let ty = self.type_of_member_declaration(file, member);
         for block in blocks {
-            let ty = *ty.get_or_insert_with(|| self.type_of_member_declaration(file, member));
             let key = super::flow::AccessKey::Name(name);
             if self.is_assigned_in_constructor(file, hir[block].func, key, ty) {
                 return true;
@@ -485,6 +485,40 @@ impl Checker<'_, '_> {
         Some((file, self.hir(file).node(decl)))
     }
 
+    /// The type that `checkPropertyNotUsedBeforeDeclaration` requests for the property access `e`, which finds
+    /// `prop`: `isUsedInFunctionOrInstanceProperty` requests the type of a property of the class whose static
+    /// initializer `e` is in. `check_property_not_used_before_declaration` reports the errors.
+    pub(super) fn request_type_of_property_used_before_declaration(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        prop: &Prop,
+    ) {
+        let hir = self.hir(file);
+        let node = hir.node(e);
+        if hir.kind == FileKind::Declaration
+            || !hir.is_in_property_initializer_or_class_static_block(node, false)
+            || hir.kind(hir.expression(node)).is_access_expression()
+        {
+            return;
+        }
+        let Some((declared_in, declaration)) = self.value_declaration_of(prop) else {
+            return;
+        };
+        // A declaration in another file counts as declared.
+        if declared_in != file {
+            return;
+        }
+        let flags = hir.flags(declaration);
+        // `isOptionalPropertyDeclaration`
+        let is_optional = hir.kind(declaration) == Kind::PropertyDeclaration
+            && flags.contains(Flags::OPTIONAL)
+            && !flags.contains(Flags::ACCESSOR);
+        if !is_optional {
+            self.is_block_scoped_name_declared_before_use(file, declaration, hir.name(node));
+        }
+    }
+
     /// `checkPropertyNotUsedBeforeDeclaration` for the property access `e`.
     fn check_property_not_used_before_declaration(
         &mut self,
@@ -542,6 +576,7 @@ impl Checker<'_, '_> {
             && !is_optional
             && !(kind == Kind::MethodDeclaration && flags.contains(Flags::STATIC))
             && (self.module_options(file).reports_define_for_class_fields
+                && !is_ambient_instance_property_declaration(hir, declaration)
                 || !self.is_property_declared_in_ancestor_class(file, declaration, name))
         {
             2729
@@ -571,10 +606,7 @@ impl Checker<'_, '_> {
         if class.is_none() {
             return false;
         }
-        let sym = self
-            .files()
-            .sym(file, self.bound(file).class_symbol[class.idx()]);
-        let Some(&base) = self.base_types(sym).first() else {
+        let Some(base) = self.first_base_type_of_binder_class(file, class) else {
             return false;
         };
         let base = self.apparent_type(base);
@@ -587,6 +619,15 @@ impl Checker<'_, '_> {
             .get_immediately_invoked_function_expression(self.hir(file), f)
             .is_some()
     }
+}
+
+/// `isAmbientInstancePropertyDeclaration`: a property with `declare` emits nothing, so an inherited property stays as
+/// the ancestor class initialized it.
+fn is_ambient_instance_property_declaration(hir: &File, declaration: Node) -> bool {
+    matches!(hir.data(declaration), NodeData::Member(m)
+        if hir.kind(declaration) == Kind::PropertyDeclaration
+            && !hir.flags(declaration).contains(Flags::STATIC)
+            && hir.find_modifier(hir[m].modifiers, Flags::AMBIENT).is_some())
 }
 
 /// `isImmediatelyUsedInInitializerOfBlockScopedVariable`

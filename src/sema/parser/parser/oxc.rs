@@ -19,7 +19,10 @@
 
 use super::Parser;
 use crate::Language;
-use bun_sema::check::spans::{LanguageVariant, skip_trivia, skip_trivia_back, token_end};
+use bun_sema::check::spans::{
+    LanguageVariant, skip_trivia_back_or_irregular as skip_trivia_back,
+    skip_trivia_or_irregular as skip_trivia, token_end,
+};
 use bun_sema::hir::*;
 
 const ACCESSIBILITY: Flags = Flags::PUBLIC.union(Flags::PRIVATE).union(Flags::PROTECTED);

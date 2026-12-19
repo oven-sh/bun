@@ -99,3 +99,21 @@ test("the output of a referenced project is named by its package alone, or not a
     `export declare const value: import("@s/a/src/sub").T;\n`,
   );
 });
+
+// TypeScript asks the file system, not the program (`tryGetAnyFileFromPath`). What is expected is what tsc 7.2 writes.
+test("`/index` stays in a specifier if a file has the name of the directory", async () => {
+  using dir = tempDir("bun-build-dts-specifiers", {
+    "node_modules/foo/package.json": JSON.stringify({ name: "foo", version: "1.0.0", types: "main.d.ts" }),
+    "node_modules/foo/main.d.ts": `export interface Main { m: number }\n`,
+    "node_modules/foo/lib/index.d.ts": `export interface T { v: number }\n`,
+    // Nothing imports it, so it is not in the program. `foo/lib` names it.
+    "node_modules/foo/lib.d.ts": `export interface Namesake { n: number }\n`,
+    "node_modules/other/package.json": JSON.stringify({ name: "other", version: "1.0.0", types: "index.d.ts" }),
+    "node_modules/other/index.d.ts": `import { T } from "foo/lib/index";\nexport declare function make(): T;\n`,
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...options, noEmit: true } }),
+    "a.ts": `import { make } from "other";\nexport const v = make();\n`,
+  });
+  expect(await declarationsOf(String(dir), "a.ts", "a.d.ts")).toBe(
+    `export declare const v: import("foo/lib/index").T;\n`,
+  );
+});

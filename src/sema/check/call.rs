@@ -1,6 +1,6 @@
 //! Calls: overload resolution, type argument inference, and the return type.
 
-use super::infer::{Inference, PRIORITY_RETURN};
+use super::infer::{Candidate, Inference, PRIORITY_RETURN};
 use super::relate::Relation;
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, ScopeId, ScopeKind};
@@ -3748,7 +3748,10 @@ impl<'p, 's> Checker<'p, 's> {
         for (source, target) in self.parameter_type_pairs(expected, sig) {
             self.infer(&mut inference, source, target, 0);
         }
-        if with_result {
+        // An inference from a return type has a lower priority than one from a parameter type, so it only counts for
+        // a type parameter that the parameters inferred nothing for.
+        let some_lacks_inference = |info: &Candidate| info.priority >= PRIORITY_RETURN;
+        if with_result && inference.candidates.iter().any(some_lacks_inference) {
             // `applyToReturnTypes`: the type of one type predicate is paired with the type of the
             // other.
             if let Some(t) = self.sig_predicate(sig)

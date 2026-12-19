@@ -37,22 +37,29 @@ fn another_file_imports_the_module_that_a_script_of_the_project_declares() {
     });
 }
 
+// Since TypeScript 7.2 the key of an enum literal is its value, so only a literal of another enum shows the map: the map
+// has the member whose tag has that value, and without the map no tag is comparable with the literal, which leaves `never`
+// (TS2339). TS2367 is for the comparison.
 #[test]
 fn a_union_that_lost_members_has_a_map_of_its_tags_only_where_tsc_makes_one() {
-    for (second, third, codes) in [("c", "\"a\" | \"b\"", &[2339][..]), ("k", "\"a\"", &[])] {
+    for (second, third, codes) in [
+        ("c", "\"a\" | \"b\"", &[2367, 2339][..]),
+        ("k", "\"a\"", &[2367]),
+    ] {
         let text = format!(
             "enum E {{ Zero, One }}
+enum Other {{ Zero, One }}
 type C1 = {{ kind: \"c\"; c1: number }}; type C2 = {{ kind: \"{second}\"; c2: number }}; type AB = {{ kind: {third} }};
-type D = {{ kind: \"d\" }}; type Ee = {{ kind: \"e\" }}; type N1 = {{ kind: 1; one: number }}; type NE = {{ kind: E.One; other: string }};
+type D = {{ kind: \"d\" }}; type Ee = {{ kind: \"e\" }}; type NE = {{ kind: E.One; one: number }}; type N2 = {{ kind: 2; other: string }};
 type F = {{ kind: \"f\" }}; type G = {{ kind: \"g\" }}; type H = {{ kind: \"h\" }}; type I = {{ kind: \"i\" }}; type J = {{ kind: \"j\" }};
-type U = C1 | C2 | AB | D | Ee | N1 | NE | F | G | H | I | J;
+type U = C1 | C2 | AB | D | Ee | NE | N2 | F | G | H | I | J;
 function read(x: U): number {{
   if (x.kind === \"d\") return 0;
   if (x.kind === \"e\") return 0;
-  if (x.kind === 1) return x.one;
+  if (x.kind === Other.One) return x.one;
   return -1;
 }}
-export const answer = read({{ kind: 1, one: 5 }});
+export const answer = read({{ kind: E.One, one: 5 }});
 "
         );
         with_look_for_type_errors(&[("main.ts", &text[..])], &["./main.ts"], |program| {

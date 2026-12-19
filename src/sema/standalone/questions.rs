@@ -357,28 +357,6 @@ impl Checker<'_, '_> {
             .mapper([self.types().mapping(mapper), &[(serial, serial)]].concat())
     }
 
-    /// `instantiateSignature` clones the type parameters of `sig`, the contextual signature of `function`. Here two clones
-    /// under one mapper are one type. That shows once signature help has dropped the signature that adopts them.
-    #[inline]
-    pub(in crate::check) fn cloned_for_signature_help(
-        &mut self,
-        sig: SigId,
-        function: ExprId,
-    ) -> SigId {
-        if self.questions.apparent_argument_count.is_none() {
-            return sig;
-        }
-        let declared = self.sig_type_params(sig);
-        let clone =
-            |&it: &TypeId| self.renamed_type_param(it, self.type_param_name(it)?, function.idx());
-        match declared.iter().map(clone).collect::<Option<Vec<TypeId>>>() {
-            Some(clones) if !clones.is_empty() => {
-                self.with_own_type_params(sig, &declared, &clones)
-            }
-            _ => sig,
-        }
-    }
-
     /// `getResolvedSignature`. `resolved_signature` also resolves the return type, which `checkCallExpression` requests next.
     pub(in crate::check) fn resolved_signature_without_return_type(
         &mut self,
@@ -1085,9 +1063,8 @@ impl Services<'_, '_, '_> {
             && let Some(scope) = self.scope_at(declaration)
         {
             let is_stack_low = || self.c.is_stack_low();
-            let links =
-                crate::check::jsdoc::links(&hir.text, comment.start, comment.end, &is_stack_low)
-                    .into_iter();
+            let links = crate::check::jsdoc::links(hir, comment.start, comment.end, &is_stack_low)
+                .into_iter();
             let names: Vec<(Atom, usize, usize)> = (links.filter(|it| it.name.len() > 1))
                 .map(|it| {
                     (

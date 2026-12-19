@@ -1812,7 +1812,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 if let Some(&members) = self.members_up_to_a_limit.get(&ty) {
                     self.note_state_was_read();
-                    return Some((members, MapperId::IDENTITY));
+                    return Some(members);
                 }
                 let declared = self.declared_type(target);
                 if !matches!(self.data(declared), TypeData::Ref { .. }) {
@@ -1982,6 +1982,10 @@ impl<'p, 's> Checker<'p, 's> {
                 let members = match outer == MapperId::IDENTITY || !has_index_infos {
                     true => (resolved, outer),
                     false => self.instantiate_declared_index_infos(ty, target, resolved, outer),
+                };
+                let members = match self.is_instantiating(outer) {
+                    true => self.instantiate_base_types_of_reference(ty, target, outer, members),
+                    false => members,
                 };
                 self.references_in_resolution.pop();
                 for reference in &mut self.references_in_resolution {
@@ -2271,7 +2275,7 @@ impl<'p, 's> Checker<'p, 's> {
             let (members, mapper) =
                 self.members_with_values_of_index_infos(key, declared, mapper, &values, scope);
             if members.store_handle.is_none() {
-                self.members_up_to_a_limit.insert(ty, members);
+                self.members_up_to_a_limit.insert(ty, (members, mapper));
             }
             return (members, mapper);
         }
@@ -2294,13 +2298,55 @@ impl<'p, 's> Checker<'p, 's> {
         (assigned, mapper)
     }
 
+    /// `c.instantiateType(baseType, mapper)` in `resolveObjectTypeMembers` of `ty`, a reference to `target` that is its
+    /// own `this` and has `members`. No mapper changes the base types that are instantiated here, but `instantiateType`
+    /// gets to what has `ObjectFlags::HAS_OTHER_INSTANTIATION` in them. No member of `ty` is assigned yet. So if that
+    /// needs them, the call begins again, and that ends at `instantiationDepth == 100`. Returns the members of `ty`.
+    fn instantiate_base_types_of_reference(
+        &mut self,
+        ty: TypeId,
+        target: Sym,
+        mapper: MapperId,
+        mut members: (Built<'p>, MapperId),
+    ) -> (Built<'p>, MapperId) {
+        let limit_hits = self.instantiation_limit_hits;
+        // `getBaseTypes` returns `resolvedBaseTypes` while they're being resolved. Those are left as they are.
+        if !self.are_base_types_in_progress(ty) {
+            let bases = self.base_types(target);
+            let bases: SmallVec<[TypeId; 4]> = (bases.iter().copied())
+                .filter(|&base| {
+                    let flags = self.types().object_flags(base);
+                    flags.contains(ObjectFlags::HAS_OTHER_INSTANTIATION)
+                        && !flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES)
+                })
+                .collect();
+            if !bases.is_empty() {
+                // `resolveObjectTypeMembers` creates the mapper, so nothing is in its cache.
+                let (resolution, bases) = (MemberResolution::Reference, bases.into_iter());
+                let (_, scope, _) =
+                    self.instantiate_values_of_index_infos(ty, resolution, bases, mapper);
+                _ = self.end_scope(scope);
+            }
+        }
+        // `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing. The outermost call
+        // assigns last, and nothing is stored, so the next visit of the file gets to the limit again.
+        if self.instantiation_limit_hits != limit_hits
+            || self.members_up_to_a_limit.contains_key(&ty)
+        {
+            members.0.store_handle = None;
+            self.members_up_to_a_limit.insert(ty, members);
+        }
+        members
+    }
+
     fn members_assigned_by_inner_call(&self, ty: TypeId) -> Option<Built<'p>> {
         let mut in_progress = self.index_infos_in_instantiation.iter();
         in_progress.find(|it| it.ty == ty)?.assigned
     }
 
-    /// Instantiates the value types of the index signatures of `ty` while it's in `index_infos_in_instantiation`. Also
-    /// returns the scope that began before that and how often members in place were read in it.
+    /// Instantiates the value types of the index signatures of `ty`, or its base types, while it's in
+    /// `index_infos_in_instantiation`. Also returns the scope that began before that and how often members in place were
+    /// read in it.
     fn instantiate_values_of_index_infos(
         &mut self,
         ty: TypeId,
@@ -2983,6 +3029,39 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
+    }
+
+    /// `getIndexInfosOfIndexSymbol(getIndexSymbol(symbol), getMembersOfSymbol(symbol))` without the declared index
+    /// signatures, for the class `symbol` as the binder made it: `mergeSymbol` gives the declarations of other files
+    /// to a clone. The infos are as declared, not those of a type.
+    pub(super) fn late_bound_index_infos(&mut self, symbol: Sym) -> Vec<IndexInfo> {
+        let (file, hir) = (symbol.file, self.hir(symbol.file));
+        let (side, binding) = (ClassSide::Instance, MemberBinding::Late);
+        let declarations = self.files().symbol(symbol).decls;
+        // `lateBindIndexSignature` is only for an instance member with a dynamic name.
+        let is_candidate = |m: MemberId| {
+            !hir[m].flags.contains(Flags::STATIC)
+                && matches!(hir[m].key, PropKey::Computed(e) if is_dynamic_name(hir, e))
+        };
+        let lists = declarations.iter();
+        let lists = lists.filter_map(|it| it.members_of_class_or_interface(hir));
+        if !lists.flat_map(|members| members.iter()).any(is_candidate) {
+            return Vec::new();
+        }
+        self.late_bound_members(self.files().canonical(symbol), side);
+        let mut b = Builder::new_in(self.arena);
+        for &declaration in declarations {
+            let Some(members) = declaration.members_of_class_or_interface(hir) else {
+                continue;
+            };
+            self.add_members(&mut b, file, members, side, binding);
+            if let Decl::Class(class) = declaration {
+                self.add_this_properties(&mut b, file, class, side);
+            }
+        }
+        self.add_index_signatures_of_computed_names(&mut b);
+        let infos = b.shape.index.iter().copied();
+        infos.filter(|info| info.declaration.is_none()).collect()
     }
 
     /// `getIndexInfosOfIndexSymbol`, for the declarations that `lateBindIndexSignature` has added
@@ -4513,6 +4592,42 @@ impl<'p, 's> Checker<'p, 's> {
             (self.class_members_by_name.with_stored_ancestry).extend(visited);
         }
         false
+    }
+
+    /// `getBaseTypes(getDeclaredTypeOfSymbol(symbol))[0]` for the symbol that the binder gave the class `class` of
+    /// `file`, which is what `symbol.Parent()` of a member is. Once `mergeSymbol` has merged the class with a declaration
+    /// of another file, that symbol still has the declarations of its own file only: an interface of another file gives
+    /// it no base type.
+    pub(super) fn first_base_type_of_binder_class(
+        &mut self,
+        file: FileId,
+        class: ClassId,
+    ) -> Option<TypeId> {
+        let id = self.bound(file).class_symbol[class.idx()];
+        let (own, merged) = (Sym { file, id }, self.files().sym(file, id));
+        if own == merged || self.hir(file)[class].extends.is_some() {
+            return self.base_types(merged).first().copied();
+        }
+        // `resolveBaseTypesOfInterface`
+        let hir = self.hir(file);
+        let interfaces: Vec<Decl> = self.files().symbol(own).decls.to_vec();
+        for decl in interfaces {
+            let Decl::Interface(i) = decl else { continue };
+            for node in hir.ids(hir[i].extends) {
+                if matches!(
+                    hir[node].kind,
+                    TypeNodeKind::Error | TypeNodeKind::Heritage { .. }
+                ) {
+                    continue;
+                }
+                let base = self.type_from_node(file, node);
+                let base = self.base_of_interface_without_bun_types(base);
+                if let Some(base) = self.as_base_type(base, |_, _, _| {}) {
+                    return Some(base);
+                }
+            }
+        }
+        None
     }
 
     /// `getBaseTypes`: the base types of a class or interface, in terms of its own type parameters.

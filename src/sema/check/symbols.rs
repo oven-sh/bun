@@ -6418,6 +6418,23 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(self.union(&mapped))
             };
         }
+        // `NoInfer<T>` may wrap a union or a promise. It is unwrapped, and its awaited type is wrapped again.
+        if let TypeData::Substitution {
+            base,
+            constraint: TypeId::UNKNOWN,
+        } = *self.data(ty)
+        {
+            if self.awaiting.contains(&ty) {
+                if let Some((error_node, _)) = error {
+                    self.error_at(error_node, 1062, &[]);
+                }
+                return None;
+            }
+            self.awaiting.push(ty);
+            let awaited = self.awaited_no_alias_ex(base, error);
+            self.awaiting.pop();
+            return awaited.map(|awaited| self.no_infer(awaited));
+        }
         if self.is_awaited_type_needed(ty) {
             return Some(ty);
         }

@@ -942,10 +942,10 @@ describe.concurrent("a mapper's process", () => {
 
   test("never answers the first request", async () => {
     using dir = project({ mapper: `setInterval(() => {}, 1000);` });
-    // The limit is five seconds, as in `tsc`.
+    // The limit is ten seconds, as in `tsc`.
     const { stdout } = await check(dir, ["--runExternalCode"], { BUN_DEBUG_TEST_CONTENT_MAPPER_TIMEOUT_MS: "1" });
     expect(stdout).toBe(
-      notInitialized("The content mapper did not respond to the 'initialize' request within 5 seconds."),
+      notInitialized("The content mapper did not respond to the 'initialize' request within 10 seconds."),
     );
   });
 

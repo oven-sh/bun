@@ -2072,7 +2072,7 @@ pub struct Func {
     /// `GetThisParameter`: the first parameter, if it's named `this`. It isn't in `params`. The reparser synthesizes
     /// one from a `@this` tag (`Flags::REPARSED`), positioned at the tag name and with a missing name
     /// (`NewIdentifier("this")` has no range). In a `@callback` it's positioned at the tag and has the tag's text as
-    /// its name (`thisIdent.Loc = thisTag.Loc`).
+    /// its name (`thisIdent.Loc = thisTag.Loc`). A `@param` tag named `this` can make it `Flags::OPTIONAL`.
     pub this_param: ParamId,
     pub ret: TypeNodeId,
     pub body: FnBody,
@@ -3235,6 +3235,9 @@ pub struct FileIn<S: Storage> {
     pub decorators: S::Few<(DecoratorOwner, ExprId)>,
     /// `experimentalDecorators`
     pub legacy_decorators: bool,
+    /// The parser took U+0085 and U+200B for white space, as oxc does and as TypeScript did until 7.1. What scans the
+    /// text between the tokens, or a JSDoc comment, skips them too. `bun check` never reads a file so.
+    pub skips_irregular_white_space: bool,
     /// Two parameters of a function or a signature may bind the same name. Only `bun_sema_parser` sets this, and it may
     /// also set it for syntax that a speculative parse abandoned.
     pub may_bind_a_parameter_twice: bool,
@@ -4154,6 +4157,7 @@ macro_rules! file_in_storage {
             ran_out_of_stack: $this.ran_out_of_stack,
             decorators: $few!($this.decorators),
             legacy_decorators: $this.legacy_decorators,
+            skips_irregular_white_space: $this.skips_irregular_white_space,
             may_bind_a_parameter_twice: $this.may_bind_a_parameter_twice,
             rare_syntax: $this.rare_syntax,
             diagnostics: $owning!($this.diagnostics),
@@ -4310,6 +4314,7 @@ impl FileBuilder {
             ran_out_of_stack,
             decorators,
             legacy_decorators,
+            skips_irregular_white_space,
             may_bind_a_parameter_twice,
             rare_syntax,
             diagnostics,
@@ -4421,6 +4426,7 @@ impl FileBuilder {
         *ran_out_of_stack = Default::default();
         decorators.clear();
         *legacy_decorators = Default::default();
+        *skips_irregular_white_space = Default::default();
         *may_bind_a_parameter_twice = Default::default();
         *rare_syntax = Default::default();
         diagnostics.clear();

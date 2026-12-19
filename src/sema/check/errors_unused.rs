@@ -1,6 +1,6 @@
 //! Unused declarations: 6133 6138 6192 6196 6198 6199 6205, under `noUnusedLocals` and `noUnusedParameters`.
 //!
-//! Mirrors `checkUnusedIdentifiers` and its callees in TypeScript 7.1's checker.go. A type reference and a property
+//! Mirrors `checkUnusedIdentifiers` and its callees in TypeScript 7.2's checker.go. A type reference and a property
 //! access mark the symbol they resolve to where they're resolved (`Program::reference_kinds`). The binder has resolved
 //! the identifiers, and a loop at the end of the file marks their symbols.
 
@@ -307,8 +307,8 @@ impl Checker<'_, '_> {
             let PatParent::Param(param) = root_declaration(bound, hir[p].value) else {
                 continue;
             };
-            // A type parameter of the signature with that name is the same symbol.
-            if symbol.is_none() || u.is_referenced(symbol) {
+            // A type parameter of the signature with that name is the same symbol, so only a use as a variable counts.
+            if symbol.is_none() || u.referenced[symbol.idx()] & AS_VARIABLE != 0 {
                 continue;
             }
             let start = hir[hir[p].value].pos;
@@ -820,7 +820,7 @@ impl Checker<'_, '_> {
             let comments = jsdoc_comment_ranges(hir, &host);
             let is_stack_low = || self.is_stack_low();
             let links = (comments.iter())
-                .flat_map(|&(start, end)| super::jsdoc::links(text, start, end, &is_stack_low));
+                .flat_map(|&(start, end)| super::jsdoc::links(hir, start, end, &is_stack_low));
             // `checkSourceElementWorker` visits the comments of `jsdoc` and of `jsdoc.Tags`.
             let mut names_of_links = Vec::new();
             for link in links {

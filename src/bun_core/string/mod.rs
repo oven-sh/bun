@@ -1739,14 +1739,15 @@ pub mod lexer {
             || strings::is_unicode_space_separator(codepoint as u32)
     }
 
-    /// `IsWhiteSpaceSingleLine`: accepts two more code points than ECMAScript's WhiteSpace.
-    pub fn is_white_space_single_line(codepoint: CodePoint) -> bool {
+    /// `is_whitespace`, U+0085 and U+200B: `IsWhiteSpaceSingleLine` until TypeScript 7.1, and what oxc skips as
+    /// irregular white space. TypeScript 7.2 takes `is_whitespace`.
+    pub fn is_white_space_or_irregular(codepoint: CodePoint) -> bool {
         is_whitespace(codepoint) || matches!(codepoint, 0x85 | 0x200B)
     }
 
-    /// `IsWhiteSpaceLike`: that, or a line break.
-    pub fn is_white_space_like(codepoint: CodePoint) -> bool {
-        is_white_space_single_line(codepoint) || matches!(codepoint, 0x0A | 0x0D | 0x2028 | 0x2029)
+    /// That, or a line break: `IsWhiteSpaceLike` until TypeScript 7.1.
+    pub fn is_white_space_like_or_irregular(codepoint: CodePoint) -> bool {
+        is_white_space_or_irregular(codepoint) || matches!(codepoint, 0x0A | 0x0D | 0x2028 | 0x2029)
     }
 
     /// `charAndSize`: the character at `at` and its length in bytes, 0 at the end. As in

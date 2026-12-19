@@ -1,6 +1,6 @@
 //! Type relations: whether a value of one type can be used where another type is expected.
 //!
-//! Follows `internal/checker/relater.go` of TypeScript 7.1 function by function. The names in
+//! Follows `internal/checker/relater.go` of TypeScript 7.2 function by function. The names in
 //! `backticks` at the head of a function are the names used there. `REPORT` is `reportErrors`. Code
 //! that only serves error elaboration is in `explain_relation.rs`.
 
@@ -136,7 +136,8 @@ pub(super) const CALLBACK: u8 = BIVARIANT_CALLBACK | STRICT_CALLBACK;
 const CONSTRUCT_SIGNATURE: u8 = 32;
 
 /// `getRelationKey`: the source, the target, and flags. The low four bits of the flags are the
-/// relation, and the bits above are the intersection state.
+/// relation, and the bits above are the intersection state. Where tsgo writes a generic key, the clone
+/// of a type reference is keyed as that reference (`Checker::without_array_clone`).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) struct Key(TypeId, TypeId, u8);
 
@@ -208,8 +209,6 @@ struct GenericKeyBuilder {
     /// The type parameters written by index so far. The source and the target share the list.
     type_params: [TypeId; 8],
     type_param_count: usize,
-    /// True if a constrained type parameter was written by id.
-    constrained: bool,
     /// True if an id with `LOCAL` was written.
     has_own_id: bool,
 }
@@ -4086,6 +4085,8 @@ impl<'p, 's> Checker<'p, 's> {
                 && r.target_stack.len() < 100
                 && self.contains_type(types, source)
             {
+                // `getRelationKey` of `recursiveTypeRelatedTo` reads the constraints of the source's type parameters.
+                self.relation_key_as(source, sd, target, td, relation, state);
                 return Ternary::TRUE;
             }
             let skip_caching = match (sd, td) {
@@ -4783,7 +4784,8 @@ impl<'p, 's> Checker<'p, 's> {
         let (name, constituents) = self.key_property(union)?;
         let key = self.type_of_property(ty, *name)?;
         // `getConstituentTypeForKeyType`
-        let found = constituents.get(&self.regular(key)).copied();
+        let key = self.discriminant_type_for_literal_type(key);
+        let found = constituents.get(&key).copied();
         found.filter(|&member| member != TypeId::UNKNOWN)
     }
 
@@ -4904,25 +4906,40 @@ impl<'p, 's> Checker<'p, 's> {
 
     // ───────────────────────────── recursive types ─────────────────────────────
 
-    /// `isTypeReferenceWithGenericArguments`. A tuple is a reference to its tuple target. A marker
-    /// doesn't count as a type parameter. The reliability flags cached with a comparison depend on its
-    /// markers, so it must not share a key with a comparison that has type parameters in their place.
-    #[inline]
-    fn is_type_reference_with_generic_arguments(&self, t: TypeId) -> bool {
-        self.has_type_variables(t) && self.has_generic_arguments(t)
+    /// `isTypeReferenceWithGenericArguments(t, 4, ..)`. A tuple is a reference to its tuple target.
+    fn is_type_reference_with_generic_arguments(
+        &mut self,
+        t: TypeId,
+        ignore_constraints: bool,
+        constrained: &mut bool,
+    ) -> bool {
+        // Reading a constraint can find a cycle, so the ones tsgo reads are read, in its order.
+        if !ignore_constraints && self.has_type_variables(t) {
+            return self.has_generic_arguments_reading_constraints(t, 4, constrained);
+        }
+        match self.data(t) {
+            // `ObjectFlagsReference`: an interface without type parameters and without a `this` type isn't one.
+            TypeData::Ref {
+                target,
+                args: TypeArguments::Given(args),
+            } if args.is_empty() => self.has_this_type(*target),
+            _ => self.has_generic_arguments(t),
+        }
     }
 
+    /// True if `t` is a non-deferred type reference and each of its type arguments is a type parameter, a type that
+    /// couldn't contain type variables, or such a reference itself, at most four levels down.
     fn has_generic_arguments(&self, t: TypeId) -> bool {
         if let Some(known) = self.types().has_generic_arguments(t) {
             return known;
         }
-        // The worker reads the type and its type arguments.
-        let has_generic_arguments = self.has_generic_arguments_worker(t);
+        // The worker reads the type, its type arguments and `could_contain_type_variables` of them.
+        let has_generic_arguments = self.has_generic_arguments_worker(t, 4);
         (self.types()).set_has_generic_arguments(t, has_generic_arguments);
         has_generic_arguments
     }
 
-    fn has_generic_arguments_worker(&self, t: TypeId) -> bool {
+    fn has_generic_arguments_worker(&self, t: TypeId, max_depth: u32) -> bool {
         // `isNonDeferredTypeReference`
         let (TypeData::Ref {
             args: TypeArguments::Given(args),
@@ -4935,12 +4952,70 @@ impl<'p, 's> Checker<'p, 's> {
         else {
             return false;
         };
-        args.iter().any(|&arg| {
-            matches!(
-                self.data(arg),
-                TypeData::TypeParam(..) | TypeData::ThisParam(_)
-            ) || self.is_type_reference_with_generic_arguments(arg)
+        args.iter().all(|&arg| {
+            self.is_type_param(arg)
+                || !self.could_contain_type_variables(arg)
+                || max_depth > 0 && self.has_generic_arguments_worker(arg, max_depth - 1)
         })
+    }
+
+    /// `has_generic_arguments_worker` that reads the constraint of each type parameter it gets to, and stops at the
+    /// first type argument that rules `t` out, as `isTypeReferenceWithGenericArguments` does.
+    fn has_generic_arguments_reading_constraints(
+        &mut self,
+        t: TypeId,
+        max_depth: u32,
+        constrained: &mut bool,
+    ) -> bool {
+        let (TypeData::Ref {
+            args: TypeArguments::Given(args),
+            ..
+        }
+        | TypeData::Tuple {
+            elems: TypeArguments::Given(args),
+            ..
+        }) = self.data(t)
+        else {
+            return false;
+        };
+        for &arg in args.iter() {
+            if self.is_type_param(arg) {
+                // The constraint of a `this` type is the class, the interface or the tuple target it belongs to.
+                let is_this = matches!(
+                    self.data(arg),
+                    TypeData::ThisParam(_) | TypeData::Marker(Marker::TupleThis)
+                );
+                *constrained |= is_this || self.constraint_of_type_param(arg).is_some();
+            } else if self.could_contain_type_variables(arg)
+                && !(max_depth > 0
+                    && self.has_generic_arguments_reading_constraints(
+                        arg,
+                        max_depth - 1,
+                        constrained,
+                    ))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True if `t` is the clone of a type reference that `createArrayLiteralType` or
+    /// `getTypeFromArrayBindingPattern` makes (`cloneTypeReference`).
+    #[inline]
+    fn is_array_clone(&self, t: TypeId) -> bool {
+        let types = self.types();
+        (types.object_flags(t)).contains(ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+            && (types.is_array_literal(t) || types.is_array_pattern(t))
+    }
+
+    /// The type reference that `t` is a clone of, or `t` itself. A generic key has the target and the type
+    /// arguments of a reference, which the two share.
+    fn without_array_clone(&self, t: TypeId) -> TypeId {
+        match self.is_array_clone(t) {
+            true => self.intern_key(TypeKey::Data(self.data(t))),
+            false => t,
+        }
     }
 
     /// `getTupleKey`: the element flags, the labels and `readonly` identify a tuple target. A label
@@ -4959,14 +5034,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The `writeTypeReference` closure of `writeGenericTypeReferences`.
-    fn write_type_reference(
-        &mut self,
-        key: &mut GenericKeyBuilder,
-        reference: TypeId,
-        depth: u32,
-        ignore_constraints: bool,
-    ) {
+    /// The `writeTypeReference` closure of `writeGenericTypeReferences`, for a `reference` that
+    /// `has_generic_arguments` holds for. A marker type is a type parameter like any other here.
+    fn write_type_reference(&mut self, key: &mut GenericKeyBuilder, reference: TypeId) {
         match self.data(reference) {
             TypeData::Ref { target, .. } => {
                 key.hasher.write_u8(b'r');
@@ -4979,21 +5049,15 @@ impl<'p, 's> Checker<'p, 's> {
             _ => return,
         }
         for &arg in self.type_arguments(reference) {
-            let is_this = matches!(self.data(arg), TypeData::ThisParam(_));
-            if is_this || matches!(self.data(arg), TypeData::TypeParam(..)) {
-                // The constraint of a `this` type is the class or interface it belongs to.
-                let is_unconstrained =
-                    ignore_constraints || !is_this && self.constraint_of_type_param(arg).is_none();
-                if !is_unconstrained {
-                    key.constrained = true;
-                } else if let Some(index) = key.type_param_index(arg) {
+            if self.is_type_param(arg) {
+                if let Some(index) = key.type_param_index(arg) {
                     key.hasher.write_u8(b'=');
                     key.hasher.write_usize(index);
                     continue;
                 }
-            } else if depth < 4 && self.is_type_reference_with_generic_arguments(arg) {
+            } else if self.could_contain_type_variables(arg) {
                 key.hasher.write_u8(b'<');
-                self.write_type_reference(key, arg, depth + 1, ignore_constraints);
+                self.write_type_reference(key, arg);
                 key.hasher.write_u8(b'>');
                 continue;
             }
@@ -5003,7 +5067,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `getRelationKey`. The second value is `constrained`, true if a constrained type parameter was written by id.
+    /// `getRelationKey`. The second value is `constrained`: a generic key can be written for the two types, but
+    /// a type parameter in them has a constraint, which leaves the plain key.
     #[inline]
     pub(super) fn relation_key(
         &mut self,
@@ -5022,12 +5087,35 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             (source, target)
         };
-        if !self.is_type_reference_with_generic_arguments(source)
-            || !self.is_type_reference_with_generic_arguments(target)
-        {
+        let has_type_variables = self.has_type_variables(source) || self.has_type_variables(target);
+        // Without a type parameter, the generic key of two references is theirs alone, and that of their clones.
+        if !has_type_variables && !self.is_array_clone(source) && !self.is_array_clone(target) {
             return (Key(source, target, flags), false);
         }
-        self.generic_relation_key(source, target, flags, ignore_constraints)
+        let cycles_before = self.cycles;
+        let mut constrained = false;
+        for t in [source, target] {
+            if !self.is_type_reference_with_generic_arguments(
+                t,
+                ignore_constraints,
+                &mut constrained,
+            ) {
+                return (Key(source, target, flags), false);
+            }
+        }
+        // If a constraint couldn't be resolved, it's unknown whether its type parameter is constrained.
+        if self.cycles != cycles_before {
+            return (Key(source, target, flags), false);
+        }
+        if constrained {
+            return (Key(source, target, flags), true);
+        }
+        if !has_type_variables {
+            let source = self.without_array_clone(source);
+            let target = self.without_array_clone(target);
+            return (Key(source, target, flags), false);
+        }
+        (self.generic_relation_key(source, target, flags), false)
     }
 
     /// `relation_key` that doesn't ignore constraints. `sd` and `td` are the `TypeData` of `source` and `target`.
@@ -5041,10 +5129,16 @@ impl<'p, 's> Checker<'p, 's> {
         relation: Relation,
         state: u8,
     ) -> (Key, bool) {
-        // Nothing else has type arguments.
+        // Nothing else has type arguments. `getRelationKey` reads the constraints of the type parameters among the
+        // source's, whatever the target is, and it takes the type with the lower id as the source of an identity.
         let is_reference =
             |data: &TypeData| matches!(data, TypeData::Ref { .. } | TypeData::Tuple { .. });
-        if is_reference(sd) && is_reference(td) {
+        let (is_source_reference, is_target_reference) = (is_reference(sd), is_reference(td));
+        if is_source_reference && (is_target_reference || self.has_type_variables(source))
+            || relation == Relation::Identity
+                && is_target_reference
+                && self.has_type_variables(target)
+        {
             return self.relation_key_of_references(source, target, relation, state);
         }
         let flags = relation as u8 | state << 4;
@@ -5066,29 +5160,18 @@ impl<'p, 's> Checker<'p, 's> {
         self.relation_key(source, target, relation, state, false)
     }
 
-    /// `writeGenericTypeReferences`. `flags` are the key's flags.
-    fn generic_relation_key(
-        &mut self,
-        source: TypeId,
-        target: TypeId,
-        flags: u8,
-        ignore_constraints: bool,
-    ) -> (Key, bool) {
-        let cycles_before = self.cycles;
+    /// `writeGenericTypeReferences`, for two types that `is_type_reference_with_generic_arguments` holds for.
+    /// `flags` are the key's flags.
+    fn generic_relation_key(&mut self, source: TypeId, target: TypeId, flags: u8) -> Key {
         let mut key = GenericKeyBuilder {
             hasher: FxHasher::default(),
             type_params: [TypeId::NEVER; 8],
             type_param_count: 0,
-            constrained: false,
             has_own_id: false,
         };
-        self.write_type_reference(&mut key, source, 0, ignore_constraints);
+        self.write_type_reference(&mut key, source);
         key.hasher.write_u8(b',');
-        self.write_type_reference(&mut key, target, 0, ignore_constraints);
-        // If a constraint couldn't be resolved, it's unknown whether its type parameter is constrained.
-        if self.cycles != cycles_before {
-            return (Key(source, target, flags), false);
-        }
+        self.write_type_reference(&mut key, target);
         let hash = key.hasher.finish();
         // In a hash the bit `LOCAL` is noise. Symbols, indices and published ids are the same for
         // every task, now and later.
@@ -5096,13 +5179,10 @@ impl<'p, 's> Checker<'p, 's> {
             true => crate::local::LOCAL,
             false => 0,
         };
-        (
-            Key(
-                TypeId(hash as u32 & !crate::local::LOCAL | local),
-                TypeId((hash >> 32) as u32 & !crate::local::LOCAL),
-                flags | GENERIC_KEY,
-            ),
-            key.constrained,
+        Key(
+            TypeId(hash as u32 & !crate::local::LOCAL | local),
+            TypeId((hash >> 32) as u32 & !crate::local::LOCAL),
+            flags | GENERIC_KEY,
         )
     }
 
@@ -5807,7 +5887,9 @@ impl<'p, 's> Checker<'p, 's> {
             std::cmp::Ordering::Less => {
                 // An inference, which stops at depth 2, causes false errors if it's wrongly cut off.
                 (self.is_created_on_demand(t) && self.is_created_on_demand(last)
-                    || max_depth > 2 && self.is_as_high_as_mapped_reference(t, last))
+                    || max_depth > 2
+                        && (self.is_as_high_as_mapped_reference(t, last)
+                            || self.is_as_high_without_clones(t, last)))
                     && pushed(t) > pushed(last)
                     && !self.is_type_built_from(last, t)
                     && !self.comes_with_no_newer_type(t, last, stacks)
@@ -5914,6 +5996,48 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(self.data(t), TypeData::Ref { .. }) && {
             let (reference, _) = self.mapped_target_with_symbol(last, self.data(last));
             self.types().nesting_order(t, reference).is_ge()
+        }
+    }
+
+    /// True if `t` is no lower than `last` is without the clones of type parameters among its type arguments
+    /// (`cloneTypeParameter`). A clone is as high as what the type of its signature is instantiated with, and a walk into
+    /// `last` gets to none of that. `Seq<K, any>`, which `getErasedSignature` makes of what another method of
+    /// `Seq<K, M>` returns, is lower than `Seq<K, M>` with a clone `M`, and newer.
+    fn is_as_high_without_clones(&self, t: TypeId, last: TypeId) -> bool {
+        self.height_without_clones(t) >= self.height_without_clones(last)
+    }
+
+    /// `Types::height`, where a clone of a type parameter among the type arguments of a reference, or among theirs, is
+    /// as high as the type parameter as declared.
+    fn height_without_clones(&self, t: TypeId) -> u32 {
+        let (TypeData::Ref {
+            args: TypeArguments::Given(args),
+            ..
+        }
+        | TypeData::Tuple {
+            elems: TypeArguments::Given(args),
+            ..
+        }) = self.data(t)
+        else {
+            return self.types().height(t);
+        };
+        let mut has_clone = false;
+        let mut highest = 0;
+        for &arg in args.iter() {
+            let height = match *self.data(arg) {
+                TypeData::TypeParam(file, tp, outer_mapper)
+                    if outer_mapper != MapperId::IDENTITY =>
+                {
+                    self.types().height(self.type_param(file, tp))
+                }
+                _ => self.height_without_clones(arg),
+            };
+            has_clone |= height != self.types().height(arg);
+            highest = highest.max(height);
+        }
+        match has_clone {
+            true => highest + 1,
+            false => self.types().height(t),
         }
     }
 
@@ -9260,26 +9384,6 @@ impl<'p, 's> Checker<'p, 's> {
         self.has_any_flag(ret) || ret == TypeId::UNKNOWN
     }
 
-    /// `getCanonicalSignature`
-    fn canonical_sig(&mut self, sig: SigId) -> SigId {
-        let params = self.sig_type_params(sig);
-        if params.is_empty() {
-            return sig;
-        }
-        let mut type_arguments: SmallVec<[TypeId; 8]> = SmallVec::from_slice(&params);
-        for argument in &mut type_arguments {
-            if let TypeData::TypeParam(file, tp, outer_mapper) = *self.data(*argument)
-                && outer_mapper != MapperId::IDENTITY
-            {
-                let declared = self.type_param(file, tp);
-                if self.constraint_of_type_param(declared).is_none() {
-                    *argument = declared;
-                }
-            }
-        }
-        self.with_own_type_params(sig, &params, &type_arguments)
-    }
-
     /// `isInstantiatedGenericParameter`. `target` caches `Signature.target` of `sig` once it's known.
     fn is_instantiated_generic_parameter(
         &mut self,
@@ -9297,8 +9401,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `Signature.target`: the signature that `sig` was instantiated from, one step back. A
     /// signature is stored as a declaration with a single mapper. Type arguments for its own type
-    /// parameters are the last step, because `getErasedSignature`, `getCanonicalSignature` and
-    /// `getSignatureInstantiation` apply them to a signature that already has its outer mapping.
+    /// parameters are the last step, because `getErasedSignature` and `getSignatureInstantiation` apply them to a
+    /// signature that already has its outer mapping.
     fn sig_target(&mut self, sig: SigId) -> Option<SigId> {
         match *self.types().sig(sig) {
             // `cloneSignature` preserves the target.
@@ -9646,7 +9750,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(result) = self.compare_identical_or_top_signatures(source, target, check_mode) {
             return result;
         }
-        let (mut source, mut target) = (source, target);
+        let mut source = source;
         let mut tp = self.sig_params_for_comparison(target);
         let target_count = self.parameter_count(&tp);
         let mut sp = self.sig_params_for_comparison(source);
@@ -9674,12 +9778,6 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.function_with_type_parameters_cloned_for_it(source)
                     != self.function_with_type_parameters_cloned_for_it(target))
         {
-            let canonical = self.canonical_sig(target);
-            if canonical != target {
-                signature_targets.1 = Some(Some(target));
-                target = canonical;
-                tp = self.sig_params_early(target);
-            }
             signature_targets.0 = Some(Some(source));
             source = self.instantiate_sig_in_context(source, target, true, &mut |c, s, t| {
                 c.compare_types_related::<false>(r, s, t, state) != Ternary::FALSE
@@ -10657,9 +10755,9 @@ pub(super) fn number_from_string(s: &[u8]) -> f64 {
 /// `isValidBigIntString(s, false)`: with an `n` appended, `s` scans as a bigint literal without
 /// separators, optionally after a `-`.
 fn is_valid_bigint_string(s: &[u8]) -> bool {
-    // `Scan` continues to the next token after U+0085, U+2028 and U+2029 even with `skipTrivia` off.
+    // `Scan` continues to the next token after U+2028 and U+2029 even with `skipTrivia` off.
     fn next_token(mut s: &[u8]) -> &[u8] {
-        while let [0xC2, 0x85, rest @ ..] | [0xE2, 0x80, 0xA8 | 0xA9, rest @ ..] = s {
+        while let [0xE2, 0x80, 0xA8 | 0xA9, rest @ ..] = s {
             s = rest;
         }
         s

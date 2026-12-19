@@ -8,8 +8,8 @@ use super::shape::UntypedProperty;
 use super::unions::Growth;
 use super::*;
 use crate::bind::{
-    Decl, Flow, FlowId, FlowTarget, FnOwner, MAX_FLOW_DEPTH, MemberOwner, Parent, PatParent,
-    SymbolId, UNREACHABLE, entered_clauses,
+    ConditionKind, Decl, Flow, FlowId, FlowTarget, FnOwner, MAX_FLOW_DEPTH, MemberOwner, Parent,
+    PatParent, SymbolId, UNREACHABLE, entered_clauses,
 };
 use crate::check::relate::RelationSide;
 use crate::check::services::SignatureKind;
@@ -137,6 +137,9 @@ pub(super) struct Reference {
     accesses: usize,
     /// `getFlowTypeInConstructor` synthesized it to infer the type of a property declaration.
     infers_property: bool,
+    /// `getSyntheticElementAccess` synthesized it for a destructuring assignment: its parent is
+    /// this element of an array literal, or the property that has this value.
+    element: ExprId,
 }
 
 impl Reference {
@@ -194,6 +197,7 @@ impl Reference {
             satisfies: usize::MAX,
             assigned: usize::MAX,
             infers_property: false,
+            element: ExprId::NONE,
         }
     }
 }
@@ -1019,6 +1023,8 @@ enum Join {
 /// The operation a `getTypeAtFlowNode` invocation applies to the type at `flow.Antecedent`.
 enum Pending {
     Cond(ExprId, bool),
+    /// `FlowFlagsNonNullish`: the left operand of a `??` or `??=` is falsy but not nullish.
+    FalsyNonNullish(ExprId),
     Switch(StmtId, u32),
     Assert(ExprId),
     /// `a.push(x)`, `a[i] = x`, its flow node, and `Walk::steps` at that node.
@@ -2591,6 +2597,7 @@ impl<'p, 's> Checker<'p, 's> {
                 assigned: usize::MAX,
                 accesses: 0,
                 infers_property: false,
+                element: ExprId::NONE,
             };
         }
         let mut path: SmallVec<[Step; 4]> = SmallVec::new();
@@ -2665,6 +2672,7 @@ impl<'p, 's> Checker<'p, 's> {
             assigned,
             accesses,
             infers_property: false,
+            element: ExprId::NONE,
         }
     }
 
@@ -4091,8 +4099,15 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── tests ─────────────────────────────
 
     /// True if `narrow` may narrow `reference` by `expr`, the flow node `flow`'s test. If false,
-    /// `narrow` wouldn't run a query and would return its input type.
-    fn is_test_about(&mut self, reference: &Reference, flow: FlowId, expr: ExprId) -> bool {
+    /// `narrow` wouldn't run a query and would return its input type. `non_nullish` is that of the
+    /// node, for which `narrow_by_falsy_non_nullish` stands in place of `narrow`.
+    fn is_test_about(
+        &mut self,
+        reference: &Reference,
+        flow: FlowId,
+        expr: ExprId,
+        non_nullish: bool,
+    ) -> bool {
         let file = reference.file;
         // A comparison with an access resolves the name of the reference's outermost key.
         if reference.unresolved.get() != 0 {
@@ -4110,16 +4125,23 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return test.concerns(reference);
         }
-        self.analyze_test(file, flow, expr).concerns(reference)
+        self.analyze_test(file, flow, expr, non_nullish)
+            .concerns(reference)
     }
 
     #[inline(never)]
-    fn analyze_test(&mut self, file: FileId, flow: FlowId, expr: ExprId) -> TestSubjects {
+    fn analyze_test(
+        &mut self,
+        file: FileId,
+        flow: FlowId,
+        expr: ExprId,
+        non_nullish: bool,
+    ) -> TestSubjects {
         let mut about = TestSubjects {
             state: TestSubjects::KNOWN,
             ..TestSubjects::default()
         };
-        self.note_test(file, expr, 0, &mut about);
+        self.note_condition(file, expr, non_nullish, &mut about);
         let nodes = self.bound(file).flow.len();
         let memo = &mut self.flow_memo;
         // Nearly all walks are in the file being checked.
@@ -4141,6 +4163,24 @@ impl<'p, 's> Checker<'p, 's> {
     /// `level` counts the constants holding a test that have been followed so far.
     fn note_test(&self, file: FileId, e: ExprId, level: u32, about: &mut impl NarrowingSubjects) {
         self.note_test_in(self.trees(file), e, level, about);
+    }
+
+    /// `note_test` for the test `e` of a `Flow::Cond`. With `non_nullish`, adds what
+    /// `narrow_by_falsy_non_nullish` compares a reference with.
+    fn note_condition(
+        &self,
+        file: FileId,
+        e: ExprId,
+        non_nullish: bool,
+        about: &mut impl NarrowingSubjects,
+    ) {
+        if non_nullish {
+            let trees = self.trees(file);
+            let operand = trees.hir.skip_type_assertions(e);
+            self.note_chain(trees, operand, true, TestSubjects::NO_PROPERTY, about);
+        } else {
+            self.note_test(file, e, 0, about);
+        }
     }
 
     #[inline]
@@ -4490,7 +4530,9 @@ impl<'p, 's> Checker<'p, 's> {
         let file = reference.file;
         let hir = self.hir(file);
         if is_tested_for_presence(hir, self.bound(file), e) {
-            return self.narrow_by_optionality(reference, ty, e, sense);
+            // `narrowType` passes the operand as written.
+            let in_parentheses = is_parenthesized(hir, e);
+            return self.narrow_by_optionality(reference, ty, e, in_parentheses, sense);
         }
         match hir.checked_kind(e) {
             ExprKind::Ident(_) | ExprKind::This | ExprKind::Dot { .. } | ExprKind::Index { .. } => {
@@ -4567,12 +4609,14 @@ impl<'p, 's> Checker<'p, 's> {
         None
     }
 
-    /// `narrowTypeByOptionality`
+    /// `narrowTypeByOptionality`. `in_parentheses` means it's called for the
+    /// `ParenthesizedExpression` around `e`, which is neither an access nor a name.
     fn narrow_by_optionality(
         &mut self,
         reference: &Reference,
         ty: TypeId,
         e: ExprId,
+        in_parentheses: bool,
         is_present: bool,
     ) -> TypeId {
         let include = if is_present {
@@ -4583,8 +4627,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.matches(reference, e) {
             return self.adjusted_type_with_facts(ty, include);
         }
-        // `narrowType` passes the operand as written, and a parenthesized operand isn't an access.
-        if is_parenthesized(self.hir(reference.file), e) {
+        if in_parentheses {
             return ty;
         }
         if let Some(name) = self.discriminant_access(reference, e, ty) {
@@ -4621,6 +4664,21 @@ impl<'p, 's> Checker<'p, 's> {
             return self.narrow_by_discriminant(ty, name, |c, t| c.type_with_facts(t, include));
         }
         ty
+    }
+
+    /// `getTypeAtFlowCondition` for `FlowFlagsNonNullish`: `e`, the left operand of a `??` or
+    /// `??=`, is falsy but not nullish.
+    fn narrow_by_falsy_non_nullish(
+        &mut self,
+        reference: &Reference,
+        ty: TypeId,
+        e: ExprId,
+    ) -> TypeId {
+        // `SkipOuterExpressions(flow.Node, OEKAll)`
+        let operand = self.hir(reference.file).skip_type_assertions(e);
+        let in_parentheses = false;
+        let present = self.narrow_by_optionality(reference, ty, operand, in_parentheses, true);
+        self.narrow_by_truthiness(reference, present, operand, in_parentheses, false)
     }
 
     /// `getReferenceCandidate`: the candidate of `x = v`, `x ||= v` and similar is `x`, and that of
@@ -4766,7 +4824,7 @@ impl<'p, 's> Checker<'p, 's> {
             && *name == access.name
         {
             let key = self.get_type_of_expression(file, value);
-            let key = self.regular(key);
+            let key = self.discriminant_type_for_literal_type(key);
             // `getConstituentTypeForKeyType`
             if let Some(&candidate) = constituents.get(&key)
                 && candidate != TypeId::UNKNOWN
@@ -4870,7 +4928,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let mut is_duplicate = false;
             for &d in self.parts(discriminant) {
-                let key = self.regular(d);
+                let key = self.discriminant_type_for_literal_type(d);
                 match constituents.get(&key).copied() {
                     None => {
                         constituents.insert(key, m);
@@ -6285,8 +6343,9 @@ impl<'p, 's> Checker<'p, 's> {
             let mut candidates = Vec::with_capacity(to - from);
             // `default` maps to no member, and neither does a value shared by several members, so
             // fall back to the general path.
-            for key in &switch_types[from..to] {
-                match constituents.get(key) {
+            for &key in &switch_types[from..to] {
+                // `getConstituentTypeForKeyType`
+                match constituents.get(&self.discriminant_type_for_literal_type(key)) {
                     Some(&candidate) if candidate != TypeId::UNKNOWN => candidates.push(candidate),
                     _ => break,
                 }
@@ -6580,6 +6639,67 @@ impl<'p, 's> Checker<'p, 's> {
         self.map_type(declared, |c, m| c.base_constraint_or_type(m))
     }
 
+    /// `getNarrowableTypeForReference` for a reference that has no expression. `element` is its
+    /// `Reference::element`. Without one, its parent puts it in no constraint position and gives
+    /// it no contextual type.
+    fn get_narrowable_type_for_synthetic_reference(
+        &mut self,
+        file: FileId,
+        element: ExprId,
+        assigned: TypeId,
+    ) -> TypeId {
+        let assigned = match *self.data(assigned) {
+            TypeData::Substitution {
+                base,
+                constraint: TypeId::UNKNOWN,
+            } => {
+                self.flow_memo.narrowable_types_not_as_given += 1;
+                base
+            }
+            _ => assigned,
+        };
+        if element.is_none()
+            || !self.has_type_variables(assigned)
+            || !self
+                .parts(assigned)
+                .iter()
+                .any(|&m| self.is_generic_with_union_constraint(m))
+        {
+            return assigned;
+        }
+        cold_path();
+        self.flow_memo.narrowable_types_not_as_given += 1;
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        // The kind of the parent, unless that is a property or a `ParenthesizedExpression`.
+        let parent = match bound.parent_of_expr(element) {
+            Parent::Expr(_) if !is_parenthesized(hir, element) => Some(hir.checked_kind(element)),
+            _ => None,
+        };
+        let expected = match parent {
+            // `isConstraintPosition`
+            Some(ExprKind::Dot { .. }) => {
+                return self.map_type(assigned, |c, m| c.base_constraint_or_type(m));
+            }
+            Some(ExprKind::As { ty, .. } | ExprKind::Satisfies { ty, .. }) => {
+                let ty = self.type_from_node(file, ty);
+                (ty != TypeId::UNRESOLVED).then_some(ty)
+            }
+            // Under these `getContextualType` returns the contextual type that `element` has: a
+            // property gives it to its value, and the others pass their own on.
+            None | Some(ExprKind::NonNull(_) | ExprKind::AsConst(_)) => {
+                self.contextual_type(file, element, ContextFlags::empty())
+            }
+            Some(_) => None,
+        };
+        // `hasContextualTypeWithNoGenericTypes`
+        match expected {
+            Some(expected) if !self.is_generic(expected) => {
+                self.map_type(assigned, |c, m| c.base_constraint_or_type(m))
+            }
+            _ => assigned,
+        }
+    }
+
     /// The end of `checkIdentifier`, from `getNarrowableTypeForReference` on. Reports 7034, 7005
     /// and 2454. `sym` is the symbol `e` resolves to.
     pub(super) fn narrow_reference(
@@ -6832,6 +6952,16 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, e)
     }
 
+    /// The same for the reference that has this `Reference::element`: true if its parent is `x!`,
+    /// an element of an array literal.
+    fn is_non_null_element(&self, file: FileId, element: ExprId) -> bool {
+        let hir = self.hir(file);
+        element.is_some()
+            && matches!(hir[element].kind, ExprKind::NonNull(_))
+            && !is_parenthesized(hir, element)
+            && matches!(self.bound(file).parent_of_expr(element), Parent::Expr(_))
+    }
+
     /// `parameterInitializerContainsUndefined`
     fn parameter_initializer_contains_undefined(
         &mut self,
@@ -7049,13 +7179,14 @@ impl<'p, 's> Checker<'p, 's> {
                 last_root: 0,
             };
             match node {
-                Flow::Cond { expr, .. } => {
+                Flow::Cond { expr, kind, .. } => {
                     let test = TestSubjects {
                         state: TestSubjects::KNOWN,
                         ..TestSubjects::default()
                     };
                     let both = &mut NodeAndTestSubjects(about, test);
-                    self.note_test_in(trees, expr, 0, both);
+                    let non_nullish = kind == ConditionKind::FalsyNonNullish;
+                    self.note_condition(file, expr, non_nullish, both);
                     tests[i] = both.1;
                 }
                 Flow::Switch { stmt, from, .. } => {
@@ -7794,9 +7925,11 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `x!` where `x` has been narrowed to only the types that `!` removes.
         if result == TypeId::UNREACHABLE_NEVER
-            || e.is_some()
-                && !result.is_never()
-                && self.is_operand_of_non_null(file, e)
+            || !result.is_never()
+                && match e.some() {
+                    Some(e) => self.is_operand_of_non_null(file, e),
+                    None => self.is_non_null_element(file, walk.reference.element),
+                }
                 && self
                     .type_with_facts(result, facts::NE_UNDEFINED_OR_NULL)
                     .is_never()
@@ -7881,7 +8014,9 @@ impl<'p, 's> Checker<'p, 's> {
             let Some(name) = name else { return declared };
             names.push(name);
         };
-        self.with_flow_loops_visible(|c| c.narrow_path_of(file, init, &names, declared))
+        self.with_flow_loops_visible(|c| {
+            c.narrow_path_of(file, init, &names, ExprId::NONE, declared)
+        })
     }
 
     /// `getFlowTypeOfDestructuring` for `e`, an element of an array literal or a property value of
@@ -7934,17 +8069,18 @@ impl<'p, 's> Checker<'p, 's> {
             let Some(name) = name else { return declared };
             names.push(name);
         };
-        self.narrow_path_of(file, init, &names, declared)
+        self.narrow_path_of(file, init, &names, e, declared)
     }
 
     /// `getSyntheticElementAccess`, then `getFlowTypeOfReference` of the result. Returns the
     /// narrowed type of `init.a.b`, declared as `declared`, at `init`'s position. `names` is `b`,
-    /// `a`: innermost first.
+    /// `a`: innermost first. `element` is `Reference::element`.
     fn narrow_path_of(
         &mut self,
         file: FileId,
         init: ExprId,
         names: &[Atom],
+        element: ExprId,
         declared: TypeId,
     ) -> TypeId {
         // A parenthesized expression has no flow node, and neither does a call or a comma
@@ -7966,6 +8102,7 @@ impl<'p, 's> Checker<'p, 's> {
         // It doesn't occur in the source. Its parent is in the declaration or the assignment that
         // `init` is in.
         (reference.at, reference.node) = (ExprId::NONE, self.hir(file).node(init));
+        reference.element = element;
         let mut walk = Walk::new(reference, declared, declared, Crossing::No);
         self.get_flow_type_of_reference(&mut walk, flow)
     }
@@ -9078,16 +9215,17 @@ impl<'p, 's> Checker<'p, 's> {
                     unaffected += 1;
                     flow = before;
                 }
-                Flow::Cond {
-                    before,
-                    expr,
-                    sense,
-                } => {
+                Flow::Cond { before, expr, kind } => {
                     // Every condition is applied to an evolving array.
+                    let non_nullish = kind == ConditionKind::FalsyNonNullish;
                     if self.is_automatic_type(walk.declared)
-                        || self.is_test_about(&walk.reference, flow, expr)
+                        || self.is_test_about(&walk.reference, flow, expr, non_nullish)
                     {
-                        let then = Pending::Cond(expr, sense);
+                        let then = match kind {
+                            ConditionKind::True => Pending::Cond(expr, true),
+                            ConditionKind::False => Pending::Cond(expr, false),
+                            ConditionKind::FalsyNonNullish => Pending::FalsyNonNullish(expr),
+                        };
                         pending.push((then, std::mem::take(&mut shared_flow)));
                     } else if shared_flow.is_some() {
                         pending.push((Pending::Nothing, std::mem::take(&mut shared_flow)));
@@ -9492,8 +9630,11 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 Pending::Nothing => seen,
                 // Only `getTypeAtFlowCondition` returns `never` as is.
-                Pending::Cond(..) if ty.is_never() => seen,
+                Pending::Cond(..) | Pending::FalsyNonNullish(_) if ty.is_never() => seen,
                 Pending::Cond(expr, sense) => self.narrow(reference, seen, expr, sense),
+                Pending::FalsyNonNullish(expr) => {
+                    self.narrow_by_falsy_non_nullish(reference, seen, expr)
+                }
                 Pending::Switch(stmt, from) => self.narrow_by_switch(reference, seen, stmt, from),
                 Pending::Assert(call) => self.narrow_by_assertion(reference, seen, call),
                 Pending::Compound => self.base_of_literal(seen),
@@ -9881,7 +10022,9 @@ impl<'p, 's> Checker<'p, 's> {
         };
         match walk.reference.at.some() {
             Some(at) => self.get_narrowable_type_for_reference(file, at, ty, CheckMode::empty()),
-            None => ty,
+            None => {
+                self.get_narrowable_type_for_synthetic_reference(file, walk.reference.element, ty)
+            }
         }
     }
 
@@ -12120,12 +12263,15 @@ impl<'p, 's> Checker<'p, 's> {
                     _ => (before, false),
                 },
                 // `getTypeAtFlowCondition` narrows nothing that no path reaches.
-                Flow::Cond {
-                    before,
-                    expr,
-                    sense,
-                } => {
-                    if self.test_resolves_key(walk, expr, sense, 0) {
+                Flow::Cond { before, expr, kind } => {
+                    let resolves_key = match kind {
+                        ConditionKind::True => self.test_resolves_key(walk, expr, true, 0),
+                        ConditionKind::False => self.test_resolves_key(walk, expr, false, 0),
+                        ConditionKind::FalsyNonNullish => {
+                            self.falsy_non_nullish_resolves_key(walk, expr)
+                        }
+                    };
+                    if resolves_key {
                         match self.unnarrowed_type_at(walk, before)? {
                             Unnarrowed::Never => break Unnarrowed::Never,
                             Unnarrowed::Declared | Unnarrowed::Error => {
@@ -12414,6 +12560,14 @@ impl<'p, 's> Checker<'p, 's> {
             },
             _ => false,
         }
+    }
+
+    /// `narrow_by_falsy_non_nullish` by the left operand `e` for the access of `walk`, which
+    /// nothing has narrowed: true if it gets the name of the access.
+    fn falsy_non_nullish_resolves_key(&mut self, walk: &KeyWalk, e: ExprId) -> bool {
+        let hir = self.hir(walk.reference.file);
+        let operand = hir.skip_type_assertions(e);
+        is_access_target(hir, operand) || self.alias_resolves_key(walk, operand)
     }
 
     /// `narrowTypeByBinaryExpression` for `left == right` and the like.

@@ -862,6 +862,19 @@ describe.concurrent("metafile outputs", () => {
     expect(outputs["./b.css"].imports).toEqual([{ path: "z", kind: "import-rule", external: true }]);
   });
 
+  test("--no-bundle lists an import as rewriteRelativeImportExtensions prints it", async () => {
+    const files = {
+      "tsconfig.json": `{ "compilerOptions": { "rewriteRelativeImportExtensions": true } }`,
+      "a.ts": `import "./x.ts";\nexport * from "./y.tsx";\nimport("./z.mts");\n`,
+    };
+    const { outputs } = await build(files, "a.ts", "--no-bundle");
+    expect(outputs["./a.js"].imports).toEqual([
+      { path: "./x.js", kind: "import-statement", external: true },
+      { path: "./y.js", kind: "import-statement", external: true },
+      { path: "./z.mts", kind: "dynamic-import", external: true },
+    ]);
+  });
+
   test.each(['"', "\t"])("%j in the name of a chunk is escaped", async char => {
     using dir = tempDir("metafile-chunk-name", { "a.js": `import("./b.js")`, "b.js": `f()` });
     const { metafile } = await Bun.build({

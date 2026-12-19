@@ -3079,6 +3079,14 @@ declare module "bun" {
       experimentalDecorators?: boolean;
       emitDecoratorMetadata?: boolean;
       useDefineForClassFields?: boolean;
+      /**
+       * Write a relative import of a `.ts` or `.tsx` file as `.js`.
+       *
+       * `bun build --no-bundle` and {@link Bun.Transpiler} do this, except with `replMode` or
+       * `deadCodeElimination: false`.
+       * The JavaScript of a bundle and `bun run` keep the import as written.
+       */
+      rewriteRelativeImportExtensions?: boolean;
       importsNotUsedAsValues?: "remove" | "preserve" | "error";
       /** moduleSuffixes is not supported yet */
       moduleSuffixes?: any;

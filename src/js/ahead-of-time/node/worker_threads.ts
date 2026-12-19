@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7194bd0ab1c9945217a079e08ef26486effc7a19eb61d094fba4949e3f899d0e.
+// Written against that file with the SHA-256 c1b4b9c26d68f02c67ec7c291324cc82a288fb4502d9498e960042925432e42f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -192,7 +192,7 @@ function setupWorkerStdio(stdio) {
   void process.stdin;
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
-  const { Console, profile, profileEnd, timeStamp } = console;
+  const { Console, profile, profileEnd, timeStamp } = require("node:console");
   const namespace: any = new Console(stdoutStream, stderrStream);
   namespace.profile = profile;
   namespace.profileEnd = profileEnd;
@@ -209,16 +209,8 @@ function setupWorkerStdio(stdio) {
     for (const name of ["assert", "dir", "table"]) {
       Object.defineProperty(namespace[name], "length", { __proto__: null, value: 0 });
     }
-    const { takeHeapSnapshot, record, recordEnd, screenshot, write } = console as any;
-    Object.assign(namespace, { takeHeapSnapshot, record, recordEnd, screenshot, write });
-    namespace[Symbol.asyncIterator] = console[Symbol.asyncIterator];
-  } else {
-    // As `bun` it stays the native console, whose output is not lost at terminate().
-    require("node:console");
   }
   (globalThis as unknown as { console: unknown }).console = namespace;
-  // It exports the global that it finds, which user code can replace.
-  require("node:console");
 }
 
 // In a compiled program, StructuredCloneBinding.cpp marks no object for internal/worker/transfer_hooks.

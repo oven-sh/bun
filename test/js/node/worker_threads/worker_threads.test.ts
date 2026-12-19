@@ -688,69 +688,6 @@ test.concurrent.each(["bun", "node"])("the console of a worker has the inspector
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined undefined undefined\n", stderr: "", exitCode: 0 });
 });
 
-describe("node:console is the console of a worker as node", () => {
-  test.concurrent.each([
-    [
-      "in a preload, an import and require()",
-      ["--require=./preload.cjs"],
-      `import imported, { log } from "node:console";
-       import { createRequire } from "node:module";
-       log(imported === console, createRequire(import.meta.url)("console") === console);`,
-      "preload true\ntrue true\n",
-    ],
-    [
-      "after the global was replaced",
-      [],
-      `const original = console;
-       globalThis.console = {};
-       original.log(process.getBuiltinModule("console") === original);`,
-      "true\n",
-    ],
-    [
-      "with the members that only Bun has",
-      [],
-      `import imported, { log, write, takeHeapSnapshot, record, recordEnd, screenshot } from "node:console";
-       log([write, takeHeapSnapshot, record, recordEnd, screenshot, imported[Symbol.asyncIterator]].every(Boolean));`,
-      "true\n",
-    ],
-  ])("%s", async (_, execArgv, source, captured) => {
-    using dir = tempDir("worker-console", {
-      "preload.cjs": `require("console").log("preload", require("console") === console);`,
-      "worker.mjs": source,
-      "index.mjs": `import { Worker } from "node:worker_threads";
-        const { stdout } = new Worker("./worker.mjs", { stdout: true, execArgv: ${JSON.stringify(execArgv)} });
-        console.log(JSON.stringify((await Array.fromAsync(stdout)).join("")));`,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "index.mjs"],
-      argv0: "node",
-      cwd: String(dir),
-      env: bunEnv,
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: JSON.stringify(captured) + "\n", stderr: "", exitCode: 0 });
-  });
-});
-
-test.concurrent("node:console prints from a worker without the main thread as bun", async () => {
-  using dir = tempDir("worker-console", {
-    "index.cjs": `const { Worker, isMainThread, workerData } = require("node:worker_threads");
-      if (isMainThread) {
-        const done = new Int32Array(new SharedArrayBuffer(4));
-        new Worker(__filename, { workerData: done });
-        Atomics.wait(done, 0, 0);
-        process.exit();
-      }
-      require("node:console").log("printed");
-      Atomics.store(workerData, 0, 1);
-      Atomics.notify(workerData, 0);`,
-  });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "printed\n", stderr: "", exitCode: 0 });
-});
-
 // A synchronous worker exit leaves no loop turns for the reader's ack to release
 // the parked writev, so everything buffered behind it must be flushed from the
 // worker's process 'exit' (node's flushSync).

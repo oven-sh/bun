@@ -182,11 +182,16 @@ test("yaml-test-suite/2G84/03", () => {
 
 test("yaml-test-suite/2JQS", () => {
   // Block Mapping with Missing Keys (using test.event for expected values)
+  // Special case: both keys are empty, so the mapping has one key twice
   const input: string = `: a
 : b
 `;
 
-  const parsed = YAML.parse(input);
+  expect(() => {
+    return YAML.parse(input);
+  }).toThrow("YAML Parse error: Duplicate mapping key");
+
+  const parsed = YAML.parse(input, { uniqueKeys: false });
 
   const expected: any = { null: "b" };
 
@@ -6003,7 +6008,11 @@ test("yaml-test-suite/X38W", () => {
   const input: string = `{ &a [a, &b b]: *b, *a : [c, *b, d]}
 `;
 
-  const parsed = YAML.parse(input);
+  expect(() => {
+    return YAML.parse(input);
+  }).toThrow("YAML Parse error: Duplicate mapping key");
+
+  const parsed = YAML.parse(input, { uniqueKeys: false });
 
   const expected: any = {
     "a,b": ["c", "b", "d"],

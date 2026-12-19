@@ -3,6 +3,9 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "path";
 
+/** The message of the error for a key that a mapping has twice. It ends with the name of a scalar key. */
+const duplicateKey = /^YAML Parse error: Duplicate mapping key( "|$)/;
+
 describe("Bun.YAML", () => {
   describe("parse", () => {
     // Test various input types
@@ -2847,7 +2850,8 @@ defaults: &d
   foo: 2
 config:
   <<: *d`;
-        expect(YAML.parse(input)).toEqual({
+        expect(() => YAML.parse(input)).toThrow(duplicateKey);
+        expect(YAML.parse(input, { uniqueKeys: false })).toEqual({
           defaults: {
             foo: 2,
           },
@@ -2864,13 +2868,439 @@ defaults: &d
 config:
   <<: *d
   foo: 3`;
-        expect(YAML.parse(input)).toEqual({
+        expect(() => YAML.parse(input)).toThrow(duplicateKey);
+        expect(YAML.parse(input, { uniqueKeys: false })).toEqual({
           defaults: {
             foo: 2,
           },
           config: {
             foo: 3,
           },
+        });
+      });
+    });
+
+    describe("duplicate keys", () => {
+      test.each([
+        ["a block mapping", "port: 8080\nhost: localhost\nport: 3000\n", { port: 3000, host: "localhost" }],
+        ["a nested block mapping", "env:\n  X: 1\n  X: 2\n", { env: { X: 2 } }],
+        ["a mapping in a sequence", "- a: 1\n  a: 2\n", [{ a: 2 }]],
+        ["a flow mapping", "{a: 1, b: 2, a: 3}", { a: 3, b: 2 }],
+        ["flow keys without a value", "{a, a}", { a: null }],
+        ["a flow key without a value, then with one", "{a, a: 1}", { a: 1 }],
+        ["a flow key with an empty value", "{a: , a: 1}", { a: 1 }],
+        ["explicit block keys", "? a\n: 1\n? a\n: 2\n", { a: 2 }],
+        ["explicit block keys without a value", "? a\n? a\n", { a: null }],
+        ["an explicit key at the end", "a: 1\n? a", { a: null }],
+        ["explicit flow keys", "{? a: 1, ? a: 2}", { a: 2 }],
+        ["empty keys", ": a\n: b\n", { null: "b" }],
+        ["empty flow keys", "{: a, : b}", { null: "b" }],
+        ["a plain and a quoted key", "a: 1\n'a': 2\n\"a\": 3\n", { a: 3 }],
+        ["an escape in a quoted key", '"\\x61": 1\na: 2\n', { a: 2 }],
+        ["an alias of a scalar key", "&k a: 1\n*k : 2\n", { a: 2 }],
+        ["an alias of a sequence key", "? &k [a]\n: 1\n? *k\n: 2\n", { a: 2 }],
+        ["an alias of a mapping key", "? &k {a: 1}\n: 1\n? *k\n: 2\n", { "[object Object]": 2 }],
+        ["a scalar merge key", "<<: 1\n<<: 2\n", { "<<": 2 }],
+        ["a mapping that a merge key copies", "a: &a {b: 1, b: 2}\nc: {<<: *a}\n", { a: { b: 2 }, c: { b: 2 } }],
+        ["a mapping that is the value of a merge key", "<<: {a: 1, a: 2}\n", { a: 2 }],
+        ["a key that overrides a merged one, twice", "<<: {a: 1}\na: 2\na: 3\n", { a: 3 }],
+      ])("%s", (_, input, lastWins) => {
+        expect(() => YAML.parse(input)).toThrow(duplicateKey);
+        expect(YAML.parse(input, { uniqueKeys: false })).toEqual(lastWins);
+      });
+
+      // Each pair names one property of the result.
+      test.each([
+        ["1", '"1"'],
+        ["1", "1.0"],
+        ["1", "0x1"],
+        ["1", "0o1"],
+        ["1", "+1"],
+        ["1000", "1e3"],
+        ["0", "-0"],
+        ["0", '"0"'],
+        ["-1", '"-1"'],
+        ["1.5", '"1.5"'],
+        ["1e21", '"1e+21"'],
+        ["1e-7", '"1e-7"'],
+        ["9007199254740993", '"9007199254740992"'],
+        ["123456789012345680000", '"123456789012345680000"'],
+        ["~", '"null"'],
+        ["null", "~"],
+        ["~", ""],
+        ["true", '"true"'],
+        ["false", '"false"'],
+        ["True", "true"],
+        [".nan", ".NaN"],
+        [".nan", '"NaN"'],
+        [".inf", '"Infinity"'],
+        ["-.inf", '"-Infinity"'],
+        ["!!str 1", "1"],
+      ])("%s and %s are one key", (first, second) => {
+        for (const input of [`${first}: a\n${second}: b\n`, `{${second}: a, ${first}: b}`]) {
+          expect(() => YAML.parse(input)).toThrow(duplicateKey);
+          expect(Object.values(YAML.parse(input, { uniqueKeys: false }) as object)).toEqual(["b"]);
+        }
+      });
+
+      test.each([
+        ["1", '"01"'],
+        ["1", '"1.0"'],
+        ["0", '"-0"'],
+        ["true", '"True"'],
+        ["~", '"~"'],
+        ["a", "A"],
+        ["a", '"a "'],
+        ["1", "-1"],
+        ["1.5", "1.25"],
+        ["", '""'],
+      ])("%s and %s are two keys", (first, second) => {
+        expect(Object.values(YAML.parse(`${first}: a\n${second}: b\n`) as object)).toEqual(["a", "b"]);
+      });
+
+      test.each([16, 17, 18, 32, 33, 34, 100, 500])("in a mapping of %d keys", count => {
+        const keys = Array.from({ length: count }, (_, i) => `key${i}`);
+        const unique = keys.map((key, i) => `${key}: ${i}\n`).join("");
+        expect(Object.keys(YAML.parse(unique) as object)).toEqual(keys);
+        expect(Object.keys(YAML.parse(`{${keys.join(", ")}}`) as object)).toEqual(keys);
+        // Every position of the first and of the second one would take too long.
+        const places = [...new Set([0, 1, 15, 16, 17, 32, 33, count >> 1, count - 1])].filter(i => i < count);
+        for (const first of places) {
+          for (const second of places) {
+            if (second < first) continue;
+            const lines = keys.map((key, i) => `${key}: ${i}`);
+            lines.splice(second + 1, 0, `${keys[first]}: again`);
+            const input = lines.join("\n");
+            expect(() => YAML.parse(input)).toThrow(duplicateKey);
+            expect((YAML.parse(input, { uniqueKeys: false }) as any)[keys[first]]).toBe("again");
+          }
+        }
+      });
+
+      test("in many mappings of more than 16 keys, one inside the other", () => {
+        const mapping = (depth: number, repeated: boolean): string => {
+          const indent = " ".repeat(depth * 2);
+          const lines = Array.from({ length: 20 }, (_, i) => `${indent}k${i}: ${i}\n`);
+          if (depth < 6) lines.splice(10, 0, `${indent}child:\n${mapping(depth + 1, repeated)}`);
+          else if (repeated) lines.push(`${indent}k19: again\n`);
+          lines.push(`${indent}last: ${depth}\n`);
+          return lines.join("");
+        };
+        let value = YAML.parse(mapping(0, false)) as any;
+        for (let depth = 0; depth <= 6; depth++, value = value.child) {
+          expect(Object.keys(value)).toHaveLength(depth < 6 ? 22 : 21);
+          expect(value.last).toBe(depth);
+        }
+        expect(() => YAML.parse(mapping(0, true))).toThrow(duplicateKey);
+        // The mappings around the one with the duplicate key still find theirs.
+        expect(() => YAML.parse(mapping(0, false) + "k3: again\n")).toThrow(duplicateKey);
+      });
+
+      test("a key that is a number, in a mapping of more than 16 keys", () => {
+        const lines = Array.from({ length: 40 }, (_, i) => `${i}: ${i}`);
+        expect(Object.keys(YAML.parse(lines.join("\n")) as object)).toHaveLength(40);
+        for (const again of ['"39"', "39.0", "0x27", '"0"', "3.9e1"]) {
+          expect(() => YAML.parse([...lines, `${again}: again`].join("\n"))).toThrow(duplicateKey);
+        }
+        expect(Object.keys(YAML.parse([...lines, '"039": 1', "3.95: 1"].join("\n")) as object)).toHaveLength(42);
+      });
+
+      test("a duplicate key is reported before a later syntax error", () => {
+        expect(() => YAML.parse("a: 1\na: 2\nb: [\n")).toThrow(duplicateKey);
+        expect(() => YAML.parse("a: 1\na: [\n")).toThrow("YAML Parse error: Unexpected token");
+      });
+
+      test.each([
+        ["the documents of a stream", "a: 1\n---\na: 2\n", [{ a: 1 }, { a: 2 }]],
+        ["the pairs of a flow sequence", "[a: 1, a: 2]", [{ a: 1 }, { a: 2 }]],
+        ["the entries of a block sequence", "- a: 1\n- a: 2\n", [{ a: 1 }, { a: 2 }]],
+        ["a mapping and the one it is in", "a:\n  a:\n    a: 1\n", { a: { a: { a: 1 } } }],
+        ["a key and a value", "a: a\nb: a\n", { a: "a", b: "a" }],
+        ["a merge key, twice", "<<: {a: 1}\nb: 2\n<<: {c: 3}\n", { a: 1, c: 3, b: 2 }],
+        ["the key of a merge key, as a key", "a: {<<: 1}\nb: {? <<}\n", { a: { "<<": 1 }, b: { "<<": null } }],
+      ])("%s are not duplicate keys", (_, input, expected) => {
+        expect(YAML.parse(input)).toEqual(expected);
+      });
+
+      test("the error names the key", () => {
+        const message = (input: string) => {
+          try {
+            YAML.parse(input);
+          } catch (error) {
+            expect(error).toBeInstanceOf(SyntaxError);
+            return (error as Error).message;
+          }
+        };
+        expect(message("port: 8080\nhost: localhost\nport: 3000\n")).toBe(
+          'YAML Parse error: Duplicate mapping key "port"',
+        );
+        expect(message('"1": a\n0x1: b\n')).toBe('YAML Parse error: Duplicate mapping key "1"');
+        expect(message("1000: a\n1e3: b\n")).toBe('YAML Parse error: Duplicate mapping key "1000"');
+        expect(message("1.5: a\n1.50: b\n")).toBe('YAML Parse error: Duplicate mapping key "1.5"');
+        expect(message("null: a\n~: b\n")).toBe('YAML Parse error: Duplicate mapping key "null"');
+        expect(message("True: a\ntrue: b\n")).toBe('YAML Parse error: Duplicate mapping key "true"');
+        expect(message(".nan: a\n.NaN: b\n")).toBe('YAML Parse error: Duplicate mapping key "NaN"');
+        expect(message('"": a\n"": b\n')).toBe('YAML Parse error: Duplicate mapping key ""');
+        expect(message("ключ: a\nключ: b\n")).toBe('YAML Parse error: Duplicate mapping key "ключ"');
+        expect(message('"a\\tb": 1\n"a\\tb": 2\n')).toBe('YAML Parse error: Duplicate mapping key "a\\tb"');
+        const long = Buffer.alloc(200, "é").toString();
+        expect(message(`${long}: 1\n${long}: 2\n`)).toBe(
+          `YAML Parse error: Duplicate mapping key "${long.slice(0, 80)}..."`,
+        );
+        // A sequence or a mapping has no name until JavaScript converts it.
+        expect(message("? &k [a]\n: 1\n? *k\n: 2\n")).toBe("YAML Parse error: Duplicate mapping key");
+      });
+
+      // The name of such a key is known only once JavaScript converts it, after the document is parsed.
+      describe("a key that is a sequence or a mapping is compared as the node it is, not by its name", () => {
+        test("two that are written apart are two keys, and the last one wins", () => {
+          expect(YAML.parse("? [a]\n: 1\n? [a]\n: 2\n")).toEqual({ a: 2 });
+          expect(YAML.parse("? {a: 1}\n: 1\n? {b: 2}\n: 2\n")).toEqual({ "[object Object]": 2 });
+        });
+
+        test("it is not a duplicate of a scalar key of its name, and the last one wins", () => {
+          expect(YAML.parse("a: 1\n? [a]\n: 2\n")).toEqual({ a: 2 });
+          expect(YAML.parse("? [a]\n: 1\na: 2\n")).toEqual({ a: 2 });
+        });
+
+        test("a merge key copies it after a scalar key of its name", () => {
+          const merged = "x: &x\n  ? [a]\n  : 1\n";
+          expect(YAML.parse(merged + "y:\n  a: 2\n  <<: *x\n")).toEqual({ x: { a: 1 }, y: { a: 1 } });
+          expect(YAML.parse(merged + "y:\n  <<: *x\n  a: 2\n")).toEqual({ x: { a: 1 }, y: { a: 2 } });
+        });
+      });
+
+      describe("merge keys", () => {
+        test.each([
+          ["a key before the merge key", "a: 1\n<<: {a: 2, b: 3}\n", { a: 1, b: 3 }],
+          ["a key after the merge key", "<<: {a: 2, b: 3}\na: 1\n", { b: 3, a: 1 }],
+          ["a key between two merge keys", "<<: {a: 2}\na: 1\n<<: {a: 3, b: 4}\n", { a: 1, b: 4 }],
+          ["the same key in two merge keys", "<<: {a: 1}\n<<: {a: 2, b: 3}\n", { a: 1, b: 3 }],
+          ["the same key in a sequence of mappings", "<<: [{a: 1}, {a: 2, b: 3}]\n", { a: 1, b: 3 }],
+          ["the same mapping, twice", "x: &x {a: 1}\ny: {<<: [*x, *x], <<: *x}\n", { x: { a: 1 }, y: { a: 1 } }],
+          ["an alias", "x: &x {a: 1, b: 2}\ny:\n  <<: *x\n  b: 3\n", { x: { a: 1, b: 2 }, y: { a: 1, b: 3 } }],
+          ["in a flow mapping", "{<<: {a: 1, b: 2}, a: 3}", { b: 2, a: 3 }],
+        ])("%s keeps the written key", (_, input, expected) => {
+          expect(YAML.parse(input)).toEqual(expected);
+          expect(Object.entries(YAML.parse(input) as object)).toEqual(
+            Object.entries(YAML.parse(input, { uniqueKeys: false }) as object),
+          );
+        });
+
+        // Without `uniqueKeys` the merged value replaces the written one, which comes first.
+        test.each([
+          ['"1": written\n<<: {1: merged}\n', { 1: "written" }],
+          ['1: written\n<<: {"1": merged}\n', { 1: "written" }],
+          ['"null": written\n<<: {~: merged}\n', { null: "written" }],
+          ['"true": written\n<<: {true: merged}\n', { true: "written" }],
+          [".nan: written\n<<: {.NaN: merged}\n", { NaN: "written" }],
+          ['<<: [{1: first}, {"1": second}]\n', { 1: "first" }],
+        ])("a merged key that names the property of another key is not copied: %j", (input, expected) => {
+          expect(YAML.parse(input)).toEqual(expected);
+        });
+
+        test("a written key overrides a merged key that names the same property", () => {
+          expect(YAML.parse('<<: {1: merged, b: 2}\n"1": written\n')).toEqual({ 1: "written", b: 2 });
+          expect(() => YAML.parse('<<: {1: merged}\n"1": written\n1: again\n')).toThrow(duplicateKey);
+        });
+
+        test("in a mapping of more than 16 keys", () => {
+          const base = Array.from({ length: 40 }, (_, i) => `  m${i}: ${i}\n`).join("");
+          const input = `base: &base\n${base}a:\n  m39: first\n  <<: *base\n  m0: zero\n  m20: twenty\n  own: 1\n`;
+          const { a, base: merged } = YAML.parse(input) as any;
+          expect(Object.keys(a)).toHaveLength(41);
+          expect(a).toEqual({ ...merged, m39: "first", m0: "zero", m20: "twenty", own: 1 });
+          expect(() => YAML.parse(input + "  m20: again\n")).toThrow(duplicateKey);
+          expect(() => YAML.parse(input + "  m39: again\n")).toThrow(duplicateKey);
+          expect(() => YAML.parse(input + "  own: again\n")).toThrow(duplicateKey);
+          expect((YAML.parse(input + "  m21: once\n") as any).a.m21).toBe("once");
+        });
+
+        test("a key that overrides one of the first 16 keys of a longer mapping", () => {
+          const base = Array.from({ length: 40 }, (_, i) => `  m${i}: ${i}\n`).join("");
+          const input = `base: &base\n${base}a:\n  m39: first\n  <<: *base\n  m38: X\n  m30: Y\n`;
+          const { a, base: merged } = YAML.parse(input) as any;
+          expect(Object.keys(a)).toHaveLength(40);
+          expect(a).toEqual({ ...merged, m39: "first", m38: "X", m30: "Y" });
+          expect(() => YAML.parse(input + "  m38: again\n")).toThrow(duplicateKey);
+          expect(() => YAML.parse(input + "  m30: again\n")).toThrow(duplicateKey);
+        });
+
+        test("a key that overrides a merged one before the mapping has 16 keys", () => {
+          const merged = Array.from("abcdefgh", key => `${key}: ${key}`).join(", ");
+          const own = Array.from({ length: 12 }, (_, i) => `  own${i}: ${i}\n`).join("");
+          const input = `base: &base {${merged}}\nm:\n  <<: *base\n  a: A\n${own}  b: B\n`;
+          const { m } = YAML.parse(input) as any;
+          expect(Object.keys(m)).toHaveLength(20);
+          expect(m).toMatchObject({ a: "A", b: "B", c: "c", h: "h", own11: 11 });
+          expect(() => YAML.parse(input + "  a: again\n")).toThrow(duplicateKey);
+          expect(() => YAML.parse(input + "  b: again\n")).toThrow(duplicateKey);
+          expect((YAML.parse(input + "  c: once\n") as any).m.c).toBe("once");
+        });
+
+        test.each([15, 16, 17, 33])("every one of %d merged keys is overridden", count => {
+          const keys = Array.from({ length: count }, (_, i) => `k${i}`);
+          const input = `base: &base {${keys.map(key => `${key}: merged`).join(", ")}}\nm:\n  <<: *base\n${keys.map(key => `  ${key}: written\n`).join("")}`;
+          const { m } = YAML.parse(input) as any;
+          expect(m).toEqual(Object.fromEntries(keys.map(key => [key, "written"])));
+          for (const key of keys) expect(() => YAML.parse(input + `  ${key}: again\n`)).toThrow(duplicateKey);
+        });
+
+        // A written key takes the place of the merged one, so what copies the mapping finds it there.
+        test("the order of the keys of a mapping that merges one with an overridden key", () => {
+          const input = "x: &x {a: 1, b: 2}\ny: &y\n  <<: *x\n  b: 3\nz:\n  <<: *y\n";
+          const entries = (options?: Bun.YAML.ParseOptions) =>
+            Object.entries(YAML.parse(input, options) as object).map(([name, value]) => [name, Object.entries(value)]);
+          expect(entries()).toEqual([
+            [
+              "x",
+              [
+                ["a", 1],
+                ["b", 2],
+              ],
+            ],
+            [
+              "y",
+              [
+                ["b", 3],
+                ["a", 1],
+              ],
+            ],
+            [
+              "z",
+              [
+                ["a", 1],
+                ["b", 3],
+              ],
+            ],
+          ]);
+          expect(entries({ uniqueKeys: false })).toEqual([
+            [
+              "x",
+              [
+                ["a", 1],
+                ["b", 2],
+              ],
+            ],
+            [
+              "y",
+              [
+                ["b", 3],
+                ["a", 1],
+              ],
+            ],
+            [
+              "z",
+              [
+                ["b", 3],
+                ["a", 1],
+              ],
+            ],
+          ]);
+        });
+
+        test("without a duplicate key, every value is that of uniqueKeys: false", () => {
+          let seed = 51172;
+          const random = (below: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 16) % below;
+          for (let document = 0; document < 300; document++) {
+            const lines: string[] = [];
+            const mappings = 2 + random(5);
+            for (let mapping = 0; mapping < mappings; mapping++) {
+              lines.push(`m${mapping}: &m${mapping}`);
+              const keys = new Set<string>();
+              const entries = 1 + random(random(4) === 0 ? 24 : 6);
+              for (let entry = 0; entry < entries; entry++) {
+                if (mapping > 0 && random(4) === 0) {
+                  const sources = Array.from({ length: 1 + random(2) }, () => `*m${random(mapping)}`);
+                  lines.push(sources.length === 1 ? `  <<: ${sources[0]}` : `  <<: [${sources.join(", ")}]`);
+                  continue;
+                }
+                let key = `k${random(30)}`;
+                while (keys.has(key)) key = `k${random(30)}`;
+                keys.add(key);
+                lines.push(`  ${key}: v${mapping}_${entry}`);
+              }
+            }
+            const input = lines.join("\n");
+            expect(YAML.parse(input)).toEqual(YAML.parse(input, { uniqueKeys: false }));
+          }
+        });
+      });
+
+      describe("the uniqueKeys option", () => {
+        const input = "a: 1\na: 2\n";
+
+        test.each([[undefined], [{}], [{ uniqueKeys: undefined }], [{ uniqueKeys: true }], [[]], [null]])(
+          "is true for %j",
+          options => {
+            expect(() => YAML.parse(input, options as any)).toThrow(duplicateKey);
+          },
+        );
+
+        // `documents.map(YAML.parse)` passes an index and the array.
+        test.each([0, 1, "uniqueKeys", false, Symbol.iterator, 1n].map(value => [String(value), value]))(
+          "a value that is not an object is ignored: %s",
+          (_, value) => {
+            expect(() => YAML.parse(input, value as any)).toThrow(duplicateKey);
+          },
+        );
+
+        test("documents.map(YAML.parse)", () => {
+          expect(["a: 1", "b: 2"].map(YAML.parse as (input: string) => unknown)).toEqual([{ a: 1 }, { b: 2 }]);
+        });
+
+        test.each([0, 1, "false", null, {}])("a value that is not a boolean throws: %j", uniqueKeys => {
+          expect(() => YAML.parse("a: 1", { uniqueKeys } as any)).toThrow(TypeError);
+        });
+
+        // That place is kept for a reviver.
+        test.each([() => {}, class {}, Object.assign(function () {}, { uniqueKeys: false })])(
+          "a function throws",
+          options => {
+            expect(() => YAML.parse(input, options as any)).toThrow(
+              expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }),
+            );
+          },
+        );
+      });
+
+      test("a file that is imported", async () => {
+        using dir = tempDir("yaml-duplicate-key-import", {
+          "config.yaml": "port: 8080\nhost: localhost\nport: 3000\n",
+          "quoted.yml": 'a:\n  b: 1\n  "b": 2\n',
+          "merged.yaml": "base: &base {port: 8080, host: localhost}\ndev:\n  <<: *base\n  port: 3000\n",
+          "index.ts": `
+            import merged from "./merged.yaml";
+            import text from "./config.yaml" with { type: "text" };
+            console.log(JSON.stringify(merged.dev));
+            console.log(JSON.stringify(Bun.YAML.parse(text, { uniqueKeys: false })));
+            for (const load of [() => import("./config.yaml"), async () => require("./quoted.yml")]) {
+              try {
+                console.log("loaded", await load());
+              } catch (e) {
+                console.log(e.message, e.position.file.split(/[\\\\/]/).at(-1), e.position.line, e.position.column);
+              }
+            }
+          `,
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "index.ts"],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout: stdout.split("\n"), stderr, exitCode }).toEqual({
+          stdout: [
+            '{"host":"localhost","port":3000}',
+            '{"port":3000,"host":"localhost"}',
+            'Duplicate mapping key "port" config.yaml 3 1',
+            'Duplicate mapping key "b" quoted.yml 3 4',
+            "",
+          ],
+          stderr: "",
+          exitCode: 0,
         });
       });
     });

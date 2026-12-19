@@ -1528,6 +1528,7 @@ fn parse_other_loader<'a>(
             log,
             arena,
             bun_parsers::yaml::CyclicAliases::Reject,
+            bun_parsers::yaml::DuplicateKeys::Reject,
         ) {
             Ok(e) => e,
             Err(_) => return None,

@@ -11,7 +11,7 @@ use bun_core::strings;
 use bun_parsers::json::ParsedJson;
 use bun_parsers::json5::JSON5Parser;
 use bun_parsers::toml::TOML;
-use bun_parsers::yaml::{CyclicAliases, YAML};
+use bun_parsers::yaml::{CyclicAliases, DuplicateKeys, YAML};
 use std::borrow::Cow;
 
 /// Limits how deeply a value from a config file can be nested. Most code that walks a config recurses without checking
@@ -223,7 +223,14 @@ pub fn with_parsed<T>(
     let root = match notation {
         Notation::Json5 => JSON5Parser::parse(&source, &log, &arena).ok(),
         Notation::Toml => TOML::parse(&source, &log, &arena, false).ok(),
-        Notation::Yaml => YAML::parse(&source, &log, &arena, CyclicAliases::Reject).ok(),
+        Notation::Yaml => YAML::parse(
+            &source,
+            &log,
+            &arena,
+            CyclicAliases::Reject,
+            DuplicateKeys::Allow,
+        )
+        .ok(),
     };
     let Some(root) = root else {
         let first = log.msgs.get_mut().first().map(|it| &it.data);

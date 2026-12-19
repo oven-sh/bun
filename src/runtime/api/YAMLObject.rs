@@ -1,6 +1,7 @@
 use bun_collections::VecExt;
 use core::ffi::c_void;
 
+use crate::generated_bindgen::yaml_object::{ParseOptions, ParseOptionsArgument};
 use bun_ast::{Expr, expr::Data as ExprData};
 use bun_collections::string_hash_map::EntryRef;
 use bun_collections::zig_hash_map::MapEntry;
@@ -12,7 +13,7 @@ use bun_jsc::{
     JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsError, JsResult,
     MarkedArgumentBuffer, wtf,
 };
-use bun_parsers::yaml::{CyclicAliases, YAML, YamlParseError};
+use bun_parsers::yaml::{CyclicAliases, DuplicateKeys, YAML, YamlParseError};
 
 use super::json5_object::Space;
 
@@ -1022,13 +1023,34 @@ fn is_inf_suffix(str: &BunString, i: usize) -> bool {
         || (a == 0x49 /* 'I' */ && b == 0x4e /* 'N' */ && c == 0x46/* 'F' */)
 }
 
-pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JSValue> {
+pub(crate) fn parse<'a>(
+    cx: &mut JsScope<'a>,
+    input: JsBytes<'a>,
+    options: ParseOptionsArgument<'a>,
+) -> JsResult<JSValue> {
+    let duplicate_keys = match options {
+        ParseOptionsArgument::Reviver(reviver) => {
+            let global = cx.global();
+            return Err(global.throw_invalid_argument_type_value(
+                "options",
+                "object",
+                reviver.to_js(),
+            ));
+        }
+        ParseOptionsArgument::Options(ParseOptions {
+            unique_keys: Some(false),
+        }) => DuplicateKeys::Allow,
+        ParseOptionsArgument::Options(_) | ParseOptionsArgument::Ignored(_) => {
+            DuplicateKeys::Reject
+        }
+    };
     MarkedArgumentBuffer::new(|roots| {
         let mut pending = Vec::new();
         // SAFETY: parsing runs no JavaScript. Nor does making the values: what would is left in `pending`. What throws
         // returns without reading `input` again.
         let global = unsafe { cx.heap.global() };
-        let result = parse_to_values(global, input.get(&cx.heap), roots, &mut pending)?;
+        let input = input.get(&cx.heap);
+        let result = parse_to_values(global, input, duplicate_keys, roots, &mut pending)?;
         let global = cx.global();
         for PendingProperty {
             mapping,
@@ -1053,6 +1075,7 @@ struct PendingProperty {
 fn parse_to_values(
     global: &JSGlobalObject,
     input: &[u8],
+    duplicate_keys: DuplicateKeys,
     roots: &mut MarkedArgumentBuffer,
     pending: &mut Vec<PendingProperty>,
 ) -> JsResult<JSValue> {
@@ -1060,7 +1083,7 @@ fn parse_to_values(
         // `ParserCtx::to_js` materializes each `E::Array`/`E::Object`
         // once by pointer identity, so a cyclic graph is fine here.
         let root =
-            match YAML::parse(source, log, arena, CyclicAliases::Allow) {
+            match YAML::parse(source, log, arena, CyclicAliases::Allow, duplicate_keys) {
                 Ok(root) => root,
                 Err(YamlParseError::OutOfMemory) => return Err(JsError::OutOfMemory),
                 Err(YamlParseError::StackOverflow) => return Err(global.throw_stack_overflow()),

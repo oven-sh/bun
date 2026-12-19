@@ -1,0 +1,3 @@
+port: 8080
+host: localhost
+port: 3000

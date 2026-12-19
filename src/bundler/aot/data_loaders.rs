@@ -202,6 +202,7 @@ fn parse_tree<'a>(
             log,
             scratch,
             bun_parsers::yaml::CyclicAliases::Reject,
+            bun_parsers::yaml::DuplicateKeys::Reject,
         )
         .ok(),
         StructuredFormat::Xml => {

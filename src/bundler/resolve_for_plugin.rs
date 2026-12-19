@@ -42,11 +42,14 @@ impl BundleV2<'_> {
         };
         let resolve_dir = bun_paths::Path::resolve(&[top_level_dir, resolve_dir]);
         let mut resolve = |path: &[u8]| {
+            let bust_count = Resolver::dir_cache_bust_count();
             let mut result = resolver.resolve_with_framework(&resolve_dir, path, kind);
             // As in `resolve_import_records`: the file can be newer than the cached listing of its directory.
             if result.is_err() && self.bun_watcher.is_some() {
                 let importer = bun_paths::Path::from_parts(&[&resolve_dir, b"importer"]);
-                if resolver.bust_dir_cache_from_specifier(&importer, path, kind) {
+                if resolver.bust_dir_cache_from_specifier(&importer, path, kind)
+                    || Resolver::dir_cache_bust_count() != bust_count
+                {
                     result = resolver.resolve_with_framework(&resolve_dir, path, kind);
                 }
             }

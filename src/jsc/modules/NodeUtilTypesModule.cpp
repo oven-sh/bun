@@ -226,7 +226,7 @@ static bool partialBufferContentsEquiv(JSC::JSGlobalObject* globalObject, JSC::T
     if (actualResult != ByteSpanResult::Ok || expectedResult != ByteSpanResult::Ok || actualType != expectedType)
         return false;
 
-    if (equalSpans(actual, expected))
+    if (expected.empty() || spanHasPrefix(actual, expected))
         return true;
 
     bool result;

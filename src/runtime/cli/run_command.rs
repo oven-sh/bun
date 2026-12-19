@@ -2911,7 +2911,7 @@ impl RunCommand {
         }
 
         if !ctx.runtime_options.eval.script.is_empty() {
-            return Self::boot(ctx, synthetic_entry_point(b"[eval]"), None);
+            return Self::exec_eval(ctx);
         }
 
         if ctx.positionals.is_empty() {

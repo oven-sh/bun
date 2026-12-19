@@ -78,8 +78,8 @@ use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
     ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
-    PathLike, PathLikeExt as _, PathOrFdExt as _, StringObjects, StringOrBuffer, ThreadIsolated,
-    ThreadIsolatedArg, VectorArrayBuffer,
+    PathLike, PathLikeExt as _, PathOrFdExt as _, RelativePaths, StringObjects, StringOrBuffer,
+    ThreadIsolated, ThreadIsolatedArg, VectorArrayBuffer, find_path_meant,
 };
 // Re-exported publicly: `crate::node::fs::PathOrFileDescriptor` is the
 // canonical path used by `cli/build_command.rs` et al., and `node_fs::Flavor`
@@ -384,6 +384,16 @@ pub(crate) fn read_descriptor(fd: FD, buffer: BorrowedCursor<'_, u8>) -> Maybe<u
     return bun_standalone_graph::read_descriptor(fd, || sys::read_buf(fd, buffer));
     #[cfg(windows)]
     sys::read_buf(fd, buffer)
+}
+
+/// As `pread()`, of what may be open of an embedded file.
+#[cfg(not(windows))]
+pub(crate) fn pread_descriptor(
+    fd: FD,
+    buffer: BorrowedCursor<'_, u8>,
+    position: i64,
+) -> Maybe<usize> {
+    bun_standalone_graph::read_descriptor(fd, || sys::pread_buf(fd, buffer, position))
 }
 
 /// In front of each call of `node:fs` and behind each that a thread of the pool has made.
@@ -732,6 +742,32 @@ fn read_file_in_graph(
         return Some(Err(sys::Error::from_code(E::EISDIR, sys::Tag::read)));
     }
     None
+}
+
+pub(crate) enum EmbeddedFile {
+    Bytes(StringOrBytes),
+    /// The program means a file on disk that the system finds only under this path.
+    OnDisk(Box<[u8]>),
+}
+
+/// What the program means by `path`, where the system finds no file or cannot reach it: as for `readFile`, the path can start at a folder of the
+/// executable. The folder of the build can also be on the machine without being readable to this user.
+pub(crate) fn find_embedded_file(path: &[u8]) -> Option<EmbeddedFile> {
+    if standalone_module_graph().is_none() || strings::contains_char(path, 0) {
+        return None;
+    }
+    let meant = find_path_meant(path, RelativePaths::StartAtWorkingDirectory);
+    let path = meant.as_ref().map_or(path, PathLike::slice);
+    let graph = match graph_before_disk(path) {
+        Some(graph) => graph,
+        None if sys::stat(&bun_core::ZBox::from_bytes(path)).is_ok() => {
+            return meant.is_some().then(|| EmbeddedFile::OnDisk(path.into()));
+        }
+        None => graph_after_disk(path)?,
+    };
+    let file = graph.find_data(path)?;
+    let bytes = embedded_file_bytes(graph, file.utf8_contents());
+    Some(EmbeddedFile::Bytes(StringOrBytes::Bytes(bytes)))
 }
 
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {

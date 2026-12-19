@@ -1247,6 +1247,44 @@ describe.concurrent("the original of a mocked module", () => {
     });
   });
 
+  describe("once Module._resolveFilename is assigned, as tsconfig-paths does", () => {
+    const specifiers = ["node:os", "fs", "zlib", "node:child_process", "bun:ffi", "ws", "./file.cjs", "pkg"];
+    const patch = `
+      const Module = require("node:module");
+      const resolveFilename = Module._resolveFilename;
+      Module._resolveFilename = function (...args) { return resolveFilename.apply(this, args); };
+    `;
+    test.each(["assigned", "put back"])("%s", async state => {
+      const tests = specifiers.map((specifier, index) => [
+        `${index}.test.ts`,
+        `
+          import { expect, jest, mock, test, vi } from "bun:test";
+          ${patch}
+          ${state === "put back" ? "Module._resolveFilename = resolveFilename;" : ""}
+          vi.doMock("${specifier}", () => ({ ...require("${specifier}"), extra: "mocked" }));
+          test("${specifier}", async () => {
+            const original = jest.requireActual("${specifier}");
+            expect(original.extra).toBeUndefined();
+            for (const mocked of [require("${specifier}"), await import("${specifier}")]) {
+              expect(mocked.extra).toBe("mocked");
+              for (const name of Object.keys(original)) expect(mocked[name]).toBe(original[name]);
+            }
+            expect(require.resolve("${specifier}")).not.toContain("actual");
+          });
+        `,
+      ]);
+      await expectFixturesToPass(
+        {
+          ...Object.fromEntries(tests),
+          "file.cjs": `exports.name = "real";`,
+          "node_modules/pkg/package.json": `{ "name": "pkg", "main": "main.js" }`,
+          "node_modules/pkg/main.js": `exports.name = "real";`,
+        },
+        specifiers.length,
+      );
+    });
+  });
+
   test.each(["mock.module", "vi.mock", "jest.mock"])(
     "require() returns the mock of %s() with an async factory that awaits nothing itself",
     async mockModule => {

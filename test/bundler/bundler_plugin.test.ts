@@ -4129,6 +4129,37 @@ describe("bundler", () => {
     });
   }
 
+  test.concurrent("plugin/onResolve answers an entry point with a redirect file that is parsed already", async () => {
+    using dir = tempDir("plugin-entry-point-redirect", {
+      "importer.js": `import { a } from "./redirect.cjs"; console.log(a);`,
+      "redirect.cjs": `module.exports = require("./target.mjs");`,
+      "target.mjs": `export const a = 1;`,
+    });
+    const root = String(dir);
+    const { promise: parsed, resolve: markParsed } = Promise.withResolvers<void>();
+    const result = await Bun.build({
+      entrypoints: [join(root, "importer.js"), "late"],
+      outdir: join(root, "out"),
+      root,
+      plugins: [
+        {
+          name: "late",
+          setup(build) {
+            // Only the parsed redirect.cjs leads to target.mjs.
+            build.onLoad({ filter: /target\.mjs$/ }, () => void markParsed());
+            build.onResolve({ filter: /^late$/ }, async () => {
+              await parsed;
+              return { path: join(root, "redirect.cjs") };
+            });
+          },
+        },
+      ],
+    });
+    const late = result.outputs.filter(output => !output.path.endsWith("importer.js"));
+    expect(late).toHaveLength(1);
+    expect(JSON.stringify(await import(late[0].path))).toBe(`{"default":{"a":1}}`);
+  });
+
   // The resolver lists a directory once. It does not look at the directory of a file that
   // onResolve names, so a plugin can write more files there later, and a relative import
   // finds them.

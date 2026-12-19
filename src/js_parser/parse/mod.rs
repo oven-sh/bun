@@ -258,6 +258,7 @@ impl<'a> P<'a, '_> {
         let p = self;
         let mut is_star = false;
         let mut value: Option<ExprNodeIndex> = None;
+        p.lexer.record_operator(loc);
         // Nothing after a line break belongs to the "yield".
         if !p.lexer.has_newline_before {
             // Parse a yield-from expression, which yields from an iterator
@@ -1096,6 +1097,7 @@ impl<'a> P<'a, '_> {
                             token_range.loc,
                         )));
                     }
+                    p.lexer.record_operator(token_range.loc);
                     let r = p.store_name_in_ref(raw2);
                     break 'value p.new_expr(
                         E::Identifier {
@@ -1107,6 +1109,7 @@ impl<'a> P<'a, '_> {
                     );
                 }
             } else {
+                p.lexer.record_operator(token_range.loc);
                 p.parse_expr(Level::Prefix)?
             };
 
@@ -1846,13 +1849,14 @@ impl<'a> P<'a, '_> {
                 // "async <T>() => {}"
                 T::TLessThan => {
                     if p.options.ts && (!p.is_jsx_enabled() || p.is_ts_arrow_fn_jsx()?) {
+                        let less_than = p.lexer.loc();
                         match p
                             .try_skip_type_script_type_parameters_then_open_paren_with_backtracking(
                             )? {
                             SkipTypeParameterResult::DidNotSkipAnything => {}
                             result => {
                                 p.lexer.next()?;
-                                return p.parse_paren_expr(
+                                let expr = p.parse_paren_expr(
                                     async_range.loc,
                                     level,
                                     ParenExprOpts {
@@ -1861,7 +1865,11 @@ impl<'a> P<'a, '_> {
                                             == SkipTypeParameterResult::DefinitelyTypeParameters,
                                         ..Default::default()
                                     },
-                                );
+                                )?;
+                                if !matches!(expr.data, js_ast::expr::Data::EArrow(_)) {
+                                    p.lexer.record_type_arguments(less_than);
+                                }
+                                return Ok(expr);
                             }
                         }
                     }

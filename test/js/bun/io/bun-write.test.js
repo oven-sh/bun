@@ -381,6 +381,89 @@ const IS_UV_FS_COPYFILE_DISABLED =
       ]);
     });
 
+    it("slices of one descriptor that are read at the same time get their own bytes", async () => {
+      using dir = tempDir("bun-write-slices-of-descriptor", {});
+      const source = join(String(dir), "source");
+      const bytes = makeBytes(4_000_000);
+      fs.writeFileSync(source, bytes);
+      const fd = fs.openSync(source, "r");
+      try {
+        const file = Bun.file(fd);
+        const readers = [
+          slice => slice.bytes(),
+          slice => new Response(slice).bytes(),
+          slice => new Response(slice.stream()).bytes(),
+          async slice => Buffer.concat(await Array.fromAsync(slice.stream())),
+          async (slice, name) => {
+            await Bun.write(join(String(dir), name), slice);
+            return fs.readFileSync(join(String(dir), name));
+          },
+        ];
+        for (let round = 0; round < 5; round++) {
+          const ranges = Array.from({ length: 15 }, (_, i) => [1 + i * 240_007, 1 + i * 240_007 + 400_000]);
+          const read = await Promise.all(
+            ranges.map((range, i) => readers[i % readers.length](file.slice(...range), `target-${i}`)),
+          );
+          expect(read.map((got, i) => bytes.subarray(...ranges[i]).equals(got))).toEqual(ranges.map(() => true));
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
+    it("a slice ends where the program said, also if the file grows", async () => {
+      using dir = tempDir("bun-write-slice-grows", {});
+      const source = join(String(dir), "source");
+      const bytes = makeBytes(3_000_000);
+      const read = [];
+      for (const end of [undefined, 2_500_000]) {
+        fs.writeFileSync(source, bytes.subarray(0, 1000));
+        const reads = Array.from({ length: 20 }, () => Bun.file(source).slice(100, end).bytes());
+        fs.appendFileSync(source, bytes.subarray(1000));
+        for (const got of await Promise.all(reads)) read.push(bytes.subarray(100, 100 + got.length).equals(got));
+        expect(await Bun.file(source).slice(100, end).bytes()).toEqual(new Uint8Array(bytes.subarray(100, end)));
+      }
+      expect(read).toEqual(read.map(() => true));
+    });
+
+    it("a slice of a descriptor can be streamed twice", async () => {
+      using dir = tempDir("bun-write-slice-streamed-twice", { source: "0123456789" });
+      const fd = fs.openSync(join(String(dir), "source"), "r");
+      try {
+        const slices = [Bun.file(fd).slice(2, 5), Bun.file(fd).slice(0, 3)];
+        const read = [];
+        for (const slice of [...slices, ...slices])
+          read.push(Buffer.concat(await Array.fromAsync(slice.stream())).toString());
+        expect(read).toEqual(["234", "012", "234", "012"]);
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
+    it.skipIf(isWindows)("a slice leaves its descriptor behind the bytes it has read", async () => {
+      using dir = tempDir("bun-write-slice-position", { source: "0123456789" });
+      const fd = fs.openSync(join(String(dir), "source"), "r");
+      try {
+        const position = () => fs.readFileSync(fd, "utf8");
+        expect(await Bun.file(fd).slice(2, 5).text()).toBe("234");
+        expect(position()).toBe("56789");
+        await Bun.write(join(String(dir), "target"), Bun.file(fd).slice(4, 8));
+        expect(position()).toBe("89");
+        const slice = Bun.file(fd).slice(2, 8);
+        fs.truncateSync(join(String(dir), "source"), 5);
+        expect(await Bun.write(join(String(dir), "target"), slice)).toBe(3);
+        fs.appendFileSync(join(String(dir), "source"), "abc");
+        expect(position()).toBe("abc");
+        expect(await Bun.file(fd).slice(1, 1).text()).toBe("");
+        expect(await Bun.file(fd).slice(100, 200).text()).toBe("");
+        expect(position()).toBe("");
+        fs.appendFileSync(join(String(dir), "source"), Buffer.alloc(92, "d"));
+        expect(position()).toBe("");
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
     it("a negative index of Bun.file().slice() counts from the end of the file", async () => {
       using dir = tempDir("bun-file-negative-slice", { "digits": "0123456789" });
       const digits = join(String(dir), "digits");

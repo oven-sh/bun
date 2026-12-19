@@ -6,7 +6,7 @@ use bun_lint::types::tsutils::{
     is_type_reference, union_constituents,
 };
 use bun_lint::types::utils::{
-    get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
+    can_replace_assertion, get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
     get_declaration, is_nullable_type, is_type_flag_set,
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
@@ -1249,7 +1249,9 @@ impl NoUnnecessaryTypeAssertion {
             if !cx.language().is_oxlint() && is_generic_call_with_inferred_type_arguments(expression) {
                 cx.report(node, CONTEXTUALLY_INFERRED_TYPE_ARGUMENTS);
             } else {
-                cx.report(node, UNNECESSARY_ASSERTION).fix(|fixer| fix_assertion(fixer, assertion));
+                let is_safe = || can_replace_assertion(node, expression);
+                let report = cx.report(node, UNNECESSARY_ASSERTION);
+                report.fix_where_safe(is_safe, |fixer| fix_assertion(fixer, assertion));
             }
             return;
         }
@@ -1282,14 +1284,17 @@ impl NoUnnecessaryTypeAssertion {
                 && (cast_is_any || !generics_mismatch(uncast_type, contextual_type))
                 && (contextual_type_is_any || uncast_type.is_assignable_to(contextual_type));
             if is_contextually_unnecessary {
-                cx.report(node, CONTEXTUALLY_UNNECESSARY).fix(|fixer| fix_assertion(fixer, assertion));
+                let is_safe = || can_replace_assertion(node, expression);
+                let report = cx.report(node, CONTEXTUALLY_UNNECESSARY);
+                report.fix_where_safe(is_safe, |fixer| fix_assertion(fixer, assertion));
                 return;
             }
         }
 
         if let Some(message) = is_double_assertion_unnecessary(assertion, contextual_type) {
-            cx.report(node, message).fix(|fixer| {
-                let original_expr = get_original_expression(assertion);
+            let original_expr = get_original_expression(assertion);
+            let is_safe = || can_replace_assertion(node, original_expr);
+            cx.report(node, message).fix_where_safe(is_safe, |fixer| {
                 let text = original_expr.text();
                 let is_body_of_arrow_function = matches!(
                     node.parent(),
@@ -1391,7 +1396,9 @@ impl NoUnnecessaryTypeAssertion {
             .into_iter()
             .all(|flag| !is_type_flag_set(constrained_type, flag) || is_type_flag_set(contextual_type, flag));
         if is_valid {
-            cx.report(node, CONTEXTUALLY_UNNECESSARY).fix(|fixer| fix_non_null_assertion(fixer, outermost));
+            let is_safe = || can_replace_assertion(node, expression);
+            let report = cx.report(node, CONTEXTUALLY_UNNECESSARY);
+            report.fix_where_safe(is_safe, |fixer| fix_non_null_assertion(fixer, outermost));
         }
     }
 }

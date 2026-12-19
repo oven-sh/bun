@@ -135,6 +135,7 @@ unsafe extern "C" {
         possible_readable_stream: JSValue,
         global_object: &JSGlobalObject,
     ) -> bool;
+    safe fn ReadableStream__storedError(possible_readable_stream: JSValue) -> JSValue;
     safe fn ReadableStream__empty(global: &JSGlobalObject) -> JSValue;
     safe fn ReadableStream__used(global: &JSGlobalObject, consumed: bool) -> JSValue;
     safe fn ReadableStream__errored(global: &JSGlobalObject, reason: JSValue) -> JSValue;
@@ -207,6 +208,34 @@ impl ReadableStream {
         {
             reader.max_size.set(Some(end.max(size as usize)));
         }
+    }
+
+    /// Of the file that this stream still reads, itself or for an `HTMLRewriter`.
+    pub(crate) fn stat_file(&self) -> Option<bun_sys::Stat> {
+        match self.source().get() {
+            Source::File(reader) => reader.stat_file(),
+            Source::Bytes(bytes) => bytes.producer.get().stat_file(),
+            _ => None,
+        }
+    }
+
+    /// The error of a stream that has failed before anybody has read it.
+    pub(crate) fn error_if_failed(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        match self.source().get() {
+            Source::Bytes(bytes) => bytes.pending_error_to_js(global),
+            Source::JavaScript => {
+                Some(ReadableStream__storedError(self.value)).filter(|error| !error.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// All of a file has been read for this output of an `HTMLRewriter`, but a handler can still fail.
+    pub(crate) fn waits_for_handler_only(&self) -> bool {
+        let source = self.source();
+        source
+            .bytes()
+            .is_some_and(|bytes| bytes.producer.get().waits_for_handler_only())
     }
 
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).

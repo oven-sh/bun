@@ -307,6 +307,11 @@ impl<'a> Type<'a> {
         self.file
     }
 
+    #[inline]
+    pub(crate) fn id(self) -> TypeId {
+        self.id
+    }
+
     // ───────────────────────────── fields ─────────────────────────────
 
     /// `type.flags`, `type.getFlags()`. These are the type's own flags: a union has `UNION`, not its constituents'

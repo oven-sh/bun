@@ -474,6 +474,14 @@ impl FileReader {
         }
     }
 
+    /// Of the file that is read, or will be opened. `None` once it has been closed.
+    pub(crate) fn stat_file(&self) -> Option<sys::Stat> {
+        match self.lazy.get() {
+            Lazy::Blob(store) => blob::stat_file(store.data.as_file()).ok(),
+            Lazy::None => self.reader.stat(),
+        }
+    }
+
     /// Drop the native sink and end the stream locked to it: errored with the reader's `err`, else closed.
     fn detach_sink(self: &Source, err: Option<&streams::StreamError>) {
         self.sink_paused.set(false);

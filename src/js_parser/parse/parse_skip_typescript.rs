@@ -1594,7 +1594,13 @@ impl<'a> P<'a, '_> {
         &mut self,
     ) -> Result<bool, Error> {
         typescript_only!(Self::try_skip_type_script_type_arguments_with_backtracking);
-        self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)
+        let less_than = self.lexer.loc();
+        let has_type_arguments =
+            self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)?;
+        if has_type_arguments {
+            self.lexer.record_type_arguments(less_than);
+        }
+        Ok(has_type_arguments)
     }
 
     pub(crate) fn try_skip_type_script_arrow_return_type_with_backtracking(

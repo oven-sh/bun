@@ -1,6 +1,7 @@
 // RUN: lower
 // OPTIONS: builtin-modules
 // DIAGNOSTIC: TS1109 3
+// DIAGNOSTIC: TS2524 3
 
 // `await` as a name in the parameters of an arrow function that stands in a static block, in the parameters of an async arrow function or in an async function: `bun run` reports each and runs nothing.
 console.log("never printed");

@@ -1439,6 +1439,201 @@ export function Timer({ ms, cb }) {
     });
   });
 
+  // typescript-eslint doesn't check the type of what its fix leaves.
+  test("--fix skips fixes that would leave a new type error", async () => {
+    const config = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "esnext", "module": "esnext", "lib": ["esnext", "dom"], "types": [] } }`,
+      "bunfig.toml": `[lint.rules]
+"typescript/no-unnecessary-type-assertion" = "error"
+"typescript/non-nullable-type-assertion-style" = "error"
+"typescript/prefer-regexp-exec" = "error"
+"typescript/prefer-reduce-type-parameter" = "error"
+`,
+      "trace.d.ts": "declare function trace(...values: unknown[]): void;\n",
+    };
+    const kept = {
+      "parameter.ts": `type Factory = () => { create: (info: { name: string }) => string };
+export const modules: { load: unknown }[] = [{ load: (() => ({ create: info => info.name })) as Factory }];
+`,
+      "narrowed.ts": `type Some<T> = { tag: "some"; value: T };
+type Option<T> = { tag: "none" } | Some<T>;
+declare function some<T>(value: T): Option<T>;
+export function last(list: number[]) {
+  let found: Option<number> = { tag: "none" };
+  let sum = 0;
+  for (const it of list) {
+    found = some(it) as Some<number>;
+    sum += found.value;
+  }
+  return [found, sum];
+}
+`,
+      "key.ts": `const bits = { small: 128, large: 256 };
+type Size = keyof typeof bits;
+export const bitsOf = <T extends Size | "none">(size: T) => (size !== "none" ? bits[size as Size] : 0);
+`,
+      "literal.ts": `const key = "~client";
+type Client = { [key]: typeof key; run(): void };
+declare const base: { run(): void };
+export const client: Client = Object.assign({ [key]: key as typeof key }, base);
+`,
+      "call.ts": `type Handler = { run(): void };
+declare function find<T>(name: string): T | undefined;
+const handler = find("a") as Handler;
+handler.run();
+`,
+      "predicate.ts": `export const names = (lines: string[]) =>
+  lines.map(it => it.match(/a(.)/)).filter((it): it is RegExpMatchArray => it !== null).map(it => it[1]);
+`,
+      "default.ts": `declare const name: string | undefined;
+export function sizeOf(text: string | undefined = name!) {
+  return text.length;
+}
+`,
+      "variable.ts": `declare const name: string | undefined;
+const text: string | undefined = name!;
+export const size = text.length;
+`,
+      "global.ts": `export let calls = 0;
+if (!!trace) calls++;
+trace(calls);
+`,
+    };
+    const fixed = {
+      "same.ts": [
+        "declare const a: string;\nexport const b = a as string;\nexport const c: string[] = Object.keys({}) as string[];\n",
+        "declare const a: string;\nexport const b = a;\nexport const c: string[] = Object.keys({});\n",
+      ],
+      "argument.ts": [
+        "declare const a: string;\ndeclare function f(value: string | number): void;\nf(a as any);\nf(a as string | number);\nexport {};\n",
+        "declare const a: string;\ndeclare function f(value: string | number): void;\nf(a);\nf(a);\nexport {};\n",
+      ],
+      "optional.ts": [
+        "declare const a: string | undefined;\ndeclare function f(value?: string): void;\nf(a!);\nexport {};\n",
+        "declare const a: string | undefined;\ndeclare function f(value?: string): void;\nf(a);\nexport {};\n",
+      ],
+      "nullable.ts": [
+        "declare const a: string | undefined;\nexport const b = a as string;\n",
+        "declare const a: string | undefined;\nexport const b = a!;\n",
+      ],
+      "match.ts": [
+        "declare const a: string;\nconst found = a.match(/b(.)/);\nif (found) console.log(found[1]);\nif (a.match(/c/)) console.log(a);\nexport {};\n",
+        "declare const a: string;\nconst found = /b(.)/.exec(a);\nif (found) console.log(found[1]);\nif (/c/.exec(a)) console.log(a);\nexport {};\n",
+      ],
+      "reduce.ts": [
+        "export const a = [1, 2].reduce((list, it) => [...list, it * 2], [] as number[]);\n",
+        "export const a = [1, 2].reduce<number[]>((list, it) => [...list, it * 2], []);\n",
+      ],
+    };
+    const before = Object.fromEntries(Object.entries(fixed).map(([name, [text]]) => [name, text]));
+    const after = Object.fromEntries(Object.entries(fixed).map(([name, [, text]]) => [name, text]));
+    const files = { ...config, ...kept, ...before };
+    const { texts, reports } = await lint(files, ["--fix", "--type-check"]);
+    expect(texts).toEqual({ ...config, ...kept, ...after });
+    expect(reports.sort()).toEqual([
+      "call.ts:3:17 error @typescript-eslint/non-nullable-type-assertion-style",
+      "default.ts:2:51 error @typescript-eslint/no-unnecessary-type-assertion",
+      "global.ts:2:5 warning no-extra-boolean-cast",
+      "key.ts:3:85 error @typescript-eslint/no-unnecessary-type-assertion",
+      "literal.ts:4:54 error @typescript-eslint/no-unnecessary-type-assertion",
+      "narrowed.ts:8:13 error @typescript-eslint/no-unnecessary-type-assertion",
+      "parameter.ts:2:54 error @typescript-eslint/no-unnecessary-type-assertion",
+      "predicate.ts:2:22 error @typescript-eslint/prefer-regexp-exec",
+      "variable.ts:2:34 error @typescript-eslint/no-unnecessary-type-assertion",
+    ]);
+  });
+
+  // `list[1]` has the type of the elements, without `undefined`, and a function of the type `() => void` can return a value.
+  test("--fix keeps the results of a program", async () => {
+    const rules = [
+      "no-confusing-void-expression",
+      "no-meaningless-void-operator",
+      "no-unnecessary-boolean-literal-compare",
+      "no-unnecessary-template-expression",
+      "prefer-includes",
+      "prefer-optional-chain",
+      "prefer-regexp-exec",
+      "prefer-string-starts-ends-with",
+      "promise-function-async",
+    ];
+    const config = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "esnext", "module": "esnext", "lib": ["esnext", "dom"], "types": [] } }`,
+      "bunfig.toml": `[lint.rules]\n${rules.map(rule => `"typescript/${rule}" = "error"\n`).join("")}`,
+    };
+    const declarations = `type Task = { done: boolean; name: string; next?: Task; parent: Task | null };
+declare const tasks: Task[], task: Task, names: string[], maybe: Task | undefined, unknown: any;
+declare const callback: () => void, ready: Promise<number>;
+declare function use(...values: unknown[]): void;
+declare function log(text: string): void;
+declare const flags: Map<string, boolean>;
+`;
+    const kept = [
+      'const flag = flags.get("a")!;\nuse(flag !== false);',
+      "const [first] = names;\nuse(`${first}`, `${task.done ? names[0] : names[1]}`, `${task.name && names[1]}`);",
+      "export const flush = async () => await callback();",
+      "use(tasks[1]?.done !== false, tasks[1]?.done === true);",
+      "use(tasks[1]?.name.match(/undefined/), tasks[1]?.name.match(/^a/) === null);",
+      "use(`${tasks[1]?.name}`, `${names[1]}`, `${tasks[1]?.name ?? unknown}`);",
+      'use(tasks[1]?.name[0] === "a", tasks[1]?.name.indexOf("a") === 0, tasks[1]?.name.slice(0, 1) === "a");',
+      "use(/^a/.test(names[1]), /a/.test(tasks[1]?.name), /a/.test(names[1]));",
+      "use(maybe !== undefined && maybe.next, task.parent && task.parent.next, unknown && unknown.next);",
+      "use(maybe && maybe.next !== undefined, (maybe !== undefined && maybe.next) ?? 1);",
+      "use(ready.then(() => callback()), void callback(), names.map(() => callback()));",
+      "export const save = async () => callback();",
+      "export const close = () => {\n  return callback();\n};",
+      "export const load = (url: string) => fetch(url);",
+    ];
+    const fixed = [
+      ["if (tasks[1]?.done === true) use(task.done !== false);", "if (tasks[1]?.done) use(task.done);"],
+      ["use(task.name.match(/a/), tasks[1]?.done !== true);", "use(/a/.exec(task.name), !(tasks[1]?.done));"],
+      ['use(`${task.name}`, `${tasks[1]?.name ?? "b"}`);', 'use(task.name, tasks[1]?.name ?? "b");'],
+      [
+        'use(task.name[0] === "a", tasks[1]?.name[0] !== "a");',
+        'use(task.name.startsWith("a"), !tasks[1]?.name.startsWith("a"));',
+      ],
+      [
+        'if (tasks[1]?.name[0] === "a") use(/b/.test(task.name));',
+        `if (tasks[1]?.name.startsWith("a")) use(task.name.includes('b'));`,
+      ],
+      ["use(maybe && maybe.next, !maybe || !maybe.next);", "use(maybe?.next, !maybe?.next);"],
+      ["if (maybe !== undefined && maybe.next) use(1);", "if (maybe?.next) use(1);"],
+      ["use((task.parent && task.parent.next) || 1);", "use((task.parent?.next) || 1);"],
+      ["names.forEach(() => callback());", "names.forEach(() => { callback(); });"],
+      ["use(ready.then(() => log(task.name)));", "use(ready.then(() => { log(task.name); }));"],
+      ["void callback();", "callback();"],
+      ["export const wait = () => ready;", "export const wait = async () => ready;"],
+    ];
+    const file = (lines: string[]) => declarations + lines.join("\n") + "\nexport {};\n";
+    const files = { ...config, "kept.ts": file(kept), "fixed.ts": file(fixed.map(it => it[0])) };
+    const { texts } = await lint(files, ["--fix"]);
+    expect(texts).toEqual({ ...files, "fixed.ts": file(fixed.map(it => it[1])) });
+  });
+
+  // The type check reports these declarations, and the rules run anyway.
+  test("--fix of variables and parameters that are declared with themselves", async () => {
+    const declarations = `declare const name: string;
+var title: string = name || title;
+var first: string = name || second;
+var second: string = name || first;
+`;
+    const files = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": false, "lib": ["esnext"], "types": [] } }`,
+      "bunfig.toml": `[lint.rules]
+"eslint/no-var" = "off"
+"typescript/no-unnecessary-boolean-literal-compare" = "error"
+"typescript/no-unnecessary-template-expression" = "error"
+`,
+      "a.ts": declarations + "export const texts = [`${title}`, `${first}`];\n",
+      "b.ts": "export function f(done: boolean = done) {\n  return done === true;\n}\n",
+    };
+    const { texts } = await lint(files, ["--fix"]);
+    expect(texts).toEqual({
+      ...files,
+      "a.ts": declarations + "export const texts = [title, first];\n",
+      "b.ts": "export function f(done: boolean = done) {\n  return done;\n}\n",
+    });
+  });
+
   test("skips suggestions that would change working code or break the type check", async () => {
     const files = {
       "tsconfig.json": `{ "compilerOptions": { "strict": true, "lib": ["esnext", "dom"], "types": [] } }`,

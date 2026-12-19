@@ -196,9 +196,11 @@ impl<'a> P<'a, '_> {
 
                 _ => {
                     // "@x<y>" / "@x.y<z>"
+                    let less_than = p.lexer.loc();
                     if p.options.ts
                         && p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?
                     {
+                        p.lexer.record_type_arguments(less_than);
                         continue;
                     }
                     break;

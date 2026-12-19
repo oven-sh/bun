@@ -149,11 +149,7 @@ fn file_range(blob: &Blob) -> Option<FileRange> {
     let store::Data::File(file) = &blob.store()?.data else {
         return None;
     };
-    use crate::webcore::blob::{MAX_SIZE, is_slice_of_its_own};
-    let (offset, max_len) = match is_slice_of_its_own(blob) {
-        true => (blob.offset.get(), blob.size.get()),
-        false => (0, MAX_SIZE),
-    };
+    let (offset, max_len) = crate::webcore::blob::part_to_copy(blob);
     Some(FileRange {
         location: match &file.pathlike {
             PathOrFileDescriptor::Path(path) => Location::Path(FilePath::new(path.slice())),

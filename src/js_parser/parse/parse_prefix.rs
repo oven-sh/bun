@@ -179,6 +179,7 @@ impl<'a> P<'a, '_> {
                                 name_range;
                         }
 
+                        p.lexer.record_operator(loc);
                         let value = p.parse_expr(Level::Prefix)?;
                         if p.lexer.token == T::TAsteriskAsterisk {
                             p.lexer.unexpected()?;

@@ -140,6 +140,18 @@ const CASES = {
     const [[peer]] = await Promise.all([once(server, "connection"), once(socket, "connect")]);
     (peer.resetAndDestroy(), socket.on("close", () => log(socket.bytesWritten)).write("abc"));
   },
+  async closeOverUnreadInput() {
+    const { key, leaf, middle, root } = require("../../system/peers/network.json");
+    const server = tls.createServer({ key, cert: leaf + middle });
+    const client = tls.connect({ host: "127.0.0.1", port: await portOf(server), ca: root });
+    const [peer] = await once(server, "secureConnection");
+    await (peer.write("read"), once(client, "data"));
+    await turn();
+    let count = 0;
+    peer.on("error", nothing).on("data", bytes => (count += bytes.length));
+    peer.on("close", () => log(count)).write("unread");
+    client.write(Buffer.alloc(1e6), () => client.destroy());
+  },
   async measuredByExists() {
     const file = (fs.writeFileSync("a", "abc"), Bun.file("a"));
     log(await file.exists(), file.slice(0, 9).size);

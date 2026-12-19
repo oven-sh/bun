@@ -260,6 +260,7 @@ class SecureChannel {
   close(resets) {
     if (this.isClosed) return;
     this.isClosed = true;
+    if (this.isEstablished && !resets && this.below instanceof Channel) $sys.socketDeliverOnClose(this.fd);
     if (this.isEstablished && !resets) ($sys.tlsShutDown(this.id), this.#send());
     $sys.tlsFree(this.id);
     if (this.token) this.token.release = undefined;

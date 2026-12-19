@@ -133,6 +133,15 @@ static void socketResetOnClose(int fd)
     linger none { 1, 0 };
     setsockopt(fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
 }
+// As us_internal_ssl_close. To close over unread input is a reset, which drops what the kernel has not sent yet.
+static void socketDeliverOnClose(int fd)
+{
+    if (!bsd_has_undelivered_output(fd))
+        return;
+    char discarded[16 * 1024];
+    for (ssize_t total = 0, count; total < LIBUS_LINGER_MAX_BYTES && (count = bsd_recv(fd, discarded, sizeof discarded, MSG_DONTWAIT)) > 0;)
+        total += count;
+}
 static Value socketName(int fd, bool ofPeer)
 {
     sockaddr_storage name {};
@@ -491,6 +500,7 @@ std::span<const Native> all()
         STATIC_NATIVE(socketOption),
         STATIC_NATIVE(socketKeepAlive),
         STATIC_NATIVE(socketResetOnClose),
+        STATIC_NATIVE(socketDeliverOnClose),
         STATIC_NATIVE(socketName),
         STATIC_NATIVE(socketHasInput),
         STATIC_NATIVE(responseParser),

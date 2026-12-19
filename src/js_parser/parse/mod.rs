@@ -1471,8 +1471,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.declare_without_side_effects(local);
                 }
             }
-            if kind == js_ast::symbol::Kind::Hoisted && value.is_some() {
-                p.note_value_of_var(&local);
+            if kind == js_ast::symbol::Kind::Hoisted
+                && let Some(value) = value
+            {
+                p.note_var_with_value(&local, value);
             }
 
             decls.push(G::Decl {

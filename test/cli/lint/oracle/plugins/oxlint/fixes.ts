@@ -536,6 +536,12 @@ export const cases: Case[] = [
     "prefer-ts-expect-error",
     "// @ts-ignore @ts-ignore\na;\n//// @ts-ignore\na;\n/* / * @ts-ignore @ts-ignore */\na;\n<!-- @ts-ignore\na;",
   ),
+  // After `a !== null && a.b !== null`: an operand that doesn't continue the chain, one that tests `a.b` again, and a
+  // comparison of `a.b.c`.
+  typed(
+    "prefer-optional-chain",
+    'type Deep = { c: string | null; n: number };\ntype Row = { path: string | null; deep: Deep | null; f(): Deep | null };\ndeclare const row: Row | null, other: Row | null, flag: boolean;\ndeclare function check(path: string): boolean;\nexport const a1 = row !== null && row.path !== null && check(row.path);\nexport const a2 = row !== null && row.path !== null && flag;\nexport const a3 = row !== null && row.deep !== null && row.deep.c !== null && flag;\nexport const a4 = row && row.path !== null && flag;\nexport const a5 = row !== null && row.path !== null && other !== null && other.path;\nexport const b1 = row !== null && row.path !== null && row.path;\nexport const b2 = row !== null && row.path !== null && row.path.length;\nexport const b3 = row !== null && row.deep !== null && row.deep && flag;\nexport const b4 = row !== null && row.path !== null && row.path != null;\nexport const b5 = row !== null && row.f() !== null && row.f();\nexport const c1 = row !== null && row.path !== null && row.path === "x";\nexport const c2 = row !== null && row.deep !== null && row.deep.n === 1 && flag;\nexport const c3 = row !== null && row.deep !== null && row.deep.c === null;\nexport const c4 = row !== null && row.deep !== null && row.deep.n !== 1;\n// oxlint-disable-next-line typescript/prefer-optional-chain\nexport const d1 = row !== null && row.path !== null && row.path;',
+  ),
 ];
 
 /** Returns a case's directory. Each case has its own config file. */

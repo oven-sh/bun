@@ -871,6 +871,10 @@ const start = async () => {
   await Bun.write(below("d.txt"), new Response(new ReadableStream({ start(it) { it.enqueue("streamed"); it.close(); } })));
   said.push(fs.readFileSync(streamed, "utf8"));
   fs.closeSync(streamed);
+  const emptied = fs.openSync(path.join(${own}, "e.txt"));
+  await Bun.write(below("e.txt"), new Blob([]));
+  said.push(fs.fstatSync(emptied).size);
+  fs.closeSync(emptied);
   const later = fs.openSync(path.join(${own}, "c.txt"));
   fs.closeSync(later);
   const other = fs.openSync(process.execPath);
@@ -884,11 +888,12 @@ ${isModule ? "export { start };" : "exports.start = start;"}
         "app/node_modules/store/b.txt": "first",
         "app/node_modules/store/c.txt": "first",
         "app/node_modules/store/d.txt": "first",
+        "app/node_modules/store/e.txt": "first",
         "app/main.mjs": `import { start } from "store"; console.log(await start());`,
       });
       const { plain, compiled } = await plainAfterBuild(String(dir), "node_modules/store");
       expect(plain).toEqual({
-        stdout: "fi,2,written,7,rst and more,14,5,again,5,false,streamed,true\n",
+        stdout: "fi,2,written,7,rst and more,14,5,again,5,false,streamed,0,true\n",
         stderr: "",
         exitCode: 0,
       });

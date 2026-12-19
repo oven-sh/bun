@@ -32,6 +32,8 @@ These add a test to a path that such programs take, and are not meant to change 
 | Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects                                                                                                                                                                   |
 | Has the thread static frames?                                      | Formatting a stack, and parsing one to print an error                                                                                                                                                                                        |
 
+Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
+
 `util.inspect` and the search for buffers call `jsFunctionLikenessOf` for that, the latter for every object, so `native-functions.builtins.ts` tells AOT what it does.
 
 ## Build

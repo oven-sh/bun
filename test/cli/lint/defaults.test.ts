@@ -2474,6 +2474,176 @@ module.exports = (function () {
   });
 });
 
+describe.concurrent("import/no-duplicates and imports of one file that one import can't replace", () => {
+  const bunfig = (options = "") => ({ "bunfig.toml": `[lint.rules]\n"import/no-duplicates" = ["error"${options}]\n` });
+  const eslint = (...options: object[]) => ({
+    "eslint.config.mjs": `export default [{
+      files: ["**/*.ts"],
+      plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+      settings: { "import/resolver": { typescript: true } },
+      rules: { "import/no-duplicates": ${JSON.stringify(["error", ...options])} },
+    }];\n`,
+  });
+  const modules = {
+    "m.ts": "export const a = () => 1, b = () => 2;\nexport type T = number;\nexport class K {}\nexport default a;\n",
+    "f.json": '{ "y": 1, "z": 2 }\n',
+  };
+  const macro = 'with { type: "macro" }';
+  const different = {
+    "macro.ts": [`import { a } from "./m" ${macro};`, 'import { b } from "./m";'],
+    "side-effect.ts": ['import "./m";', `import { b } from "./m" ${macro};`],
+    "json.ts": ['import x from "./f.json" with { type: "text" };', 'import y from "./f.json" with { type: "json" };'],
+    "query.ts": ['import { a } from "./m?raw";', 'import { b } from "./m";'],
+    "queries.ts": ['import { a } from "./m?one";', 'import { b } from "./m?two";'],
+  };
+  const inline = { "inline.ts": [`import { a } from "./m" ${macro};`, 'import { type T, b } from "./m";'] };
+  const both = (files: Record<string, string[]>) =>
+    Object.fromEntries(
+      Object.entries(files).flatMap(([name, [first, second]]) => [
+        [name, `${first}\n${second}\n`],
+        [`reversed-${name}`, `${second}\n${first}\n`],
+      ]),
+    );
+  const duplicates = (reports: string[]) => reports.filter(it => it.endsWith(" import/no-duplicates")).length;
+
+  test.each([
+    ["without a config", bunfig(), different, 0],
+    ["without a config, with prefer-inline", bunfig(", { prefer-inline = true }"), { ...different, ...inline }, 0],
+    ["with an ESLint config", eslint(), different, 2],
+    ["with an ESLint config, with prefer-inline", eslint({ "prefer-inline": true }), { ...different, ...inline }, 2],
+  ])("%s, --fix doesn't merge them", async (_, config, code, reportsPerFile) => {
+    const texts = both(code);
+    const files = { ...config, ...modules, ...texts };
+    const fixed = await lint(files, ["--fix", ...Object.keys(texts)]);
+    expect(fixed.texts).toEqual(files);
+    expect(duplicates(fixed.reports)).toBe(reportsPerFile * Object.keys(texts).length);
+  });
+
+  // `import "./m"` loads the module. `import { type T } from "./m"` doesn't, and neither does `import { K } from "./m"` if
+  // nothing uses `K` as a value.
+  const types = {
+    "module-and-type.ts": ['import "./m";', 'import type { T } from "./m";'],
+    "module-and-inline-type.ts": ['import "./m";', 'import { type T } from "./m";'],
+    "module-and-class.ts": ['import "./m";', 'import { K } from "./m";', "export type L = K;"],
+    "module-and-typeof.ts": ['import "./m";', 'import { a } from "./m";', "export type L = typeof a;"],
+    "module-and-unused.ts": ['import "./m";', 'import { a } from "./m";'],
+    "type-default-and-value.ts": ['import type D from "./m";', 'import { a } from "./m";', "a();"],
+    "type-default-and-type.ts": ['import type D from "./m";', 'import type { T } from "./m";'],
+    "type-default-and-braces.ts": ['import type D from "./m";', 'import type {} from "./m";'],
+  };
+  const typesWithVerbatim = {
+    "type-after-inline-type.ts": ['import { type T } from "./m";', 'import type { K } from "./m";'],
+  };
+  test.each([
+    ["without a config", bunfig(), { ...types, ...typesWithVerbatim }],
+    ["without a config, with prefer-inline", bunfig(", { prefer-inline = true }"), types],
+    ["with an ESLint config", eslint(), { ...types, ...typesWithVerbatim }],
+    ["with an ESLint config, with prefer-inline", eslint({ "prefer-inline": true }), types],
+    [
+      "with an .oxlintrc.json, with prefer-inline",
+      {
+        ".oxlintrc.json": JSON.stringify({
+          plugins: ["import"],
+          rules: { "import/no-duplicates": ["error", { "prefer-inline": true }] },
+        }),
+      },
+      types,
+    ],
+  ])("%s, --fix keeps what loads the module", async (_, config, code) => {
+    const texts = Object.fromEntries(
+      Object.entries(code).flatMap(([name, [first, second, ...rest]]) => [
+        [name, [first, second, ...rest, ""].join("\n")],
+        ...(name in typesWithVerbatim ? [] : [[`reversed-${name}`, [second, first, ...rest, ""].join("\n")]]),
+      ]),
+    );
+    const files = { ...config, ...modules, ...texts };
+    expect((await lint(files, ["--fix", ...Object.keys(texts)])).texts).toEqual(files);
+  });
+
+  test.each([
+    ["without prefer-inline", bunfig()],
+    ["with prefer-inline", bunfig(", { prefer-inline = true }")],
+  ])("%s, --fix keeps the order in which modules are loaded", async (_, config) => {
+    const second = ['import { type T, a } from "./m";', "a();"];
+    const before = {
+      "type.ts": ['import type { K } from "./m";', 'import "./setup";', ...second],
+      "inline-type.ts": ['import { type K } from "./m";', 'export * from "./setup";', ...second],
+      "unused.ts": ['import { b, type K } from "./m";', 'export { s } from "./setup";', ...second],
+      // These load no other module in between, or load `./m` first.
+      "type-between.ts": ['import { type K } from "./m";', 'import type { S } from "./setup";', ...second],
+      "value.ts": ['import { b, type K } from "./m";', "b();", 'import "./setup";', ...second],
+    };
+    const after = {
+      ...before,
+      "type-between.ts": ['import { type K , type T, a } from "./m";', 'import type { S } from "./setup";', "a();"],
+      "value.ts": ['import { b, type K , type T, a } from "./m";', "b();", 'import "./setup";', "a();"],
+    };
+    const files = { ...config, ...modules, "setup.ts": "export const s = 1;\nexport type S = number;\n" };
+    const textsOf = (code: Record<string, string[]>) =>
+      Object.fromEntries(Object.entries(code).map(([name, lines]) => [name, lines.join("\n") + "\n"]));
+    const { texts } = await lint({ ...files, ...textsOf(before) }, ["--fix", ...Object.keys(before)]);
+    expect(texts).toEqual({ ...files, ...textsOf(after) });
+  });
+
+  test.each([
+    ["without prefer-inline", bunfig()],
+    ["with prefer-inline", bunfig(", { prefer-inline = true }")],
+  ])("%s, --fix merges types with values", async (_, config) => {
+    const merged = {
+      "types.ts": [
+        'import type { K } from "./m";\nimport type { T } from "./m";\n',
+        'import type { K , T } from "./m";\n',
+      ],
+      "inline.ts": [
+        'import type { K } from "./m";\nimport { type T } from "./m";\n',
+        'import { type K , type T } from "./m";\n',
+      ],
+      "value.ts": [
+        'import type { K as L } from "./m";\nimport { type T, a } from "./m";\na();\n',
+        'import { type K as L , type T, a } from "./m";\na();\n',
+      ],
+      "module.ts": ['import "./m";\nimport { a } from "./m";\na();\n', 'import { a } from "./m";\na();\n'],
+    };
+    const before = Object.fromEntries(Object.entries(merged).map(([name, [text]]) => [name, text]));
+    const after = Object.fromEntries(Object.entries(merged).map(([name, [, text]]) => [name, text]));
+    const { texts } = await lint({ ...config, ...modules, ...before }, ["--fix", ...Object.keys(merged)]);
+    expect(texts).toEqual({ ...config, ...modules, ...after });
+  });
+
+  test.each([
+    ["without a config", bunfig()],
+    ["with an ESLint config", eslint()],
+  ])("%s, --fix merges those with the same", async (_, config) => {
+    const same = {
+      "macro.ts": [
+        `import { a } from "./m" ${macro};\nimport { b } from "./m" ${macro};\n`,
+        `import { a , b } from "./m" ${macro};\n`,
+      ],
+      "query.ts": [
+        'import { a } from "./m?one";\nimport { b } from "./m?one";\n',
+        'import { a , b } from "./m?one";\n',
+      ],
+      "order.ts": [
+        'import { y } from "./f.json" with { type: "json", k: "v" };\nimport { z } from "./f.json" with { k: "v", type: "json" };\n',
+        'import { y , z } from "./f.json" with { type: "json", k: "v" };\n',
+      ],
+      "assert.ts": [
+        'import { y } from "./f.json" with { type: "json" };\nimport { z } from "./f.json" assert { type: "json" };\n',
+        'import { y , z } from "./f.json" with { type: "json" };\n',
+      ],
+      // The first and the third are merged.
+      "three.ts": [
+        `import { a } from "./m";\nimport { b } from "./m" ${macro};\nimport { b as c } from "./m";\na();\n`,
+        `import { a , b as c } from "./m";\nimport { b } from "./m" ${macro};\na();\n`,
+      ],
+    };
+    const before = Object.fromEntries(Object.entries(same).map(([name, [text]]) => [name, text]));
+    const after = Object.fromEntries(Object.entries(same).map(([name, [, text]]) => [name, text]));
+    const { texts } = await lint({ ...config, ...modules, ...before }, ["--fix", ...Object.keys(same)]);
+    expect(texts).toEqual({ ...config, ...modules, ...after });
+  });
+});
+
 describe.concurrent("import/no-duplicates and modules that share a declaration file", () => {
   const rules = { "import/no-duplicates": "error" };
   const bunfig = { "bunfig.toml": '[lint.rules]\n"import/no-duplicates" = "error"\n' };

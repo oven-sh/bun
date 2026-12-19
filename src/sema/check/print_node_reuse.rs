@@ -1039,20 +1039,24 @@ impl<'p> Printer<'_, 'p, '_> {
             return None;
         };
         let target = files.module_of_import_type(file, node)?;
-        // `tryGetResolvedSymbolFromTypeNode`
-        let mut resolved = Some(files.module_value(target));
-        for part in hir.texts(name) {
-            resolved = resolved
-                .and_then(|container| files.resolve_alias(container))
-                .and_then(|container| files.namespace_member(files.canonical(container), part));
-        }
-        let resolved = resolved.and_then(|symbol| files.resolve_alias(symbol));
-        let resolved = resolved.map(|symbol| files.canonical(symbol));
-        let meaning = if is_typeof {
-            SymFlags::VALUE
-        } else {
-            SymFlags::TYPE
+        let (meaning, left_meaning) = match is_typeof {
+            true => (SymFlags::VALUE, SymFlags::VALUE),
+            false => (SymFlags::TYPE, SymFlags::NAMESPACE),
         };
+        // `tryGetResolvedSymbolFromTypeNode`
+        let resolve_in = |module: Sym| {
+            let mut symbol = files.module_value(module);
+            for part in hir.texts(name) {
+                let container = files.resolve_alias_as(symbol, left_meaning)?;
+                symbol = files.namespace_member(files.canonical(container), part)?;
+            }
+            // `resolveSymbol` stops at any meaning, in a file that a dependency may hide.
+            if !files.flags(symbol).intersects(meaning) {
+                symbol = files.resolve_alias(symbol)?;
+            }
+            Some(files.canonical(symbol))
+        };
+        let resolved = resolve_in(target);
         let parent = match resolved {
             Some(symbol) if self.is_symbol_accessible(symbol, meaning) => {
                 Some(self.lookup_symbol_chain(symbol, meaning, YieldModuleSymbol::Yes)[0])
@@ -1064,7 +1068,14 @@ impl<'p> Printer<'_, 'p, '_> {
             .filter(|&parent| self.c.is_external_module_symbol(parent))
             .unwrap_or(target);
         let at = self.enclosing_declaration.unwrap_or(Enclosing::NONE);
-        let name = self.c.specifier_for_module_symbol(module, at, mode);
+        let mut name = self.c.specifier_for_module_symbol(module, at, mode);
+        // `tsc` keeps the qualifier, also if `module` has the symbol under another name.
+        if files.options.build_files.publishes_types && resolve_in(module) != resolved {
+            let written = self.c.specifier_for_module_symbol(target, at, mode);
+            if !bun_core::strings::contains(&written, b"/node_modules/") {
+                name = written;
+            }
+        }
         // `moduleSpecifierResultForSymbol`
         let rewritten = self.rewrite_content_mapped_module_specifier(&name);
         let name = rewritten.unwrap_or(name);

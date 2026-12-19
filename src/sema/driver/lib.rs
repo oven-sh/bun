@@ -2732,6 +2732,8 @@ struct Projects {
     /// An entry point is JavaScript (`Request::are_entry_points`). It belongs to the project that would include it
     /// under `allowJs`.
     includes_javascript: bool,
+    /// `owner_of` each of `BuildOutput::inputs`, or the best candidate
+    owners_of_inputs: FxHashMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 impl Projects {
@@ -3312,6 +3314,10 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             false => run.sharing_only_declaration_files(),
         }
     });
+    for it in (disk.build_files.outputs.iter()).flat_map(|it| it.inputs()) {
+        let owner = projects.owner_of(disk, request, config_in(parent_directory(it)), it);
+        (projects.owners_of_inputs).insert(it.clone(), owner.unwrap_or_else(|nearest| nearest));
+    }
     let projects = Guarded::new(projects);
     let shared_bytes = || run.as_ref().map_or(0, Run::bytes);
     let shares =
@@ -3638,6 +3644,29 @@ fn check_project_of(
     };
     let case_sensitivity = disk.case_sensitivity();
     project.options.build_files.clone_from(&disk.build_files);
+    // TS6059 and TS6307 are about what the files of the project lead to.
+    let needs_own_file = project.options.composite || project.options.has_common_directory();
+    let build = &mut project.options.build_files;
+    build.own_inputs = (projects.lock().owners_of_inputs.iter())
+        .filter(|(_, owner)| owner.as_deref() == target.config)
+        .map(|it| it.0.clone())
+        .collect();
+    if needs_own_file && !build.own_inputs.is_empty() {
+        let files = project.files.iter().map(|it| to_path(it, case_sensitivity));
+        let files: FxHashSet<_> = files.collect();
+        (build.own_inputs).retain(|it| files.contains(&to_path(it, case_sensitivity)));
+    }
+    for output in &mut build.outputs {
+        output.path = to_path(&output.path, case_sensitivity).into_owned();
+    }
+    build.outputs.shared_sort_by(|a, b| a.path.cmp(&b.path));
+    let named = target.named.map(|it| it.1).unwrap_or_default();
+    if !build.own_inputs.is_empty() {
+        build.to_check = named.to_vec();
+    }
+    build.only_outputs.clone_from(&build.output_directories);
+    (build.only_outputs)
+        .retain(|dir| !(named.iter()).any(|it| contains_path(dir, it, case_sensitivity)));
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
             // Without a configuration file they are the project.
@@ -5858,17 +5887,11 @@ fn check_named_files(
             is_reached[i] = true;
         }
         while let Some(i) = to_follow.pop() {
-            // A page represents its scripts.
-            let specifiers = program.files.bound(FileId(i as u32)).specifiers.iter();
-            let specifiers = specifiers.map(|&it| program.files.atoms.bytes(it));
-            let pages = specifiers.filter(|it| {
-                !request.plan_options.reports_only_requested_paths
-                    && it.ends_with(b".html")
-                    && is_relative(it)
-            });
-            let directory = parent_directory(modules[i].file_name());
-            let scripts = pages.flat_map(|page| host.scripts_of_page(&join(directory, page)));
-            let scripts = scripts.filter_map(|script| {
+            let scripts = match request.plan_options.reports_only_requested_paths {
+                true => Vec::new(),
+                false => program.files.scripts_of_pages(host, FileId(i as u32)),
+            };
+            let scripts = scripts.into_iter().filter_map(|script| {
                 let here = program.files.by_path.get(&script);
                 if here.is_none() {
                     scripts_elsewhere.push(script);

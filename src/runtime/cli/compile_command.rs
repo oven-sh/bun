@@ -31,7 +31,7 @@ pub(crate) use self::command::compile_from_context;
 pub(crate) use self::configuration::DEFAULT_LIBRARY_OUTDIR;
 pub(crate) use self::library::{
     TypedOutputs, add_declaration_files, add_package_files, add_typed_files,
-    check_names_of_entry_points, configure_library,
+    check_names_of_entry_points, configure_library, declaration_path, declaration_path_beside,
 };
 pub(crate) use self::printing::{
     exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_messages,

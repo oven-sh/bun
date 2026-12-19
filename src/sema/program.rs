@@ -31,7 +31,7 @@ pub use self::code_imports::{
     has_unread_options, may_name_type_at_run_time, writes_out_options_without_type,
 };
 pub use self::code_load::CompileInputs;
-pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
+pub use self::earlier_outputs::{BuildFiles, BuildOutput, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
 pub use self::trim::Reparser;
@@ -300,6 +300,8 @@ pub struct Module<'s> {
     pub redirected_imports: ArenaFew<'s, (Atom, ResolutionMode, Atom)>,
     /// The `imports` that resolve to a referenced project's declaration file, for which the source is loaded instead.
     pub project_reference_imports: ArenaFew<'s, (Atom, ResolutionMode)>,
+    /// The `imports` that resolve to one of `BuildFiles::outputs`, for which the source is loaded instead.
+    build_output_imports: ArenaFew<'s, (Atom, ResolutionMode)>,
     /// The specifiers that resolve to a source of a referenced project whose declaration file
     /// isn't in the program, with `OutputDts` and `ResolvedFileName`. They resolve to no file
     /// (6305).
@@ -1120,6 +1122,10 @@ pub struct Files<'s> {
     /// The files that declare one of `rejected_merges`. Filled by `link`.
     files_with_rejected_merges: ArenaHashSet<'s, FileId>,
     earlier_outputs: ArenaHashSet<'s, FileId>,
+    /// What `unlink_files_outside_of_build` has taken out of `Module::imports`.
+    unlinked_imports: ArenaHashMap<'s, (FileId, Atom, ResolutionMode), FileId>,
+    /// An alias without a target, for each name that an `export *` of `unlinked_imports` passes on.
+    unlinked_export: Sym,
     /// `symbol.Parent` of a transient symbol, where `mergeSymbolTable` has set it to a symbol of
     /// another file.
     parents_in_other_files: ArenaHashMap<'s, Sym, Sym>,
@@ -3244,10 +3250,19 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         let stars = self.export_stars_of(symbol);
         let is_only_star = stars.len() == 1;
         for node in stars {
-            let StmtKind::ExportStar { type_only, .. } = self.hir(node.0)[node.1].kind else {
+            let StmtKind::ExportStar {
+                type_only,
+                spec,
+                mode,
+                ..
+            } = self.hir(node.0)[node.1].kind
+            else {
                 continue;
             };
-            let resolved_module = self.module_of_export(node.0, node.1);
+            let linked = self.module_of_export(node.0, node.1);
+            let import = (node.0, spec, self.mode_of_import(node.0, mode));
+            let unlinked = (self.unlinked_imports.get(&import)).filter(|_| linked.is_none());
+            let resolved_module = linked.or_else(|| Some(self.file_symbol(*unlinked?)));
             let is_type_only = is_type_only || type_only;
             let finished = resolved_module.and_then(|module| self.finished_visit(module, visit));
             let visited_now;
@@ -3270,7 +3285,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                 }
             };
             // No name comes twice: in a row of files, each with a star over the one before, the two tables in between are most of the work.
-            if is_only_star {
+            if is_only_star && unlinked.is_none() {
                 symbols.extend_with_missing(exported);
                 break;
             }
@@ -3281,11 +3296,16 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                 if name == known::default {
                     continue;
                 }
+                // The name stays taken, as it is in the file that is published.
+                let source = unlinked.map_or(source, |_| self.unlinked_export);
                 let (first, target) = nested_symbols.find_or_insert(name, source);
                 let Some(target) = target else {
                     lookup_table.push(node);
                     continue;
                 };
+                if [target, source].contains(&self.unlinked_export) {
+                    continue;
+                }
                 visit.found_duplicate_name = true;
                 let is_same_symbol = self.resolve_symbol(target) == self.resolve_symbol(source);
                 // The module's own exports take precedence.
@@ -6279,11 +6299,7 @@ fn output_path_errors(
         && (modules.iter()).any(|module| {
             module.redirect_for_resolution.is_none() && has_module_format_check(module)
         });
-    let depends_on_common_directory = !options.out_dir.is_empty()
-        || !options.root_dir.is_empty()
-        || options.specifies_source_or_map_root
-        || !declaration_dir.is_empty()
-        || has_module_format_check;
+    let depends_on_common_directory = options.has_common_directory() || has_module_format_check;
     if options.no_emit && !options.composite && !depends_on_common_directory {
         return (errors, None);
     }
@@ -8222,6 +8238,8 @@ impl<'s> Files<'s> {
             augmentations_of_non_modules: ArenaVec::new_in(arena),
             files_with_rejected_merges: set_in(arena),
             earlier_outputs: set_in(arena),
+            unlinked_imports: map_in(arena),
+            unlinked_export: no_symbol,
             circular_at_merge: ArenaVec::new_in(arena),
             export_collisions_at_merge: ArenaVec::new_in(arena),
             resolved_at_merge: ArenaVec::new_in(arena),
@@ -8337,6 +8355,7 @@ impl<'s> Files<'s> {
             }
         }
         files.set_earlier_outputs_aside(host, &mut declaring);
+        files.unlink_files_outside_of_build(host, &declaring, &summaries);
         steps.end("errors of the program, order of declarations");
         host.parallel_while(side_jobs.len(), &|at| side_jobs[at](), &mut || {
             let last_resort = match options.declarations_of_last_resort.is_empty() {
@@ -9256,6 +9275,7 @@ impl<'s> Files<'s> {
         let (mut arbitrary_extension_imports, mut arbitrary_extension_files) =
             (Vec::new(), Vec::new());
         let (mut ts_extension_imports, mut project_reference_imports) = (Vec::new(), Vec::new());
+        let mut build_output_imports = Vec::new();
         let (mut unbuilt_imports, mut redirected_imports) = (Vec::new(), Vec::new());
         let (mut extra_extension_imports, mut unclaimed_imports) = (Vec::new(), Vec::new());
         for (spec, mode, name_use) in module_names {
@@ -9300,6 +9320,9 @@ impl<'s> Files<'s> {
             }
             if resolved.is_project_reference_redirect {
                 project_reference_imports.push(key);
+            }
+            if resolved.is_source_of_build_output {
+                build_output_imports.push(key);
             }
             let extension = Extension::of(host, &resolved);
             // `!resolutionExtensionIsTSOrJson(Extension)`
@@ -9508,6 +9531,7 @@ impl<'s> Files<'s> {
             edges: &[],
             redirected_imports: few_in(redirected_imports, arena),
             project_reference_imports: few_in(project_reference_imports, arena),
+            build_output_imports: few_in(build_output_imports, arena),
             unbuilt_imports: few_in(unbuilt_imports, arena),
             project_reference_source: Atom::NONE,
             redirect_for_resolution,
@@ -9556,6 +9580,16 @@ impl<'s> Files<'s> {
         let included = self.include_errors.iter().map(|it| &it.3);
         let mut problems = self.program_errors.iter().chain(included);
         problems.any(|problem| matches!(problem.code, 6059 | 6307))
+    }
+
+    /// A page that `file` imports represents its scripts.
+    pub fn scripts_of_pages(&self, host: &dyn Host, file: FileId) -> Vec<Vec<u8>> {
+        let directory = parent_directory(self.module(file).file_name());
+        let specifiers = self.bound(file).specifiers.iter();
+        (specifiers.map(|&it| self.atoms.bytes(it)))
+            .filter(|it| it.ends_with(b".html") && is_relative(it))
+            .flat_map(|page| host.scripts_of_page(&join(directory, page)))
+            .collect()
     }
 
     /// `GetIncludeProcessorDiagnostics`: errors about the inclusion of a file in the program,
@@ -11969,7 +12003,9 @@ impl<'s> Files<'s> {
         // `tryResolvePatternAmbientModule`: "If a resolved symbol from regular module resolution exists and we have an
         // empty import attributes type, we prefer the resolved symbol." Nor does `resolveExternalModule` try a pattern
         // for a file that isn't a module (2306) unless the import has attributes.
-        let is_answered = ambient.is_some() || imported.is_some();
+        let is_answered = ambient.is_some()
+            || imported.is_some()
+            || self.unlinked_imports.contains_key(&(file, spec, mode));
         if is_answered && is_empty && !is_made_by_loader {
             return resolved;
         }
@@ -13057,7 +13093,7 @@ impl<'s> Files<'s> {
     }
 
     /// `symbol.Exports[InternalSymbolNameExportStar].Declarations`
-    fn export_stars_of(&self, symbol: Sym) -> SmallVec<[(FileId, StmtId); 4]> {
+    pub(crate) fn export_stars_of(&self, symbol: Sym) -> SmallVec<[(FileId, StmtId); 4]> {
         let mut stars = SmallVec::new();
         for &part in self.parts(symbol).iter() {
             for star in self.bound(part.file).export_stars.iter() {

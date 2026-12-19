@@ -1,15 +1,17 @@
-use super::{FileId, Files};
-use crate::atom::Atom;
-use crate::bind::SymFlags;
+use super::{FileId, Files, Module, ModuleSummary};
+use crate::atom::{Atom, Interner, known};
+use crate::bind::{SymFlags, bind};
 use crate::hir::FileKind;
 use crate::json::Json;
 use crate::resolve::{
-    Host, ancestors, contains_path, inside, is_declaration_file_name, join,
-    output_declaration_file_name, parent_directory, typed_path_beside,
+    CaseSensitivity, Host, ParseOptions, ancestors, contains_path, inside,
+    is_declaration_file_name, join, output_declaration_file_name, parent_directory,
+    typed_path_beside,
 };
 use crate::session::Session;
 use crate::util::{FxHashMap, FxHashSet};
 use bun_core::strings;
+use std::sync::OnceLock;
 
 const WRITTEN_BY_BUILD: &[u8] = b"// Written by bun build";
 const WRITTEN_WITH_BUNDLE: &[u8] = b"// Written by bun build, like the JavaScript beside it,";
@@ -24,6 +26,65 @@ pub struct BuildFiles {
     pub packages: Vec<Vec<u8>>,
     /// `--dts` or `--library`
     pub publishes_types: bool,
+    /// In `Options` they are sorted by `path`.
+    pub outputs: Vec<BuildOutput>,
+    /// Of `BuildOutput::inputs`. A file of another project needs the options of that project.
+    pub own_inputs: FxHashSet<Vec<u8>>,
+    /// The `output_directories` that have none of the files to check
+    pub only_outputs: Vec<Vec<u8>>,
+    /// The files to check, if there are `own_inputs`
+    pub to_check: Vec<Vec<u8>>,
+}
+
+impl BuildFiles {
+    /// What an earlier build has left goes on seeing what it has left, or it would change the next one.
+    pub(crate) fn outputs_for(&self, from_dir: &[u8], case: CaseSensitivity) -> &[BuildOutput] {
+        match (self.only_outputs.iter()).any(|it| contains_path(it, from_dir, case)) {
+            true => &[],
+            false => &self.outputs,
+        }
+    }
+}
+
+/// The declaration file that a build writes for an entry point.
+#[derive(Clone, Debug)]
+pub struct BuildOutput {
+    /// In `Options`, a `tspath.Path`.
+    pub path: Vec<u8>,
+    pub source: Vec<u8>,
+    pub hand_written: Option<Vec<u8>>,
+    /// Only found out if an import leads to `path`.
+    pub has_hand_written_types: OnceLock<bool>,
+}
+
+impl BuildOutput {
+    pub fn inputs(&self) -> impl Iterator<Item = &Vec<u8>> {
+        std::iter::once(&self.source).chain(&self.hand_written)
+    }
+
+    /// The file to read in its place. `index.d.ts` can be where the project has its globals.
+    pub(crate) fn types(&self, host: &dyn Host, options: ParseOptions) -> &[u8] {
+        // `None`: it's a script.
+        let count_exports = |path: &[u8]| {
+            let session = Session::new();
+            let (atoms, arena) = (Interner::new_in(&session), session.arena());
+            let file = host.parse(arena, path, &host.read(path)?, &atoms, options);
+            let bound = bind(&file, options.bind, &atoms, arena);
+            let names = || bound.table(bound.symbol(bound.file_symbol).exports).len();
+            (file.has_module_syntax || bound.commonjs_indicator.is_some())
+                .then(|| names() + bound.export_stars.len())
+        };
+        let has_types = |it: &&Vec<u8>| match self.has_hand_written_types.get() {
+            Some(&known) => known,
+            // Not inside of `get_or_init`: the parser can wait for the threads that would wait there.
+            None => {
+                let found =
+                    count_exports(it).is_some() || count_exports(&self.source).unwrap_or(0) == 0;
+                *self.has_hand_written_types.get_or_init(|| found)
+            }
+        };
+        (self.hand_written.as_ref().filter(has_types)).unwrap_or(&self.source)
+    }
 }
 
 /// The last line of a TypeScript file that a build writes, if it declares globals. `source` is relative to the
@@ -122,6 +183,40 @@ impl Files<'_> {
             self.earlier_outputs.insert(file);
         }
         declaring.retain(|&file| !self.is_earlier_output(file));
+    }
+
+    /// Files that neither `to_check` nor `declaring` leads to lose `build_output_imports`, which let them name types.
+    pub(super) fn unlink_files_outside_of_build(
+        &mut self,
+        host: &dyn Host,
+        declaring: &[FileId],
+        summaries: &[ModuleSummary],
+    ) {
+        let build = &self.options.build_files;
+        if build.own_inputs.is_empty() {
+            return;
+        }
+        let find = |path: &Vec<u8>| self.by_path.get(path);
+        let mut pending = declaring.to_vec();
+        pending.extend(build.to_check.iter().filter_map(find));
+        let mut is_seen = vec![false; summaries.len()];
+        while let Some(file) = pending.pop() {
+            if !std::mem::replace(&mut is_seen[file.idx()], true) {
+                pending.extend(&summaries[file.idx()].targets);
+                pending.extend(self.scripts_of_pages(host, file).iter().filter_map(find));
+            }
+        }
+        for file in (0..summaries.len()).filter(|&it| !is_seen[it]) {
+            let module: &mut Module = &mut self.modules[file];
+            for &(spec, mode) in module.build_output_imports.iter() {
+                let target = module.imports.remove(&(spec, mode));
+                let key = (FileId(file as u32), spec, mode);
+                self.unlinked_imports.extend(target.map(|it| (key, it)));
+            }
+        }
+        if !self.unlinked_imports.is_empty() {
+            self.unlinked_export = self.new_symbol(SymFlags::ALIAS, known::unknown);
+        }
     }
 
     /// `source`, or the JavaScript that it declares.

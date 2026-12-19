@@ -6,10 +6,8 @@ use bun_core::fmt::format_json_string_utf8;
 use bun_paths::Path;
 use bun_sema::check::aot::DiagnosticClass;
 use bun_sema::check::{Checker, ExportKind};
-use bun_sema::program::{BuildFiles, FileId, change_to_declaration_extension};
-use bun_sema::resolve::{
-    contains_path, is_declaration_file_name, is_javascript, output_declaration_file_name,
-};
+use bun_sema::program::{BuildFiles, BuildOutput, FileId, change_to_declaration_extension};
+use bun_sema::resolve::{is_javascript, output_declaration_file_name};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, LinkageOf, Target, describe, resolve_imports,
@@ -28,6 +26,7 @@ use super::{
     log_data_of, provided_content_mappers, request, script_kind_of, script_kinds_by_extension,
     with_pages,
 };
+use crate::cli::compile_command::{declaration_path, declaration_path_beside};
 
 /// A package without a configuration file is written for every runtime: it gets the globals that all of them have.
 pub(super) const LIBS_WITHOUT_CONFIGURATION: [&[u8]; 2] =
@@ -35,9 +34,6 @@ pub(super) const LIBS_WITHOUT_CONFIGURATION: [&[u8]; 2] =
 
 /// "'{0}' was also declared here.", "and here."
 const ALSO_DECLARED: [u32; 2] = [6203, 6204];
-
-/// "Cannot find module", its two forms for a missing extension, and "Could not find a declaration file".
-const MODULE_HAS_NO_TYPES: [u32; 4] = [2307, 2834, 2835, 7016];
 
 /// TypeScript also says so for `a.#b` in unchecked JavaScript if JSDoc gives `a` another type. The bundler checks it.
 const PRIVATE_FIELD_IS_NOT_DECLARED: u32 = 1111;
@@ -115,6 +111,9 @@ static EMITTED_FILES: Guarded<Vec<DeclarationFile>> = Guarded::new(Vec::new());
 
 static MODULE_TYPES: Guarded<Vec<ModuleTypes>> = Guarded::new(Vec::new());
 
+/// `BuildFiles::outputs`
+pub(super) static OUTPUTS: Guarded<Vec<BuildOutput>> = Guarded::new(Vec::new());
+
 pub(crate) fn take_declaration_files() -> Vec<DeclarationFile> {
     std::mem::take(&mut *EMITTED_FILES.lock())
 }
@@ -172,6 +171,7 @@ fn emit_declarations(
         completion: _,
         outdir,
         root_dir,
+        output_path_of,
         linkage_of,
         declared_exports,
     } = checked;
@@ -247,6 +247,27 @@ fn emit_declarations(
             .find(|path| bun_sys::exists(path) && outdir.path_of(path).is_none());
     }
     let bundled: BTreeSet<&[u8]> = sources.iter().map(|it| it.0).collect();
+    let outputs_of = |it: &EntryPoint| {
+        let output = output_path_of(&it.as_written)?;
+        let dirs = [to_native(written.as_ref()?), outdir.0.as_ref()?.as_bytes()];
+        // With `--allow-overwrite` the old JavaScript can be in the bundle, and the old types describe it.
+        if (dirs.iter()).any(|it| bundled.contains(Path::resolve(&[it, &output]).as_bytes())) {
+            return None;
+        }
+        let path = match root_dir {
+            Some(_) => declaration_path_beside(&output),
+            None => declaration_path(&output)?,
+        };
+        let inside = |dir: &[u8]| BuildOutput {
+            path: from_native(&Path::resolve(&[dir, &path])),
+            source: from_native(&it.source),
+            hand_written: it.hand_written.as_deref().map(from_native),
+            has_hand_written_types: Default::default(),
+        };
+        Some(dirs.map(inside))
+    };
+    let outputs = (entry_points.iter()).filter(|it| it.kind == EntryKind::Source);
+    let outputs: Vec<_> = outputs.filter_map(outputs_of).flatten().collect();
 
     // A task of the checker can run again: the last time counts.
     let emitted: Guarded<BTreeMap<Vec<u8>, Emitted>> = Guarded::new(BTreeMap::new());
@@ -254,6 +275,11 @@ fn emit_declarations(
     let check = |project: Option<&[u8]>, roots: &[Vec<u8>], types: Option<&NotedModuleTypes>| {
         // Their project can be another one, with other options.
         let finished: BTreeSet<Vec<u8>> = emitted.lock().keys().cloned().collect();
+        let is_in_project = |it: &&BuildOutput| {
+            let emitted = emitted.lock();
+            let mut inputs = it.inputs().filter_map(|it| emitted.get(it));
+            inputs.all(|it| it.project == project.unwrap_or_default())
+        };
         let emit = |checker: &mut Checker<'_, '_>, file: FileId| {
             let source = checker.file_path(file);
             if finished.contains(source) {
@@ -299,6 +325,7 @@ fn emit_declarations(
             content_mappers: provided_content_mappers(content_mappers.cloned()),
             build_files: BuildFiles {
                 publishes_types: true,
+                outputs: outputs.iter().filter(is_in_project).cloned().collect(),
                 ..build_files.clone()
             },
             ..Default::default()
@@ -307,11 +334,6 @@ fn emit_declarations(
         let mut report = bun_sema_driver::check_provided_then(&request, provided, |report| report);
         // A script declares the globals of the `.d.ts` beside it.
         let are_beside = |a: &[u8], b: &[u8]| declaration_file_beside(a).as_deref() == Some(b);
-        // An earlier build can have left imports there that lead nowhere.
-        let contains = |dir: &[u8], path: &[u8]| contains_path(dir, path, report.case_sensitivity);
-        let only_outputs = (build_files.output_directories.iter())
-            .filter(|dir| !(entry_points.iter()).any(|it| contains(dir, &from_native(&it.source))));
-        let only_outputs: Vec<_> = only_outputs.collect();
         report.diagnostics.retain(|it| {
             let others = (it.related.iter()).filter(|it| ALSO_DECLARED.contains(&it.code));
             let (twins, rest): (Vec<_>, Vec<_>) = others.partition(|other| {
@@ -320,9 +342,6 @@ fn emit_declarations(
             !finished.contains(&it.path)
                 && (twins.is_empty() || !rest.is_empty())
                 && it.code != PRIVATE_FIELD_IS_NOT_DECLARED
-                && !(MODULE_HAS_NO_TYPES.contains(&it.code)
-                    && is_declaration_file_name(&it.path)
-                    && only_outputs.iter().any(|dir| contains(dir, &it.path)))
         });
         // JavaScript can do without a declaration file if no types lead to it.
         let needed = find_needed(&emitted.lock(), &described.lock());
@@ -376,6 +395,7 @@ fn emit_declarations(
         }
     }
     *MODULE_TYPES.lock() = module_types;
+    *OUTPUTS.lock() = outputs;
     let mut files: Vec<DeclarationFile> = Vec::with_capacity(emitted.len());
     for (path, Emitted { mut file, .. }) in emitted {
         file.is_in_bundle = bundled.contains(&file.source[..]);
@@ -458,7 +478,7 @@ impl EntryPoint {
     }
 
     fn has_types_in(&self, path: &[u8], checker: &Checker<'_, '_>) -> bool {
-        // `index.d.ts` can be where the project has its globals.
+        // As in `BuildOutput::types`
         let hand_written = (self.hand_written.as_ref()).filter(|it| {
             checker.is_module_at(&from_native(it))
                 || self.kind == EntryKind::Source
@@ -501,7 +521,7 @@ fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationF
         let mut types = DeclarationFile::new(unique, declarations, Origin::Described(*what));
         types.beside_source = [&source[..], b".d.ts"].concat();
         types.entry_points.push(source);
-        types.exports = checker.declared_exports(file);
+        types.exports = checker.declared_exports(file, &|_| None);
         found.lock().insert(index, types)
     };
     let paths = Paths::EntryPoints(Entries {
@@ -593,13 +613,19 @@ pub(super) fn build_files(
     }
 }
 
-/// By its real path. `None`: nothing is in it.
+/// By its real path.
 struct Outdir(Option<Path>);
 
 impl Outdir {
     fn open(cwd: &[u8], outdir: &[u8]) -> Outdir {
-        let outdir = Some(outdir).filter(|it| !it.is_empty());
-        Outdir(outdir.and_then(|it| real_directory(&Path::resolve(&[cwd, it]))))
+        let outdir = (!outdir.is_empty()).then(|| Path::resolve(&[cwd, outdir]));
+        // The first build has yet to make it.
+        Outdir(outdir.and_then(|path| {
+            bun_paths::ancestors::<u8>(&path).find_map(|it| {
+                let rest = bun_paths::strip_prefix(&path, it)?;
+                Some(Path::resolve(&[&real_directory(it)?, rest]))
+            })
+        }))
     }
 
     fn path_of(&self, file: &[u8]) -> Option<Vec<u8>> {
@@ -664,7 +690,7 @@ fn emit_file(
         }
     }
     if let Some(entry_point) = found.entry_points.first() {
-        found.exports = checker.declared_exports(file);
+        found.exports = checker.declared_exports(file, linkage_of);
         if found.has_default_export() {
             found.assigned = checker.properties_assigned_at(&from_native(entry_point));
         }
@@ -695,7 +721,7 @@ fn describe_by_name(
         return None;
     };
     describe_imports(checker, file, &importer, described, linkage_of);
-    let exports = checker.exports_and_properties(*module);
+    let exports = checker.exports_and_properties(*module, linkage_of);
     let first = (entry_points.iter()).find(|it| it.specifiers.contains(specifier))?;
     let assigned = checker.properties_assigned_at(&from_native(&first.source));
     let mut described = described.lock();

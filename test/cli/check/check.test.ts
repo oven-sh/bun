@@ -6017,6 +6017,31 @@ ${Array.from({ length: levels }, (_, i) => `interface A${i} { readonly a${i}: 1 
       },
     );
 
+    test.each([
+      ['import("./a").A', "export declare const A: 1;", 'export { A } from "other";\nexport interface A {}'],
+      [
+        'typeof import("./a").A',
+        "export interface A {}",
+        'export type { A } from "other";\nexport declare namespace A { const b: 1 }',
+      ],
+    ])("TS2883 quotes the file that adds what %s means to a re-export", async (type, other, hidden) => {
+      using dir = tempDir("bun-check", {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { declaration: true, noEmit: true, module: "preserve", types: [], lib: ["es2022"] },
+        }),
+        "main.ts": 'import { c } from "dep";\nexport const d = c.d;\n',
+        "node_modules/dep/package.json": '{ "name": "dep", "exports": "./index.js" }',
+        "node_modules/dep/index.d.ts": `export declare const c: { d(): ${type} };\n`,
+        "node_modules/dep/a.d.ts": hidden,
+        "node_modules/other/index.d.ts": other,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.split("\n")[0]).toStartWith(
+        "main.ts(2,14): error TS2883: The inferred type of 'd' cannot be named without a reference to 'A' from './node_modules/dep/a'.",
+      );
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2559 when a source shares no property with an all-optional (weak) type", async () => {
       using dir = project({
         "a.ts": `

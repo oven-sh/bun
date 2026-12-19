@@ -4,6 +4,7 @@
 use crate::hir::ResolutionMode;
 use crate::json::Json;
 use crate::module_format::ModuleFormat;
+use crate::program::BuildOutput;
 use crate::session::{Arena, Session};
 use crate::util::SharedSort;
 use crate::util::{AppendVec, FxHashMap, FxHashSet, ShardedMap};
@@ -482,6 +483,14 @@ impl Options {
         self.composite
             || !self.root_dir.is_empty()
             || (!self.no_emit && !(self.out_dir.is_empty() && self.declaration_dir.is_empty()))
+    }
+
+    /// An option depends on `CommonSourceDirectory`.
+    pub fn has_common_directory(&self) -> bool {
+        !self.out_dir.is_empty()
+            || !self.root_dir.is_empty()
+            || self.specifies_source_or_map_root
+            || (self.emits_declarations && !self.declaration_dir.is_empty())
     }
 
     /// `getParseFileRedirect`: if the file at `path` is a source of a referenced project, returns
@@ -2204,6 +2213,7 @@ struct Outcome<'a> {
     /// `PackageDirectory` and `resolved.path`, both before symlinks are resolved. `None`: it's
     /// empty, as in every `resolved` whose file `tryFile` found.
     package_id: RefCell<Option<(Vec<u8>, Vec<u8>)>>,
+    is_source_of_build_output: Cell<bool>,
     /// `resolved.originalPath != ""`
     has_original_path: Cell<bool>,
     /// Targets of `imports` refer to each other deeper than the stack allows. typescript-go crashes
@@ -2277,6 +2287,8 @@ struct Look<'a> {
     /// isn't a path. A file that such a name resolves to in a `node_modules` is loaded under its real path.
     resolves_symlinks: bool,
     rules: Rules,
+    /// See `source_of_build_output`. The importer decides, also if a target of `imports` is another name.
+    build_outputs: Option<&'a [BuildOutput]>,
 }
 
 impl Look<'_> {
@@ -2446,6 +2458,8 @@ pub struct ResolvedModule<'h> {
     pub alternate_result: Option<&'h [u8]>,
     /// `file_name` replaces a declaration file, and `Extension` is that of the declaration file.
     pub is_project_reference_redirect: bool,
+    /// `file_name` replaces one of `BuildFiles::outputs`.
+    pub is_source_of_build_output: bool,
     pub package_id: Option<PackageId<'h>>,
 }
 
@@ -3364,6 +3378,7 @@ impl<'h> Resolver<'h> {
             let is_project_reference_redirect = source.is_some();
             ResolvedModule {
                 is_project_reference_redirect,
+                is_source_of_build_output: outcome.is_source_of_build_output.get(),
                 file_name: self.keep(&source.unwrap_or(path)),
                 using_ts_extension: outcome.using_ts_extension.get(),
                 using_extra_extension: outcome.using_extra_extension.get(),
@@ -3539,6 +3554,7 @@ impl<'h> Resolver<'h> {
             resolve_package_directory_only: false,
             resolves_symlinks: false,
             rules: Rules::TypeScript,
+            build_outputs: None,
         }
     }
 
@@ -3682,14 +3698,19 @@ impl<'h> Resolver<'h> {
         }
         // Tries each location in turn until one produces a result.
         let mut found = Found::No;
+        let (build, case) = (&self.options.build_files, self.host.case_sensitivity());
+        let in_package = Look {
+            build_outputs: (look.build_outputs).or_else(|| Some(build.outputs_for(from_dir, case))),
+            ..look
+        };
         if (look.all_features || self.options.has_imports_feature()) && spec.starts_with(b"#") {
-            found = self.package_imports(spec, from_dir, look);
+            found = self.package_imports(spec, from_dir, in_package);
         }
         if let Found::No = found
             && (look.all_features
                 || self.options.removed_module_resolution != Some(RemovedModuleResolution::Node10))
         {
-            found = self.self_name(spec, from_dir, look);
+            found = self.self_name(spec, from_dir, in_package);
         }
         if let Found::No = found {
             // A specifier that looks like a URI isn't in a package.
@@ -5103,6 +5124,7 @@ impl<'h> Resolver<'h> {
             };
             if aot_targets == AotTargets::Only && matches!(found, Found::File(_)) && !is_below_aot()
             {
+                look.outcome.is_source_of_build_output.set(false);
                 return Found::No;
             }
             // Back out to the innermost entry that has another target to try. A result ends the search.
@@ -5204,7 +5226,11 @@ impl<'h> Resolver<'h> {
                 }
                 let input = self.input_file_for(&named, subpath, package_dir, is_imports, look);
                 let found = match input {
-                    Found::No => Found::of(self.named_file(&named, target_string, look)),
+                    Found::No => {
+                        let source = self.source_of_build_output(&named, look);
+                        (look.outcome.is_source_of_build_output).set(source.is_some());
+                        Found::of(source.or_else(|| self.named_file(&named, target_string, look)))
+                    }
                     found => found,
                 };
                 let path: Option<&[u8]> = match &found {
@@ -5301,6 +5327,28 @@ impl<'h> Resolver<'h> {
             }
         }
         Found::No
+    }
+
+    /// `input_file_for`, for what `bun build` is about to write to `outdir`.
+    fn source_of_build_output(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
+        let outputs = look.build_outputs.filter(|it| !it.is_empty())?;
+        let types = is_javascript(path).then(|| output_declaration_file_name(path, None));
+        let types = types.flatten();
+        let path = types.as_deref().unwrap_or(path);
+        let key = to_path(path, self.host.case_sensitivity());
+        let at = outputs.binary_search_by(|it| it.path[..].cmp(&key));
+        let source = outputs[at.ok()?].types(self.host, self.options.for_parsing());
+        // Not the `package.json` of `outdir`, which the first build has yet to write.
+        let is_esm = |it: &[u8]| match format_by_extension(it) {
+            ResolutionMode::None => self.package_type(source) == ResolutionMode::Import,
+            format => format == ResolutionMode::Import,
+        };
+        let needs_jsx = source.ends_with(b".tsx") || source.ends_with(b".jsx");
+        (self.options.build_files.own_inputs.contains(source)
+            && (!self.options.resolves_like_node() || is_esm(path) == is_esm(source))
+            && (self.options.allow_js || !is_javascript(source))
+            && (self.options.jsx != JsxEmit::None || !needs_jsx))
+            .then(|| source.to_vec())
     }
 
     /// `ResolutionDiagnostics` of all lookups, deduplicated: 2209 2210.

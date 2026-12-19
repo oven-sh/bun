@@ -133,8 +133,10 @@ describe("AbortController GC", () => {
       env: {
         ...bunEnv,
         // `bun -e` defaults to a single GC marker; the weak-handle visit has to happen on
-        // the parallel marker threads to reach the cross-thread mutation.
+        // the parallel marker threads to reach the cross-thread mutation. A heap this small
+        // has no work for them, so they start with every collection.
         BUN_JSC_numberOfGCMarkers: "8",
+        BUN_JSC_minimumBytesMarkedBeforeGCHelpersStart: "0",
       },
       stdout: "pipe",
       stderr: "pipe",

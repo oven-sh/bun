@@ -9,4 +9,5 @@ mod options;
 mod run;
 
 pub(super) use options::{Options, compile};
+pub(super) use run::stays_first;
 pub(crate) use run::{ImportRun, PrintedImport, UnchangedImports};

@@ -34,6 +34,20 @@ describe("fake node cli", () => {
     });
     expect(fakeNodeRun(temp, "index.cjs").stdout).toBe("a");
   });
+  test("an enum member without an initializer counts on from a computed number", () => {
+    using temp = tempDir("fake-node", {
+      "index.ts": `const n = 2;
+        let calls = 0, text = "a";
+        enum Length { A = "abc".length, B, C, D = C * 2, E = 20, F }
+        const enum Constant { "é" = n, B }
+        enum Call { Call = ++calls, B }
+        enum NotNumber { A = "a", B, C = text, D, E = 1n, F, G = Symbol(), H, I = null, J, K }
+        console.log(Length.B, Length.C, Length.D, Length.F, Length[4], Constant.B, Call.B, calls);
+        console.log([..."BDFHJK"].every(key => NotNumber[key] === undefined));
+        console.log(new Bun.Transpiler({ loader: "ts" }).transformSync("enum E { A = n, B }").includes("+ 1"));`,
+    });
+    expect(fakeNodeRun(temp, "index.ts")).toEqual({ stdout: "4 5 10 21 B 3 2 1\ntrue\nfalse", stderr: "" });
+  });
   test("ignores the feature flags of earlier versions of Node.js", () => {
     const flags = [
       "--experimental-async-context-frame",

@@ -282,17 +282,11 @@ export class HMRModule {
   acceptSpecifiers(specifiers: string | readonly string[], cb?: HotAcceptFunction | HotArrayAcceptFunction) {
     this.depAccepts ??= {};
     const isArray = Array.isArray(specifiers);
-    const accept: HotAccept = {
-      modules: isArray ? specifiers : [specifiers],
-      cb: cb as HotAcceptFunction,
-      single: !isArray,
-    };
-    if (isArray) {
-      for (const specifier of specifiers) {
-        this.depAccepts[specifier] = accept;
-      }
-    } else {
-      this.depAccepts[specifiers as string] = accept;
+    // A specifier is printed as the id of one module that it names. It names every module of that file.
+    const modules: string[] = isArray ? specifiers.map(fileOfId) : [fileOfId(specifiers as string)];
+    const accept: HotAccept = { modules, cb: cb as HotAcceptFunction, single: !isArray };
+    for (const file of modules) {
+      this.depAccepts[file] = accept;
     }
   }
 
@@ -669,8 +663,11 @@ function bindLinkedImporters(mod: HMRModule) {
   for (const importer of mod.importers) {
     const { bound, updateImport } = importer;
     if (bound === null || !updateImport) continue;
-    const index = (importer.imports as HMRModule[]).indexOf(mod);
-    if (index !== -1) updateImport[index]((bound[index] = exports));
+    const imports = importer.imports as HMRModule[];
+    // Listed once for each import statement that names the module.
+    for (let i = imports.indexOf(mod); i !== -1; i = imports.indexOf(mod, i + 1)) {
+      updateImport[i]((bound[i] = exports));
+    }
   }
 }
 
@@ -1068,9 +1065,9 @@ interface HotUpdate {
   failures: Set<Id> | null;
 }
 
-/** `import.meta.hot.accept` names the source of a file by that file. */
+/** `import.meta.hot.accept` names every module of a file, and its source, by that file. */
 function acceptedIdOf(id: Id): Id {
-  return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
+  return fileOfId(id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id);
 }
 
 /** A module with a key loader has ` with { type: '<loader>' }` in its id, before the ignored `?query` or `#hash`. */
@@ -1109,6 +1106,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
 
     toReload.add(existing);
 
+    const accepted = acceptedIdOf(key);
     // Discover all HMR boundaries
     const visited = new Set<HMRModule>();
     const queue: HMRModule[] = [existing];
@@ -1146,7 +1144,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       }
 
       for (const importer of mod.importers) {
-        const cb = importer.depAccepts?.[acceptedIdOf(key)];
+        const cb = importer.depAccepts?.[accepted];
         if (cb) {
           toAccept.push({ cb, key });
         } else if (hadSelfAccept) {
@@ -1334,24 +1332,31 @@ function patchImporters(mod: HMRModule) {
   const { importers } = mod;
   const exports = getEsmExports(mod);
   for (const importer of importers) {
-    if (!importer.esm || !importer.updateImport) continue;
-    const index = importer.imports!.indexOf(mod);
-    if (index === -1) continue; // require or dynamic import
-    const { bound } = importer;
-    if (bound !== null) {
-      if (bound[index] === exports) continue;
-      bound[index] = exports;
+    const { bound, updateImport } = importer;
+    if (!importer.esm || !updateImport) continue;
+    const imports = importer.imports!;
+    // Not listed: require or dynamic import. Listed once for each import statement that names the module.
+    for (let i = imports.indexOf(mod); i !== -1; i = imports.indexOf(mod, i + 1)) {
+      if (bound !== null) {
+        if (bound[i] === exports) continue;
+        bound[i] = exports;
+      }
+      updateImport[i](exports);
     }
-    importer.updateImport![index](exports);
   }
 }
 
 function createAcceptArray(modules: string[], key: Id) {
   const arr = new Array(modules.length);
   arr.fill(undefined);
-  const i = modules.indexOf(acceptedIdOf(key));
+  const exports = getEsmExports(registry.get(key)!);
+  const file = acceptedIdOf(key);
+  let i = modules.indexOf(file);
   DEBUG.ASSERT(i !== -1);
-  arr[i] = getEsmExports(registry.get(key)!);
+  // Two specifiers of one accept call can name the module.
+  for (; i !== -1; i = modules.indexOf(file, i + 1)) {
+    arr[i] = exports;
+  }
   return arr;
 }
 

@@ -7445,22 +7445,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         str_.to_utf8(self.arena);
         let specifier = str_.data;
 
-        let import_record_index = 'found: {
-            for (i, import_record) in self.import_records.items().iter().enumerate() {
-                if strings::eql(&specifier, import_record.path.text) {
-                    break 'found i;
+        // With two `type` attributes, one specifier can name two modules. It names each.
+        let is_accepted = !self.is_control_flow_dead;
+        let mut first_match: Option<usize> = None;
+        for (i, import_record) in self.import_records.items_mut().iter_mut().enumerate() {
+            if strings::eql(&specifier, import_record.path.text) {
+                first_match.get_or_insert(i);
+                if is_accepted {
+                    import_record.flags |= bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
                 }
             }
+        }
+        let Some(import_record_index) = first_match else {
             let _ = self
                 .log()
                 .add_error(Some(self.source), loc, Self::IMPORT_META_HOT_ACCEPT_ERR);
             return None;
         };
-
-        if !self.is_control_flow_dead {
-            self.import_records.items_mut()[import_record_index].flags |=
-                bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
-        }
 
         Some(js_ast::ExprData::ESpecial(
             E::Special::ResolvedSpecifierString(
@@ -7887,6 +7888,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut hmr_transform_ctx = ConvertESMExportsForHmr {
                 last_part,
                 imports_seen: Default::default(),
+                typed_imports_seen: Default::default(),
                 exports: Vec::new(),
                 stmts: Vec::new(),
                 namespace_ref: Ref::NONE,

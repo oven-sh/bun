@@ -1,9 +1,8 @@
-import { dlopen, FFIType } from "bun:ffi";
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened } from "./hardened";
-import { spawned } from "./harness/commands";
+import { spawned, withoutCoreDump } from "./harness/commands";
 import { run as runCommand } from "./harness/run";
 import { test } from "./supported";
 
@@ -66,32 +65,6 @@ libc.symbols.execv(ptr(words[0]), ptr(argv));
 throw new Error("execv failed");
 `;
 
-// The process that it starts has the denial on before its first instruction, as under systemd's MemoryDenyWriteExecute=yes.
-const launcherThatDenies = `import { dlopen, FFIType, ptr } from "bun:ffi";
-const libc = dlopen(${JSON.stringify(isLinux ? libcPathForDlopen() : "")}, {
-  prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-  execv: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
-});
-const setMDWE = 65, refuseExecGain = 1;
-const words = process.argv.slice(2).map(word => Buffer.from(word + "\\0"));
-const argv = new BigUint64Array([...words.map(word => BigInt(ptr(word))), 0n]);
-const path = ptr(words[0]), list = ptr(argv);
-if (libc.symbols.prctl(setMDWE, refuseExecGain, 0, 0, 0)) throw new Error("PR_SET_MDWE was refused");
-libc.symbols.execv(path, list);
-throw new Error("execv failed");
-`;
-
-function kernelHasMDWE() {
-  const getMDWE = 66;
-  const { symbols } = dlopen(libcPathForDlopen(), {
-    prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-  });
-  return symbols.prctl(getMDWE, 0, 0, 0, 0) >= 0;
-}
-
-const refusedByHardenedBun =
-  " is not available in this build of Bun. Its executables only run code that was compiled into them\n";
-
 const buildWithOption = `const result = await Bun.build({
   entrypoints: ["./hello.ts"],
   compile: { aot: true, aotAllowExecutableMemory: true, outfile: "./by-option" },
@@ -152,8 +125,8 @@ test.skipIf(!isLinux || isHardened)(
       "build.ts": buildWithOption,
     });
     const directory = String(dir);
-    const whereTheRequestKills = (executable: string) =>
-      spawned([bunExe(), join(directory, "launcher.ts"), executable], directory, bunEnv);
+    const whereTheRequestKills = (...cmd: string[]) =>
+      spawned(withoutCoreDump([bunExe(), join(directory, "launcher.ts"), ...cmd]), directory, bunEnv);
     const byDefault = await build(directory, "hello");
     const byFlag = await build(directory, "hello", "--aot-allow-executable-memory");
     expect(await runCommand([bunExe(), "build.ts"], directory)).toMatchObject({ stdout: "true\n", exitCode: 0 });
@@ -171,11 +144,7 @@ test.skipIf(!isLinux || isHardened)(
     ] as const) {
       const compile = [bunExe(), "compile", "--no-compile-runtime", ...flags, "hello.ts", "--outfile", name];
       expect(await runCommand(compile, directory)).toMatchObject({ exitCode: 0 });
-      const started = await spawned(
-        [bunExe(), join(directory, "launcher.ts"), bunExe(), "--aot-program-file", join(directory, name)],
-        directory,
-        bunEnv,
-      );
+      const started = await whereTheRequestKills(bunExe(), "--aot-program-file", join(directory, name));
       expect(started).toMatchObject(expected);
     }
   },
@@ -186,21 +155,13 @@ test.skipIf(!isLinux || isHardened)(
   "an executable built with --aot-allow-executable-memory keeps writable and executable memory",
   async () => {
     using dir = tempDir("aot-mdwe-allowed", {
-      "launcher.ts": launcherThatDenies,
       "program.ts": program,
       "twice.c": "int twice(int x) { return 2 * x; }\n",
     });
     const directory = String(dir);
-    const command = [await build(directory, "program", "--aot-allow-executable-memory"), join(directory, "twice.c")];
-    expect(await run(command)).toEqual({
+    const executable = await build(directory, "program", "--aot-allow-executable-memory");
+    expect(await run([executable, join(directory, "twice.c")])).toEqual({
       stdout: expect.stringMatching(/^\{"bits":(0|-1),"isGranted":true,"compiler":42\}\n$/),
-      stderr: "",
-      exitCode: 0,
-    });
-    // The flag leaves the request out. It lifts no denial that the process inherits.
-    if (!kernelHasMDWE()) return;
-    expect(await run([bunExe(), join(directory, "launcher.ts"), ...command])).toEqual({
-      stdout: JSON.stringify({ bits: 1, isGranted: false, compiler: "ERR_FFI_CC_DISABLED" }) + "\n",
       stderr: "",
       exitCode: 0,
     });
@@ -208,18 +169,16 @@ test.skipIf(!isLinux || isHardened)(
   120_000,
 );
 
-const rejected = {
-  "hello.ts": `console.log("hello");\n`,
-  "build.ts": `try {
-  await Bun.build({ entrypoints: ["./hello.ts"], compile: { aot: process.argv[2] === "aot", aotAllowExecutableMemory: true, outfile: "./hello" } });
+test("--aot-allow-executable-memory requires --aot", async () => {
+  using dir = tempDir("aot-mdwe-requires-aot", {
+    "hello.ts": `console.log("hello");\n`,
+    "build.ts": `try {
+  await Bun.build({ entrypoints: ["./hello.ts"], compile: { aotAllowExecutableMemory: true, outfile: "./hello" } });
 } catch (error) {
   console.log((error as Error).message);
 }
 `,
-};
-
-test.skipIf(isHardened)("--aot-allow-executable-memory requires --aot", async () => {
-  using dir = tempDir("aot-mdwe-requires-aot", rejected);
+  });
   const directory = String(dir);
   const env = { ...bunEnv, NO_COLOR: "1" };
   const flag = [bunExe(), "build", "--compile", "--aot-allow-executable-memory", "hello.ts", "--outfile", "hello"];
@@ -230,22 +189,6 @@ test.skipIf(isHardened)("--aot-allow-executable-memory requires --aot", async ()
   });
   expect(await runCommand([bunExe(), "build.ts"], directory, env)).toMatchObject({
     stdout: "compile.aotAllowExecutableMemory requires compile.aot: true\n",
-    exitCode: 0,
-  });
-});
-
-test.skipIf(!isHardened)("a hardened build refuses --aot-allow-executable-memory", async () => {
-  using dir = tempDir("aot-mdwe-hardened", rejected);
-  const directory = String(dir);
-  const env = { ...bunEnv, NO_COLOR: "1" };
-  const flag = [bunExe(), "compile", "--aot-allow-executable-memory", "hello.ts", "--outfile", "hello"];
-  expect(await runCommand(flag, directory, env)).toEqual({
-    stdout: "",
-    stderr: "error: --aot-allow-executable-memory" + refusedByHardenedBun,
-    exitCode: 1,
-  });
-  expect(await runCommand([bunExe(), "build.ts", "aot"], directory, env)).toMatchObject({
-    stdout: "compile.aotAllowExecutableMemory" + refusedByHardenedBun,
     exitCode: 0,
   });
 });

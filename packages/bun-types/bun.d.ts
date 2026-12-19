@@ -4294,10 +4294,10 @@ declare module "bun" {
     /**
      * With `aot`: on Linux, don't deny the executable memory that is both writable and executable.
      *
-     * On Linux 6.7 and later, an executable built with `aot` calls `prctl(PR_SET_MDWE)` when it
-     * starts. A native library that generates machine code at run time, such as a graphics driver
-     * or a JIT loaded through `bun:ffi` or as an addon, then fails or crashes. This option leaves
-     * that call out, so the executable gives up that protection.
+     * On Linux, an executable built with `aot` calls `prctl(PR_SET_MDWE)` when it starts. Where
+     * the kernel accepts the call, a native library that generates machine code at run time, such
+     * as a graphics driver or a JIT loaded through `bun:ffi` or as an addon, fails or crashes.
+     * This option leaves that call out, so the executable gives up that protection.
      *
      * It doesn't lift a denial that the process inherits, such as one from systemd's
      * `MemoryDenyWriteExecute=yes`. It changes nothing on macOS and Windows.

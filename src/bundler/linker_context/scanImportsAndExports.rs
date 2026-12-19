@@ -1068,23 +1068,7 @@ pub(crate) fn scan_imports_and_exports(
                 id
             );
 
-            // Several of them are awaited together. A file with a wrapper has the use in its part.
-            let is_call_of_wrapper = |record: &ImportRecord, is_async: bool| {
-                let other = record.source_index;
-                record.kind == ImportKind::Stmt && other.is_valid() && {
-                    let other_flags = meta.flags[other.get() as usize];
-                    other_flags.wrap == WrapKind::Esm
-                        && other_flags.is_async_or_has_async_dependency == is_async
-                }
-            };
-            let records = ast.import_records[id].as_slice();
-            let mut async_dependencies = records.iter().filter(|it| is_call_of_wrapper(it, true));
-            let mut stars = ast.export_star_import_records[id].iter();
-            let waits_for_several = wrap == WrapKind::None
-                && async_dependencies.next().is_some()
-                && (async_dependencies.next().is_some()
-                    || stars.any(|&star| is_call_of_wrapper(&records[star as usize], false)));
-
+            let mut has_async_dependency = false;
             let parts_len = uses.parts[id].len() as usize;
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
@@ -1237,12 +1221,13 @@ pub(crate) fn scan_imports_and_exports(
                     let other_export_kind = ast.exports_kind[other_id];
                     let other_source_index = other_id as u32;
 
-                    if waits_for_several
-                        && kind == ImportKind::Stmt
+                    // See `InsideWrapperPrefix::append_dependency`.
+                    if kind == ImportKind::Stmt
                         && other_flags.wrap == WrapKind::Esm
-                        && other_flags.is_async_or_has_async_dependency
+                        && ast.wrapper_ref[other_id].is_valid()
                     {
-                        promise_all_uses += 1;
+                        promise_all_uses += u32::from(has_async_dependency);
+                        has_async_dependency |= other_flags.is_async_or_has_async_dependency;
                     }
 
                     if other_flags.wrap != WrapKind::None {

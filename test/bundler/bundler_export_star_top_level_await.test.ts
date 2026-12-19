@@ -141,6 +141,53 @@ describe("bundler", () => {
     run: { stdout: "caught bad\nend" },
   });
 
+  for (const [kind, statement] of Object.entries({
+    Import: `import "./app.js";`,
+    ExportFrom: `export { app } from "./app.js";`,
+    ExportStarAs: `export * as app from "./app.js";`,
+  })) {
+    for (const [importer, entry] of Object.entries({
+      Lazy: `import("./page.js");`,
+      Eager: `import "./page.js"; import("./config.js"); import("./app.js");`,
+    })) {
+      itBundled(`top-level-await/${kind}In${importer}FileStartsAfterIt`, {
+        files: {
+          "/entry.js": entry,
+          "/page.js": `import "./config.js"; ${statement} console.log("page");`,
+          "/config.js": `console.log("config starts"); await 0; console.log("config ends");`,
+          "/app.js": `console.log("app"); export const app = 1;`,
+        },
+        format: "esm",
+        run: { stdout: "config starts\napp\nconfig ends\npage" },
+      });
+    }
+  }
+
+  itBundled("top-level-await/ImportersResumeInOrder", {
+    files: {
+      "/entry.js": `import("./page.js");`,
+      "/page.js": `import "./first.js"; import "./second.js";`,
+      "/first.js": `import "./config.js"; import "./app.js"; console.log("first");`,
+      "/second.js": `import "./config.js"; console.log("second");`,
+      "/config.js": `console.log("config"); await 0;`,
+      "/app.js": `console.log("app"); export {};`,
+    },
+    format: "esm",
+    run: { stdout: "config\napp\nfirst\nsecond" },
+  });
+
+  itBundled("top-level-await/ImportBehindItThrows", {
+    files: {
+      "/entry.js": `import("./page.js").catch(error => console.log("caught", error.message));`,
+      "/page.js": `import "./config.js"; import "./bad.js"; import "./app.js";`,
+      "/config.js": `console.log("config"); await 0; throw new Error("config");`,
+      "/bad.js": `throw new Error("bad"); export {};`,
+      "/app.js": `console.log("not reached"); export {};`,
+    },
+    format: "esm",
+    run: { stdout: "config\ncaught bad" },
+  });
+
   itBundled("export-star/NothingRunsBehindFileThatThrows", {
     files: {
       "/entry.js": `

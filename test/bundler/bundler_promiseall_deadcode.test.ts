@@ -90,11 +90,12 @@ describe("bundler", () => {
           var started = [];
           try {
             for (var it of args)
-              started.push(typeof it === "function" ? it() : it);
+              if (it = typeof it === "function" ? it() : it)
+                started.push(it);
           } catch (e) {
             started.push(Promise.reject(e));
           }
-          return Promise.all(started);
+          return started.length > 1 ? Promise.all(started) : started[0];
         };
 
         // StoreDependencyAsync.ts
@@ -159,7 +160,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=9E2F4E2D3F4AD94F64756E2164756E21
+        //# debugId=7E3E4D31BE43BA8564756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);

@@ -367,11 +367,12 @@ export var __jsonParse = /* @__PURE__ */ a => JSON.parse(a);
 export var __promiseAll = args => {
   var started = [];
   try {
-    for (var it of args) started.push(typeof it === "function" ? it() : it);
+    for (var it of args) if ((it = typeof it === "function" ? it() : it)) started.push(it);
   } catch (e) {
     started.push(Promise.reject(e));
   }
-  return Promise.all(started);
+  // `Promise.all` takes one more tick, in which a later importer of the same module would go first.
+  return started.length > 1 ? Promise.all(started) : started[0];
 };
 
 export var __toBinary = base64 => {

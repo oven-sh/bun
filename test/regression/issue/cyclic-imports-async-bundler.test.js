@@ -106,11 +106,12 @@ test("cyclic imports with async dependencies should generate async wrappers", as
       var started = [];
       try {
         for (var it of args)
-          started.push(typeof it === "function" ? it() : it);
+          if (it = typeof it === "function" ? it() : it)
+            started.push(it);
       } catch (e) {
         started.push(Promise.reject(e));
       }
-      return Promise.all(started);
+      return started.length > 1 ? Promise.all(started) : started[0];
     };
 
     // src/RecursiveDependencies/StoreDependencyAsync.ts
@@ -175,7 +176,7 @@ test("cyclic imports with async dependencies should generate async wrappers", as
     await Promise.resolve();
     AsyncEntryPoint();
 
-    //# debugId=E73D78FD3B0C6F9264756E2164756E21
+    //# debugId=1E123D5200D7FCD264756E2164756E21
     //# sourceMappingURL=entryBuild.js.map
     "
   `);

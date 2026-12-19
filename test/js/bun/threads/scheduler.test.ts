@@ -1462,3 +1462,19 @@ test.skipIf(!isLinux)("the monitor seldom wakes while a Thread computes and none
   const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script]);
   expect(result).toEqual({ stdout: "seldom\n", stderr: "", exitCode: 0 });
 });
+
+test.skipIf(!isLinux)("the monitor wakes for a joiner that becomes ready after a long run", async () => {
+  // The monitor looks by itself after 100 and 200 ms, so the second part runs between two looks.
+  const script = `
+    const spin = ms => { for (const end = performance.now() + ms; performance.now() < end;); };
+    await new Thread(() => {
+      for (let i = 0; i < 2; i++) new Thread(async () => { spin(125); await 0; spin(40); }).join();
+    }).asyncJoin();`;
+  const cmd = [bunExe(), "--no-warnings", "--useJSThreads", "-e", script];
+  const preempted = / [1-9]\d* preempted/;
+  let result;
+  // Another carrier can take the Thread before it is joined, and the monitor can be left without a core.
+  for (let tries = 0; tries < 8 && !preempted.test(result?.stderr ?? ""); tries++)
+    result = await run(cmd, { BUN_JSC_logJSThreadScheduler: "1" });
+  expect(result).toEqual({ stdout: "", stderr: expect.stringMatching(preempted), exitCode: 0 });
+});

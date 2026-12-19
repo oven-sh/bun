@@ -23,9 +23,9 @@ extern "C" void Bun__initializeSQLite();
 enum class EmbeddedSQLiteExtension : uint8_t {
     IsNotEmbedded,
     WasGivenToSQLite,
-    CouldNotBeWritten,
+    CouldNotBeLoaded,
 };
-extern "C" EmbeddedSQLiteExtension Bun__loadEmbeddedSQLiteExtension(const char* path, const char* entryPoint, void (*load)(void* context, const char* path, const char* entryPoint), void* context, Bun::OwnedString* unwritten);
+extern "C" EmbeddedSQLiteExtension Bun__loadEmbeddedSQLiteExtension(const char* path, const char* entryPoint, void (*load)(void* context, const char* path, const char* entryPoint), void* context, Bun::OwnedString* failure);
 
 namespace Bun {
 
@@ -51,24 +51,24 @@ inline int loadSQLiteExtension(sqlite3* db, const char* path, const char* entryP
         char** error;
         int result;
     } load { db, error, SQLITE_OK };
-    OwnedString unwritten;
+    OwnedString failure;
     switch (Bun__loadEmbeddedSQLiteExtension(
         path, entryPoint, [](void* context, const char* writtenPath, const char* entryPointOfPath) {
             auto& load = *static_cast<Load*>(context);
             load.result = sqlite3_load_extension(load.db, writtenPath, entryPointOfPath, load.error);
         },
-        &load, &unwritten)) {
+        &load, &failure)) {
     case EmbeddedSQLiteExtension::IsNotEmbedded:
         return sqlite3_load_extension(db, path, entryPoint, error);
     case EmbeddedSQLiteExtension::WasGivenToSQLite:
         return load.result;
-    case EmbeddedSQLiteExtension::CouldNotBeWritten: {
-        auto message = makeUTF8CString(unwritten.transferToWTFString());
+    case EmbeddedSQLiteExtension::CouldNotBeLoaded: {
+        auto message = makeUTF8CString(failure.transferToWTFString());
         size_t size = strlen(message.legacyCStringPointer()) + 1;
         *error = static_cast<char*>(sqlite3_malloc64(size));
         if (*error)
             memcpy(*error, message.legacyCStringPointer(), size);
-        return SQLITE_CANTOPEN;
+        return SQLITE_ERROR;
     }
     }
     RELEASE_ASSERT_NOT_REACHED();

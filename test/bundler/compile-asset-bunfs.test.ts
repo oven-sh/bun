@@ -1,7 +1,17 @@
 // https://github.com/oven-sh/bun/issues/15734
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, renameSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isLinux, isWindows, substDrive, tempDir } from "harness";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "fs";
+import { bunEnv, bunExe, isLinux, isMusl, isWindows, substDrive, tempDir } from "harness";
 import { join, sep } from "path";
 import { unsupported as aotIsUnsupported } from "../aot/harness/compiler";
 
@@ -526,30 +536,44 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
 });
 
 // https://github.com/oven-sh/bun/issues/51161
+// Linux alone: the loaders of the systems word their errors each in their own way, and on macOS the SQLite of the system loads no extension.
 const cc = isLinux ? (Bun.which("cc") ?? Bun.which("gcc") ?? Bun.which("clang")) : null;
 
-describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", () => {
-  // Each entry point says that SQLite called it.
-  const extension = (...entryPoints: string[]) => /* c */ `
+describe("loadExtension() of a SQLite extension in the executable", () => {
+  // The constructor says that the loader has loaded the library, and an entry point that SQLite has called it.
+  const extension = (constructor: string, ...entryPoints: string[]) => /* c */ `
     #include <string.h>
     #include <unistd.h>
+    int notthere(void);
     static int say(const char *text) { return write(1, text, strlen(text)) < 0; }
+    __attribute__((constructor)) static void constructor(void) { ${constructor && `say("${constructor} ");`} }
     ${entryPoints.map(name => `int ${name}(void *db, char **error, const void *api) { return say("${name}\\n"); }`).join("\n")}
   `;
   const sources = {
-    "hello.c": extension("sqlite3_hello_init", "sqlite3_other_init"),
-    "example.c": extension("sqlite3_example5_init"),
-    "fixed.c": extension("sqlite3_fixed_init", "sqlite3_extension_init"),
-    "extensions/.keep": "",
+    "hello.c": extension("ctor", "sqlite3_hello_init", "sqlite3_other_init"),
+    "example.c": extension("ctor", "sqlite3_example5_init"),
+    "fixed.c": extension("ctor", "sqlite3_fixed_init", "sqlite3_extension_init"),
+    // As the extension of the issue: its file name has a digit, and its entry point has none.
+    "vec.c": extension("ctor", "sqlite3_vec_init"),
+    "needs.c": extension("ctor", "sqlite3_needs_init").replace(`return say(`, `return notthere() + say(`),
+    "notthere.c": `int notthere(void) { return 0; }`,
+    "none.c": extension(""),
+    "planted.c": extension("PLANTED", "sqlite3_extension_init"),
+    "extensions/broken.so": "not a library",
   };
   async function buildExtensions(cwd: string) {
-    for (const [source, library] of [
-      ["hello.c", "hello.so"],
-      ["example.c", "libExample5.4.3.so"],
-      ["fixed.c", "fixed.so"],
+    for (const [library, ...args] of [
+      ["extensions/hello.so", "hello.c"],
+      ["extensions/libExample5.4.3.so", "example.c"],
+      ["extensions/fixed.so", "fixed.c"],
+      ["extensions/vec0.so", "vec.c"],
+      ["libnotthere.so", "notthere.c"],
+      ["extensions/needs.so", "needs.c", "-L.", "-lnotthere"],
+      ["none.so", "none.c"],
+      ["planted.so", "planted.c"],
     ]) {
       await using proc = Bun.spawn({
-        cmd: [cc!, "-shared", "-fPIC", "-o", join("extensions", library), source],
+        cmd: [cc!, "-shared", "-fPIC", "-o", library, ...args],
         cwd,
         env: bunEnv,
         stdout: "inherit",
@@ -558,18 +582,23 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
       expect(await proc.exited).toBe(0);
     }
   }
-  // Says which call it is, then the extension says which entry point SQLite called.
+  // Says which call it is. Then the extension says what the loader and SQLite did with it.
   const load = /* ts */ `
-    function load(database: { loadExtension(path: string, entryPoint?: string): void; close(): void }, label: string[], path: string, entryPoint?: string) {
+    type Loads = { loadExtension(path: string, entryPoint?: string): void; close(): void };
+    function load(database: Loads, label: string[], path: string, entryPoint?: string) {
       // The extension writes to the same descriptor, so this is written at once.
       writeSync(1, [...label, entryPoint ?? "", ""].join(" | "));
       try {
         database.loadExtension(path, entryPoint);
       } catch (error) {
-        // The rest of the message is the loader's, and it names the file that it was given.
-        const { message } = error as Error;
-        const named = /sqlite3_\\w+_init|missing\\.so\\.so|extension loading is not allowed/.exec(message);
-        writeSync(1, "threw: " + (named?.[0] ?? message) + "\\n");
+        // The rest of a message is the loader's.
+        const { message, code } = error as Error & { code?: string };
+        const said = [
+          /unable to open shared library \\[[^\\]]*\\]/.exec(message)?.[0].replace(import.meta.dir, "<root>"),
+          ...["libnotthere.so", "mounted noexec. Set BUN_TMPDIR or TMPDIR to another one", "Set BUN_TMPDIR or TMPDIR to another folder"].filter(it => message.includes(it)),
+          /sqlite3_\\w*_init|missing\\.so\\.so|extension loading is not allowed/.exec(message)?.[0],
+        ].filter(Boolean);
+        writeSync(1, ["threw", code, ...(said.length ? said : [message])].filter(Boolean).join(": ") + "\\n");
       }
       database.close();
     }
@@ -585,8 +614,22 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
     const [stdout, stderr, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout: stdout.trim().split("\n"), stderr, code };
   }
+  // glibc unloads a library with its last handle, so each load runs its constructor. musl keeps it.
+  function constructors() {
+    const loaded = new Set<string>();
+    return (library: string) => (isMusl && loaded.has(library) ? "" : (loaded.add(library), "ctor "));
+  }
+  function findFolderMountedNoexec() {
+    for (const line of readFileSync("/proc/mounts", "utf8").split("\n")) {
+      const [, path, type, options] = line.split(" ");
+      if (type !== "tmpfs" || !options.split(",").includes("noexec")) continue;
+      try {
+        return mkdtempSync(join(path, "bun-noexec-"));
+      } catch {}
+    }
+  }
 
-  test(
+  test.concurrent.skipIf(!cc)(
     "bun:sqlite and node:sqlite load it with the entry point of its name in the executable",
     async () => {
       using dir = tempDir("bunfs-sqlite-extension", {
@@ -598,9 +641,9 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
           import { DatabaseSync } from "node:sqlite";
           import hashed from "./extensions/hello.so" with { type: "file" };
           ${load}
-          const [mode, tmpdir] = process.argv.slice(2);
+          const [mode, argument] = process.argv.slice(2);
           const folder = import.meta.dir + "/extensions/";
-          const modules = {
+          const modules: Record<string, () => Loads> = {
             "bun:sqlite": () => new Database(":memory:"),
             "node:sqlite": () => new DatabaseSync(":memory:", { allowExtension: mode !== "refused" }),
           };
@@ -611,50 +654,106 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
             [folder + "hello.so", "sqlite3_missing_init"],
             [folder + "libExample5.4.3.so"],
             [folder + "fixed.so"],
+            [folder + "vec0.so"],
             [folder + "absent7.so"],
             [hashed, "sqlite3_hello_init"],
             [folder + "missing.so"],
+            [folder + "needs.so"],
+            [folder + "needs.so", "sqlite3_needs_init"],
+            [folder + "broken.so"],
+            [folder + "broken", "sqlite3_extension_init"],
           ];
           for (const [name, open] of Object.entries(modules)) {
+            if (mode === "names") {
+              // What SQLite makes of the name of a file on the disk, and what is made of the same name in the executable.
+              for (const file of readdirSync(argument).sort()) {
+                load(open(), [name, file, "disk"], argument + "/" + file);
+                load(open(), [name, file, "executable"], import.meta.dir + "/names/" + file);
+              }
+              continue;
+            }
             if (mode === "refused" && name === "bun:sqlite") continue;
             for (const [path, entryPoint] of mode === "all" ? calls : calls.slice(0, 1)) {
               load(open(), [name, path === hashed ? "hashed name" : path.slice(folder.length)], path, entryPoint);
             }
           }
-          if (tmpdir) console.log(readdirSync(tmpdir).length, "in the folder for temporary files");
+          if (mode !== "names" && argument) console.log(readdirSync(argument).length, "in the folder for temporary files");
         `,
       });
       const cwd = String(dir);
       await buildExtensions(cwd);
       copyFileSync(join(cwd, "extensions", "hello.so"), join(cwd, "extensions", "absent7.so"));
-      await compile(cwd, ["--asset", "./extensions"]);
+      const names = [
+        ...["vec0.so", "libExample5.4.3.so", "abcdef12.so", "LIBFoo.so", "lib.so"],
+        ...["x.y.so", "li.so", "9.so", "Lib3d-v2.so", "without-suffix"],
+      ].sort();
+      mkdirSync(join(cwd, "names"));
+      for (const name of names) copyFileSync(join(cwd, "none.so"), join(cwd, "names", name));
+      await compile(cwd, ["--asset", "./extensions", "--asset", "./names"]);
 
-      const runWith = (mode: string, tmpdir: string, isFolder = true) => {
-        if (isFolder) mkdirSync(tmpdir);
-        return run([join(cwd, "app"), mode, ...(isFolder ? [tmpdir] : [])], "/tmp", tmpdir);
+      const runWith = (mode: string, tmpdir: string, ...args: string[]) => {
+        if (!existsSync(tmpdir)) mkdirSync(tmpdir);
+        return run([join(cwd, "app"), mode, ...args], "/tmp", tmpdir);
       };
-      const loads = (name: string) => [
-        `${name} | hello.so |  | sqlite3_hello_init`,
-        `${name} | hello |  | sqlite3_hello_init`,
-        `${name} | hello.so | sqlite3_other_init | sqlite3_other_init`,
-        `${name} | hello.so | sqlite3_missing_init | threw: sqlite3_missing_init`,
-        `${name} | libExample5.4.3.so |  | sqlite3_example5_init`,
-        `${name} | fixed.so |  | sqlite3_extension_init`,
-        `${name} | absent7.so |  | threw: sqlite3_absent7_init`,
-        `${name} | hashed name | sqlite3_hello_init | sqlite3_hello_init`,
-        `${name} | missing.so |  | threw: missing.so.so`,
-      ];
-      expect(await runWith("all", join(cwd, "all"))).toEqual({
-        // hello.so and absent7.so have the same bytes.
-        stdout: [...loads("bun:sqlite"), ...loads("node:sqlite"), "3 in the folder for temporary files"],
+      const loads = (name: string, code = "") => {
+        const ctor = constructors();
+        const cantOpen = (file: string) => `threw${code}: unable to open shared library [<root>/extensions/${file}]`;
+        return [
+          `${name} | hello.so |  | ${ctor("hello")}sqlite3_hello_init`,
+          `${name} | hello |  | ${ctor("hello")}sqlite3_hello_init`,
+          `${name} | hello.so | sqlite3_other_init | ${ctor("hello")}sqlite3_other_init`,
+          `${name} | hello.so | sqlite3_missing_init | ${ctor("hello")}threw${code}: sqlite3_missing_init`,
+          `${name} | libExample5.4.3.so |  | ${ctor("example")}sqlite3_example5_init`,
+          `${name} | fixed.so |  | ${ctor("fixed")}sqlite3_extension_init`,
+          `${name} | vec0.so |  | ${ctor("vec")}sqlite3_vec_init`,
+          // It has the bytes of hello.so, and another name.
+          `${name} | absent7.so |  | ${ctor("hello")}threw${code}: sqlite3_absent7_init`,
+          `${name} | hashed name | sqlite3_hello_init | ${ctor("hello")}sqlite3_hello_init`,
+          `${name} | missing.so |  | threw${code}: missing.so.so`,
+          `${name} | needs.so |  | ${cantOpen("needs.so")}: libnotthere.so`,
+          `${name} | needs.so | sqlite3_needs_init | ${cantOpen("needs.so")}: libnotthere.so`,
+          `${name} | broken.so |  | ${cantOpen("broken.so")}`,
+          `${name} | broken | sqlite3_extension_init | ${cantOpen("broken")}`,
+        ];
+      };
+      const all = [...loads("bun:sqlite"), ...loads("node:sqlite", ": ERR_LOAD_SQLITE_EXTENSION")];
+      const tmpdir = join(cwd, "all");
+      expect(await runWith("all", tmpdir, tmpdir)).toEqual({
+        stdout: [...all, "6 in the folder for temporary files"],
         stderr: "",
         code: 0,
       });
 
+      // Where SQLite can't open a path it adds the suffix to it. Another user can make a file of that name beside a copy.
+      for (const copy of readdirSync(tmpdir)) copyFileSync(join(cwd, "planted.so"), join(tmpdir, copy + ".so"));
+      expect(await runWith("all", tmpdir)).toEqual({ stdout: all, stderr: "", code: 0 });
+
+      // The entry point of a name is the one that SQLite makes of it.
+      const made = (await runWith("names", join(cwd, "names-tmp"), join(cwd, "names"))).stdout;
+      const ofDisk = made.filter(line => line.includes(" | disk | "));
+      expect(ofDisk.map(line => line.replace(/^\S+ \| (.*) \| disk \|  \| threw(: \w+)?: /, "$1: "))).toEqual(
+        ["bun:sqlite", "node:sqlite"].flatMap(() => [
+          "9.so: sqlite3_9_init",
+          "LIBFoo.so: sqlite3_foo_init",
+          "Lib3d-v2.so: sqlite3_3dv2_init",
+          "abcdef12.so: sqlite3_abcdef12_init",
+          "li.so: sqlite3_li_init",
+          "lib.so: sqlite3__init",
+          "libExample5.4.3.so: sqlite3_example5_init",
+          "vec0.so: sqlite3_vec0_init",
+          "without-suffix: sqlite3_withoutsuffix_init",
+          "x.y.so: sqlite3_x_init",
+        ]),
+      );
+      expect(made.filter(line => line.includes(" | executable | "))).toEqual(
+        ofDisk.map(line => line.replace(" | disk | ", " | executable | ")),
+      );
+
       // A call that SQLite is not to get writes nothing.
-      expect(await runWith("refused", join(cwd, "refused"))).toEqual({
+      const refused = join(cwd, "refused");
+      expect(await runWith("refused", refused, refused)).toEqual({
         stdout: [
-          "node:sqlite | hello.so |  | threw: extension loading is not allowed",
+          "node:sqlite | hello.so |  | threw: ERR_INVALID_STATE: extension loading is not allowed",
           "0 in the folder for temporary files",
         ],
         stderr: "",
@@ -662,8 +761,32 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
       });
 
       // Without a folder for temporary files the copy is a file in memory, which has a number for its name.
-      expect(await runWith("one", join(cwd, "not-a-folder"), false)).toEqual({
-        stdout: ["bun:sqlite | hello.so |  | sqlite3_hello_init", "node:sqlite | hello.so |  | sqlite3_hello_init"],
+      const ctor = constructors();
+      const one = [
+        `bun:sqlite | hello.so |  | ${ctor("hello")}sqlite3_hello_init`,
+        `node:sqlite | hello.so |  | ${ctor("hello")}sqlite3_hello_init`,
+      ];
+      expect(await runWith("one", join(cwd, "not-a-folder"))).toEqual({ stdout: one, stderr: "", code: 0 });
+
+      const noexec = findFolderMountedNoexec();
+      if (!noexec) return;
+      using _ = { [Symbol.dispose]: () => rmSync(noexec, { recursive: true, force: true }) };
+      const cantOpen = "unable to open shared library [<root>/extensions/hello.so]";
+      expect(await runWith("one", noexec)).toEqual({
+        stdout: [
+          `bun:sqlite | hello.so |  | threw: ${cantOpen}: mounted noexec. Set BUN_TMPDIR or TMPDIR to another one`,
+          `node:sqlite | hello.so |  | threw: ERR_LOAD_SQLITE_EXTENSION: ${cantOpen}: mounted noexec. Set BUN_TMPDIR or TMPDIR to another one`,
+        ],
+        stderr: "",
+        code: 0,
+      });
+      // Nothing can be written where a file is, and a folder that is mounted noexec says that nothing goes around it.
+      writeFileSync(join(noexec, "file"), "");
+      expect(await runWith("one", join(noexec, "file"))).toEqual({
+        stdout: [
+          "bun:sqlite | hello.so |  | threw: Set BUN_TMPDIR or TMPDIR to another folder",
+          "node:sqlite | hello.so |  | threw: ERR_LOAD_SQLITE_EXTENSION: Set BUN_TMPDIR or TMPDIR to another folder",
+        ],
         stderr: "",
         code: 0,
       });
@@ -672,24 +795,33 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
   );
 
   // With --aot a file of the executable is also found at the path that it had when the executable was built.
-  test.skipIf(!!aotIsUnsupported)(
-    "an executable built with --aot loads it by its source path, after a file on the disk",
+  test.concurrent.skipIf(!cc || !!aotIsUnsupported)(
+    "an executable built with --aot loads it by its path in the executable and by its source path",
     async () => {
       using dir = tempDir("bunfs-sqlite-extension-aot", {
         ...sources,
         "index.ts": /* ts */ `
           import { Database } from "bun:sqlite";
-          import { writeSync } from "node:fs";
+          import { readdirSync, writeSync } from "node:fs";
+          import { DatabaseSync } from "node:sqlite";
           ${load}
+          const modules: Record<string, () => Loads> = {
+            "bun:sqlite": () => new Database(":memory:"),
+            "node:sqlite": () => new DatabaseSync(":memory:", { allowExtension: true }),
+          };
           const calls: [string, string?][] = [
+            [import.meta.dir + "/extensions/vec0.so"],
             [__dirname + "/extensions/hello.so"],
             ["./extensions/hello"],
             ["extensions/libExample5.4.3.so"],
             ["./extensions/fixed", "sqlite3_other_init"],
           ];
-          for (const [path, entryPoint] of calls) {
-            load(new Database(":memory:"), [path.replace(__dirname, "<sources>")], path, entryPoint);
+          for (const [name, open] of Object.entries(modules)) {
+            for (const [path, entryPoint] of calls) {
+              load(open(), [name, path.replace(import.meta.dir, "<root>").replace(__dirname, "<sources>")], path, entryPoint);
+            }
           }
+          console.log(readdirSync(process.argv[2]).length, "in the folder for temporary files");
         `,
       });
       const cwd = String(dir);
@@ -702,13 +834,19 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
       copyFileSync(join(cwd, "moved-away", "hello.so"), join(cwd, "extensions", "fixed"));
       mkdirSync(join(cwd, "tmp"));
 
-      expect(await run([join(cwd, "app")], cwd, join(cwd, "tmp"))).toEqual({
-        stdout: [
-          "<sources>/extensions/hello.so |  | sqlite3_hello_init",
-          "./extensions/hello |  | sqlite3_hello_init",
-          "extensions/libExample5.4.3.so |  | sqlite3_example5_init",
-          "./extensions/fixed | sqlite3_other_init | sqlite3_other_init",
-        ],
+      const loads = (name: string) => {
+        const ctor = constructors();
+        return [
+          `${name} | <root>/extensions/vec0.so |  | ${ctor("vec")}sqlite3_vec_init`,
+          `${name} | <sources>/extensions/hello.so |  | ${ctor("hello")}sqlite3_hello_init`,
+          `${name} | ./extensions/hello |  | ${ctor("hello")}sqlite3_hello_init`,
+          `${name} | extensions/libExample5.4.3.so |  | ${ctor("example")}sqlite3_example5_init`,
+          `${name} | ./extensions/fixed | sqlite3_other_init | ${ctor("hello on disk")}sqlite3_other_init`,
+        ];
+      };
+      expect(await run([join(cwd, "app"), join(cwd, "tmp")], cwd, join(cwd, "tmp"))).toEqual({
+        // Of fixed.so, which the file on the disk stands before, nothing is written.
+        stdout: [...loads("bun:sqlite"), ...loads("node:sqlite"), "3 in the folder for temporary files"],
         stderr: "",
         code: 0,
       });

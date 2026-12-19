@@ -1624,6 +1624,7 @@ unsafe extern "system" {
 #[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
     pub fn GetProcAddress(ptr: *mut c_void, name: *const c_char) -> *mut c_void;
+    pub fn FreeLibrary(module: *mut c_void) -> BOOL;
 }
 
 // Declared as `extern "system"` so the callconv is correct on all targets

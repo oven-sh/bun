@@ -93,6 +93,8 @@ db.loadExtension(path.join(import.meta.dir, "extensions/vec0.so"));
 
 SQLite finds the entry point of an extension by the name of its file: `sqlite3_vec_init` for `vec0.so`. A file that you import with `{ type: "file" }` has a hash in its name, so pass the entry point too: `db.loadExtension(file, "sqlite3_vec_init")`.
 
+On macOS, `loadExtension()` needs [`Database.setCustomSQLite()`](/runtime/sqlite) first, and that SQLite library has to be a file on disk.
+
 ### Files that packages read
 
 When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries beside them, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
@@ -108,6 +110,7 @@ A few packages build their paths at runtime, so they need your help:
 | `pino`              | `pino.transport()` can't start its worker         | Use `pino.destination()`, or pass the files below as entry points                                            |
 | `typescript`        | Type checks say `Cannot find global type 'Array'` | `--asset ./node_modules/typescript/lib`                                                                      |
 | `jest-worker`       | A call fails with `Call retries were exceeded`    | Pass your worker file as an entry point, and `jest-worker/build/workers/processChild.js` for child processes |
+| `sqlite-vec`        | `load()` can't find the extension                 | `--asset ./node_modules/sqlite-vec-linux-x64/vec0.so`, from the package of your platform                     |
 
 ```bash terminal icon="terminal"
 bun compile ./app.ts ./node_modules/thread-stream/lib/worker.js ./node_modules/pino/lib/worker.js ./node_modules/pino/file.js

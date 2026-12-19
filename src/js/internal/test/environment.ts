@@ -400,12 +400,21 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     url: options.url || "http://localhost:3000",
     settings: { ...options.settings, disableErrorCapturing: true },
   });
+  // close() waits for frames, and a timer that the file left pending can start a loop of them meanwhile. A file can hold a
+  // reference to this function, so it is wrapped from the start.
+  let isClosing = false;
+  const { requestAnimationFrame } = win;
+  if (requestAnimationFrame) {
+    win.requestAnimationFrame = (callback: (time: number) => void) =>
+      isClosing ? 0 : requestAnimationFrame.$call(win, callback);
+  }
   const globals = windowProperties(win, HAPPY_DOM_KEYS);
   addReportError(win, globals);
   return {
     ...globals,
     async close() {
       if (win.close && win.happyDOM.abort) {
+        isClosing = true;
         await win.happyDOM.abort();
         win.close();
       } else {
@@ -582,6 +591,8 @@ function putBack(key: string, original: PropertyDescriptor | undefined) {
 // Without --isolate. JSC stops caching reads of globals once several hundred names have been deleted from globalThis
 // and defined again a few times. So the last file's names stay until a file needs another environment.
 let left: { environment: Environment; teardown(isLoadingFileAgain: boolean): unknown; leave(): unknown } | undefined;
+// With --isolate the names stay on a file's global. Only --rerun-each sets it up again, if the file closed its window.
+let leaveBeforeNextSetup: (() => void) | undefined;
 
 function enter(name: string, environment: Environment, keep: boolean) {
   const { properties, keys } = environment;
@@ -606,8 +617,12 @@ function enter(name: string, environment: Environment, keep: boolean) {
 
   function teardown(isLoadingFileAgain: boolean) {
     if (isLoadingFileAgain) return beforeLoadingFileAgain(environment);
+    if (!keep) {
+      leaveBeforeNextSetup = leave;
+      return environment.close();
+    }
     // What can't be put back is this file's error, not the next one's.
-    if (!keep || !isExtensible(globalThis)) return leave();
+    if (!isExtensible(globalThis)) return leave();
     for (let i = 0; i < defined.length; i++) if (ownProperty(defined[i])?.configurable === false) return leave();
     left = { environment, teardown, leave };
     return true;
@@ -627,13 +642,11 @@ function enter(name: string, environment: Environment, keep: boolean) {
       // Only an error if the stuck property is still ours, not one the file redefined as non-configurable.
       if (!current || (current.get === ours.get && current.value === ours.value)) stuck ??= key;
     }
-    const closed = keep ? undefined : environment.close();
     if (stuck !== undefined) {
       throw new Error(
         `Cannot tear down the "${name}" test environment: globalThis.${stuck} can no longer be redefined`,
       );
     }
-    return closed;
   }
 
   return teardown;
@@ -736,6 +749,12 @@ function setup(
   sharesGlobal: boolean,
 ) {
   if (sharesGlobal) return setupSharedGlobal(name, optionsText, file, isFromComment);
+  // Not in the `try` below: a name that can't be put back is an error, also when `isFromComment`.
+  if (leaveBeforeNextSetup) {
+    const leave = leaveBeforeNextSetup;
+    leaveBeforeNextSetup = undefined;
+    leave();
+  }
   let last = left;
   left = undefined;
   function leaveLast() {

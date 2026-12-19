@@ -115,7 +115,7 @@ export function generate(random: Random): string {
       random.pick([
         `attempt("a function over a parameter", function () {\nreturn (function (a) {\nvar first = typeof a;\nfunction a() {}\nreturn [first, typeof a];\n})(1);\n});`,
         `attempt("a var beside a parameter", function () {\nreturn (function (a) {\nvar a;\nvar b = a;\nvar a = 2;\nreturn [a, b, arguments[0]];\n})(1);\n});`,
-        `attempt("words as names", function () {\nvar let = 1, yield = 2, static = 3, await = 4, interface = 5, package = 6, implements = 7, private = 8;\nreturn let + yield + static + await + interface + package + implements + private;\n});`,
+        `attempt("words as names", function () {\nvar let = 1, public = 2, static = 3, protected = 4, interface = 5, package = 6, implements = 7, private = 8;\nreturn let + public + static + protected + interface + package + implements + private;\n});`,
       ]),
     () =>
       `attempt("stores that do nothing", function () {\nvar frozen = Object.freeze({ a: 1, list: [1] });\nvar only = {\nget g() {\nreturn "from the getter";\n},\n};\nvar text = "text";\nfrozen.a = 2;\nfrozen.b = 3;\nonly.g = 4;\ntext.length = 1;\ntext[0] = "x";\ntext.more = 1;\nundefined = 5;\nNaN = 6;\nInfinity = 7;\n(1).more = 8;\nvar named = (function self() {\nself = 9;\nreturn typeof self;\n})();\nreturn [frozen, only.g, text, text.more, undefined, NaN, Infinity, named, delete frozen.a, ${random.pick(["Object.isFrozen(frozen)", "frozen.list.push(2)", "(frozen.a += 1)", "frozen.a++", "(only.g += 1)"])}];\n});`,

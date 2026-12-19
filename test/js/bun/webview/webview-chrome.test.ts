@@ -1016,6 +1016,23 @@ it("chrome: resize changes viewport dimensions", async () => {
   expect(dims).toEqual({ w: 500, h: 400 });
 });
 
+it("chrome: resize before first navigate resolves and sizes the new tab", async () => {
+  await using view = new Bun.WebView({ backend: chrome, width: 300, height: 300 });
+  await view.resize(500, 400);
+  await view.navigate(html("<body></body>"));
+  // The pre-navigate resize was stashed and the first navigate() passed it
+  // to Target.createTarget, so the new tab opens at the resized dimensions.
+  const dims = await view.evaluate("({w: innerWidth, h: innerHeight})");
+  expect(dims).toEqual({ w: 500, h: 400 });
+});
+
+it("chrome: resize while first navigate is in flight rejects", async () => {
+  await using view = new Bun.WebView({ backend: chrome, width: 300, height: 300 });
+  const navP = view.navigate(html("<body></body>"));
+  await expect(view.resize(500, 400)).rejects.toThrow(/still navigating/i);
+  await navP;
+});
+
 it("chrome: reload resolves after Page.loadEventFired", async () => {
   await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
   await view.navigate(html("<script>window.__n = Date.now()</script>"));

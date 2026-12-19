@@ -937,18 +937,20 @@ fn mkdir_os_path(path: &OSPathSliceZ, mode: Mode) -> Maybe<()> {
     sys::mkdir_w(path)
 }
 
-/// Check whether a directory exists at `(fd, path)` — dispatches on path element width. On
-/// Windows `OSPathSliceZ` is already `&WStr`, so forward to the wide overload
-/// instead of narrowing to UTF-8 and re-widening. POSIX is a forwarder.
 #[inline]
-fn directory_exists_at_os_path(dir: FD, path: &OSPathSliceZ) -> Maybe<bool> {
+fn directory_exists_os_path(path: &OSPathSliceZ) -> Maybe<bool> {
     #[cfg(not(windows))]
     {
-        sys::directory_exists_at(dir, path)
+        sys::directory_exists_at(FD::INVALID, path)
     }
     #[cfg(windows)]
     {
-        sys::directory_exists_at_w(dir, path.as_slice())
+        // Like CreateDirectoryW, stat resolves dot components against the logical cwd.
+        match sys::stat(&Path::from(path.as_slice())) {
+            Ok(st) => Ok(sys::S::ISDIR(st.st_mode as _)),
+            Err(err) if err.get_errno() == E::ENOENT => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -5383,7 +5385,7 @@ impl NodeFS {
 
     fn mkdir_found_existing(&mut self, path: &OSPathSliceZ, err: &sys::Error) -> Maybe<ret::Mkdir> {
         // if is a directory, OK. otherwise failure
-        if matches!(directory_exists_at_os_path(FD::INVALID, path), Ok(true)) {
+        if matches!(directory_exists_os_path(path), Ok(true)) {
             return Ok(StringOrUndefined::None);
         }
         Err(sys::Error {
@@ -5444,10 +5446,7 @@ impl NodeFS {
                     // On Windows, this may happen if trying to mkdir replacing a file
                     E::EEXIST
                         if cfg!(windows)
-                            && matches!(
-                                directory_exists_at_os_path(FD::INVALID, &parent),
-                                Ok(false)
-                            ) =>
+                            && matches!(directory_exists_os_path(&parent), Ok(false)) =>
                     {
                         let err = sys::Error::from_code(E::ENOTDIR, sys::Tag::mkdir);
                         return Err(err.with_path(&path_to_show(path)));

@@ -19,15 +19,42 @@ test("v8.getHeapStatistics follows the heap and its contexts", async () => {
   expect(await proc.exited).toBe(0);
 });
 
-test("v8.getHeapStatistics has the peak memory of the whole process in a worker", async () => {
+test("v8.getHeapStatistics keeps the peak memory of a worker that has exited", async () => {
   const script = `
-    globalThis.kept = Buffer.alloc(64 * 1024 * 1024, 1);
-    const peak = require("v8").getHeapStatistics().total_physical_size;
-    const source = 'require("worker_threads").parentPort.postMessage(require("v8").getHeapStatistics())';
-    new (require("worker_threads").Worker)(source, { eval: true }).on("message", stats =>
-      console.log(peak > kept.length / 2, stats.total_physical_size > peak * 0.9),
-    );`;
-  expect(await bunRun(["-e", script])).toSpawn("true true");
+    const size = 128 * 2 ** 20;
+    const source = "globalThis.kept = new Uint8Array(new ArrayBuffer(" + size + ", { maxByteLength: 2 ** 28 })).fill(1);" +
+      "require('worker_threads').parentPort.postMessage(process.memoryUsage.rss())";
+    let high;
+    new (require("worker_threads").Worker)(source, { eval: true })
+      .on("message", rss => (high = rss))
+      .on("exit", () => console.log(require("v8").getHeapStatistics().total_physical_size > high - size / 4));`;
+  expect(await bunRun(["-e", script])).toSpawn("true");
+});
+
+test.concurrent.each([0, 4000])("each heap statistic has its own source, with a limit of %d MB", async limit => {
+  const script = `
+    const v8 = require("v8");
+    globalThis.kept = new ArrayBuffer(2 ** 27);
+    v8.getHeapStatistics();
+    Bun.gc(true);
+    const stats = v8.getHeapStatistics();
+    const spaces = Object.fromEntries(v8.getHeapSpaceStatistics().map(space => [space.space_name, space]));
+    console.log(JSON.stringify({ stats, spaces, peak: require("bun:jsc").memoryUsage().peak }));`;
+  const { stdout, exitCode } = await bunRun([...(limit ? [`--max-old-space-size=${limit}`] : []), "-e", script]);
+  const { stats, spaces, peak } = JSON.parse(stdout);
+  const { old_space: old, new_space: young } = spaces;
+  expect(stats.number_of_native_contexts).toBe(1);
+  expect(stats.total_physical_size / peak).toBeWithin(0.75, 1.25);
+  expect(stats.external_memory).toBeWithin(2 ** 27, stats.total_allocated_bytes);
+  if (limit) {
+    expect(stats.heap_size_limit).toBe(limit * 2 ** 20);
+    expect(old.space_used_size).toBeLessThan(2 ** 27);
+    expect(old.space_size).toBe(old.space_used_size);
+  } else {
+    expect(young.space_size).toBe(0);
+    expect(old.space_size).toBeGreaterThan(old.space_used_size);
+  }
+  expect(exitCode).toBe(0);
 });
 
 describe("v8.isStringOneByteRepresentation", () => {

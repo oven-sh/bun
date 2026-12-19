@@ -3,6 +3,7 @@
 const { tokenFor } = require("./compression");
 const realBinding = name => $engineNative(`node_zlib_binding.bind.ts:${name}`);
 const [DEFLATE, GZIP, DEFLATE_RAW, BROTLI_ENCODE, ZSTD_ENCODE] = [1, 3, 5, 9, 10];
+const NO_MEMORY = ["Out of memory", -4, "Z_MEM_ERROR"];
 
 class Handle {
   #id = 0;
@@ -12,6 +13,7 @@ class Handle {
   #context;
   #isBusy = false;
   #isClosed = false;
+  #fullSteps = 0;
   /** More input than this goes to a thread. */
   #quickLength;
   constructor(mode) {
@@ -40,6 +42,8 @@ class Handle {
     return result.length === 2 || void this.onerror?.(...result);
   }
   #record(result) {
+    // Only a step that has filled its buffer counts.
+    if (result?.[0] === 0 && ++this.#fullSteps > 8 && $prelude.isHeapNearlyFull()) result = NO_MEMORY;
     return this.#succeeded(result) && (this.#state.set(result), true);
   }
   /** "result" is what "native" returned if that was quick. */

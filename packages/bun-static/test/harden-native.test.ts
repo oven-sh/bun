@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { isASAN } from "../../../test/harness";
 import { run, scratch } from "./fuzzers/parts/batch";
 import { hasTier } from "./tier";
 
@@ -234,3 +235,17 @@ check(
     server.close();
   });`,
 );
+if (!isASAN)
+  check(
+    "a codec that is compiled with the program fails before its output has filled the heap",
+    `import zlib from "node:zlib";
+    const ballast = Array.from({ length: 36 }, () => new Uint8Array(2 ** 26 + zero));
+    const input = Buffer.concat(Array(1000).fill(zlib.gzipSync(Buffer.alloc(2 ** 20 + zero))));
+    try {
+      new zlib.Gunzip()._processChunk(input, zlib.constants.Z_FINISH);
+    } catch (error) {
+      console.log(error.code, ballast[zero].length);
+    }`,
+    ["--without", "closed"],
+    "Z_MEM_ERROR 67108864\n",
+  );

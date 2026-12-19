@@ -209,7 +209,12 @@ async function chunksOf(source, staysLocked) {
   if (source.isUsed) throw invalidState("ReadableStream has already been used");
   const [lock, chunks] = [new Lock(source, staysLocked), []];
   try {
-    for (let step; !(step = await lock.read()).done;) chunks.push(step.value);
+    for (let step; !(step = await lock.read()).done;)
+      if (chunks.push(step.value) > 8 && $prelude.isHeapNearlyFull()) {
+        chunks.length = 0;
+        const error = new RangeError("Out of memory");
+        throw (upon(source.cancel(error), undefined, nothing), error);
+      }
     return chunks;
   } finally {
     if (!staysLocked) (lock.release(), (source.isUsed = true));

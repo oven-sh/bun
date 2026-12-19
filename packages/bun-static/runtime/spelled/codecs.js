@@ -30,6 +30,7 @@ __annotations.codecs = {
     return ($push(tokens, token), token);
   },
   close: closeCodec,
+  isHeapNearlyFull,
   reset: id => resultsOf(callNative(Native.codecReset, +id)),
   change: (id, level, strategy) => resultsOf(callNative(Native.codecChange, +id, +level, +strategy)),
   whole: (id, input, most) => nativeBytes(Native.codecWhole, +id, bytesOf(input), +most),

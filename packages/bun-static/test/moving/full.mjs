@@ -1,7 +1,10 @@
 // Each case runs in a process of its own. Without an argument, this lists them.
 import assert from "node:assert";
+import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
 import vm from "node:vm";
+import zlib from "node:zlib";
 
 const MB = 2 ** 20;
 const zero = +(process.argv.length > 99);
@@ -107,6 +110,48 @@ const cases = {
     );
     ballast.fill(null);
     assert.equal(Buffer.from(wide).length + narrow.toLowerCase().length + bytes.toString().length, 352 * MB);
+  },
+  async "more output of a codec than fits"() {
+    const many = pack => Buffer.concat(Array(400).fill(pack(Buffer.alloc(MB))));
+    const [gzip, zstd] = [many(zlib.gzipSync), zlib.zstdCompressSync(Buffer.alloc(400 * MB))];
+    Bun.gc(true);
+    leave(128);
+    assert.throws(() => zlib.gunzipSync(gzip), { code: "Z_MEM_ERROR" });
+    assert.throws(() => zlib.zstdDecompressSync(zstd), { code: "Z_MEM_ERROR" });
+    await assert.rejects(promisify(zlib.gunzip)(gzip), { code: "Z_MEM_ERROR" });
+    let size = 0;
+    for await (const chunk of zlib.createGunzip().end(gzip)) size += chunk.length;
+    assert.equal(size, 400 * MB);
+  },
+  async "pieces in a heap that has only gaps"() {
+    const gzip = zlib.gzipSync(Buffer.alloc(4 * MB));
+    try {
+      while (ballast.length < 2048) ballast.push(new Uint8Array(2 * MB));
+    } catch {}
+    for (let n = 0; n < ballast.length; n++) if (n % 4) ballast[n] = null;
+    Bun.gc(true);
+    let size = 0;
+    for await (const chunk of zlib.createGunzip().end(gzip)) size += chunk.length;
+    assert.equal(size, 4 * MB);
+    assert.equal((await new Response(ReadableStream.from(Array(20).fill(Buffer.from("a")))).text()).length, 20);
+  },
+  async "a body without end"() {
+    leave(128);
+    for (const coding of ["identity", "gzip"]) {
+      const [piece, closed] = [
+        zlib.gzipSync(Buffer.alloc(MB), { level: +(coding === "gzip") }),
+        Promise.withResolvers(),
+      ];
+      const server = net.createServer(socket => {
+        const more = error => error || socket.write(piece, error => setImmediate(more, error));
+        socket.on("error", () => {}).on("close", closed.resolve);
+        socket.once("data", () => socket.write(`HTTP/1.1 200 OK\r\nContent-Encoding: ${coding}\r\n\r\n`, more));
+      });
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      await assert.rejects((await fetch(`http://127.0.0.1:${server.address().port}`)).text(), RangeError);
+      await closed.promise;
+      server.close();
+    }
   },
   "stores to a buffer of the engine"() {
     const values = [0, -0, 1.5, 2.5, -1, 255.5, 70000, 2 ** 31, -(2 ** 40) - 3, 1e300, NaN, "7", true];

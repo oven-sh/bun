@@ -6,6 +6,7 @@ class Handle {
   #token = { id: 0 };
   #state;
   #callback;
+  #fullSteps = 0;
   constructor(mode) {
     this.mode = mode;
   }
@@ -22,6 +23,9 @@ class Handle {
     return result.length === 2 || void this.onerror?.(...result);
   }
   #record(result) {
+    // As in system/zlib.js.
+    if (result[0] === 0 && ++this.#fullSteps > 8 && codecs.isHeapNearlyFull())
+      result = ["Out of memory", -4, "Z_MEM_ERROR"];
     return this.#succeeded(result) && (this.#state.set(result), true);
   }
   writeSync(...args) {

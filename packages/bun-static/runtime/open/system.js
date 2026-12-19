@@ -546,6 +546,7 @@ const SYSTEM = {
     eventSources += numberOnly(difference);
   },
   noteKeys: () => void (hasKeys = true),
+  isHeapNearlyFull,
   /** Calls back in a turn of its own, as finished input does. */
   soon(f, value) {
     ($push(tasks, f), $push(tasks, value), $push(tasks, $c_dyn_context()));

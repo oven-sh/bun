@@ -670,6 +670,7 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 - **Shelving** makes ropes of the strings in large cells, and copies nothing. It takes a full collection between two jobs, once such text has a third of the heap, or less beside other data. When a quarter of the heap is in use, `JSON.parse` shelves its long strings at once.
 - **Eviction** copies them out when an allocation finds no room. That needs no collection, since only the rope has the address. Comparisons and the reads of a cold string leave it outside. Any other read brings it back until the next shelving.
 - **A result of more than 1 MB asks first** (`has_room`), and throws a `RangeError` if it does not fit after all that. This covers new buffers, encodings, `join`, `repeat` and `JSON.stringify`. Other allocations cannot unwind, so flattening, an append, a growing array or a new object still aborts.
+- **What gathers pieces stops 16 MB early** (`isHeapNearlyFull`). A body or a web stream that is read whole is cancelled with a `RangeError`, and a codec of `node:zlib` fails with `Z_MEM_ERROR`.
 - **Sums** with one operand of 512 characters or more become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again. A `length` without room makes the array sparse.
 
 ### Turns

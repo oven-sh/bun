@@ -1562,6 +1562,52 @@ describe.concurrent("test environment", () => {
     expect(exitCode).toBe(0);
   });
 
+  describe("a window whose close() returns a promise that never settles is an error", () => {
+    const files = (close: string) => ({
+      ...fakePackages,
+      "node_modules/jsdom/index.js": `${fakePackages["node_modules/jsdom/index.js"]}
+        const { JSDOM } = exports;
+        exports.JSDOM = class extends JSDOM {
+          constructor(...args) {
+            super(...args);
+            this.window.close = ${close};
+          }
+        };`,
+      // Each test sets its own timeout, so --timeout only applies to closing the window.
+      "1.test.js": `// ${VITEST} jsdom
+        import { test } from "bun:test";
+        test("jsdom", () => console.log(typeof document), 60_000);`,
+      "2.test.js": `
+        import { test } from "bun:test";
+        test("node", () => console.log(typeof document), 60_000);`,
+    });
+
+    test.each([
+      [
+        "once nothing is left to wait for",
+        `() => new Promise(() => {})`,
+        [],
+        [
+          "error: The test environment never finished closing",
+          "note: the event loop is empty, so nothing can settle it anymore",
+        ],
+      ],
+      [
+        "after --timeout while timers go on",
+        `() => new Promise(() => void setInterval(() => {}, 1))`,
+        ["--timeout=50"],
+        ["error: The test environment did not finish closing within 50ms"],
+      ],
+    ])("%s", async (_, close, flags, error) => {
+      using dir = tempDir("test-environment", files(close));
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate", ...flags);
+      expect(stderr).toContain(errorBetweenTests(...error));
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["object", "undefined"]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail", "1 error"]);
+      expect(exitCode).toBe(1);
+    });
+  });
+
   // With --isolate no other file runs on a file's global, so the names of its window are never taken off it.
   describe("the names of a window stay on the global of its file", () => {
     // --parallel prints its workers' stdout on stderr.

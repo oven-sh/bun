@@ -5235,7 +5235,7 @@ enum class BuiltinNamesMap : uint8_t {
     internal,
     sharedFd,
     defaultTimeout,
-    fdIsWriteOnly,
+    fdPipe,
     detail,
 };
 
@@ -5355,8 +5355,8 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
     case BuiltinNamesMap::defaultTimeout: {
         return clientData->builtinNames().defaultTimeoutPrivateName();
     }
-    case BuiltinNamesMap::fdIsWriteOnly: {
-        return clientData->builtinNames().fdIsWriteOnlyPrivateName();
+    case BuiltinNamesMap::fdPipe: {
+        return clientData->builtinNames().fdPipePrivateName();
     }
     case BuiltinNamesMap::detail: {
         return clientData->builtinNames().detailPrivateName();

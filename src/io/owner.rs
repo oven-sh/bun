@@ -33,6 +33,8 @@ pub enum PollTag {
     MemoryPressure,
     #[cfg(not(windows))]
     FdPipe,
+    #[cfg(not(windows))]
+    FdPipeReader,
     SubprocessPipeReader,
     ShellPipeReader,
     ShellIoReader,

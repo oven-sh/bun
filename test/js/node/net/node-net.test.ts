@@ -1,4 +1,5 @@
 import { Socket as _BunSocket, TCPSocketListener } from "bun";
+import { createSocketPair } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { describe, expect, it, jest } from "bun:test";
 import {
@@ -2096,6 +2097,28 @@ describe("Socket fd adoption", () => {
     });
   });
 
+  it.skipIf(isWindows)("pauseOnCreate reads nothing from an adopted socket fd until resume()", async () => {
+    const [fd, peer] = createSocketPair();
+    try {
+      const socket = new Socket({ fd, pauseOnCreate: true });
+      let received = "";
+      socket.on("data", chunk => (received += chunk));
+      fs.writeSync(peer, "held");
+      await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+      expect({ received, bytesRead: socket.bytesRead, flowing: socket.readableFlowing }).toEqual({
+        received: "",
+        bytesRead: 0,
+        flowing: false,
+      });
+      socket.resume();
+      await once(socket, "data");
+      expect(received).toBe("held");
+      socket.destroy();
+    } finally {
+      fs.closeSync(peer);
+    }
+  });
+
   it("a bare { fd } that can't be fstat'ed does not throw", () => {
     const socket = new Socket({ fd: 0x7ffff });
     expect({ destroyed: socket.destroyed, pending: socket.pending }).toEqual({ destroyed: false, pending: true });
@@ -2155,6 +2178,294 @@ describe("Socket fd adoption", () => {
     } finally {
       fs.closeSync(fd);
     }
+  });
+
+  describe.skipIf(isWindows)("reads a pipe", () => {
+    const nonBlockingReadWrite = fs.constants.O_RDWR | fs.constants.O_NONBLOCK;
+    // What the socket emits, and what is left of the descriptor at 'close'.
+    function record(socket: Socket, fd: number) {
+      const events: string[] = [];
+      socket.setEncoding("utf8");
+      socket.on("data", chunk => events.push(`data:${chunk}`));
+      for (const name of ["end", "finish"]) socket.on(name, () => events.push(name));
+      socket.on("error", (err: NodeJS.ErrnoException) => events.push(`error:${err.code}:${err.syscall}`));
+      socket.on("close", () => events.push(`close, fd ${fstatCode(fd)}`));
+      return events;
+    }
+    const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+    // events.once() rejects on 'error'.
+    const closed = (socket: Socket) => new Promise<void>(resolve => socket.on("close", () => resolve()));
+
+    // https://github.com/oven-sh/bun/issues/51273: @sap/hana-client makes the pipe in its addon, which
+    // writes a byte to it when an operation completes. The 'data' listener runs the callbacks.
+    it("the way @sap/hana-client waits for its operations", async () => {
+      using dir = tempDir("net-socket-fd-hana", {});
+      const path = join(String(dir), "completions.fifo");
+      execFileSync("mkfifo", [path]);
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const fs = require("node:fs");
+            const net = require("node:net");
+            const rfd = fs.openSync(${JSON.stringify(path)}, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+            const wfd = fs.openSync(${JSON.stringify(path)}, "w");
+            const readPipe = net.Socket({ fd: rfd, readable: true });
+            readPipe.unref();
+            let operations = 2;
+            readPipe.on("data", data => {
+              console.log("completed", data.length, "connect listeners", readPipe.listenerCount("connect"));
+              // The driver lets go of the loop when no operation is left.
+              if ((operations -= data.length) === 0) readPipe.unref();
+            });
+            readPipe.ref();
+            fs.writeSync(wfd, "x");
+            fs.writeSync(wfd, "x");
+            process.on("exit", code => console.log("exit", code, readPipe.destroyed));
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr }).toEqual({
+        stdout: "completed 2 connect listeners 0\nexit 0 false\n",
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    it.each([
+      ["a bare { fd }", {}, ["data:bye", "end", "finish", "close, fd EBADF"]],
+      ["readable: true", { readable: true }, ["data:bye", "end", "finish", "close, fd EBADF"]],
+      ["writable: true", { writable: true }, ["data:bye", "end", "finish", "close, fd EBADF"]],
+      ["readable: true, writable: false", { readable: true, writable: false }, ["data:bye", "end", "close, fd EBADF"]],
+    ])("%s reads to the end and closes the descriptor", async (_, options, expected) => {
+      const { rfd, wfd } = openFifo("read.fifo");
+      const socket = new Socket({ fd: rfd, ...options });
+      const events = record(socket, rfd);
+      expect({ pending: socket.pending, connecting: socket.connecting, fd: (socket as any)._handle?.fd }).toEqual({
+        pending: false,
+        connecting: false,
+        fd: rfd,
+      });
+      fs.writeSync(wfd, "bye");
+      fs.closeSync(wfd);
+      await once(socket, "close");
+      expect({ events, bytesRead: socket.bytesRead }).toEqual({ events: expected, bytesRead: 3 });
+    });
+
+    // On macOS kqueue does not report that the last writer of an empty FIFO closed.
+    it.skipIf(!isLinux)("allowHalfOpen: true leaves the socket and the descriptor open at the end", async () => {
+      const { rfd, wfd } = openFifo("half-open.fifo");
+      const socket = new Socket({ fd: rfd, readable: true, allowHalfOpen: true });
+      const events = record(socket, rfd);
+      fs.closeSync(wfd);
+      await once(socket, "end");
+      await turn();
+      expect({ events, destroyed: socket.destroyed, fd: fstatCode(rfd) }).toEqual({
+        events: ["end"],
+        destroyed: false,
+        fd: "open",
+      });
+      socket.destroy();
+      await once(socket, "close");
+      expect(events).toEqual(["end", "close, fd EBADF"]);
+    });
+
+    it("destroy() before the first read closes the descriptor", async () => {
+      const { rfd, wfd } = openFifo("destroy.fifo");
+      try {
+        const socket = new Socket({ fd: rfd, readable: true });
+        const events = record(socket, rfd);
+        fs.writeSync(wfd, "unread");
+        socket.destroy();
+        expect(fstatCode(rfd)).toBe("EBADF");
+        await once(socket, "close");
+        expect(events).toEqual(["close, fd EBADF"]);
+      } finally {
+        fs.closeSync(wfd);
+      }
+    });
+
+    it("pauseOnCreate reads nothing until resume()", async () => {
+      const { rfd, wfd } = openFifo("pause-on-create.fifo");
+      try {
+        const socket = new Socket({ fd: rfd, readable: true, pauseOnCreate: true });
+        const events = record(socket, rfd);
+        fs.writeSync(wfd, "held");
+        await turn();
+        await turn();
+        expect({ events, bytesRead: socket.bytesRead, flowing: socket.readableFlowing }).toEqual({
+          events: [],
+          bytesRead: 0,
+          flowing: false,
+        });
+        socket.resume();
+        await once(socket, "data");
+        expect(events).toEqual(["data:held"]);
+        socket.destroy();
+      } finally {
+        fs.closeSync(wfd);
+      }
+    });
+
+    it("stops reading while the stream is full", async () => {
+      const { rfd, wfd } = openFifo("backpressure.fifo");
+      try {
+        const socket = new Socket({ fd: rfd, readable: true, highWaterMark: 4 });
+        fs.writeSync(wfd, "12345678");
+        await once(socket, "readable");
+        fs.writeSync(wfd, "9abc");
+        await turn();
+        await turn();
+        // The second write is still in the pipe.
+        expect({ buffered: socket.readableLength, bytesRead: socket.bytesRead }).toEqual({ buffered: 8, bytesRead: 8 });
+        let received = "";
+        socket.on("data", chunk => (received += chunk));
+        while (received.length < 12) await once(socket, "data");
+        expect({ received, bytesRead: socket.bytesRead }).toEqual({ received: "123456789abc", bytesRead: 12 });
+        socket.destroy();
+      } finally {
+        fs.closeSync(wfd);
+      }
+    });
+
+    it("fails a write to the read end with EPIPE, like node", async () => {
+      const { rfd, wfd } = openFifo("write-read-end.fifo");
+      try {
+        const socket = new Socket({ fd: rfd, readable: true, writable: true });
+        const events = record(socket, rfd);
+        socket.write("x", (err: any) => events.push(`write:${err?.code}`));
+        await closed(socket);
+        expect(events).toEqual(["write:EPIPE", "error:EPIPE:write", "close, fd EBADF"]);
+      } finally {
+        fs.closeSync(wfd);
+      }
+    });
+
+    it.each([
+      ["a bare { fd }", {}],
+      ["writable: true", { writable: true }],
+      ["readable: true, writable: true", { readable: true, writable: true }],
+    ])("%s over the write end fails with ENOTCONN, like node", async (_, options) => {
+      const { rfd, wfd } = openFifo("read-write-end.fifo");
+      try {
+        const socket = new Socket({ fd: wfd, ...options });
+        const events = record(socket, wfd);
+        await closed(socket);
+        expect(events).toEqual(["error:ENOTCONN:read", "close, fd EBADF"]);
+      } finally {
+        fs.closeSync(rfd);
+      }
+    });
+
+    // The pipe holds less than the writer has for it, so the listener acts in the middle of the stream.
+    it.each([
+      ["destroy", "stops the reads"],
+      ["end", "reads on to the end"],
+    ] as const)("%s() in a 'data' listener %s", async (method, _) => {
+      const { rfd, wfd } = openFifo(`${method}-in-data.fifo`);
+      const socket = new Socket({ fd: rfd, readable: true });
+      const size = 300_000;
+      let chunks = 0;
+      let received = 0;
+      socket.on("data", chunk => {
+        received += chunk.length;
+        if (++chunks === 1) socket[method]();
+      });
+      // On the thread pool: the write blocks until the socket has read, or has closed the descriptor.
+      const written = new Promise<void>(resolve => fs.write(wfd, Buffer.alloc(size, "x"), () => resolve()));
+      written.then(() => fs.closeSync(wfd));
+      await closed(socket);
+      await written;
+      expect({ stoppedAtFirstChunk: chunks === 1, all: received === size, fd: fstatCode(rfd) }).toEqual({
+        stoppedAtFirstChunk: method === "destroy",
+        all: method === "end",
+        fd: "EBADF",
+      });
+    });
+
+    // The event loop has to wait for the descriptor to take bytes again, which only Linux does.
+    it.skipIf(!isLinux)("reads back more than the pipe holds from a descriptor it also writes to", async () => {
+      const { rfd, wfd } = openFifo("read-write.fifo", nonBlockingReadWrite);
+      fs.closeSync(rfd);
+      const socket = new Socket({ fd: wfd, readable: true, writable: true });
+      const sent = Buffer.alloc(300_000, "z");
+      let received = 0;
+      const all = Promise.withResolvers<void>();
+      socket.on("data", chunk => {
+        if ((received += chunk.length) === sent.length) all.resolve();
+      });
+      const written = new Promise<unknown>(resolve => socket.write(sent, resolve));
+      expect(await written).toBeFalsy();
+      await all.promise;
+      expect({ received, bytesRead: socket.bytesRead, bytesWritten: socket.bytesWritten }).toEqual({
+        received: sent.length,
+        bytesRead: sent.length,
+        bytesWritten: sent.length,
+      });
+      socket.destroy();
+      await once(socket, "close");
+      expect(fstatCode(wfd)).toBe("EBADF");
+    });
+
+    it("net.connect({ fd }) reads one too", async () => {
+      const { rfd, wfd } = openFifo("connect.fifo");
+      const socket = connect({ fd: rfd } as any);
+      const events = record(socket, rfd);
+      fs.writeSync(wfd, "bye");
+      fs.closeSync(wfd);
+      await once(socket, "close");
+      expect(events).toEqual(["data:bye", "end", "finish", "close, fd EBADF"]);
+    });
+  });
+
+  // `cat |` gives the child a pipe(2) on fd 0, which a shell redirect duplicates on fd 3. It is in blocking
+  // mode, and only the socket holds the child's event loop: the child has to stay until the pipe ends.
+  it.skipIf(isWindows).each([
+    ["new net.Socket({ fd: 3 })", "EBADF"],
+    ["new net.Socket({ fd: 3, readable: true, highWaterMark: 1024 })", "EBADF"],
+  ])("%s reads a pipe(2) to the end", async (make, fdAtClose) => {
+    const fd = 3;
+    const script = `
+      const fs = require("node:fs");
+      const net = require("node:net");
+      const kind = fs.fstatSync(${fd}).isFIFO() ? "pipe" : "other";
+      const events = [];
+      let received = 0;
+      const socket = ${make};
+      socket.on("data", chunk => {
+        if (received === 0) events.push("first:" + chunk.subarray(0, 4));
+        received += chunk.length;
+      });
+      socket.on("end", () => events.push("end"));
+      socket.on("error", err => events.push("error:" + err.code));
+      socket.on("close", () => {
+        let fd = "open";
+        try { fs.fstatSync(${fd}); } catch (e) { fd = e.code; }
+        console.log(JSON.stringify({ kind, received, events, fd }));
+      });
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", 'cat | "$0" -e "$1" 3<&0', bunExe(), script],
+      env: bunEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    proc.stdin.write("ping");
+    await proc.stdin.flush();
+    proc.stdin.write(Buffer.alloc(300_000, "x"));
+    await proc.stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ report: stdout.trim() && JSON.parse(stdout), stderr }).toEqual({
+      report: { kind: "pipe", received: 300_004, events: ["first:ping", "end"], fd: fdAtClose },
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
   });
 });
 

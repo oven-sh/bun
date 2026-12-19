@@ -912,8 +912,8 @@ pub enum BuiltinName {
     sharedFd,
     /// Private name (`$defaultTimeout` in builtins); user code cannot set it.
     defaultTimeout,
-    /// Private name (`$fdIsWriteOnly` in builtins); user code cannot set it.
-    fdIsWriteOnly,
+    /// Private name (`$fdPipe` in builtins); user code cannot set it.
+    fdPipe,
     /// Private name (`$detail` in builtins); user code cannot set it.
     detail,
 }

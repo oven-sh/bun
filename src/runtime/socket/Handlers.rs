@@ -502,8 +502,8 @@ pub(crate) struct SocketConfig {
     pub(crate) hostname_or_unix: Utf8Bytes<'static>,
     pub(crate) port: Option<u16>,
     pub(crate) fd: Option<Fd>,
-    /// node:net sets the private `$fdIsWriteOnly`: `fd` is a pipe, a terminal or a socket that is only written to, in its own blocking mode.
-    pub(crate) fd_is_write_only: bool,
+    /// node:net sets the private `$fdPipe` once it has looked at `fd`: an `FdPipe` takes it, not uSockets.
+    pub(crate) fd_pipe: Option<super::fd_pipe::Mode>,
     pub(crate) local_binding: Option<(Box<[u8]>, u16)>,
     pub(crate) ssl: Option<SSLConfig>,
     pub(crate) handlers: Rc<Handlers>,
@@ -578,7 +578,7 @@ impl SocketConfig {
                     }
                     Fd::from_crt(v)
                 }),
-                fd_is_write_only: false,
+                fd_pipe: None,
                 local_binding: generated.local_address.map(|address| {
                     let port = generated.local_port.unwrap_or(0.0).clamp(0.0, 65535.0) as u16;
                     (address.into_utf8().into_vec().into_boxed_slice(), port)
@@ -655,9 +655,9 @@ impl SocketConfig {
         config.default_timeout = opts
             .fast_get(global_object, bun_jsc::BuiltinName::defaultTimeout)?
             .is_none_or(|value| value.to_boolean());
-        config.fd_is_write_only = opts
-            .fast_get(global_object, bun_jsc::BuiltinName::fdIsWriteOnly)?
-            .is_some_and(|value| value.to_boolean());
+        config.fd_pipe = opts
+            .fast_get(global_object, bun_jsc::BuiltinName::fdPipe)?
+            .and_then(super::fd_pipe::Mode::from_js);
         Ok(config)
     }
 }

@@ -7,6 +7,7 @@ use super::type_parameters::type_arguments;
 use crate::css::embed;
 use crate::cursor::with_node_marks_at;
 use crate::ir::width::string_width_as;
+use crate::js::utils::assignment_like::WithSpan;
 use crate::js::utils::call_expression::is_test_each_pattern;
 use crate::js::utils::tailwindcss::{
     InTailwindContext, context_of_function, has_white_space, sorted_template_text,
@@ -80,6 +81,46 @@ pub(crate) fn write_embedded_template_expression<'a>(
         };
         expression.fmt(f);
     }
+}
+
+/// oxc's `embed_hug`, where it is `Some(false)` because of the tag: oxfmt doesn't keep a template with the tag of a
+/// language after a `=>` or a `(` if the source has a line break between the tag and the backtick. oxfmt then prints
+/// one there only if it has to, for a comment or for type arguments that break, and keeps the template the next time
+/// if it didn't. So what is printed here is what oxfmt ends up with: only a line break that has to be there counts.
+pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
+    if !f.options().flavor.is_oxfmt()
+        || !matches!(
+            f.options().embedded_language_formatting,
+            EmbeddedLanguageFormatting::Auto
+        )
+    {
+        return false;
+    }
+    let ExprKind::TaggedTemplate(call) = e.kind() else {
+        return false;
+    };
+    let Some((quasi, ExprKind::Template(template))) =
+        call.template().map(|quasi| (quasi, quasi.kind()))
+    else {
+        return false;
+    };
+    let tag = call.callee();
+    if !(f.source_text()).contains_newline(Span::new(tag.span().end, quasi.span().start))
+        || !match embed::root_name_of_tag(tag) {
+            Some(b"css" | b"styled" | b"gql" | b"graphql" | b"html") => true,
+            Some(b"md" | b"markdown") => template.quasi_count() == 1,
+            _ => false,
+        }
+    {
+        return false;
+    }
+    !f.comments().of_node(quasi.as_ast_nodes()).leading.is_empty()
+        || (call.type_args().angle_brackets_span()).is_some_and(|span| {
+            f.speculate_will_break(&WithSpan(
+                type_arguments(call.type_args(), Node::Expr(e)),
+                span,
+            ))
+        })
 }
 
 /// `` tag`a${b}c` ``. Prettier's `printTaggedTemplateExpression`.

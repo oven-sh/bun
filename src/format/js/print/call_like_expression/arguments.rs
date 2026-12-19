@@ -340,15 +340,16 @@ fn has_non_html_embed_label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
 }
 
 /// `label?.embed && label?.hug !== false`
-fn has_embed_label_with_hug<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
-    has_non_html_embed_label(e, f)
-        || crate::html::in_js::label(e, f) == Some(crate::html::in_js::Label::Embed)
+fn has_embed_label_with_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
+    (has_non_html_embed_label(e, f)
+        || crate::html::in_js::label(e, f) == Some(crate::html::in_js::Label::Embed))
+        && !crate::js::print::template::line_break_after_tag_forbids_hug(e, f)
 }
 
 /// Prettier's `shouldGroupFirst` and `shouldGroupLast`.
 fn arguments_grouped_layout<'a>(
     args: List<'a, Expr<'a>>,
-    f: &Formatter<'a>,
+    f: &mut Formatter<'a>,
 ) -> Option<GroupedCallArgumentLayout> {
     // An ignored template is copied verbatim, so it has no label. oxfmt doesn't check that.
     if args.len() == 1

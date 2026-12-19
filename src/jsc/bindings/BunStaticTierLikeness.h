@@ -2,6 +2,8 @@
 
 #include "root.h"
 
+extern "C" bool Bun__StaticTier__isRunning();
+
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue);
 
 // Whether an object stands for one of the static tier.

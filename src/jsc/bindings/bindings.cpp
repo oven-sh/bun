@@ -1245,10 +1245,12 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     if (v1.isPrimitive() || v2.isPrimitive())
         return false;
 
-    v1 = Bun::likenessOf(globalObject, v1);
-    RETURN_IF_EXCEPTION(scope, false);
-    v2 = Bun::likenessOf(globalObject, v2);
-    RETURN_IF_EXCEPTION(scope, false);
+    if (Bun__StaticTier__isRunning()) [[unlikely]] {
+        v1 = Bun::likenessOf(globalObject, v1);
+        RETURN_IF_EXCEPTION(scope, false);
+        v2 = Bun::likenessOf(globalObject, v2);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
 
     RELEASE_ASSERT(v1.isCell());
     RELEASE_ASSERT(v2.isCell());

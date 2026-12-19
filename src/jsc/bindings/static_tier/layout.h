@@ -264,7 +264,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(native_take_bytes, writes) X(bytes_encode, writes) X(num_half, none) X(num_fused, none) X(sys_zone_offset_anywhen, writes) \
   X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_move_word, writes) \
   X(host_length, writes) X(host_method, writes) X(host_walker, writes) X(host_is_walkable, writes) X(host_access, writes) X(host_access_as, writes) \
-  X(host_kind, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_read_result, writes) X(sys_write_bytes, writes) \
+  X(host_kind, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_read_result, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
   X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(url_parse, writes) X(url_part, writes) \
   X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
   X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \

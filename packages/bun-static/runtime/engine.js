@@ -1073,6 +1073,14 @@ function bridge(roots, units, open) {
       originalNextTick ??= process.nextTick;
       if (isInJob) binding.ageTickQueue();
     },
+    failWrite(fd, errno, meaning) {
+      const error = Object.assign(new Error(`${meaning}, write`), {
+        syscall: "write",
+        errno,
+        code: meaning.split(":")[0],
+      });
+      setImmediate(() => (fd === 1 ? process.stdout : process.stderr).emit("error", error));
+    },
     startTimer(id, delay, repeats, isHeld) {
       const timer =
         delay < 0 ? setImmediate(runTimer, id) : (repeats ? setInterval : setTimeout)(runTimer, delay, id, repeats);

@@ -21,14 +21,27 @@ function standardStream(fd) {
     write: writeFast,
   });
 }
+/** A stream emits its error after the turn, which ends the program unless something listens. That takes the engine, as waiting for "drain" does. */
+let [failedStream, errorOfWrite] = [0, 0];
+function noteWrite(fd, result) {
+  if (result && !failedStream) ((failedStream = fd), (errorOfWrite = result));
+  return !__mixed || !result;
+}
+function reportFailedWrite() {
+  "use shared";
+  "use rare";
+  const meaning = FILE_ERRORS[-errorOfWrite] || "UNKNOWN: unknown error";
+  if (engineLeads) engine("failWrite", failedStream, errorOfWrite, meaning);
+  else ($c_sys_write(2, `error: ${meaning}, write\n`), $c_sys_exit(1));
+}
 /** The input of a child process has the same function. */
 function writeFast(text, encoding, callback) {
   const fd = (noteStream(), $is(this, "host") ? 0 : this === standardOutput ? 1 : this === standardError ? 2 : 0);
   if (fd && typeof text === "string" && encoding === undefined && callback === undefined && !engineLeads)
-    return ($c_sys_write(fd, text), true);
+    return noteWrite(fd, $c_sys_write_text(fd, text));
   const isUsual = typeof text === "string" ? isUTF8(encoding) : isBytes(text) && encoding === undefined;
   if (fd && isUsual && callback === undefined && !engineLeads)
-    return ($c_sys_write_bytes(fd, bytesOf(text, encoding)), true);
+    return noteWrite(fd, $c_sys_write_bytes(fd, bytesOf(text, encoding)));
   return __mixed ? !!forward(writeFast, this, text, encoding, callback) : $c_sys_trap("writing bytes");
 }
 const [standardOutput, standardError] = [standardStream(1), standardStream(2)];

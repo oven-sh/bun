@@ -158,3 +158,41 @@ for (const [name, field] of Object.entries({
     [],
     "true true\n",
   );
+
+/** Builds with inference. The script runs in its directory, and has the executable as $0. */
+async function inShell(source: string, script: string, ...flags: string[]) {
+  using directory = scratch();
+  const [file, exe] = ["main.mjs", "exe"].map(directory.file);
+  await Bun.write(file, source);
+  expect(
+    await run([process.execPath, join(import.meta.dir, "../cli.ts"), file, "-o", exe, ...flags], {}, 600),
+  ).toMatchObject({ code: 0 });
+  return await run(["bash", "-c", 'cd "$1"; ' + script, exe, directory.file(".")]);
+}
+describe.concurrent.skipIf(!hasTier)("a write to the standard output that fails", () => {
+  test.each([
+    ["with text", 'process.stdout.write("a")', ["--strict"]],
+    ["with bytes", 'process.stdout.write(Buffer.from("a"))', []],
+    ["in an open program", 'setInterval(() => process.stdout.write("a"), 1)', ["--without", "closed"]],
+  ])(
+    "ends the program, %s",
+    async (_, source, flags) => {
+      expect(await inShell(source, 'timeout 10 "$0" >/dev/full', ...flags)).toEqual({
+        out: "",
+        errors: "error: ENOSPC: no space left on device, write\n",
+        code: 1,
+      });
+    },
+    900_000,
+  );
+  test("reaches a loop that waits for room", async () => {
+    const source = `import { once } from "node:events";
+      try { for (;;) if (!process.stdout.write("y\\n")) await once(process.stdout, "drain"); }
+      catch (error) { console.error(error.code); }`;
+    expect(await inShell(source, 'set -o pipefail; timeout 10 "$0" | head -1')).toEqual({
+      out: "y\n",
+      errors: "EPIPE\n",
+      code: 0,
+    });
+  }, 900_000);
+});

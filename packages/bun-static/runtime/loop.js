@@ -114,6 +114,7 @@ function finishTurn() {
     isInJob = false;
     if (engineLeads) return runJobsEarly(loaderJobs);
   } while (ticks.length);
+  if (failedStream) reportFailedWrite();
   for (const promise of rejections) if (!promise.$$handled) uncaught(promise.$$reason);
   $truncate(rejections, 0);
 }
@@ -152,6 +153,7 @@ function handOver() {
   // Making a stream puts EventEmitter.prototype above the process.
   if (__mentions.emitterOfProcess && hasTicked) engine("get", process, "stdout");
   if (exitCode !== undefined) engine("set", process, "exitCode", exitCode);
+  if (failedStream) reportFailedWrite();
   afterHandOver(now);
 }
 const beforeHandOver = () => {};

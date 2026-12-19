@@ -376,21 +376,24 @@ static void assume_unset(P name) {
   if (getenv(bytes)) die(str_encode(str_add(str_ascii("this program was built for an environment without "), name)));
   dealloc(bytes);
 }
-static void write_all(int fd, const char* bytes, u64 length) {
+// Returns 0 or minus the error.
+static i64 write_all(int fd, const char* bytes, u64 length) {
   for (u64 at = 0; at < length;) {
     i64 written = write(fd, bytes + at, length - at);
     pollfd writable { fd, POLLOUT, 0 };
     if (written >= 0) at += written;
     else if (errno == EAGAIN) poll(&writable, 1, -1);
-    else if (errno != EINTR) break;
+    else if (errno != EINTR) return -errno;
   }
+  return 0;
 }
-static void sys_write(int fd, P s) {
+static i64 sys_write_text(int fd, P s) {
   u64 length;
   char* bytes = str_encode(s, &length);
-  write_all(fd, bytes, length);
-  dealloc(bytes);
+  i64 result = write_all(fd, bytes, length);
+  return dealloc(bytes), result;
 }
+static void sys_write(int fd, P s) { sys_write_text(fd, s); }
 static int read_error;
 static P sys_read_error(void) { return str_ascii(Bun__errnoName(read_error) ?: "UNKNOWN"); }
 static P sys_read(P path) {

@@ -163,7 +163,7 @@ static B host_lacks_global(P key) {
   return true;
 }
 
-static void sys_write_bytes(i64 fd, P bytes) { write_all(fd, DATA(bytes), LEN(bytes)); }
+static i64 sys_write_bytes(i64 fd, P bytes) { return write_all(fd, DATA(bytes), LEN(bytes)); }
 
 // Without a chain of calls, for loops over the bytes of the engine. Null if it is no Uint8Array of a fixed length.
 INLINE JSC::JSArrayBufferView* plain_bytes(u64 id) {

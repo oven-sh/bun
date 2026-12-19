@@ -36,7 +36,7 @@ const {
 } = require("internal/shared");
 const { STATUS_CODES, utcDate } = require("internal/http");
 const { kTimeout, getTimerDuration } = require("internal/timers");
-const { kCarriesHttp2 } = require("internal/net/symbols");
+const { kCarriesHttp2, kHeldReads } = require("internal/net/symbols");
 const tls = require("node:tls");
 const net = require("node:net");
 const fs = require("node:fs");
@@ -4299,7 +4299,9 @@ class ServerHttp2Session extends Http2Session {
         self.#parser?.rstStream(stream.id, constants.NGHTTP2_REFUSED_STREAM);
         return;
       }
-      if (self[bunHTTP2Socket]?.destroyed && (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0) {
+      // The parser reads the handle itself, so the socket can't keep its reads back.
+      const socket = self[bunHTTP2Socket];
+      if ((socket?.destroyed || socket?.[kHeldReads]) && (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0) {
         self.#parser?.rstStream(stream.id, constants.NGHTTP2_REFUSED_STREAM);
         return;
       }

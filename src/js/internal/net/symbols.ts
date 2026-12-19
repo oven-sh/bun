@@ -13,6 +13,8 @@ export default {
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
+  // Reads that a server's TLSSocket keeps back, with null for the EOF. In place of the list, null: it drops them. false: its first read decides.
+  kHeldReads: Symbol("kHeldReads"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
   // What readPskOptions() of internal/tls answered, on a TLSSocket and on the options of a listener.
   kPsk: Symbol("kPsk"),

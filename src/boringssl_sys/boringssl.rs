@@ -1043,6 +1043,7 @@ unsafe extern "C" {
     pub fn SSL_shutdown(ssl: *mut SSL) -> c_int;
     pub safe fn SSL_get_error(ssl: &SSL, ret_code: c_int) -> c_int;
     pub safe fn SSL_get_shutdown(ssl: &SSL) -> c_int;
+    pub safe fn SSL_get_verify_mode(ssl: &SSL) -> c_int;
     pub safe fn SSL_is_init_finished(ssl: &SSL) -> c_int;
     pub fn SSL_set_session_id_context(
         ssl: *mut SSL,

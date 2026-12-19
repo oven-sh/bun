@@ -1,6 +1,15 @@
-import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isWindows,
+  processorUse,
+  runCommandMaxRSS,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { SourceMapConsumer } from "source-map";
@@ -5436,28 +5445,6 @@ test("react-compiler does not end the process on a try in which nothing but a re
   expect(exitCode).toBe(0);
 });
 
-// The CPU time of a process on Windows is the number of 1/64 s ticks at which it happened to be running.
-function cyclesOnWindows(pid: number) {
-  const { symbols, close } = dlopen("kernel32.dll", {
-    OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
-    QueryProcessCycleTime: { args: ["ptr", "ptr"], returns: "i32" },
-    CloseHandle: { args: ["ptr"], returns: "i32" },
-  });
-  const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-  const handle = symbols.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-  return {
-    read() {
-      const cycles = new BigUint64Array(1);
-      expect(symbols.QueryProcessCycleTime(handle, cycles)).not.toBe(0);
-      return Number(cycles[0]);
-    },
-    [Symbol.dispose]() {
-      symbols.CloseHandle(handle);
-      close();
-    },
-  };
-}
-
 test("react-compiler time does not grow with the cube of a chain of functions", async () => {
   // In a release build one component of n functions takes no longer than starting a process on Windows.
   const components = isWindows && !isDebug ? 8 : 1;
@@ -5476,7 +5463,7 @@ test("react-compiler time does not grow with the cube of a chain of functions", 
   const n = isDebug || isASAN ? 80 : 200;
   using dir = tempDir("react-compiler-chain-of-functions", { "n.jsx": source(n), "2n.jsx": source(2 * n) });
 
-  const cpuTime = async (entry: string) => {
+  const useOfBuild = async (entry: string) => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "build", "--react-compiler", "--target=browser", "--external=*", entry],
       env: bunEnv,
@@ -5484,16 +5471,16 @@ test("react-compiler time does not grow with the cube of a chain of functions", 
       stdout: "pipe",
       stderr: "pipe",
     });
-    using cycles = isWindows ? cyclesOnWindows(proc.pid) : undefined;
+    const use = processorUse(proc);
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     expect(stdout).toContain("react/compiler-runtime");
     expect(exitCode).toBe(0);
-    return cycles?.read() ?? Number(proc.resourceUsage()!.cpuTime.total);
+    return use();
   };
 
   // A debug build: 2 to 2.6, and 5.5 without the fix. A release build: 2.9 to 4.2, which is a square's, and 14.5 to 16.6.
-  expect((await cpuTime("2n.jsx")) / (await cpuTime("n.jsx"))).toBeLessThan(isDebug || isASAN ? 4 : 8);
+  expect((await useOfBuild("2n.jsx")) / (await useOfBuild("n.jsx"))).toBeLessThan(isDebug || isASAN ? 4 : 8);
 });
 
 // ValidateExhaustiveDependencies gives each phi the dependencies of its

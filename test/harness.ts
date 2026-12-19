@@ -273,6 +273,29 @@ export function reservePids(...pids: number[]) {
   }
 }
 
+/**
+ * What `proc` costs until it exits, to compare two processes: its CPU time, or on Windows its CPU cycles. There the CPU
+ * time is the number of 1/64 s ticks at which the process happened to be running. Call this while it runs, and the result
+ * after it exited.
+ */
+export function processorUse(proc: Bun.Subprocess<any, any, any>): () => number {
+  if (!isWindows) return () => Number(proc.resourceUsage()!.cpuTime.total);
+  const { symbols, close } = require("bun:ffi").dlopen("kernel32.dll", {
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+    QueryProcessCycleTime: { args: ["ptr", "ptr"], returns: "i32" },
+    CloseHandle: { args: ["ptr"], returns: "i32" },
+  });
+  const handle = symbols.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, proc.pid);
+  return () => {
+    const cycles = new BigUint64Array(1);
+    const isRead = symbols.QueryProcessCycleTime(handle, cycles);
+    symbols.CloseHandle(handle);
+    close();
+    if (!isRead) throw new Error(`No cycle count of process ${proc.pid}`);
+    return Number(cycles[0]);
+  };
+}
+
 let abiMatchingNode: Promise<string> | undefined;
 
 /**

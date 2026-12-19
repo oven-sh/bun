@@ -217,6 +217,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_import_meta: bool,
     pub(crate) trivia: crate::trivia::TriviaBuilder,
     pub(crate) has_es_module_syntax: bool,
+    /// A bundled `.mjs` or `.mts` file, until the parse pass finds something that can make it CommonJS.
+    pub(crate) is_esm_by_extension: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     /// The last top-level `await` that `keep_top_level_await` kept.
     pub(crate) live_top_level_await_keyword: bun_ast::Range,
@@ -4670,6 +4672,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if self.parse_pass_symbol_uses.is_some() {
             self.mark_name_as_used(name);
         }
+        if self.is_esm_by_extension && matches!(name, b"module" | b"exports") {
+            self.is_esm_by_extension = false;
+        }
 
         let contents_ptr = self.source.contents.as_ptr() as usize;
         let name_ptr = name.as_ptr() as usize;
@@ -5469,7 +5474,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if self.options.repl_mode {
                 return None;
             }
-            if self.has_es_module_syntax && self.commonjs_named_exports.count() == 0 {
+            if (self.has_es_module_syntax || self.is_esm_by_extension)
+                && self.commonjs_named_exports.count() == 0
+            {
                 // In an ES6 module, "this" is supposed to be undefined. Instead of
                 // doing this at runtime using "fn.call(undefined)", we do it at
                 // compile time using expression substitution here.
@@ -8623,6 +8630,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_import_meta: false,
             trivia: Default::default(),
             has_es_module_syntax: false,
+            // Not `module_type`: `"type": "module"` also covers the old scripts that a project has copied in.
+            is_esm_by_extension: opts.bundle && matches!(source.path.name().ext, b".mjs" | b".mts"),
             top_level_await_keyword: bun_ast::Range::NONE,
             live_top_level_await_keyword: bun_ast::Range::NONE,
             fn_or_arrow_data_parse,

@@ -1698,6 +1698,49 @@ describe.concurrent("bundler", () => {
       }
     },
   });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/ThisOutsideFunctionByExtension-${format}`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          console.log('entry', typeof this)
+          import('./imports.js')
+        `,
+        "/imports.js": /* js */ `
+          import './arrow.mjs'
+          import './typed.mts'
+          import './words.mjs'
+          import './polyfill.mjs'
+          import umd from './umd.mjs'
+          import late from './late.mjs'
+          import returns from './returns.mjs'
+          import assigns from './assigns.mts'
+          import script from './pkg/script.js'
+          console.log(globalThis.polyfilled, JSON.stringify([umd, late, returns, assigns, script]))
+        `,
+        "/arrow.mjs": `console.log('arrow', (() => typeof this)(), { f() { return typeof this } }.f())`,
+        "/typed.mts": `console.log('typed', typeof (this as unknown))`,
+        "/words.mjs": `/* module.exports */ console.log({ exports: 'module' }.exports, typeof this)`,
+        "/polyfill.mjs": `(this || globalThis).polyfilled = true`,
+        // These stay CommonJS.
+        "/umd.mjs": `(function (root) { if (typeof module === 'object') module.exports = typeof root })(this)`,
+        "/late.mjs": `this.a = 1; exports.b = 2`,
+        "/returns.mjs": `this.c = 3; if (globalThis.polyfilled) return; this.c = 0`,
+        "/assigns.mts": `export = typeof this`,
+        "/pkg/script.js": `(function (root) { root.d = 4 })(this)`,
+        "/pkg/package.json": `{ "type": "module" }`,
+      },
+      format,
+      run: {
+        stdout: `
+          entry undefined
+          arrow undefined object
+          typed undefined
+          module undefined
+          true ["object",{"a":1,"b":2},{"c":3},"object",{"d":4}]
+        `,
+      },
+    });
+  }
   itBundled("default/ThisOutsideFunctionNotRenamed", {
     files: {
       "/entry.js": /* js */ `

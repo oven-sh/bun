@@ -37,6 +37,8 @@ A static import that is not bundled keeps `type: "json"` and `type: "css"` in th
 
 Parses the code and applies a set of default transforms like dead-code elimination and tree shaking. Bun does not down-convert syntax.
 
+In a bundled `.mjs` or `.mts` file, top-level `this` is `undefined`, as in Node.js, even if the file has no `import` or `export`. The exception is a file that looks like CommonJS, such as one with a variable named `module` or `exports`.
+
 ---
 
 ### `jsx`

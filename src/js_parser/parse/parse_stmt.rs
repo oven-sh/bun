@@ -791,6 +791,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 b"A return statement cannot be used here",
             );
         }
+        p.is_esm_by_extension = p.is_esm_by_extension
+            && (p.open_scopes()).any(|it| it.kind == js_ast::scope::Kind::FunctionBody);
         p.lexer.next()?;
         let mut value: Option<Expr> = None;
         if p.lexer.token != T::TSemicolon
@@ -1438,6 +1440,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let value = p.parse_expr(Level::Lowest)?;
                     p.lexer.expect_or_insert_semicolon()?;
                     p.has_typescript_commonjs_syntax |= !opts.is_typescript_declare;
+                    p.is_esm_by_extension &= opts.is_typescript_declare;
                     return Ok(p.s(S::ExportEquals { value }, loc));
                 }
                 p.lexer.unexpected()?;

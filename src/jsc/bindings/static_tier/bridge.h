@@ -908,8 +908,17 @@ static B lacks_room_for(u64 count) {
 }
 // Loading a file of the library or starting the engine cannot be tried again, so the stack must not run out on the way.
 static u32 setups;
-static B begin_setup(void) { return is_prebuilding || ((setups || (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD + 512 * KB) && ++setups); }
-static void end_setup(void) { setups -= !is_prebuilding; }
+// Nor must a timeout of node:vm fail its requests.
+static B defers_termination;
+static B begin_setup(void) {
+  if (is_prebuilding) return true;
+  if (!setups && (u64)currentStackPointer() < STACK_BOTTOM + STACK_GUARD + 512 * KB) return false;
+  if (!setups++ && (defers_termination = is_connected())) BRIDGE.realm->vm().traps().deferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
+  return true;
+}
+static void end_setup(void) {
+  if (!is_prebuilding && !--setups && defers_termination) BRIDGE.realm->vm().traps().undoDeferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
+}
 static B refuses_arguments(u64 count) { return program.parts && lacks_room_for(count) && (overflow_counted(0), true); }
 // The id of the asynchronous context, or 0.
 static i64 host_context(void) {

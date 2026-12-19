@@ -6,6 +6,19 @@ import { bunEnv, bunExe } from "harness";
 // 257 bytes on. A smaller string has nothing to report, so the cell that holds it must leave it unmarked: the mark is
 // a write to the string, and an atomic one when the string has a second holder, like the cache of number strings.
 // Each script makes its strings at run time, so that none of them is a literal of the source.
+
+// Only an engine built with assertions has $vm: the debug build, and the ASAN build of CI.
+const hasDollarVM =
+  Bun.spawnSync({
+    cmd: [bunExe(), "-p", "typeof globalThis.$vm"],
+    env: { ...bunEnv, BUN_JSC_useDollarVM: "1" },
+    stdout: "pipe",
+    stderr: "ignore",
+  })
+    .stdout.toString()
+    .trim() === "object";
+const testWithDollarVM = hasDollarVM ? test.concurrent : test.skip;
+
 async function costs(script: string) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", script],
@@ -18,7 +31,7 @@ async function costs(script: string) {
   return { costs: stdout.trim() ? JSON.parse(stdout) : undefined, exitCode };
 }
 
-test.concurrent("a number string in a cell is not marked as reported", async () => {
+testWithDollarVM("a number string in a cell is not marked as reported", async () => {
   const script = `
     const out = {};
     for (let i = 0; i < 3; i++) {
@@ -35,7 +48,7 @@ test.concurrent("a number string in a cell is not marked as reported", async () 
   });
 });
 
-test.concurrent("a string is marked as reported from 257 bytes on", async () => {
+testWithDollarVM("a string is marked as reported from 257 bytes on", async () => {
   const script = `
     const latin1 = length => String.fromCharCode(97 + length % 26).repeat(length).toUpperCase();
     const utf16 = length => String.fromCharCode(0x3041 + length % 26).repeat(length);
@@ -58,7 +71,7 @@ test.concurrent("a string is marked as reported from 257 bytes on", async () => 
 
 // These strings reach the heap through JSC__JSString__createSharing (Bun.Cookie, MIMEType) and
 // JSC__JSString__adoptShared (a message that carries its string as it is).
-test.concurrent("a small string that native code shares with the heap is not marked as reported", async () => {
+testWithDollarVM("a small string that native code shares with the heap is not marked as reported", async () => {
   const script = `
     const seed = process.pid;
     const out = {};

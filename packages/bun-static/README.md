@@ -139,7 +139,7 @@ most members of `Bun`, and most invalid arguments. The library differs from Bun 
 - Code that the engine evaluates has its own `https.globalAgent`, and its `tls.setDefaultCACertificates` does not reach static code.
 - `beforeExit` comes twice if its listener starts the engine. Once the engine has one of its signals, the listeners of `AbortSignal.any` come before those of its source.
 - **A `WeakRef` may be cleared sooner than in Bun.** An async function keeps its parameters while it waits, and `this` if it mentions that, provided the program spells `WeakRef` or `FinalizationRegistry`. Of an argument that is not used again, collections mostly free what no weak reference needs. Local and captured variables, and other parameters, may go after their last use. An `AbortController` that only those hold can then miss an abort.
-- Only a collection clears a `WeakRef`. A `FinalizationRegistry` calls back when the number of registered targets has doubled, or after `Bun.gc(true)`.
+- Only a collection clears a `WeakRef`. A `FinalizationRegistry` calls back when the number of registered targets has doubled, or after `Bun.gc(true)`. A busy program in parts also looks once a second at most.
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
 - As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
 - What has arrived of a body can be read after its connection has failed. A static `Bun.serve` refuses the requests that `node:http` does, and drops a `Trailer` field.

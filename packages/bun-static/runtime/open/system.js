@@ -373,6 +373,7 @@ function beforeServing(request) {
 let mayRestSoon = false;
 function restInEngine(isTimer) {
   "use shared";
+  SYSTEM_HOOKS.eachTurn?.($c_sys_clock(1));
   if (mayRestSoon && !isTimer) return;
   const delay = $c_sys_until_rest($c_sys_clock(1));
   if ((mayRestSoon = delay < 2 ** 30 && !(isTimer && !delay))) engine("wakeAfter", delay, () => restInEngine(true));
@@ -388,6 +389,7 @@ function runTimers() {
   if (!immediates.length && !tasks.length) $c_sys_hurry(0);
   $c_sys_pause();
   const now = $c_sys_clock(1);
+  SYSTEM_HOOKS.eachTurn?.(now);
   let timeout =
     immediates.length || tasks.length ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) rest();

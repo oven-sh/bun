@@ -822,6 +822,14 @@ describe.concurrent("started as node", () => {
     expect(await node({}, ["-p", "-", "a"], "process.argv[2]")).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
   });
 
+  test("--v8-options lists the options and does not read stdin", async () => {
+    const { stdout, ...rest } = await node({}, ["--v8-options"], "process.exit(3)");
+    // As the v8flags package reads it.
+    const names = stdout.slice(stdout.indexOf("\nOptions:")).match(/(?<=^\s\s)--[\w-]+/gm);
+    expect(names).toEqual(expect.arrayContaining(["--expose-gc", "--max-old-space-size"]));
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+  });
+
   test("--check parses and does not run", async () => {
     const files = { "good.js": "throw 1", "bad.js": "var foo bar;" };
     expect(await node(files, ["-c", "good.js"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });

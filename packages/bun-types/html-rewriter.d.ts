@@ -133,6 +133,8 @@ declare namespace HTMLRewriterTypes {
  *
  * Use it to rewrite URLs, add meta tags, remove elements, or add elements to the head.
  *
+ * It reads a stream of tokens and builds no document tree. Do not use it as the only filter for HTML that you do not trust.
+ *
  * @example
  * ```ts
  * const rewriter = new HTMLRewriter().on('a[href]', {

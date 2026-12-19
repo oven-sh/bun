@@ -1812,6 +1812,7 @@ describe("bundler", () => {
         ifBlock: `if (typeof module === "undefined") { var module = {} } exports.a = module.require("./b.cjs")`,
         ifElse: `if (module) {} else { var module = {} } exports.a = module.require("./b.cjs")`,
         beforeVar: `exports.a = module.require("./b.cjs"); var module = {}`,
+        afterLegalComment: `/*! b */ exports.a = module.require("./b.cjs"); var module = {}`,
         beforeSecondVar: `var x, module = module || {}; exports.a = module.require("./b.cjs"); var module = {}`,
         // These replace `module`.
         own: `var module = { require: () => "b" }; exports.a = module.require("./missing")`,
@@ -1821,6 +1822,9 @@ describe("bundler", () => {
         ownInPattern: `var { module } = { module: { require: () => "b" } }; exports.a = module.require("./missing")`,
         ownInAnd: `var module = typeof module === "undefined" && module || { require: () => "b" }; exports.a = module.require("./missing")`,
         ownRequire: `var module = typeof module === "object" && module || {}; module.require = () => "b"; exports.a = module.require("./missing")`,
+        ownRequireLater: `var module = typeof module === "object" && module || {}; function f() { return module.require("./missing") } module.require = () => "b"; exports.a = f()`,
+        ownRequireInPattern: `if (module) {} else { var module = {} } function f() { return module.require("./missing") } [module["require"]] = [() => "b"]; exports.a = f()`,
+        ownInField: `class A { x = module.require("./missing") } var module = { require: () => "b" }; exports.a = new A().x`,
         // These did not fail the build before either.
         missing: `var module = module || {}; exports.a = globalThis.x ? module.require("./missing") : "b"`,
         missingInAnd: `var module = typeof module === "object" && module || {}; exports.a = globalThis.x ? module.require("./missing") : "b"`,
@@ -1846,6 +1850,12 @@ describe("bundler", () => {
       });
     }
   }
+  // This was too deep for a function that calls itself for each operator. Running it would need too much memory.
+  itBundled("cjs2esm/VarModuleWithLongChain", {
+    files: {
+      "/entry.cjs": `var module = ${Buffer.alloc(60_000 * 16, "globalThis.x || ").toString()}{}; exports.a = 1`,
+    },
+  });
   // "var module" is the parameter of the CommonJS wrapper again, so these files need no wrapper either.
   for (const minifySyntax of [false, true]) {
     const files = {

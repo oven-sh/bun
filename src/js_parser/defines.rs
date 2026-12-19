@@ -35,6 +35,8 @@ bitflags::bitflags! {
         /// "a.b" matches, but "a['b']" and "a?.b" do not. Bun inlines environment variables that no
         /// `--define` names, and programs use those forms to read them at run time.
         const ONLY_MATCHES_PLAIN_DOT = 1 << 3;
+        /// Set by `insert_in_specifiers`.
+        const ONLY_IN_SPECIFIERS = 1 << 4;
     }
 }
 
@@ -86,6 +88,7 @@ pub struct Define {
     dots_filter: DotFilter,
     pub(crate) has_non_ascii_dot: bool,
     pub drop_debugger: bool,
+    pub(crate) has_specifier_defines: bool,
     /// The environment variables whose values are in the table. `user_hash` has them with their values.
     pub inlined_variables: Vec<Box<[u8]>>,
     /// Only a build has any, so `user_hash` leaves them out.
@@ -215,6 +218,14 @@ impl Define {
             }
             None => defines.push(DotDefine { parts, data }),
         }
+    }
+
+    /// Like `insert`, but `key` is only replaced in the path of a `require()`, `require.resolve()`
+    /// or `import()`. A condition that chooses between paths keeps it, so each path gets an import record.
+    pub fn insert_in_specifiers(&mut self, key: &[&[u8]], mut data: DefineData) {
+        self.has_specifier_defines = true;
+        data.flags |= DefineFlags::ONLY_IN_SPECIFIERS;
+        self.insert(key, data);
     }
 
     /// Order-independent, length-prefixed hash of the three inputs. `None` when all are empty.

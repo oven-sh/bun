@@ -1067,6 +1067,44 @@ describe.concurrent("the original of a mocked module", () => {
     );
   });
 
+  describe("of a builtin, which its own factory gets from require()", () => {
+    const specifiers = ["node:os", "bun:sqlite", "bun:ffi", "ws", "undici", "node-fetch"];
+    const files = (factory: (specifier: string, index: number) => string) =>
+      Object.fromEntries(
+        specifiers.map((specifier, index) => [
+          `${index}.test.ts`,
+          `
+            import { expect, jest, test, vi } from "bun:test";
+            import * as mocked from "${specifier}";
+            const seen = vi.hoisted(() => ({}));
+            ${factory(specifier, index)}
+            test("${specifier}", () => {
+              expect(mocked.extra).toBe("mocked");
+              expect(seen.original.extra).toBeUndefined();
+              expect(seen.original).toBe(jest.requireActual("${specifier}"));
+              for (const name of Object.keys(seen.original)) expect(mocked[name]).toBe(seen.original[name]);
+            });
+          `,
+        ]),
+      );
+    const returned = `{ ...seen.original, extra: "mocked" }`;
+
+    test.each([
+      ["jest.mock()", s => `jest.mock("${s}", () => { seen.original = require("${s}"); return ${returned}; });`],
+      ["vi.mock()", s => `vi.mock("${s}", () => { seen.original = require("${s}"); return ${returned}; });`],
+      [
+        "a file that the factory loads",
+        (s, index) => `vi.mock("${s}", () => { seen.original = require("./load${index}.cjs"); return ${returned}; });`,
+      ],
+    ] as [string, (specifier: string, index: number) => string][])("%s", async (_, factory) => {
+      const loaded = specifiers.map((specifier, index) => [
+        `load${index}.cjs`,
+        `module.exports = require("${specifier}");`,
+      ]);
+      await expectFixturesToPass({ ...files(factory), ...Object.fromEntries(loaded) }, specifiers.length);
+    });
+  });
+
   test.each(["mock.module", "vi.mock", "jest.mock"])(
     "require() returns the mock of %s() with an async factory that awaits nothing itself",
     async mockModule => {

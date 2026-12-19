@@ -1,0 +1,171 @@
+---
+title: Write end-to-end browser tests with Bun.WebView
+sidebarTitle: Browser tests with WebView
+mode: center
+---
+
+[`Bun.WebView`](/runtime/webview) drives a headless browser from Bun. To use it with Bun's test runner, put the browser setup in a [fixture](/test/writing-tests#fixtures). Each test then receives a `view` and navigates it with a path.
+
+<Warning>`Bun.WebView` is experimental and may change in future releases.</Warning>
+
+---
+
+Create a module that exports a `test` function with three fixtures. This example expects `./app` to export an object with your app's `fetch` handler.
+
+```ts browser.ts icon="/icons/typescript.svg"
+import { test as base } from "bun:test";
+import { app } from "./app";
+
+type Fixtures = {
+  baseURL: string;
+  view: Bun.WebView;
+  goto: (path: string) => Promise<void>;
+};
+
+export const test = base.extend<Fixtures>({
+  baseURL: [
+    async ({}, use) => {
+      const server = Bun.serve({ port: 0, fetch: app.fetch });
+      await use(server.url.href);
+      await server.stop(true);
+    },
+    { scope: "file" },
+  ],
+
+  view: async ({ task }, use) => {
+    const logs: unknown[][] = [];
+    await using view = new Bun.WebView({
+      width: 1280,
+      height: 720,
+      console: (...args) => logs.push(args),
+    });
+
+    await use(view);
+
+    if (task.result.state === "fail") {
+      const name = task.name.replace(/[^\w-]+/g, "-");
+      await Bun.write(`test-results/${name}.png`, await view.screenshot());
+      for (const args of logs) console.log("[page]", ...args);
+    }
+  },
+
+  goto: async ({ view, baseURL }, use) => {
+    await use(path => view.navigate(new URL(path, baseURL).href));
+  },
+});
+```
+
+- `baseURL` starts your app's server once per test file and stops it after the file's last test. With `port: 0`, the operating system picks a free port, so test files that run [in parallel](/test/parallel) each get their own server. `server.stop(true)` also closes the connections that the browser keeps open.
+- `view` opens a view for each test that uses it. `await using` closes the view when the fixture returns. Set the viewport and the [backend](/runtime/webview#backends) here.
+- `goto` resolves a path against `baseURL`, so a test navigates with `goto("/")`.
+
+The code after `use(view)` runs when the test is done. If the test failed, the fixture saves a screenshot to `test-results/` and prints the page's [`console` calls](/runtime/webview#console-capture).
+
+---
+
+Import `test` from that module in your test files.
+
+```ts menu.test.ts icon="/icons/typescript.svg"
+import { expect } from "bun:test";
+import { test } from "./browser";
+
+test("opens the menu", async ({ view, goto }) => {
+  await goto("/");
+  await view.click("button[aria-expanded]");
+
+  await expect.poll(() => view.evaluate("document.querySelector('nav').hidden")).toBe(false);
+  await expect.poll(() => view.evaluate("document.querySelector('nav').textContent")).toContain("Home");
+});
+```
+
+`view.click(selector)` waits until the element is clickable. To wait for the page to reach a state, pass a function to [`expect.poll()`](/test/writing-tests#polling). `expect.poll()` calls `view.evaluate()` again until the matcher passes, or fails the test after its `timeout` (1 second by default).
+
+---
+
+Run the tests.
+
+```sh terminal icon="terminal"
+bun test
+```
+
+---
+
+## Start the app with a command
+
+If a command starts your app, start it once for the whole run from a script. The script waits until the server answers, then runs `bun test` with the URL in an environment variable.
+
+```ts e2e.ts icon="/icons/typescript.svg"
+const baseURL = "http://localhost:3000";
+
+// The command that starts your app.
+await using server = Bun.spawn(["bun", "server.ts"], {
+  stdout: "inherit",
+  stderr: "inherit",
+});
+
+async function isUp() {
+  const response = await fetch(baseURL).catch(() => null);
+  return response?.ok === true;
+}
+
+const deadline = Date.now() + 30_000;
+while (!(await isUp())) {
+  if (Date.now() > deadline) throw new Error(`${baseURL} did not answer within 30 seconds`);
+  await Bun.sleep(100);
+}
+
+const tests = Bun.spawn(["bun", "test", ...process.argv.slice(2)], {
+  env: { ...process.env, BASE_URL: baseURL },
+  stdio: ["inherit", "inherit", "inherit"],
+});
+process.exitCode = await tests.exited;
+```
+
+`await using` stops the server when the script ends, including when the wait throws.
+
+---
+
+In `browser.ts`, replace the `baseURL` fixture with the value from the environment. A fixture that isn't a function is passed to the test as is.
+
+```ts browser.ts icon="/icons/typescript.svg"
+export const test = base.extend<Fixtures>({
+  baseURL: process.env.BASE_URL ?? "http://localhost:3000",
+  // ...
+});
+```
+
+---
+
+Run the script. It passes its arguments on to `bun test`.
+
+```sh terminal icon="terminal"
+bun e2e.ts --parallel
+```
+
+---
+
+## Storage on the Chrome backend
+
+With the Chrome backend, Bun starts one browser for each Bun process, and every view is a tab in it. A view can read the cookies, `localStorage` and IndexedDB data that an earlier view wrote for the same origin, even after that view closed.
+
+To start each test with empty storage, clear the origin's data in the `view` fixture, before `use(view)`. [`view.cdp()`](/runtime/webview#cdp) needs one navigation first.
+
+```ts browser.ts icon="/icons/typescript.svg"
+  view: async ({ task, baseURL }, use) => {
+    // ...
+    await view.navigate("about:blank");
+    await view.cdp("Storage.clearDataForOrigin", {
+      origin: new URL(baseURL).origin,
+      storageTypes: "all",
+    });
+
+    await use(view);
+    // ...
+  },
+```
+
+`Storage.clearDataForOrigin` also clears the cookies, `localStorage` and IndexedDB data of the views that are open. Use it for tests that run one at a time, not for tests in the same file that run with [`test.concurrent`](/test#concurrent-test-execution).
+
+---
+
+See [`Bun.WebView`](/runtime/webview) for everything a view can do, and [Fixtures](/test/writing-tests#fixtures) for scopes and options.

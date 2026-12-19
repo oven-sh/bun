@@ -395,6 +395,10 @@ export const GuidesList = () => {
             href: "/guides/test/happy-dom",
           },
           {
+            title: "Write end-to-end browser tests with Bun.WebView",
+            href: "/guides/test/webview",
+          },
+          {
             title: "Set a per-test timeout with the Bun test runner",
             href: "/guides/test/timeout",
           },

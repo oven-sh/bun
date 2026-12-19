@@ -563,7 +563,7 @@ function spawnSync(file, args, options?): SpawnSyncResult {
   const stdio = options.stdio || "pipe";
   const bunStdio = getBunStdioFromOptions(stdio, true);
   const stdioLength = bunStdio.length;
-  const extraOutput: (Buffer | null)[] | undefined = stdioLength > 3 ? [] : undefined;
+  const extraOutput: (Buffer | undefined)[] | undefined = stdioLength > 3 ? [] : undefined;
 
   var { input } = options;
   if (input) {
@@ -672,7 +672,7 @@ function spawnSync(file, args, options?): SpawnSyncResult {
   }
   if (exitedDueToMaxBuffer && error == null) {
     result.error = new SystemError(
-      "spawnSync " + options.file + " ENOBUFS (stdout or stderr buffer reached maxBuffer size limit)",
+      "spawnSync " + options.file + " ENOBUFS",
       options.file,
       "spawnSync " + options.file,
       enobufsErrorCode(),

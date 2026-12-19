@@ -162,9 +162,10 @@ bitflags::bitflags! {
     #[derive(Clone, Copy, Default)]
     pub struct Flags: u8 {
         const IS_SYNC                      = 1 << 0;
-        /// Nobody asked for what `extra_outputs` read: it is dropped, and the read ends with the process.
-        const DISCARDS_EXTRA_OUTPUTS       = 1 << 1;
         const HAS_STDIN_DESTRUCTOR_CALLED  = 1 << 2;
+        /// Nobody asked for what `extra_outputs` read. It is dropped, and the call does not wait for the end of
+        /// these pipes: it reads them for as long as it waits for the process, stdout and stderr.
+        const DISCARDS_EXTRA_OUTPUTS       = 1 << 3;
         /// The `signal` option fired and `kill_signal` was sent; `on_process_exit` closes
         /// pipe readers instead of waiting on EOF a grandchild may never send.
         const ABORT_SIGNAL_KILLED          = 1 << 7;
@@ -299,9 +300,8 @@ impl Subprocess {
             return true;
         }
 
-        self.extra_outputs
-            .iter()
-            .any(|out| out.get().has_pending_activity())
+        !(self.flags.get()).contains(Flags::DISCARDS_EXTRA_OUTPUTS)
+            && (self.extra_outputs.iter()).any(|out| out.get().has_pending_activity())
     }
 
     pub(crate) fn close_stdin_buffer(&self) {
@@ -612,9 +612,6 @@ impl Subprocess {
             + self.stdin.get().memory_cost()
             + self.stdout.get().memory_cost()
             + self.stderr.get().memory_cost()
-            + (self.extra_outputs.iter())
-                .map(|out| out.get().memory_cost())
-                .sum::<usize>()
     }
 
     pub(crate) fn on_process_exit(&self, status: &Status, rusage: &Rusage) {
@@ -676,16 +673,6 @@ impl Subprocess {
         for out in [&self.stdout, &self.stderr] {
             if let Some(pipe) = out.get().pipe() {
                 pipe.resume();
-            }
-        }
-        let discards = (self.flags.get()).contains(Flags::DISCARDS_EXTRA_OUTPUTS);
-        for out in self.extra_outputs.iter() {
-            if let Some(pipe) = out.get().pipe() {
-                if discards {
-                    pipe.close();
-                } else {
-                    pipe.resume();
-                }
             }
         }
 

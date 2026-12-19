@@ -3,14 +3,23 @@ use core::ptr::NonNull;
 
 use bun_ptr::RefPtr;
 
-/// The bytes that a subprocess may still write to its stdout or stderr pipe.
+/// The bytes that a subprocess may still write to the pipes that are read against this budget.
 #[derive(bun_ptr::CellRefCounted)]
 pub struct MaxBuf {
     ref_count: Cell<u32>,
     kind: Kind,
-    /// Not the reader's owner, which is a `FileReader` once script has asked for the stream.
-    owner: Cell<Option<Owner>>,
+    state: Cell<State>,
     remaining_bytes: Cell<i64>,
+}
+
+#[derive(Copy, Clone)]
+enum State {
+    /// Not the reader's owner, which is a `FileReader` once script has asked for the stream.
+    Owned(Owner),
+    /// The owner is gone, and the limit with it.
+    Disowned,
+    /// The owner was told that the budget is gone. No reader of the budget reads after that.
+    Exhausted,
 }
 
 /// The `Subprocess`, and how it is told that the budget is gone.
@@ -34,7 +43,7 @@ impl OwnerRef {
         OwnerRef(RefPtr::new(MaxBuf {
             ref_count: Cell::new(1),
             kind,
-            owner: Cell::new(Some(owner)),
+            state: Cell::new(State::Owned(owner)),
             remaining_bytes: Cell::new(bytes),
         }))
     }
@@ -46,12 +55,14 @@ impl OwnerRef {
 
 impl Drop for OwnerRef {
     fn drop(&mut self) {
-        self.0.owner.set(None);
+        if let State::Owned(_) = self.0.state.get() {
+            self.0.state.set(State::Disowned);
+        }
     }
 }
 
 impl MaxBuf {
-    /// `true` if the budget is gone and the owner has just been told, which happens once.
+    /// `true` if the budget is gone and the owner has been told, which happens once.
     pub(crate) fn on_read_bytes(&self, bytes: u64) -> bool {
         let delta = i64::try_from(bytes).unwrap_or(0);
         let remaining = self.remaining_bytes.get().checked_sub(delta).unwrap_or(-1);
@@ -59,12 +70,17 @@ impl MaxBuf {
         if remaining >= 0 {
             return false;
         }
-        let Some(owner) = self.owner.take() else {
-            return false;
-        };
-        // SAFETY: `OwnerRef::new`'s contract. Its drop would have cleared `self.owner`.
-        unsafe { (owner.on_overflow)(owner.ptr, self.kind) };
-        true
+        if let State::Owned(owner) = self.state.get() {
+            self.state.set(State::Exhausted);
+            // SAFETY: `OwnerRef::new`'s contract. Its drop would have made the state `Disowned`.
+            unsafe { (owner.on_overflow)(owner.ptr, self.kind) };
+        }
+        self.is_exhausted()
+    }
+
+    /// `true` once another reader of the budget has used it up: this one reads nothing more.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        matches!(self.state.get(), State::Exhausted)
     }
 
     /// Trims `len` to the remaining budget plus `OVERREAD_ALLOWANCE`: unclamped,
@@ -118,8 +134,10 @@ mod tests {
         let owner = budget(1, &overflows);
         let (a, b) = (owner.for_reader(), owner.for_reader());
         assert!(!a.on_read_bytes(1));
+        assert!(!a.is_exhausted());
         assert!(b.on_read_bytes(1));
-        assert!(!a.on_read_bytes(1));
+        assert!(a.is_exhausted());
+        assert!(a.on_read_bytes(1));
         drop((a, b));
         assert_eq!(overflows.get(), 1);
     }

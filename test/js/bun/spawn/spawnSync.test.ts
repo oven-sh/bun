@@ -1,5 +1,19 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, bunRun, isLinux, isMusl, isPosix, isRoot, isWindows, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  emptyProcessMaxRSS,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMusl,
+  isPosix,
+  isRoot,
+  isWindows,
+  runFixtureMaxRSS,
+  tempDir,
+} from "harness";
 import { totalmem } from "os";
 import { join } from "path";
 describe("spawnSync", () => {
@@ -378,4 +392,43 @@ describe("a pipe at stdio index >= 3", () => {
       exitedDueToTimeout: result.exitedDueToTimeout,
     }).toEqual({ exitCode: 0, stdout: "done", exitedDueToTimeout: false });
   });
+
+  // The call waits for the descendant, which holds stdout. It must not close the pipe that the descendant writes to
+  // first: `kill -0` fails when the call has seen the child exit.
+  it.skipIf(isWindows)("spawnSync leaves the pipe open for a descendant that it waits for on stdout", () => {
+    const result = Bun.spawnSync({
+      cmd: ["/bin/sh", "-c", "(while kill -0 $$; do :; done; echo ready >&3; echo result) 2>/dev/null & exit 0"],
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
+      env: bunEnv,
+      timeout: 4000,
+    });
+    expect({
+      exitCode: result.exitCode,
+      stdout: result.stdout.toString(),
+      exitedDueToTimeout: result.exitedDueToTimeout,
+    }).toEqual({ exitCode: 0, stdout: "result\n", exitedDueToTimeout: false });
+  });
+
+  // Windows: what one turn of the loop reads from a pipe has no bound that this test could name.
+  it.skipIf(isWindows)(
+    "spawnSync does not keep what the child writes to the pipe",
+    async () => {
+      const payload = 128 * 1024 * 1024;
+      const fixture = `
+      const { exitCode, stdout, exitedDueToTimeout } = Bun.spawnSync({
+        cmd: ["/bin/sh", "-c", "head -c ${payload} /dev/zero >&3; printf done"],
+        stdio: ["ignore", "pipe", "ignore", "pipe"],
+        timeout: 10000,
+      });
+      console.log(JSON.stringify({ exitCode, stdout: stdout.toString(), exitedDueToTimeout }));
+    `;
+      const [fixtureMaxRSS, baselineMaxRSS] = await Promise.all([
+        runFixtureMaxRSS(fixture, { exitCode: 0, stdout: "done", exitedDueToTimeout: false }),
+        emptyProcessMaxRSS(),
+      ]);
+      // A call that keeps the bytes holds all of the payload when the child exits.
+      expect((fixtureMaxRSS - baselineMaxRSS) / 1024 / 1024).toBeLessThan(isASAN || isDebug ? 96 : 64);
+    },
+    30_000,
+  );
 });

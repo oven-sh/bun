@@ -346,7 +346,8 @@ fn spawn_maybe_sync(
         stdio[2] = Stdio::Pipe;
     }
     let mut lazy = false;
-    // `node:child_process` passes an array under a private name: what each pipe above stderr read is pushed to it.
+    // `node:child_process` passes an array under a private name: an entry is pushed to it for each stdio slot above
+    // stderr, which is what the pipe at that slot read.
     let mut sync_output = JSValue::ZERO;
     let mut on_exit_callback = JSValue::ZERO;
     let mut on_disconnect_callback = JSValue::ZERO;
@@ -453,7 +454,7 @@ fn spawn_maybe_sync(
             }
         }
 
-        if !args.is_empty() && args.is_object() {
+        if let Some(options) = args.get_object() {
             // Reject terminal option on spawnSync
             if flavor == Flavor::Sync {
                 if args.get_truthy(cx.global(), "terminal")?.is_some() {
@@ -584,7 +585,7 @@ fn spawn_maybe_sync(
                         }
                         if flavor == Flavor::Sync && !extra_fds.is_empty() {
                             let array =
-                                args.fast_get(cx.global(), jsc::BuiltinName::spawnSyncOutput)?;
+                                options.fast_get(cx.global(), jsc::BuiltinName::spawnSyncOutput)?;
                             if let Some(array) = array {
                                 debug_assert!(array.js_type().is_array());
                                 sync_output = array;
@@ -1680,12 +1681,7 @@ fn spawn_maybe_sync(
             let error = output.with_mut(|s| s.take_read_error());
             read_error = read_error.or(error);
             let bytes = output.with_mut(|s| s.to_buffered_value(cx.global()))?;
-            let entry = if bytes.is_undefined() {
-                JSValue::NULL
-            } else {
-                bytes
-            };
-            sync_output.push(cx.global(), entry)?;
+            sync_output.push(cx.global(), bytes)?;
         }
     }
     let resource_usage = subprocess.create_resource_usage_object(cx.global());

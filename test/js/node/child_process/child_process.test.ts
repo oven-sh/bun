@@ -2619,7 +2619,13 @@ describe("a pipe at stdio index >= 3 of a sync spawn", () => {
       ]),
       { stdio, env: bunEnv, timeout },
     );
-    expect({ status, signal, error, lengths: lengths(output), intact: Buffer.alloc(size, "c").equals(output?.[3]!) }).toEqual({
+    expect({
+      status,
+      signal,
+      error,
+      lengths: lengths(output),
+      intact: Buffer.alloc(size, "c").equals(output?.[3]!),
+    }).toEqual({
       status: 0,
       signal: null,
       error: undefined,
@@ -2710,7 +2716,12 @@ describe("a pipe at stdio index >= 3 of a sync spawn", () => {
       maxBuffer: 2 * size,
       timeout,
     });
-    expect({ status, signal, error, output: output?.map((entry, fd) => (fd === 3 ? input.equals(entry!) : entry)) }).toEqual({
+    expect({
+      status,
+      signal,
+      error,
+      output: output?.map((entry, fd) => (fd === 3 ? input.equals(entry!) : entry)),
+    }).toEqual({
       status: 0,
       signal: null,
       error: undefined,
@@ -2744,6 +2755,23 @@ describe("a pipe at stdio index >= 3 of a sync spawn", () => {
         });
       }
     }
+
+    // The read that crosses the limit ends every read of the call: what the other pipes hold by then is not read.
+    // A read is 64 KiB at most.
+    it.skipIf(isWindows)("the call keeps at most one read above the limit when the child floods every pipe", () => {
+      const flood = [1, 2, 3].map(fd => `head -c 50000000 /dev/zero >&${fd} & `).join("");
+      const { error, output } = spawnSync("/bin/sh", ["-c", `${flood}wait`], { stdio, env: bunEnv, maxBuffer });
+      const kept = lengths(output)!.reduce((sum: number, length) => sum + (length ?? 0), 0);
+      expect({
+        error: (error as NodeJS.ErrnoException)?.code,
+        over: kept > maxBuffer,
+        oneRead: kept <= maxBuffer + 64 * 1024,
+      }).toEqual({
+        error: "ENOBUFS",
+        over: true,
+        oneRead: true,
+      });
+    });
   });
 
   // The descendant has nothing of the call but the pipe. It reads the pipe, which never has a byte for it, so it

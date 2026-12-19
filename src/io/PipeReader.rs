@@ -194,6 +194,13 @@ impl BufferedReader {
             .map_or(len, |maxbuf| maxbuf.clamp_read_len(len))
     }
 
+    /// `true` once another reader has used up the `maxBuffer` budget that this one shares.
+    fn is_max_buffer_exhausted(&self) -> bool {
+        self.maxbuf
+            .get()
+            .is_some_and(|maxbuf| maxbuf.is_exhausted())
+    }
+
     /// Charges `bytes_read` against the `maxBuffer` budget; `true` once it is gone. The overflow callback only kills the child, so the caller must also stop reading.
     fn charge_max_buffer(&self, bytes_read: usize) -> bool {
         self.maxbuf
@@ -665,6 +672,9 @@ impl PosixBufferedReader {
     fn read_once(&self, file_type: FileType, fd: Fd, mut buf: BorrowedCursor<'_, u8>) -> ReadOnce {
         if self.limit.reached() {
             return ReadOnce::Stop(Stop::Eof);
+        }
+        if self.is_max_buffer_exhausted() {
+            return ReadOnce::Stop(Stop::OverBudget);
         }
         match self.sys_read(file_type, fd, &mut buf) {
             sys::Result::Ok(0) => ReadOnce::Stop(Stop::Eof),
@@ -1174,6 +1184,8 @@ impl WindowsBufferedReader {
             Some(IoEvent::Write(_)) => unreachable!("a write was passed to a reader"),
         };
         let has_more = match event {
+            // This read was in flight when another reader used up the budget.
+            ReadEvent::Data(_) if self.is_max_buffer_exhausted() => false,
             ReadEvent::Data(data) => {
                 let has_more = self.charge(data.len());
                 self.append(data);

@@ -5,6 +5,7 @@ import net from "node:net";
 import { text } from "node:stream/consumers";
 import tls from "node:tls";
 import { pathToFileURL } from "node:url";
+import { key, leaf, middle, root } from "../../system/peers/network.json";
 
 const log = (...values) => console.log(JSON.stringify(values));
 const nothing = () => {};
@@ -285,6 +286,25 @@ const CASES = {
     ]) {
       using second = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => response });
       log((await fetch(second.url, { decompress: false })).headers.get("content-encoding"));
+    }
+  },
+  async plainListenersAfterUpgrade() {
+    for (const event of ["data", "readable"]) {
+      const heard = [];
+      const server = net.createServer(socket =>
+        socket.on(event, (bytes = socket.read()) => {
+          if (!bytes || heard.push(bytes.length) > 1) return;
+          socket.write("go", () =>
+            new tls.TLSSocket(socket, { isServer: true, key, cert: leaf + middle }).on("data", function (bytes) {
+              this.end(bytes);
+            }),
+          );
+        }),
+      );
+      const socket = net.connect(await portOf(server), "127.0.0.1");
+      (socket.write("start"), await once(socket, "data"));
+      const secure = tls.connect({ socket, ca: root, servername: "b.a.test" });
+      (secure.write("secret"), log(await text(secure), heard));
     }
   },
 };

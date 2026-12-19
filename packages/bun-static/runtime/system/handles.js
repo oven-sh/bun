@@ -261,4 +261,13 @@ function sendSocket(socket, keepsOpen) {
   return { native, type: "net.Socket", fd: native.fd, closes: !keepsOpen };
 }
 
-module.exports = { Handle, listen, sendServer, sendSocket };
+/** The engine's TLS reads one of these sockets as a stream. Those who have read it so far must not hear what follows. */
+function endPlainText(socket, wrap) {
+  const names = socket?._handle instanceof Handle ? ["data", "readable"] : [];
+  const earlier = names.map(name => socket.rawListeners(name));
+  const made = wrap();
+  names.forEach((name, n) => earlier[n].forEach(listener => socket.removeListener(name, listener)));
+  return made;
+}
+
+module.exports = { Handle, endPlainText, listen, sendServer, sendSocket };

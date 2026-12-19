@@ -53,11 +53,11 @@ export const patches: Area["patches"] = {
     ["new Server(", `new ($inEngine("node:tls.Server"))(`],
     [
       /^function TLSSocket\(.*/m,
-      `$& const asked = options ?? (socket && !hasStreamMethods(socket) && socket); if (asked?.isServer || asked?.pskCallback) return $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket);`,
+      `$& const asked = options ?? (socket && !hasStreamMethods(socket) && socket); if (asked?.isServer || asked?.pskCallback) return require("./handles").endPlainText(socket, () => $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket));`,
     ],
     [
       "let normal = normalizeConnectArgs(args);",
-      `$& if (normal[0].pskCallback) return $inEngine("node:tls.connect")(...args);`,
+      `$& if (normal[0].pskCallback) return require("./handles").endPlainText(normal[0].socket, () => $inEngine("node:tls.connect")(...args));`,
     ],
     [/this\.context = newNativeSecureContext.*/, `$& $prelude.crossesAs(this, require("./tls").makeSecureContext);`],
     [/\$ERR_TLS_CERT_ALTNAME_INVALID\(.*\)/, "Object.assign($&, { reason, host: hostname, cert })"],

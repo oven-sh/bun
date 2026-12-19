@@ -676,11 +676,7 @@ process.send("ready");
 );
 
 // Forks job.*, runs `act` on the worker, and prints what the primary saw of it. Both sides log to stdout.
-async function runWorker(
-  act: string,
-  job: Record<string, string>,
-  settings: { execArgv?: string[]; silent?: boolean } = {},
-) {
+async function runWorker(act: string, job: Record<string, string>, settings: { execArgv?: string[] } = {}) {
   using dir = tempDir("cluster-one-worker", {
     "primary.js": `
 const cluster = require("node:cluster");
@@ -724,6 +720,8 @@ process.on("exit", () => {
   while (!process.getBuiltinModule("node:fs").existsSync("disconnected") && Date.now() < deadline);
 });`;
 
+const imported = { "imported.mjs": `export function exitBehindDisconnect() {${exitBehindDisconnect}}` };
+
 describe.concurrent("worker.disconnect() right after fork()", () => {
   test("lets the worker say that it is online and send", async () => {
     const job = { "job.js": `${exitBehindDisconnect} require("node:cluster"); process.send("ready");` };
@@ -762,17 +760,33 @@ describe.concurrent("worker.disconnect() right after fork()", () => {
     });
   });
 
-  test("keeps the events of the channel for a first listener that comes late", async () => {
+  // The entry point of a worker loads over turns of the event loop, and the channel is open from before it.
+  test("keeps the events of the channel for an entry point that is still loading", async () => {
     const job = {
-      "job.js": `${whenDisconnected}
-      disconnected.then(async () => {
-        const { once } = require("node:events");
-        process.on("disconnect", () => console.log("worker: disconnect"));
-        for (let i = 0; i < 2; i++) console.log((await once(process, "message"))[0]);
-      });`,
+      "job.mjs": `import { exitBehindDisconnect } from "./imported.mjs";
+      exitBehindDisconnect();
+      process.on("disconnect", () => console.log("worker: disconnect"));
+      process.on("message", message => console.log(message));`,
+      ...imported,
     };
     expect(await runWorker(`worker.send("a"); worker.send("b"); worker.disconnect();`, job)).toEqual({
       stdout: ["a", "b", "worker: disconnect", "online, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a first listener that comes late gets nothing of what came before it, as in Node", async () => {
+    const job = {
+      "job.js": `${whenDisconnected}
+      disconnected.then(() => {
+        process.on("disconnect", () => console.log("worker: disconnect"));
+        process.on("message", message => console.log(message));
+        require("node:cluster").worker.on("message", message => console.log(message));
+      });`,
+    };
+    expect(await runWorker(`worker.send("a"); worker.send("b"); worker.disconnect();`, job)).toEqual({
+      stdout: ["online, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
@@ -847,13 +861,14 @@ describe.concurrent("a worker is set up before its program runs", () => {
       const forked = require("node:child_process").spawnSync(process.execPath, ["-e", isWorker]).stdout.toString().trim();
       const { Worker, isMainThread, parentPort } = require("node:worker_threads");
       if (isMainThread) {
-        new Worker(__filename).once("message", thread => process.send("spawned " + spawned + ", forked " + forked + ", " + thread));
+        new Worker(__filename).once("message", thread => process.send([spawned, forked, ...thread].join(", ")));
       } else {
-        parentPort.postMessage("thread is primary " + require("node:cluster").isPrimary);
+        parentPort.postMessage([spawned, forked, require("node:cluster").isPrimary]);
       }`,
     };
+    // Of the main thread, then of a Worker: a Bun.spawn child, a child_process child, and the Worker's cluster.isPrimary.
     expect(await runWorker(`worker.once("message", () => worker.disconnect());`, job)).toEqual({
-      stdout: ["online, spawned false, forked false, thread is primary true, disconnect, exit 0"],
+      stdout: ["online, false, false, false, false, true, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
@@ -875,38 +890,95 @@ describe.concurrent("a worker is set up before its program runs", () => {
     });
   });
 
-  test("a first listener on cluster.worker gets what the channel kept", async () => {
+  test("a worker has the listeners of its set-up, and cluster.worker hears a message first", async () => {
     const job = {
-      "job.js": `${whenDisconnected}
-      disconnected.then(() => require("node:cluster").worker.on("message", message => console.log(message)));`,
+      "job.js": `${exitBehindDisconnect}
+      const { worker } = require("node:cluster");
+      console.log(JSON.stringify([worker.eventNames(), process.listenerCount("message"), process.listenerCount("disconnect")]));
+      const heard = [];
+      process.on("message", () => heard.push("process"));
+      worker.on("message", () => heard.push("cluster.worker"));
+      process.on("message", () => process.send(heard.join(", ")));`,
     };
-    expect(await runWorker(`worker.send("a"); worker.send("b"); worker.disconnect();`, job)).toEqual({
-      stdout: ["a", "b", "online, disconnect, exit 0"],
+    expect(await runWorker(`worker.send("a"); worker.once("message", () => worker.disconnect());`, job)).toEqual({
+      stdout: ["[[],1,1]", "online, cluster.worker, process, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
   });
 
-  test("a worker that runs bun test", async () => {
+  test("a worker that only listens for 'disconnect' hears the request of the primary", async () => {
     const job = {
-      "job.test.js": `${exitBehindDisconnect}
-      const { test } = require("bun:test");
-      test("in a worker", async () => {
-        const disconnected = new Promise(resolve => process.once("disconnect", resolve));
-        process.send("NODE_UNIQUE_ID" in process.env);
-        await disconnected;
-      });`,
+      "job.js": `${exitBehindDisconnect} process.on("disconnect", () => console.log("worker: disconnect"));`,
+    };
+    expect(await runWorker(`worker.once("online", () => worker.disconnect());`, job)).toEqual({
+      stdout: ["worker: disconnect", "online, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a preload that waits for its server to listen gets the answer of the primary", async () => {
+    const job = {
+      "job.js": `${exitBehindDisconnect} process.send("ready");`,
+      "preload.mjs": `import { createServer } from "node:http";
+      const server = createServer();
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      console.log(server.listening);`,
     };
     const act = `worker.once("message", () => worker.disconnect());`;
-    expect(await runWorker(act, job, { execArgv: ["test"], silent: true })).toEqual({
-      stdout: ["online, false, disconnect, exit 0"],
+    expect(await runWorker(act, job, { execArgv: ["--import", "./preload.mjs"] })).toEqual({
+      stdout: ["true", "online, ready, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a preload that waits for a message gets it", async () => {
+    const job = {
+      "job.js": `${exitBehindDisconnect} process.send("ready");`,
+      "preload.mjs": `import { once } from "node:events";
+      console.log((await once(process, "message"))[0]);`,
+    };
+    const act = `worker.send("for the preload"); worker.once("message", () => worker.disconnect());`;
+    expect(await runWorker(act, job, { execArgv: ["--import", "./preload.mjs"] })).toEqual({
+      stdout: ["for the preload", "online, ready, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a worker in a preload that waits for a timer exits when it loses its primary", async () => {
+    const job = {
+      "job.js": `console.log("the entry point ran");`,
+      "preload.mjs": `process.on("exit", code => console.log("worker: exit " + code));
+      await new Promise(resolve => setTimeout(resolve, 60_000));`,
+    };
+    const act = `worker.once("online", () => process.exit(0));`;
+    expect(await runWorker(act, job, { execArgv: ["--import", "./preload.mjs"] })).toEqual({
+      stdout: ["online", "worker: exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a worker whose entry point does not load still hears the request of the primary", async () => {
+    const job = {
+      "job.js": `this is not JavaScript (`,
+      "preload.js": `process.on("uncaughtException", () => {});
+      ${whenDisconnected}
+      disconnected.then(() => console.log(process.connected));`,
+    };
+    const act = `worker.once("online", () => worker.disconnect());`;
+    expect(await runWorker(act, job, { execArgv: ["-r", "./preload.js"] })).toEqual({
+      stdout: ["false", "online, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
   });
 });
 
-test.skipIf(isWindows).concurrent("a worker keeps a net.Server for a first listener that comes late", async () => {
+test.skipIf(isWindows).concurrent("a worker keeps a net.Server for an entry point that is still loading", async () => {
   const send = `
   worker.send("before");
   const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
@@ -915,13 +987,13 @@ test.skipIf(isWindows).concurrent("a worker keeps a net.Server for a first liste
     worker.disconnect();
   });`;
   const job = {
-    "job.js": `${whenDisconnected}
-    disconnected.then(() => {
-      process.on("message", (message, handle) => {
-        console.log(message);
-        handle?.close();
-      });
+    "job.mjs": `import { exitBehindDisconnect } from "./imported.mjs";
+    exitBehindDisconnect();
+    process.on("message", (message, handle) => {
+      console.log(message);
+      handle?.close();
     });`,
+    ...imported,
   };
   expect(await runWorker(send, job)).toEqual({
     stdout: ["before", "server", "behind", "online, disconnect, exit 0"],
@@ -930,7 +1002,7 @@ test.skipIf(isWindows).concurrent("a worker keeps a net.Server for a first liste
   });
 });
 
-test.skipIf(isWindows).concurrent("a worker keeps a net.Socket for a first listener that comes late", async () => {
+test.skipIf(isWindows).concurrent("a worker keeps a net.Socket for an entry point that is still loading", async () => {
   const send = `
   worker.send("before");
   const net = require("node:net");
@@ -944,13 +1016,13 @@ test.skipIf(isWindows).concurrent("a worker keeps a net.Socket for a first liste
     net.connect(server.address().port, "127.0.0.1").on("data", data => events.unshift(String(data)));
   });`;
   const job = {
-    "job.js": `${whenDisconnected}
-    disconnected.then(() => {
-      process.on("message", (message, handle) => {
-        console.log(message);
-        handle?.end("written by the worker");
-      });
+    "job.mjs": `import { exitBehindDisconnect } from "./imported.mjs";
+    exitBehindDisconnect();
+    process.on("message", (message, handle) => {
+      console.log(message);
+      handle?.end("written by the worker");
     });`,
+    ...imported,
   };
   expect(await runWorker(send, job)).toEqual({
     stdout: ["before", "socket", "behind", "written by the worker, online, disconnect, exit 0"],

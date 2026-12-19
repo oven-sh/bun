@@ -854,6 +854,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             {
                 return left;
             }
+            if self.options.compiles
+                && matches!(token, T::LessThan | T::LessThanLessThan)
+                && self.has_type_arguments_behind_operand(left)
+            {
+                self.error_at_token(1005, &[b";"]);
+                if self.has_failed() {
+                    return left;
+                }
+            }
             match token {
                 T::In if self.has_context(ctx::DISALLOW_IN) => return left,
                 T::As | T::Satisfies => {
@@ -958,6 +967,25 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
             }
         }
+    }
+
+    /// At a `<` behind `left`. True if `left` ends with a type or with `++` or `--`, and type arguments begin at the `<`.
+    /// `bun run` reads them as such behind every operand, and TypeScript compares there.
+    #[cold]
+    #[inline(never)]
+    fn has_type_arguments_behind_operand(&mut self, left: ExprId) -> bool {
+        let before = self.lx.src.get(..self.prev_end() as usize);
+        let before = before.unwrap_or_default();
+        let is_read_differently = before.ends_with(b"++")
+            || before.ends_with(b"--")
+            || matches!(
+                self.f.exprs.get(left.idx()).map(|it| it.kind),
+                Some(ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. })
+            );
+        let less_than = self.pos();
+        is_read_differently
+            && self.has_type_arguments_in_expressions()
+            && self.look_ahead_parsing(|p| p.type_arguments_in_expression(less_than).is_some())
     }
 
     /// True if `e` is an unparenthesized `a || b` or `a && b`, which can't be an operand of `??`.
@@ -2298,6 +2326,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.import_expression()
             }
             _ if self.is_identifier() => {
+                if self.options.compiles && matches!(self.token(), T::Await | T::Yield) {
+                    self.refuse_name_of_operator();
+                }
                 if self.token() == T::Await {
                     self.note_await_as_a_name();
                 }

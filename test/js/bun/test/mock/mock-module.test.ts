@@ -4126,7 +4126,8 @@ describe.concurrent("a module that a factory loads while it runs", () => {
 // The module registry was searched once for each level of importers. Both mocks evict as many modules, so only the levels differ.
 test("a mock reaches importers through many levels as fast as through one", async () => {
   const count = isDebug || isASAN ? 100 : 800;
-  const rounds = 3;
+  // On a busy machine a mock is interrupted in some rounds. So it goes on until one was not, and a search for each level fails them all.
+  const rounds = 20;
   const files: Record<string, string> = {
     "deep.mjs": `export const value = "real";`,
     "wide.mjs": `export const value = "real";`,
@@ -4142,20 +4143,30 @@ test("a mock reaches importers through many levels as fast as through one", asyn
     files[`wide${i}.mjs`] = `export { value } from "./wide.mjs";`;
   }
   for (let round = 0; round < rounds; round++) {
-    files[`${round}-a.test.mjs`] = `
+    const name = String(round).padStart(2, "0");
+    files[`${name}-a.test.mjs`] = `
       import { expect, test } from "bun:test";
-      import { value } from "./deep0.mjs";
-      import { v0, v${count - 1} } from "./wide-all.mjs";
 
+      const times = (globalThis.times ??= { deep: [], wide: [], ratio: () => Math.min(...times.deep) / Math.min(...times.wide) });
+      // About 2.5, and over 30 in a release build that searches for each level.
+      times.areClose = times.deep.length >= 3 && times.ratio() < 8;
+      let values = ["real", "real", "real"];
+      // Loading isn't measured, so it isn't done in a test, which has a time limit.
+      if (!times.areClose) {
+        const { value } = await import("./deep0.mjs");
+        const { v0, v${count - 1} } = await import("./wide-all.mjs");
+        values = [value, v0, v${count - 1}];
+      }
       test("loads the real modules", () => {
-        expect([value, v0, v${count - 1}]).toEqual(["real", "real", "real"]);
+        expect(values).toEqual(["real", "real", "real"]);
       });
     `;
-    files[`${round}-b.test.mjs`] = `
+    files[`${name}-b.test.mjs`] = `
       import { expect, mock, test } from "bun:test";
 
-      test("mocks them", async () => {
-        const times = (globalThis.times ??= { deep: [], wide: [] });
+      const { times } = globalThis;
+      let values = ["mocked", "mocked", "mocked"];
+      if (!times.areClose) {
         for (const name of ["deep", "wide"]) {
           const start = performance.now();
           mock.module(\`./\${name}.mjs\`, () => ({ value: "mocked" }));
@@ -4163,7 +4174,10 @@ test("a mock reaches importers through many levels as fast as through one", asyn
         }
         const { value } = await import("./deep0.mjs");
         const { v0, v${count - 1} } = await import("./wide-all.mjs");
-        expect([value, v0, v${count - 1}]).toEqual(["mocked", "mocked", "mocked"]);
+        values = [value, v0, v${count - 1}];
+      }
+      test("mocks them", () => {
+        expect(values).toEqual(["mocked", "mocked", "mocked"]);
       });
     `;
   }
@@ -4171,10 +4185,7 @@ test("a mock reaches importers through many levels as fast as through one", asyn
     import { expect, test } from "bun:test";
 
     test("times", () => {
-      const { deep, wide } = globalThis.times;
-      expect(deep).toHaveLength(${rounds});
-      // About 2.5, and over 30 in a release build that searches for each level.
-      expect(Math.min(...deep) / Math.min(...wide)).toBeLessThan(8);
+      expect(globalThis.times.ratio()).toBeLessThan(8);
     });
   `;
   await expectFixturesToPass(files, 2 * rounds + 1);

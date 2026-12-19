@@ -192,6 +192,12 @@ bitflags::bitflags! {
 
         /// Dev server: the file passes this specifier to `import.meta.hot.accept`.
         const IS_HOT_ACCEPTED = 1 << 28;
+
+        /// A split `import()`: the target's chunk exports the namespace object as `default`.
+        const CROSS_CHUNK_IMPORT_DEFAULT = 1 << 29;
+
+        /// An `import()` of a CommonJS module that `require()` runs again after it threw.
+        const KEEPS_ERROR_OF_COMMONJS = 1 << 30;
     }
 }
 

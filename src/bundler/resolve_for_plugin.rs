@@ -23,8 +23,6 @@ impl BundleV2<'_> {
         let transpiler = self.target_transpilers.existing(self.transpiler(), target);
         let options = resolver_bundle_options_subset(&transpiler.options);
         let mut resolver = Resolver::for_worker(&transpiler.resolver, log, options);
-        let mut ast_memory = bun_ast::ASTMemoryAllocator::default();
-        let _ast_scope = ast_memory.enter();
 
         if let Some(files) = self.file_map {
             let importer = bun_paths::Path::from_parts(&[resolve_dir, b"importer"]);

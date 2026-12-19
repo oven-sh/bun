@@ -7,7 +7,6 @@ use crate::resolve::{
     Host, ancestors, contains_path, inside, is_declaration_file_name, join,
     output_declaration_file_name, parent_directory, typed_path_beside,
 };
-use crate::session::Session;
 use crate::util::{FxHashMap, FxHashSet};
 use bun_core::strings;
 
@@ -47,9 +46,8 @@ pub fn written_by_build(package: &[u8], source: &[u8], is_beside_bundle: bool) -
 pub fn package_around<'a>(host: &dyn Host, path: &'a [u8]) -> Option<(&'a [u8], Vec<u8>)> {
     let has_package_json = |it: &&[u8]| host.is_file(&inside(it, b"package.json"));
     let directory = ancestors(parent_directory(path)).find(has_package_json)?;
-    let session = Session::new();
     let text = host.read(&inside(directory, b"package.json"));
-    let json = text.and_then(|it| host.parse_package_json(session.arena(), &it));
+    let json = text.and_then(|it| host.parse_package_json(&it));
     let name = (json.as_ref()).and_then(|it| it.get(b"name").and_then(Json::as_str));
     Some((directory, name.unwrap_or_default().to_vec()))
 }

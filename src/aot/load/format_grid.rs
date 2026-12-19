@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 
-use bun_alloc::Arena as AstArena;
-use bun_ast::{ASTMemoryAllocator, ExportsKind, Loader, Log, Source};
+use bun_ast::{ExportsKind, Loader, Log, ScopedAstAlloc, Source};
 use bun_js_parser::{Define, Parser, ParserOptions};
 use bun_sema::atom::Interner;
 use bun_sema::bind::{BindOptions, RuntimeBindOptions};
@@ -18,9 +17,9 @@ use crate::builtins::Platforms;
 const PATH: &[u8] = b"/project/a.ts";
 
 fn is_commonjs_to_bun_run(text: &str, define: &Define) -> Option<bool> {
-    let arena = AstArena::new();
-    let mut store = ASTMemoryAllocator::borrowing(&arena);
-    let _scope = store.enter();
+    let backing_arena = Arena::new();
+    let arena = backing_arena.alloc_ast_arena();
+    let _scope = ScopedAstAlloc::with_spill(arena);
     let mut options = ParserOptions::init(Default::default(), Loader::Ts);
     options.tree_shaking = true;
     options.warn_about_unbundled_modules = false;
@@ -34,7 +33,7 @@ fn is_commonjs_to_bun_run(text: &str, define: &Define) -> Option<bool> {
     options.features.ascii_only = true;
     let source = Source::init_path_string(PATH, text.as_bytes());
     let mut log = Log::init();
-    let parser = Parser::init(options, &mut log, &source, define, &arena).ok()?;
+    let parser = Parser::init(options, &mut log, &source, define, arena).ok()?;
     match parser.parse().ok()? {
         bun_js_parser::Result::Ast(ast) if !log.has_errors() => {
             Some(ast.exports_kind == ExportsKind::Cjs)

@@ -3847,6 +3847,30 @@ describe.concurrent("--recursive and --filter", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("a warning about the package.json of a bundled workspace is printed once", async () => {
+    using registry = workspaceRegistry();
+    using dir = workspace(
+      registry.mock,
+      {
+        b: { dependencies: { "rec-hidden": "*" }, bundledDependencies: ["rec-hidden"] },
+        // The parse error prints the log.
+        c: { scripts: { prepack: "echo '{' > package.json" } },
+      },
+      {
+        "packages/hidden/package.json": `{
+          "name": "rec-hidden", "version": "1.0.0", "private": true, "x": 1, "x": 2,
+          "dependencies": { "rec-a": "workspace:*" }
+        }`,
+      },
+    );
+    mkdirSync(join(String(dir), "node_modules"));
+    await symlink(join(String(dir), "packages", "hidden"), join(String(dir), "node_modules", "rec-hidden"), "junction");
+
+    const { err, exitCode } = await publish(env, String(dir), "-r");
+    expect(err.match(/Duplicate key "x"/g)).toHaveLength(1);
+    expect(exitCode).toBe(1);
+  });
+
   test('"private": "true" is skipped', async () => {
     using registry = workspaceRegistry();
     using dir = workspace(registry.mock, { a: { private: "true" } });

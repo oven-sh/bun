@@ -183,12 +183,12 @@ pub enum CommonJSExportValue {
 }
 
 // `Ast` is held in arena-allocated structures whose `Drop` never runs (the
-// `BabyList` pattern — bulk-freed on `ASTMemoryAllocator` / `store_ast_alloc_heap`
+// `BabyList` pattern — bulk-freed on `ScopedAstAlloc` / arena
 // reset). Any `Vec`/`Box` field that defaults to the global allocator therefore
 // leaks. The `AstAlloc` parameter routes the column vecs and per-key boxes
 // into the same thread-local AST `mi_heap` so they're reclaimed by
 // `mi_heap_destroy` alongside the AST nodes (same motivation as
-// `G::DeclList`/`PropertyList` and `Scope::members`).
+// `G::DeclList` and `Scope::members`).
 pub type CommonJSNamedExports = StringArrayHashMap<CommonJSNamedExport, StringContext, AstAlloc>;
 
 pub type NamedImports = ArrayHashMap<Ref, NamedImport, AutoContext, AstAlloc>;

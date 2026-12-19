@@ -283,7 +283,6 @@ impl UpdateInteractiveCommand {
             package_json_path,
             GetJsonOptions {
                 guess_indentation: true,
-                ..Default::default()
             },
         ) {
             GetJsonResult::ParseErr(err) => {
@@ -317,7 +316,7 @@ impl UpdateInteractiveCommand {
                 .push(i);
         }
 
-        let bump = crate::cli::cli_arena();
+        let bump = crate::cli::cli_arena().alloc_ast_arena();
 
         for (workspace_path, workspace_update_idxs) in workspace_groups.iter() {
             let package_json_path = &Self::build_package_json_path(workspace_path);
@@ -356,7 +355,6 @@ impl UpdateInteractiveCommand {
                     continue;
                 };
 
-                // Not `Expr::init`: a cached tree must not depend on the Store.
                 let new_expr = Expr::allocate(
                     bump,
                     E::EString::init(cli_dupe(&version_with_prefix)),
@@ -1395,7 +1393,7 @@ fn min_of_valid(version: &[u8]) -> Option<semver::Version> {
 }
 
 /// Rewrites the catalog entry that the row was read from. The new node is allocated in the CLI
-/// arena, because a cached tree must not depend on the Store.
+/// arena, which lives as long as the cached tree.
 fn update_catalog(
     package_json: &Expr,
     catalog_name: &[u8],
@@ -1413,7 +1411,7 @@ fn update_catalog(
     else {
         return;
     };
-    let bump = crate::cli::cli_arena();
+    let bump = crate::cli::cli_arena().alloc_ast_arena();
     let literal = Expr::allocate(bump, E::EString::init(cli_dupe(&literal)), Loc::EMPTY);
     catalog.put(bump, package_name, literal);
 }

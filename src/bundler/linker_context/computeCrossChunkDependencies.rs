@@ -570,8 +570,6 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                         let mut stmts = Vec::<bun_ast::Stmt>::init_capacity(1);
                         let items_ptr =
                             bun_ast::StoreSlice::new_mut(clause_items.into_bump_slice_mut());
-                        // Allocated directly from the arena —
-                        // bypasses Stmt.Data.Store (not pushed on this thread here).
                         let export_clause = c.arena().alloc(bun_ast::S::ExportClause {
                             items: items_ptr,
                             is_single_line: true,
@@ -657,8 +655,6 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                             chunk_index: imports_from_other_chunks.keys()[index as usize],
                         });
                         let items_ptr = bun_ast::StoreSlice::new_mut(clauses.into_bump_slice_mut());
-                        // Allocated directly from the arena —
-                        // bypasses Stmt.Data.Store (not pushed on this thread here).
                         let import = c.arena().alloc(bun_ast::S::Import {
                             items: items_ptr,
                             import_record_index,

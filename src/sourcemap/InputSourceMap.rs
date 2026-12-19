@@ -106,7 +106,7 @@ fn is_end_of_mapping(rest: &[u8]) -> bool {
 }
 
 impl InputSourceMap {
-    /// Returns `None` if the map has no mappings. Needs this thread's AST store.
+    /// Returns `None` if the map has no mappings.
     pub fn parse(json: &[u8], budget: &mut Budget) -> Result<Option<Self>, Error> {
         let source = bun_ast::Source::init_path_string("sourcemap.json", json);
         let log = bun_ast::Log::init();

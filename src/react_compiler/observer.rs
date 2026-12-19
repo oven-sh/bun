@@ -218,6 +218,9 @@ impl RecordingHost<'_> {
 }
 
 impl Host for RecordingHost<'_> {
+    fn arena(&self) -> &bun_alloc::AstArena<'_> {
+        self.host.arena()
+    }
     fn symbols(&self) -> &[Symbol<'_>] {
         self.host.symbols()
     }

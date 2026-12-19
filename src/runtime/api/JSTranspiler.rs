@@ -3,6 +3,7 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_options_types::TargetExt as _;
 use core::cell::Cell;
+use core::mem::MaybeUninit;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use crate::generated_bindgen::transpiler::{
 };
 use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
 use crate::removed_feature::throw_for_removed_feature;
-use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
+use bun_alloc::{Arena, ArenaVec, AstArena};
 use bun_ast::Expr;
 use bun_ast::Loader;
 use bun_ast::{ImportRecord, ImportRecordFlags};
@@ -279,16 +280,10 @@ impl Config {
                 self.tsconfig_buf = out.to_owned_slice().into();
 
                 // TODO: JSC -> Ast conversion
-                let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
-                    TSConfigJSON::parse(
-                        &self.log,
-                        &bun_ast::Source::init_path_string(
-                            b"tsconfig.json",
-                            &self.tsconfig_buf[..],
-                        ),
-                        &mut t.resolver.caches.json,
-                    )
-                });
+                let parsed = TSConfigJSON::parse(
+                    &self.log,
+                    &bun_ast::Source::init_path_string(b"tsconfig.json", &self.tsconfig_buf[..]),
+                );
                 if let Some(parsed_tsconfig) = parsed {
                     self.tsconfig = Some(parsed_tsconfig);
                 }
@@ -328,13 +323,15 @@ impl Config {
                 self.macros_buf = out.to_owned_slice().into();
                 let source =
                     bun_ast::Source::init_path_string(b"macros.json", &self.macros_buf[..]);
-                let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
-                    t.resolver.caches.json.parse_json(
-                        &self.log,
-                        &source,
-                        bun_resolver::tsconfig_json::JsonMode::Json,
-                    )
-                });
+                let backing_arena = Arena::new();
+                let mut buffer = MaybeUninit::uninit();
+                let json_arena = AstArena::with_buffer_in(&mut buffer, &backing_arena);
+                let parsed = bun_resolver::tsconfig_json::parse_json(
+                    &self.log,
+                    &source,
+                    bun_resolver::tsconfig_json::JsonMode::Json,
+                    &json_arena,
+                );
                 let Some(json) = parsed else {
                     break 'macros;
                 };
@@ -672,15 +669,16 @@ impl TransformTask {
         let tsconfig: Option<&TSConfigJSON> =
             self.tsconfig.map(|p| &*unsafe { p.under_ticket(vm) });
 
-        let arena = Arena::new();
+        let backing_arena = Arena::new();
+        let mut buffer = MaybeUninit::uninit();
+        let arena = &AstArena::with_buffer_in(&mut buffer, &backing_arena);
 
         // SAFETY: `self.log` outlives the guard, which restores the previous `resolver.log` on return.
         let log = unsafe { bun_ptr::detach_lifetime_ref(&self.log) };
         let mut transpiler =
             SetForScope::new(&mut *self.transpiler, |it| &mut it.resolver.log, log);
 
-        let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-        let _ast_scope = ast_memory_allocator.enter();
+        let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
 
         let source: &bun_ast::Source = arena.alloc(bun_ast::Source::init_path_string(
             name,
@@ -693,7 +691,7 @@ impl TransformTask {
         };
 
         let parse_options = ParseOptions {
-            arena: &arena,
+            arena,
             log,
             macro_remappings: clone_macro_map(&self.macro_map),
             dirname_fd: bun_sys::Fd::INVALID,
@@ -738,7 +736,7 @@ impl TransformTask {
         let mut printer = JSPrinter::BufferPrinter::init(buffer_writer);
         // Same per-call `arena` that `parse()` used.
         let printed = match transpiler.print(
-            &arena,
+            arena,
             parse_result,
             &mut printer,
             Transpiler::transpiler::PrintFormat::EsmAscii,
@@ -839,12 +837,11 @@ fn export_replacement_value(
         // `E::EString::init` erases the borrow to `'static` per the AST
         // crate's `Str` convention (see ast/E.rs).
         let data = arena.alloc_slice_copy(utf8.slice());
-        // The result outlives every parse, so don't allocate it in the thread-local store.
-        return Ok(Some(Expr::allocate(
-            arena,
-            bun_ast::E::EString::init(data),
-            bun_ast::Loc::EMPTY,
-        )));
+        let string = arena.alloc(bun_ast::E::EString::init(data));
+        return Ok(Some(Expr {
+            data: bun_ast::ExprData::EString(bun_ast::StoreRef::from_bump(string)),
+            loc: bun_ast::Loc::EMPTY,
+        }));
     }
 
     Ok(None)
@@ -969,7 +966,7 @@ impl JSTranspiler {
     fn get_parse_result<'p>(
         &'p self,
         global: &JSGlobalObject,
-        arena: &'p Arena,
+        arena: &'p AstArena<'p>,
         code: &'p [u8],
         loader: Option<Loader>,
         macro_last_argument: Option<&'p [u8]>,
@@ -1054,14 +1051,15 @@ impl JSTranspiler {
 
         let loader: Option<Loader> = loader_from_js(global, loader_arg.to_js())?;
 
-        let arena = Arena::new();
+        let backing_arena = Arena::new();
+        let mut buffer = MaybeUninit::uninit();
+        let arena = &AstArena::with_buffer_in(&mut buffer, &backing_arena);
         let log = bun_ast::Log::init();
 
-        let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-        let _ast_scope = ast_memory_allocator.enter();
+        let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
 
         let Some(mut parse_result) =
-            self.get_parse_result(global, &arena, code, loader, None, &log)?
+            self.get_parse_result(global, arena, code, loader, None, &log)?
         else {
             return Err(global.throw(format_args!("Failed to parse")));
         };
@@ -1126,7 +1124,9 @@ impl JSTranspiler {
     ) -> JsResult<JSValue> {
         jsc::mark_binding();
 
-        let arena = Arena::new();
+        let backing_arena = Arena::new();
+        let mut buffer = MaybeUninit::uninit();
+        let arena = &AstArena::with_buffer_in(&mut buffer, &backing_arena);
         let global = cx.global();
         let code_holder = code_from_js(global, code_arg)?;
         let code = code_holder.slice();
@@ -1169,15 +1169,14 @@ impl JSTranspiler {
             )?)
         };
 
-        let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-        let _ast_scope = ast_memory_allocator.enter();
+        let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
 
         let log = bun_ast::Log::init();
         log.level.set(self.config.log.level.get());
 
         let last_argument = macro_context.as_deref();
         let Some(parse_result) =
-            self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
+            self.get_parse_result(global, arena, code, loader, last_argument, &log)?
         else {
             return Err(global.throw(format_args!("Failed to parse code")));
         };
@@ -1192,7 +1191,7 @@ impl JSTranspiler {
         let mut printer = JSPrinter::BufferPrinter::init(buffer_writer);
         // Same per-call `arena` that `parse()` used.
         if let Err(err) = self.transpiler.get().print(
-            &arena,
+            arena,
             parse_result,
             &mut printer,
             Transpiler::transpiler::PrintFormat::EsmAscii,
@@ -1300,11 +1299,12 @@ impl JSTranspiler {
             )));
         }
 
-        let arena = Arena::new();
+        let backing_arena = Arena::new();
+        let mut buffer = MaybeUninit::uninit();
+        let arena = &AstArena::with_buffer_in(&mut buffer, &backing_arena);
         let log = bun_ast::Log::init();
 
-        let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-        let _ast_scope = ast_memory_allocator.enter();
+        let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
 
         let source = bun_ast::Source::init_path_string(loader.stdin_name(), code);
         let options = &self.transpiler.get().options;
@@ -1316,14 +1316,9 @@ impl JSTranspiler {
         let mut opts = bun_js_parser::ParserOptions::init(jsx, loader);
         opts.macro_remap = Some(&options.macro_remap);
 
-        // NOTE: spec calls `transpiler.resolver.caches.js.scan`. The
-        // resolver-side `cache::JavaScript` is a fieldless shell with
-        // no `scan` body; the real `scan` lives on `bun_bundler::cache::JavaScript`.
-        // Both are stateless unit structs, so calling the bundler-crate one
-        // directly is equivalent.
         let mut scan_pass_result = self.scan_pass_result.replace(ScanPassResult::init());
         let scan_result = bun_bundler::cache::JavaScript::init().scan(
-            &arena,
+            arena,
             &mut scan_pass_result,
             opts,
             &options.define,

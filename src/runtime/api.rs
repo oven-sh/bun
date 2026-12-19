@@ -135,7 +135,7 @@ pub(crate) use crate::api::js_bundler::BuildArtifact;
 
 // ─── shared scaffold for Bun.{TOML,JSONC,JSON5,YAML,XML}.parse ───────────────
 //
-// All five repeat: Arena + ASTMemoryAllocator scope + Log + Source::init_path_string. They diverge on the parse-error
+// All five repeat: Arena + Log + Source::init_path_string. They diverge on the parse-error
 // class and the Expr→JS tail, so this helper owns ONLY the scaffold and hands `(&arena, &mut log, &source)` to a
 // per-format closure that does the format-specific parse, error match (StackOverflow / OOM / SyntaxError vs
 // log.to_js), and tail conversion.
@@ -143,7 +143,7 @@ fn with_text_format_source<R>(
     global: &bun_jsc::JSGlobalObject,
     bytes: &[u8],
     path: &'static [u8],
-    f: impl FnOnce(&bun_alloc::Arena, &mut bun_ast::Log, &bun_ast::Source) -> bun_jsc::JsResult<R>,
+    f: impl FnOnce(&bun_alloc::AstArena, &mut bun_ast::Log, &bun_ast::Source) -> bun_jsc::JsResult<R>,
 ) -> bun_jsc::JsResult<R> {
     use core::cell::Cell;
     // A private mi_heap costs microseconds to create, more than parsing a small document.
@@ -151,16 +151,15 @@ fn with_text_format_source<R>(
     impl Drop for Recycle<'_> {
         fn drop(&mut self) {
             if let Some(mut arena) = self.0.take() {
-                arena.reset_retain_with_limit(2 * 1024 * 1024);
+                // The check counts the blocks of every page, so it takes longer the more is retained.
+                arena.reset_retain_with_limit(256 * 1024);
                 self.1.set(Some(arena));
             }
         }
     }
     let slot = &global.bun_vm().text_format_arena;
     let recycle = Recycle(Some(slot.take().unwrap_or_default()), slot);
-    let arena = recycle.0.as_ref().expect("set above");
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
-    let _ast_scope = ast_memory_allocator.enter();
+    let backing_arena = recycle.0.as_ref().expect("set above");
 
     // Every parser reached from here records source positions as an `i32`
     // (`ast::Loc` via `usize2loc` for JSONC/TOML, JSON5's token locs, YAML's
@@ -180,7 +179,11 @@ fn with_text_format_source<R>(
     let mut log = bun_ast::Log::init();
     let source = bun_ast::Source::init_path_string(path, bytes);
 
-    f(arena, &mut log, &source)
+    f(
+        &bun_alloc::AstArena::new_in(backing_arena),
+        &mut log,
+        &source,
+    )
 }
 
 // ─── shared Expr → JS conversion for the text-format parsers ─────────────────

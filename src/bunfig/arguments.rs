@@ -86,10 +86,6 @@ fn load_bunfig(
             }
         };
 
-    bun_ast::stmt::data::Store::create();
-    bun_ast::expr::data::Store::create();
-    let _store_reset = bun_ast::StoreResetGuard::new();
-
     let _restore = ctx.log.level.set_for_scope(bun_ast::Level::Warn);
     Bunfig::parse(cmd, &source, file == ConfigFile::Project, ctx, tool, counts)
 }

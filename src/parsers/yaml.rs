@@ -10,10 +10,10 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::ops::DerefMut;
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, AstArena};
 use bun_ast::{self, E, Expr, G};
 use bun_ast::{self as ast, Loc};
-use bun_collections::{StringHashMap, VecExt};
+use bun_collections::StringHashMap;
 use bun_core::scoped::SetForScope;
 use bun_core::{self, StackCheck};
 
@@ -40,11 +40,12 @@ impl YAML {
     pub fn parse(
         source: &bun_ast::Source,
         log: &bun_ast::Log,
-        bump: &bun_alloc::Arena,
+        bump: &AstArena,
         cyclic_aliases: CyclicAliases,
     ) -> Result<Expr, YamlParseError> {
         bun_core::analytics::Features::yaml_parse_inc();
         source.check_parseable_len(log, "YAML document")?;
+        bump.reserve_for_source(source.contents.len());
 
         let mut parser: Parser<Utf8> = Parser::init(bump, source.contents(), cyclic_aliases);
 
@@ -62,12 +63,12 @@ impl YAML {
             [doc] => Ok(doc.root),
             _ => {
                 // multi-document yaml streams are converted into arrays
-                let mut items: ast::ExprNodeList =
-                    ast::ExprNodeList::init_capacity(stream.docs.len());
+                let mut items = ast::ExprNodeList::with_capacity_in(stream.docs.len(), bump);
                 for doc in &stream.docs {
-                    items.push(doc.root);
+                    items.push(bump, doc.root);
                 }
-                Ok(Expr::init(
+                Ok(Expr::allocate(
+                    bump,
                     E::Array {
                         items,
                         ..Default::default()
@@ -118,10 +119,10 @@ impl YAML {
         text: &[u8],
         read: impl FnOnce(&[Expr], &[SourceToken]) -> T,
     ) -> Result<T, (ParseError, usize)> {
-        let bump = bun_alloc::Arena::new();
-        let mut allocator = ast::ASTMemoryAllocator::borrowing(&bump);
-        let _scope = allocator.enter();
-        let mut parser: Parser<Utf8> = Parser::init(&bump, text, CyclicAliases::Reject);
+        let backing_arena = bun_alloc::Arena::new();
+        let mut buffer = core::mem::MaybeUninit::uninit();
+        let bump = &AstArena::with_buffer_in(&mut buffer, &backing_arena);
+        let mut parser: Parser<Utf8> = Parser::init(bump, text, CyclicAliases::Reject);
         parser.written = Some(Vec::new());
         match parser.parse() {
             Ok(stream) => {
@@ -1389,7 +1390,7 @@ pub enum NodeTag {
 }
 
 impl NodeTag {
-    pub(crate) fn resolve_null(self, loc: bun_ast::Loc) -> Expr {
+    pub(crate) fn resolve_null(self, bump: &AstArena, loc: bun_ast::Loc) -> Expr {
         match self {
             NodeTag::None
             | NodeTag::Bool
@@ -1400,7 +1401,7 @@ impl NodeTag {
             | NodeTag::Unknown(_) => Expr::init(E::Null {}, loc),
 
             // non-specific tags become seq, map, or str
-            NodeTag::NonSpecific | NodeTag::Str => Expr::init(E::String::default(), loc),
+            NodeTag::NonSpecific | NodeTag::Str => Expr::allocate(bump, E::String::default(), loc),
         }
     }
 }
@@ -1414,7 +1415,7 @@ pub enum NodeScalar<Enc: Encoding> {
 }
 
 impl<Enc: Encoding> NodeScalar<Enc> {
-    pub(crate) fn to_expr(&self, pos: Pos, input: &[Enc::Unit], bump: &bun_alloc::Arena) -> Expr {
+    pub(crate) fn to_expr(&self, pos: Pos, input: &[Enc::Unit], bump: &AstArena) -> Expr {
         match self {
             NodeScalar::Null => Expr::init(E::Null {}, pos.loc()),
             NodeScalar::Boolean(value) => Expr::init(E::Boolean { value: *value }, pos.loc()),
@@ -1430,7 +1431,7 @@ impl<Enc: Encoding> NodeScalar<Enc> {
                     YamlString::Range(range) => range.slice(input),
                     YamlString::List(list) => bump.alloc_slice_copy(list.as_slice()),
                 };
-                Expr::init(E::String::init(Enc::key_bytes(s)), pos.loc())
+                Expr::allocate(bump, E::String::init(Enc::key_bytes(s)), pos.loc())
             }
         }
     }
@@ -1955,7 +1956,7 @@ pub struct Parser<'i, Enc: Encoding> {
     /// allocator (and `Drop`); the arena is threaded for the few places that
     /// must hand a borrowed slice into the long-lived `Expr` tree (see
     /// `NodeScalar::to_expr`).
-    pub(crate) bump: &'i bun_alloc::Arena,
+    pub(crate) bump: &'i AstArena<'i>,
 
     pub(crate) context: Context,
     /// Of the innermost block collection.
@@ -1998,7 +1999,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     pub(crate) const MAX_ALIAS_EXPANSION: usize = 16 * 1024 * 1024;
 
     pub(crate) fn init(
-        bump: &'i bun_alloc::Arena,
+        bump: &'i AstArena<'i>,
         input: &'i [Enc::Unit],
         cyclic_aliases: CyclicAliases,
     ) -> Self {
@@ -2378,7 +2379,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     }
 
     fn parse_flow_sequence_entries(&mut self) -> Result<E::Array, ParseError> {
-        let mut seq: ast::ExprNodeList = bun_alloc::AstAlloc::vec();
+        let mut seq = ast::ExprNodeList::new();
 
         // The scan after `]` is outside of `FlowIn`.
         {
@@ -2413,7 +2414,8 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     };
                     let mut props = MappingProps::init();
                     this.append_entry(&mut props, key, value)?;
-                    Expr::init(
+                    Expr::allocate(
+                        this.bump,
                         E::Object {
                             properties: props.move_list(),
                             ..Default::default()
@@ -2426,7 +2428,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         ..Default::default()
                     })?
                 };
-                seq.push(item);
+                seq.push(this.bump, item);
 
                 if matches!(this.token.data, TokenData::SequenceEnd) {
                     break;
@@ -2483,22 +2485,28 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 match this.token.data {
                     TokenData::CollectEntry => {
                         let value = Expr::init(E::Null {}, this.token.start.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        props.append(
+                            this.bump,
+                            G::Property {
+                                key: Some(key),
+                                value: Some(value),
+                                ..Default::default()
+                            },
+                        );
 
                         this.scan(ScanOptions::default())?;
                         continue;
                     }
                     TokenData::MappingEnd => {
                         let value = Expr::init(E::Null {}, this.token.start.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        props.append(
+                            this.bump,
+                            G::Property {
+                                key: Some(key),
+                                value: Some(value),
+                                ..Default::default()
+                            },
+                        );
                         continue;
                     }
                     TokenData::MappingValue => {}
@@ -2514,11 +2522,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     TokenData::MappingEnd | TokenData::CollectEntry
                 ) {
                     let value = Expr::init(E::Null {}, this.token.start.loc());
-                    props.append(G::Property {
-                        key: Some(key),
-                        value: Some(value),
-                        ..Default::default()
-                    });
+                    props.append(
+                        this.bump,
+                        G::Property {
+                            key: Some(key),
+                            value: Some(value),
+                            ..Default::default()
+                        },
+                    );
                 } else {
                     // [147] the value is ns-flow-node; threading the value's
                     // own indent as current_mapping_indent makes the Scalar
@@ -2575,7 +2586,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         let mut scope = self.in_block(sequence_indent);
         let this = &mut *scope;
 
-        let mut seq: ast::ExprNodeList = bun_alloc::AstAlloc::vec();
+        let mut seq = ast::ExprNodeList::new();
 
         let mut prev_line = Line::from(0);
 
@@ -2608,7 +2619,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 BlockIndentedKind::SeqEntry,
             )?;
 
-            seq.push(item);
+            seq.push(this.bump, item);
         }
 
         Ok(E::Array {
@@ -2779,11 +2790,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 TokenData::Eof => {
                     if explicit_key {
                         let value = Expr::init(E::Null {}, this.pos.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        props.append(
+                            this.bump,
+                            G::Property {
+                                key: Some(key),
+                                value: Some(value),
+                                ..Default::default()
+                            },
+                        );
                         continue;
                     }
                     return Err(Self::unexpected_token());
@@ -2794,11 +2808,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         if this.token.indent.is_less_than(mapping_indent) {
                             // [189] e-node: the `:` belongs to an outer construct.
                             let value = Expr::init(E::Null {}, this.pos.loc());
-                            props.append(G::Property {
-                                key: Some(key),
-                                value: Some(value),
-                                ..Default::default()
-                            });
+                            props.append(
+                                this.bump,
+                                G::Property {
+                                    key: Some(key),
+                                    value: Some(value),
+                                    ..Default::default()
+                                },
+                            );
                             continue;
                         }
                         return Err(if this.tab_after_indent {
@@ -2818,11 +2835,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if explicit_key {
                         // [189] no explicit value: the token is the next entry's key.
                         let value = Expr::init(E::Null {}, this.pos.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        props.append(
+                            this.bump,
+                            G::Property {
+                                key: Some(key),
+                                value: Some(value),
+                                ..Default::default()
+                            },
+                        );
                         continue;
                     }
                     return Err(Self::unexpected_token());
@@ -2891,25 +2911,26 @@ impl MappingProps {
 
     pub(crate) fn init() -> Self {
         Self {
-            list: bun_alloc::AstAlloc::vec(),
+            list: G::PropertyList::new(),
             merge_index: bun_collections::HashMap::default(),
             merge_indexed: 0,
         }
     }
 
-    pub(crate) fn append(&mut self, mut prop: G::Property) {
+    pub(crate) fn append(&mut self, bump: &AstArena, mut prop: G::Property) {
         if let Some(key) = &prop.key {
             prop.flags |= E::own_key_property_flags(key);
         }
-        self.list.push(prop);
+        self.list.push(bump, prop);
     }
 
     pub(crate) fn merge(
         &mut self,
+        bump: &AstArena,
         merge_props: &[G::Property],
         budget: &mut usize,
     ) -> Result<(), AllocError> {
-        self.list.reserve(merge_props.len().min(*budget));
+        self.list.reserve(bump, merge_props.len().min(*budget));
 
         while self.merge_indexed < self.list.len() {
             let idx = self.merge_indexed;
@@ -2931,7 +2952,7 @@ impl MappingProps {
                 }
             }
             *budget = budget.checked_sub(1).ok_or(AllocError)?;
-            self.list.push(*merge_prop);
+            self.list.push(bump, *merge_prop);
             self.merge_index
                 .entry(merge_hash)
                 .or_default()
@@ -2944,7 +2965,7 @@ impl MappingProps {
     pub(crate) fn move_list(&mut self) -> G::PropertyList {
         self.merge_index.clear();
         self.merge_indexed = 0;
-        core::mem::replace(&mut self.list, bun_alloc::AstAlloc::vec())
+        core::mem::take(&mut self.list)
     }
 }
 
@@ -2967,15 +2988,22 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             self.reject_open_merge_source(&value)?;
             match &value.data {
                 ast::ExprData::EObject(value_obj) => {
-                    props.merge(value_obj.properties.slice(), &mut self.merge_props_budget)?;
+                    props.merge(
+                        self.bump,
+                        value_obj.properties.slice(),
+                        &mut self.merge_props_budget,
+                    )?;
                     return Ok(());
                 }
                 ast::ExprData::EArray(value_arr) => {
                     for item in value_arr.items.slice() {
                         if let ast::ExprData::EObject(item_obj) = &item.data {
                             self.reject_open_merge_source(item)?;
-                            props
-                                .merge(item_obj.properties.slice(), &mut self.merge_props_budget)?;
+                            props.merge(
+                                self.bump,
+                                item_obj.properties.slice(),
+                                &mut self.merge_props_budget,
+                            )?;
                         }
                     }
                     return Ok(());
@@ -2984,11 +3012,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }
         }
 
-        props.append(G::Property {
-            key: Some(key),
-            value: Some(value),
-            ..Default::default()
-        });
+        props.append(
+            self.bump,
+            G::Property {
+                key: Some(key),
+                value: Some(value),
+                ..Default::default()
+            },
+        );
         Ok(())
     }
 
@@ -3047,12 +3078,12 @@ fn collection_id(node: &Expr) -> Option<usize> {
 trait CollectionData: Sized {
     /// Allocates an empty node, returning it with the slot to move the parsed
     /// entries into.
-    fn alloc_empty(loc: Loc) -> (Expr, ast::StoreRef<Self>);
+    fn alloc_empty(bump: &AstArena, loc: Loc) -> (Expr, ast::StoreRef<Self>);
 }
 
 impl CollectionData for E::Array {
-    fn alloc_empty(loc: Loc) -> (Expr, ast::StoreRef<Self>) {
-        let slot = ast::expr::Store::append(E::Array::default());
+    fn alloc_empty(bump: &AstArena, loc: Loc) -> (Expr, ast::StoreRef<Self>) {
+        let slot = ast::StoreRef::new_in(E::Array::default(), bump);
         (
             Expr {
                 loc,
@@ -3064,8 +3095,8 @@ impl CollectionData for E::Array {
 }
 
 impl CollectionData for E::Object {
-    fn alloc_empty(loc: Loc) -> (Expr, ast::StoreRef<Self>) {
-        let slot = ast::expr::Store::append(E::Object::default());
+    fn alloc_empty(bump: &AstArena, loc: Loc) -> (Expr, ast::StoreRef<Self>) {
+        let slot = ast::StoreRef::new_in(E::Object::default(), bump);
         (
             Expr {
                 loc,
@@ -3127,7 +3158,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         loc: Loc,
         body: impl FnOnce(&mut Self) -> Result<T, ParseError>,
     ) -> Result<Expr, ParseError> {
-        let (node, mut slot) = T::alloc_empty(loc);
+        let (node, mut slot) = T::alloc_empty(self.bump, loc);
 
         let Some(anchor) = anchor else {
             *slot = body(self)?;
@@ -3578,7 +3609,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }) => *t,
             _ => NodeTag::None,
         };
-        let e_node = resolved_tag.resolve_null(loc);
+        let e_node = resolved_tag.resolve_null(self.bump, loc);
         if let Some(anchor) = anchor {
             self.bind_anchor(anchor, e_node);
         }
@@ -3992,7 +4023,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     } else {
                         NodeTag::None
                     };
-                    let first_key = key_tag.resolve_null(self.token.start.loc());
+                    let first_key = key_tag.resolve_null(self.bump, self.token.start.loc());
 
                     let anchors = node_props.take_implicit_key_anchors(colon_line)?;
                     if let Some(key_anchor) = anchors.key_anchor {
@@ -4143,7 +4174,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
 
         let resolved = match &node.data {
-            ast::ExprData::ENull(_) => tag.resolve_null(node.loc),
+            ast::ExprData::ENull(_) => tag.resolve_null(self.bump, node.loc),
             _ => node,
         };
 

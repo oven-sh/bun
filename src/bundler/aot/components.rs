@@ -69,7 +69,7 @@ fn parse(
             &mut worker,
             &mut step,
             log,
-            arena,
+            arena.alloc_ast_arena(),
             contents,
             import_meta_glob,
         );

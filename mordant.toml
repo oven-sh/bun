@@ -32,7 +32,7 @@ column-types = ["MultiArrayList"]
 # The AOT tests hand objects from one file to the next through `Bun.s3`.
 fields-left-out-on-purpose = ["VirtualMachine::bake_*", "VirtualMachine::macros", "Features::no_macros", "RareData::s3_default_client"]
 # Empty without debug assertions.
-debug-only-code = ["scoped_log", "assert_owning_thread", "ThreadLock::*", "DebugOnlyDisabler::*"]
+debug-only-code = ["scoped_log", "assert_owning_thread", "ThreadLock::*"]
 # Compute a result from the bytes that they are given, and nothing else.
 pure-functions = ["highway_index_of*", "highway_last_index_of*", "highway_mem*", "highway_contains*", "simdutf__validate*", "memcmp", "memchr", "memmem", "strlen"]
 # Words of this code base that come in twos: a bool named after one hides the other.

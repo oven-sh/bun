@@ -11,7 +11,7 @@ use bun_aot::load::source_provider::{
 };
 use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
-use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
+use bun_ast::{Loader, Log, Msg, ScopedAstAlloc, SideEffects};
 use bun_core::scoped::SetForScope;
 use bun_core::{ZBox, strings};
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
@@ -70,8 +70,7 @@ impl BuildContext {
 
 pub(crate) fn with_ast_scope<R>(work: impl FnOnce(&Arena) -> R) -> R {
     let arena = Arena::new();
-    let mut store = ASTMemoryAllocator::borrowing(&arena);
-    let _scope = store.enter();
+    let _scope = ScopedAstAlloc::with_spill(&arena);
     work(&arena)
 }
 
@@ -109,23 +108,16 @@ impl FileFinder {
         FileFinder(Resolver::for_worker(resolver, resolver.log, options))
     }
 
-    pub fn find(&mut self, search: &FileSearch<'_>) -> FoundCode {
-        with_ast_scope(|_| self.find_in_ast_scope(search))
-    }
-
     pub fn is_named_by_tsconfig(&mut self, search: &FileSearch<'_>) -> bool {
-        with_ast_scope(|_| {
-            let unread_log = Log::init();
-            // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
-            let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
-            let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
-            let directory = bun_paths::to_native(to_native(search.directory));
-            resolver.is_named_by_tsconfig(&directory, search.specifier, import_kind(search.kind))
-        })
+        let unread_log = Log::init();
+        // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
+        let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
+        let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
+        let directory = bun_paths::to_native(to_native(search.directory));
+        resolver.is_named_by_tsconfig(&directory, search.specifier, import_kind(search.kind))
     }
 
-    // The resolver reads `package.json` and `tsconfig.json` into the thread's store of trees.
-    fn find_in_ast_scope(&mut self, search: &FileSearch<'_>) -> FoundCode {
+    pub fn find(&mut self, search: &FileSearch<'_>) -> FoundCode {
         let unread_log = Log::init();
         // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
         let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
@@ -700,27 +692,24 @@ impl SourceProvider for BundlerServices {
                 .resolver
         };
         let mut names = NamesOfPackages::default();
-        with_ast_scope(|_| {
-            // A program that runs in place asks the disk, and one entry point is loaded by nobody.
-            if !wanted.runs_in_place && entry_points.len() > 1 {
-                names.of_entry_points_and_folders =
-                    resolver.find_package_names(&entry_points, &folders);
-                names.path_aliases = resolver.find_path_aliases(&folders);
-            }
-            if !wanted.runs_in_place {
-                names.nearer = resolver.find_nearer_packages(&folders);
-                names.that_lead_outside =
-                    resolver.find_names_that_lead_outside(&files, &entry_points);
-            }
-            if wanted.loads_code_from_disk && !files.is_empty() {
-                let root = pair(&wanted.root_directory, &self.context.module_prefix);
-                names.further = resolver.find_further_package_names(&files, root);
-            }
-            if !wanted.runs_in_place {
-                let folders = resolver.find_main_files_of_folders(&files);
-                names.further.extend(folders);
-            }
-        });
+        // A program that runs in place asks the disk, and one entry point is loaded by nobody.
+        if !wanted.runs_in_place && entry_points.len() > 1 {
+            names.of_entry_points_and_folders =
+                resolver.find_package_names(&entry_points, &folders);
+            names.path_aliases = resolver.find_path_aliases(&folders);
+        }
+        if !wanted.runs_in_place {
+            names.nearer = resolver.find_nearer_packages(&folders);
+            names.that_lead_outside = resolver.find_names_that_lead_outside(&files, &entry_points);
+        }
+        if wanted.loads_code_from_disk && !files.is_empty() {
+            let root = pair(&wanted.root_directory, &self.context.module_prefix);
+            names.further = resolver.find_further_package_names(&files, root);
+        }
+        if !wanted.runs_in_place {
+            let folders = resolver.find_main_files_of_folders(&files);
+            names.further.extend(folders);
+        }
         *self.names_of_packages.lock() = names;
     }
 
@@ -1167,13 +1156,9 @@ impl SourceProvider for BundlerServices {
 #[cfg(test)]
 mod tests {
     use super::{BundlerServices, NamesWanted, with_ast_scope, with_test_context};
+    use bun_alloc::AstAlloc;
     use bun_aot::SourceProvider;
     use bun_aot::load::source_provider::ModuleName;
-    use bun_ast::{E, Expr, ExprData, Loc};
-
-    fn allocate_array() -> Expr {
-        Expr::init(E::Array::default(), Loc::EMPTY)
-    }
 
     #[test]
     #[cfg_attr(miri, ignore)]
@@ -1204,18 +1189,17 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn nested_ast_scopes_restore_outer_store() {
+    fn nested_ast_scopes_restore_outer_state() {
         with_ast_scope(|_| {
-            let before = allocate_array();
+            let before = AstAlloc::vec_from_slice(b"before");
             with_ast_scope(|_| {
-                with_ast_scope(|_| {
-                    assert!(matches!(allocate_array().data, ExprData::EArray(_)));
-                });
-                assert!(matches!(allocate_array().data, ExprData::EArray(_)));
+                with_ast_scope(|_| assert_eq!(AstAlloc::vec_from_slice(b"inner"), b"inner"));
+                assert_eq!(AstAlloc::vec_from_slice(b"middle"), b"middle");
             });
-            let after = allocate_array();
-            assert!(matches!(before.data, ExprData::EArray(_)));
-            assert!(matches!(after.data, ExprData::EArray(_)));
+            let after = AstAlloc::vec_from_slice(b"after");
+            assert_eq!(before, b"before");
+            assert_eq!(after, b"after");
+            assert_eq!(after.as_ptr(), before.as_ptr_range().end);
         });
     }
 }

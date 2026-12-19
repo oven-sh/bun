@@ -1,4 +1,4 @@
-use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap};
 
 use bun_ast as js_ast;
 use bun_ast::{E, Expr, G, StoreRef};
@@ -16,8 +16,6 @@ use super::add_remove_with_filter::workspace_package_json_path;
 use super::package_manager_options::{Do, Enable};
 use super::workspace_package_json_cache::{GetJSONOptions, GetResult};
 use super::{CatalogUpdateInfo, PackageManager, PackageUpdateInfo, Subcommand, UpdateRequest};
-
-type ExprDisabler = bun_ast::expr::Disabler;
 
 const DEPENDENCY_GROUPS: [DependencyGroup; 4] = [
     DependencyGroup::Optional,
@@ -199,12 +197,15 @@ pub(crate) fn edit_patched_dependencies(
             patched_dependencies.is_parenthesized = obj.is_parenthesized;
             patched_dependencies.was_originally_macro = obj.was_originally_macro;
             for p in obj.properties.slice() {
-                VecExt::append(&mut patched_dependencies.properties, copy_property(p));
+                patched_dependencies
+                    .properties
+                    .push(arena, copy_property(p));
             }
         }
     }
 
-    let patchfile_expr = Expr::init(
+    let patchfile_expr = Expr::allocate(
+        arena,
         E::EString::init(arena_dup(arena, patchfile_path)),
         bun_ast::Loc::EMPTY,
     );
@@ -214,11 +215,15 @@ pub(crate) fn edit_patched_dependencies(
     package_json.data.e_object_mut().unwrap().put(
         arena,
         b"patchedDependencies",
-        Expr::init(patched_dependencies, bun_ast::Loc::EMPTY),
+        Expr::allocate(arena, patched_dependencies, bun_ast::Loc::EMPTY),
     );
 }
 
-pub fn edit_trusted_dependencies(package_json: &mut Expr, names_to_add: &mut [Box<[u8]>]) {
+pub fn edit_trusted_dependencies(
+    arena: &bun_alloc::AstArena,
+    package_json: &mut Expr,
+    names_to_add: &mut [Box<[u8]>],
+) {
     let mut len = names_to_add.len();
 
     let query = package_json.as_property(TRUSTED_DEPENDENCIES_STRING);
@@ -243,20 +248,24 @@ pub fn edit_trusted_dependencies(package_json: &mut Expr, names_to_add: &mut [Bo
     }
 
     let trusted_dependencies_to_add = len;
-    let new_trusted_deps = bun_alloc::AstAlloc::vec_from_iter(
+    let new_trusted_deps = js_ast::ExprNodeList::from_iter_in(
         trusted_dependencies.iter().copied().chain(
             (names_to_add[..len].iter().rev())
-                .map(|name| Expr::init(E::EString::init(name), bun_ast::Loc::EMPTY)),
+                .map(|name| Expr::allocate(arena, E::EString::init(name), bun_ast::Loc::EMPTY)),
         ),
+        arena,
     );
 
     let existing = query.and_then(|query| query.expr.data.e_array());
     let needs_new_trusted_dependencies_list = existing.is_none();
     let mut arr = existing.unwrap_or_else(|| {
-        js_ast::expr::Store::append(E::Array {
-            items: js_ast::ExprNodeList::from_slice(new_trusted_deps.slice()),
-            ..Default::default()
-        })
+        StoreRef::new_in(
+            E::Array {
+                items: js_ast::ExprNodeList::from_slice_in(new_trusted_deps.slice(), arena),
+                ..Default::default()
+            },
+            arena,
+        )
     });
 
     if trusted_dependencies_to_add > 0 && new_trusted_deps.len_u32() > 0 {
@@ -270,7 +279,8 @@ pub fn edit_trusted_dependencies(package_json: &mut Expr, names_to_add: &mut [Bo
             None => Vec::new(),
         };
         root_properties.push(G::Property {
-            key: Some(Expr::init(
+            key: Some(Expr::allocate(
+                arena,
                 E::EString::init(TRUSTED_DEPENDENCIES_STRING),
                 bun_ast::Loc::EMPTY,
             )),
@@ -280,9 +290,10 @@ pub fn edit_trusted_dependencies(package_json: &mut Expr, names_to_add: &mut [Bo
             }),
             ..Default::default()
         });
-        *package_json = Expr::init(
+        *package_json = Expr::allocate(
+            arena,
             E::Object {
-                properties: bun_alloc::AstAlloc::vec_from_iter(root_properties),
+                properties: G::PropertyList::from_slice_in(&root_properties, arena),
                 ..Default::default()
             },
             bun_ast::Loc::EMPTY,
@@ -356,7 +367,7 @@ pub(crate) fn string_pair(property: &G::Property) -> Option<(&[u8], &[u8])> {
 /// Split borrows, for callers holding a `&mut` to another `PackageManager` field.
 pub(crate) fn edit_update_entries(
     lockfile: &crate::Lockfile,
-    arena: &bun_alloc::Arena,
+    arena: &bun_alloc::AstArena,
     updating_packages: &mut StringArrayHashMap<PackageUpdateInfo>,
     workspace_name_hash: Option<PackageNameHash>,
     update_to_latest: bool,
@@ -364,10 +375,6 @@ pub(crate) fn edit_update_entries(
     options: EditOptions,
     selected: &dyn Fn(&[u8], &[u8]) -> bool,
 ) -> bool {
-    // using data store is going to result in undefined memory issues as
-    // the store is cleared in some workspace situations. the solution
-    // is to always avoid the store
-    let _guard = ExprDisabler::scope();
     let mut changed = false;
 
     for group in DEPENDENCY_GROUPS {
@@ -557,9 +564,6 @@ pub(crate) fn record_catalog_entries(
     manager: &mut PackageManager,
     root_package_json: &Expr,
 ) -> Result<(), bun_alloc::AllocError> {
-    // see note in `edit_update_no_args` — always avoid the store
-    let _guard = ExprDisabler::scope();
-
     debug_assert!(manager.updating_catalogs.is_empty());
 
     let update_to_latest = manager.options.do_.contains(Do::UPDATE_TO_LATEST);
@@ -604,8 +608,6 @@ pub(crate) fn steer_used_catalogs_to_latest(
     manager: &mut PackageManager,
     parsed: Option<&mut Lockfile>,
 ) -> Result<(), bun_alloc::AllocError> {
-    // see note in `edit_update_no_args` — always avoid the store
-    let _guard = ExprDisabler::scope();
     let log = manager.log;
     let package_json_cache = &mut manager.workspace_package_json_cache;
     let lockfile = parsed.unwrap_or(&mut *manager.lockfile);
@@ -618,10 +620,7 @@ pub(crate) fn steer_used_catalogs_to_latest(
             None => b"",
         };
         let package_json_path = workspace_package_json_path(workspace_path);
-        let options = GetJSONOptions {
-            init_reset_store: false,
-            ..Default::default()
-        };
+        let options = GetJSONOptions::default();
         let GetResult::Entry(entry) =
             package_json_cache.get_with_path(log, &package_json_path, options)
         else {
@@ -703,9 +702,6 @@ pub(crate) fn edit_catalogs_after_update(
     manager: &mut PackageManager,
     root_package_json: &Expr,
 ) -> Result<bool, bun_alloc::AllocError> {
-    // see note in `edit_update_no_args` — always avoid the store
-    let _guard = ExprDisabler::scope();
-
     let mut infos = core::mem::take(&mut manager.updating_catalogs);
     if infos.is_empty() {
         return Ok(false);
@@ -950,13 +946,6 @@ pub(crate) fn edit(
     dependency_list: DependencyGroup,
     options: EditOptions,
 ) -> bool {
-    // using data store is going to result in undefined memory issues as
-    // the store is cleared in some workspace situations. the solution
-    // is to always avoid the store
-    let _guard = ExprDisabler::scope();
-
-    // Process-lifetime arena for AST
-    // nodes that must outlive `Expr.Data.Store.reset()`. See `PackageManager.ast_arena`.
     let update_to_latest = manager.subcommand == Subcommand::Update
         && manager.options.do_.contains(Do::UPDATE_TO_LATEST);
     if update_to_latest && options.before_install {
@@ -1275,7 +1264,7 @@ pub(crate) fn edit(
                     Some(literal) => arena_dup(arena, literal),
                     None => b"",
                 };
-                let e_string = StoreRef::from_bump(arena.alloc(E::EString::init(declared)));
+                let e_string = StoreRef::new_in(E::EString::init(declared), arena);
                 new_dependencies[k].value = Some(Expr {
                     loc: bun_ast::Loc::EMPTY,
                     data: bun_ast::ExprData::EString(e_string),
@@ -1326,9 +1315,8 @@ pub(crate) fn edit(
             .get(dependency_list.prop())
             .and_then(|list| list.data.e_object());
         let needs_new_dependency_list = existing.is_none();
-        let mut obj =
-            existing.unwrap_or_else(|| StoreRef::from_bump(arena.alloc(E::Object::default())));
-        obj.properties = bun_alloc::AstAlloc::vec_from_iter(new_dependencies);
+        let mut obj = existing.unwrap_or_else(|| StoreRef::new_in(E::Object::default(), arena));
+        obj.properties = G::PropertyList::from_slice_in(&new_dependencies, arena);
         if obj.properties.len_u32() > 1 {
             obj.alphabetize_properties();
         }
@@ -1353,7 +1341,7 @@ pub(crate) fn edit(
             *current_package_json = Expr::allocate(
                 arena,
                 E::Object {
-                    properties: bun_alloc::AstAlloc::vec_from_iter(root_properties),
+                    properties: G::PropertyList::from_slice_in(&root_properties, arena),
                     ..Default::default()
                 },
                 bun_ast::Loc::EMPTY,

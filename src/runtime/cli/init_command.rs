@@ -389,9 +389,9 @@ impl InitCommand {
         let mut package_json_file: Option<bun_sys::File> =
             bun_sys::File::openat(destination_dir, b"package.json", bun_sys::O::RDWR, 0).ok();
         let mut package_json_contents: MutableString = MutableString::init_empty();
-        bun_ast::initialize_store();
         // Arena for JSON parse / Expr building.
-        let bump = bun_alloc::Arena::new();
+        let backing_arena = bun_alloc::Arena::new();
+        let bump = &bun_alloc::AstArena::new_in(&backing_arena);
         'read_package_json: {
             if let Some(pkg) = package_json_file.as_ref() {
                 let size: u64 = 'brk: {
@@ -458,7 +458,7 @@ impl InitCommand {
                 );
                 let log = bun_ast::Log::init();
                 let package_json_expr: bun_ast::Expr =
-                    match json::parse_package_json_utf8(&source, &log, &bump) {
+                    match json::parse_package_json_utf8(&source, &log, bump) {
                         Ok(e) => e,
                         Err(_) => {
                             package_json_file = None;
@@ -627,28 +627,28 @@ impl InitCommand {
         };
 
         let mut package_json = loaded_package_json
-            .unwrap_or_else(|| bun_ast::expr::data::Store::append(bun_ast::E::Object::default()));
+            .unwrap_or_else(|| bun_ast::StoreRef::new_in(bun_ast::E::Object::default(), bump));
         let object = &mut *package_json;
 
         if !minimal {
             if !fields.name.is_empty() {
-                object.put_string(&bump, b"name", &fields.name);
+                object.put_string(bump, b"name", &fields.name);
             }
             if !fields.entry_point.is_empty() {
                 if object.has_property(b"module") {
-                    object.put_string(&bump, b"module", &fields.entry_point);
-                    object.put_string(&bump, b"type", b"module");
+                    object.put_string(bump, b"module", &fields.entry_point);
+                    object.put_string(bump, b"type", b"module");
                 } else if object.has_property(b"main") {
-                    object.put_string(&bump, b"main", &fields.entry_point);
+                    object.put_string(bump, b"main", &fields.entry_point);
                 } else {
-                    object.put_string(&bump, b"module", &fields.entry_point);
-                    object.put_string(&bump, b"type", b"module");
+                    object.put_string(bump, b"module", &fields.entry_point);
+                    object.put_string(bump, b"type", b"module");
                 }
             }
 
             if fields.private {
                 object.put(
-                    &bump,
+                    bump,
                     b"private",
                     bun_ast::Expr::init(bun_ast::E::Boolean { value: true }, bun_ast::Loc::EMPTY),
                 );
@@ -719,7 +719,7 @@ impl InitCommand {
 
             // `bun check` needs no script. A script is where people and tools look for how a project is type checked.
             if !minimal && is_type_script_entry_point(&fields.entry_point) {
-                let mut scripts = dependency_map(object, b"scripts");
+                let mut scripts = dependency_map(bump, object, b"scripts");
                 if scripts.get(b"typecheck").is_none() {
                     // `bun check` runs a `check` script, if there is one.
                     let command: &[u8] = match scripts.get(b"check") {
@@ -729,49 +729,49 @@ impl InitCommand {
                     scripts
                         .data
                         .as_e_object_mut()
-                        .put_string(&bump, b"typecheck", command);
-                    object.put(&bump, b"scripts", scripts);
+                        .put_string(bump, b"typecheck", command);
+                    object.put(bump, b"scripts", scripts);
                 }
             }
 
             if needs_dependencies {
-                let mut dependencies_object = dependency_map(object, b"dependencies");
+                let mut dependencies_object = dependency_map(bump, object, b"dependencies");
                 let mut iter = needed_dependencies.iter_set();
                 while let Some(index) = iter.next() {
                     let dep = &dependencies[index];
                     dependencies_object.data.as_e_object_mut().put_string(
-                        &bump,
+                        bump,
                         dep.name,
                         dep.version,
                     );
                 }
-                object.put(&bump, b"dependencies", dependencies_object);
+                object.put(bump, b"dependencies", dependencies_object);
             }
 
             if needs_dev_dependencies {
-                let mut obj = dependency_map(object, b"devDependencies");
+                let mut obj = dependency_map(bump, object, b"devDependencies");
                 let mut iter = needed_dev_dependencies.iter_set();
                 while let Some(index) = iter.next() {
                     let dep = &dev_dependencies[index];
                     obj.data
                         .as_e_object_mut()
-                        .put_string(&bump, dep.name, dep.version);
+                        .put_string(bump, dep.name, dep.version);
                 }
-                object.put(&bump, b"devDependencies", obj);
+                object.put(bump, b"devDependencies", obj);
             }
 
             if needs_typescript_dependency {
-                let mut peer_dependencies = dependency_map(object, b"peerDependencies");
+                let mut peer_dependencies = dependency_map(bump, object, b"peerDependencies");
                 peer_dependencies
                     .data
                     .as_e_object_mut()
-                    .put_string(&bump, b"typescript", b"^7");
-                object.put(&bump, b"peerDependencies", peer_dependencies);
+                    .put_string(bump, b"typescript", b"^7");
+                object.put(bump, b"peerDependencies", peer_dependencies);
             }
         }
 
         if template.is_react() {
-            template.write_to_package_json(&mut fields, object, &bump)?;
+            template.write_to_package_json(&mut fields, object, bump)?;
         }
 
         'write_package_json: {
@@ -1335,13 +1335,17 @@ impl Template {
         self,
         fields: &mut PackageJSONFields,
         object: &mut bun_ast::E::Object,
-        bump: &bun_alloc::Arena,
+        bump: &bun_alloc::AstArena,
     ) -> Result<(), Error> {
         use bun_ast::E::Rope;
         fields.name = self.name().to_vec();
         // Allocate in the process-lifetime CLI arena.
         let key: &mut Rope<'_> = crate::cli::cli_arena().alloc(Rope {
-            head: bun_ast::Expr::init(bun_ast::E::String::init(b"scripts"), bun_ast::Loc::EMPTY),
+            head: bun_ast::Expr::allocate(
+                bump,
+                bun_ast::E::String::init(b"scripts"),
+                bun_ast::Loc::EMPTY,
+            ),
             next: None,
         });
         let mut scripts_json = object.get_or_put_object(key, bump).map_err(|e| match e {
@@ -1854,11 +1858,17 @@ fn exists(path: &[u8]) -> bool {
 /// key is absent or holds a value that is not an object (a string, an array,
 /// `null`). The caller `put`s the result back under `key`, which replaces a
 /// non-object value.
-fn dependency_map(package_json: &bun_ast::E::Object, key: &[u8]) -> bun_ast::Expr {
+fn dependency_map(
+    bump: &bun_alloc::AstArena,
+    package_json: &bun_ast::E::Object,
+    key: &[u8],
+) -> bun_ast::Expr {
     package_json
         .get(key)
         .filter(|value| value.data.is_e_object())
-        .unwrap_or_else(|| bun_ast::Expr::init(bun_ast::E::Object::default(), bun_ast::Loc::EMPTY))
+        .unwrap_or_else(|| {
+            bun_ast::Expr::allocate(bump, bun_ast::E::Object::default(), bun_ast::Loc::EMPTY)
+        })
 }
 
 fn is_type_script_entry_point(entry_point: &[u8]) -> bool {

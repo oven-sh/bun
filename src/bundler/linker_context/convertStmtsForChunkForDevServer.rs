@@ -1,7 +1,7 @@
 use crate::BundledAst as JSAst;
 use crate::mal_prelude::*;
-use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
+use bun_alloc::AstArena;
 use bun_ast as js_ast;
 use bun_ast::ArrayBinding;
 use bun_ast::ImportPhase;
@@ -51,7 +51,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
     c: &LinkerContext<'_, 'a>,
     stmts: &mut StmtList,
     part_stmts: &[bun_ast::Stmt],
-    bump: &'bump Bump,
+    bump: &'bump AstArena<'bump>,
     ast: &mut JSAst<'a>,
     namespace: &mut NamespaceStmts,
 ) {
@@ -102,7 +102,8 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                     if !st.star_name_loc.is_empty() || items_len > 0 || st.default_name.is_some() {
                         stmts
                             .inside_wrapper_prefix
-                            .append_non_dependency(Stmt::alloc(
+                            .append_non_dependency(Stmt::allocate(
+                                bump,
                                 S::Local {
                                     kind: js_ast::LocalKind::KVar,
                                     decls: G::DeclList::from_slice(&[G::Decl {
@@ -113,7 +114,11 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                             },
                                             stmt.loc,
                                         ),
-                                        value: Some(Expr::init(E::Object::default(), stmt.loc)),
+                                        value: Some(Expr::allocate(
+                                            bump,
+                                            E::Object::default(),
+                                            stmt.loc,
+                                        )),
                                     }]),
                                     ..Default::default()
                                 },
@@ -132,9 +137,11 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                 if is_builtin && !is_source {
                     if !is_bare_import {
                         // hmr.importBuiltin('...') or hmr.require('bun:wrap')
-                        let call = Expr::init(
+                        let call = Expr::allocate(
+                            bump,
                             E::Call {
-                                target: Expr::init(
+                                target: Expr::allocate(
+                                    bump,
                                     E::Dot {
                                         target: hmr_api_id,
                                         name: if record.tag == ImportRecordTag::Runtime {
@@ -147,17 +154,21 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                     },
                                     stmt.loc,
                                 ),
-                                args: ExprNodeList::from_slice(&[Expr::init(
-                                    E::String {
-                                        data: if record.tag == ImportRecordTag::Runtime {
-                                            b"bun:wrap".into()
-                                        } else {
-                                            record.path.pretty.into()
+                                args: ExprNodeList::from_slice_in(
+                                    &[Expr::allocate(
+                                        bump,
+                                        E::String {
+                                            data: if record.tag == ImportRecordTag::Runtime {
+                                                b"bun:wrap".into()
+                                            } else {
+                                                record.path.pretty.into()
+                                            },
+                                            ..Default::default()
                                         },
-                                        ..Default::default()
-                                    },
-                                    record.range.loc,
-                                )]),
+                                        record.range.loc,
+                                    )],
+                                    bump,
+                                ),
                                 ..Default::default()
                             },
                             stmt.loc,
@@ -166,7 +177,8 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                         // var namespace = ...;
                         stmts
                             .inside_wrapper_prefix
-                            .append_non_dependency(Stmt::alloc(
+                            .append_non_dependency(Stmt::allocate(
+                                bump,
                                 S::Local {
                                     kind: js_ast::LocalKind::KVar, // remove a tdz
                                     decls: G::DeclList::from_slice(&[G::Decl {
@@ -198,7 +210,11 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                             },
                             default_value: None,
                         });
-                        esm_callbacks.push(Expr::init(E::Arrow::NOOP_RETURN_UNDEFINED, Loc::EMPTY));
+                        esm_callbacks.push(Expr::allocate(
+                            bump,
+                            E::Arrow::NOOP_RETURN_UNDEFINED,
+                            Loc::EMPTY,
+                        ));
                     } else {
                         esm_decls.push(ArrayBinding {
                             binding: Binding::alloc(
@@ -221,13 +237,15 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                 ),
                                 ..Default::default()
                             })));
-                        esm_callbacks.push(Expr::init(
+                        esm_callbacks.push(Expr::allocate(
+                            bump,
                             E::Arrow {
                                 args: arrow_args,
                                 prefer_expr: true,
                                 body: G::FnBody::init_return_expr(
                                     bump,
-                                    Expr::init(
+                                    Expr::allocate(
+                                        bump,
                                         E::Binary {
                                             op: js_ast::OpCode::BinAssign,
                                             left: Expr::init_identifier(
@@ -265,7 +283,8 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
         // var [module_1, module_2] = hmr.imports;
         stmts
             .inside_wrapper_prefix
-            .append_non_dependency(Stmt::alloc(
+            .append_non_dependency(Stmt::allocate(
+                bump,
                 S::Local {
                     kind: js_ast::LocalKind::KVar, // remove a tdz
                     decls: G::DeclList::from_slice(&[G::Decl {
@@ -280,7 +299,8 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                             },
                             Loc::EMPTY,
                         ),
-                        value: Some(Expr::init(
+                        value: Some(Expr::allocate(
+                            bump,
                             E::Dot {
                                 target: hmr_api_id,
                                 name: b"imports".into(),
@@ -297,12 +317,15 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
         // hmr.updateImport = [ ... ];
         stmts
             .inside_wrapper_prefix
-            .append_non_dependency(Stmt::alloc(
+            .append_non_dependency(Stmt::allocate(
+                bump,
                 S::SExpr {
-                    value: Expr::init(
+                    value: Expr::allocate(
+                        bump,
                         E::Binary {
                             op: js_ast::OpCode::BinAssign,
-                            left: Expr::init(
+                            left: Expr::allocate(
+                                bump,
                                 E::Dot {
                                     target: hmr_api_id,
                                     name: b"updateImport".into(),
@@ -311,9 +334,10 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                 },
                                 Loc::EMPTY,
                             ),
-                            right: Expr::init(
+                            right: Expr::allocate(
+                                bump,
                                 E::Array {
-                                    items: bun_alloc::AstAlloc::vec_from_iter(esm_callbacks),
+                                    items: ExprNodeList::from_slice_in(&esm_callbacks, bump),
                                     is_single_line: callbacks_len <= 2,
                                     ..Default::default()
                                 },
@@ -387,7 +411,7 @@ fn take_reexports(
     stmt: Stmt,
     hmr_api_id: Expr,
     import_indices: &HashMap<bun_ast::Ref, Option<u32>>,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> (Option<Stmt>, Option<Stmt>) {
     let object = namespace_assignment(&stmt, hmr_api_id.data.e_identifier().unwrap().ref_)
         .expect("checked by the caller");
@@ -399,13 +423,13 @@ fn take_reexports(
         return (Some(stmt), None);
     }
 
-    let mut properties = bun_alloc::AstAlloc::vec();
+    let mut properties = G::PropertyList::with_capacity_in(object.properties.len(), bump);
     let mut table: Vec<Expr> = Vec::new();
     let mut trailing_placeholders = 0;
     for property in object.properties.iter() {
         let placeholders_before = core::mem::take(&mut trailing_placeholders);
         if !is_reexport(property) {
-            VecExt::append(&mut properties, *property);
+            properties.push(bump, *property);
             continue;
         }
         let key = property.key.unwrap();
@@ -427,18 +451,18 @@ fn take_reexports(
             Some(alias) => index_of(alias.namespace_ref).map(|index| {
                 (
                     index,
-                    Expr::init(E::EString::init(alias.alias.slice()), value.loc),
+                    Expr::allocate(bump, E::EString::init(alias.alias.slice()), value.loc),
                 )
             }),
             None => index_of(id.ref_).map(|index| (index, Expr::init(E::Null {}, value.loc))),
         };
         match entry {
-            Some((None, _)) => VecExt::append(&mut properties, *property),
+            Some((None, _)) => properties.push(bump, *property),
             Some((Some(index), name)) => {
                 // Holds the place of the key, which the runtime would add at the end.
                 let mut placeholder = *property;
                 placeholder.value = Some(Expr::init(E::Undefined {}, value.loc));
-                VecExt::append(&mut properties, placeholder);
+                properties.push(bump, placeholder);
                 trailing_placeholders = placeholders_before + 1;
                 table.push(key);
                 table.push(Expr::init(E::Number::new(f64::from(index)), value.loc));
@@ -446,14 +470,18 @@ fn take_reexports(
             }
             None => {
                 // 'get abc() { return abc }'
-                let body = bump
-                    .alloc_slice_copy(&[Stmt::alloc(S::Return { value: Some(value) }, value.loc)]);
-                VecExt::append(
-                    &mut properties,
+                let body = bump.alloc_slice_copy(&[Stmt::allocate(
+                    bump,
+                    S::Return { value: Some(value) },
+                    value.loc,
+                )]);
+                properties.push(
+                    bump,
                     G::Property {
                         kind: G::PropertyKind::Get,
                         key: Some(key),
-                        value: Some(Expr::init(
+                        value: Some(Expr::allocate(
+                            bump,
                             E::Function {
                                 func: G::Fn {
                                     body: G::FnBody {
@@ -478,7 +506,9 @@ fn take_reexports(
     let is_local = matches!(stmt.data, StmtData::SLocal(_));
     let assign = (is_local || properties.len() > 0).then(|| {
         let assign = Expr::assign(
-            Expr::init(
+            bump,
+            Expr::allocate(
+                bump,
                 E::Dot {
                     target: hmr_api_id,
                     name: b"namespace".into(),
@@ -487,7 +517,8 @@ fn take_reexports(
                 },
                 Loc::EMPTY,
             ),
-            Expr::init(
+            Expr::allocate(
+                bump,
                 E::Object {
                     properties,
                     ..Default::default()
@@ -496,7 +527,8 @@ fn take_reexports(
             ),
         );
         match &stmt.data {
-            StmtData::SLocal(st) => Stmt::alloc(
+            StmtData::SLocal(st) => Stmt::allocate(
+                bump,
                 S::Local {
                     decls: G::DeclList::from_slice(&[G::Decl {
                         binding: st.decls.slice()[0].binding,
@@ -506,7 +538,8 @@ fn take_reexports(
                 },
                 stmt.loc,
             ),
-            _ => Stmt::alloc(
+            _ => Stmt::allocate(
+                bump,
                 S::SExpr {
                     value: assign,
                     ..Default::default()
@@ -516,10 +549,13 @@ fn take_reexports(
         }
     });
     let reexports = (!table.is_empty()).then(|| {
-        Stmt::alloc(
+        Stmt::allocate(
+            bump,
             S::SExpr {
                 value: Expr::assign(
-                    Expr::init(
+                    bump,
+                    Expr::allocate(
+                        bump,
                         E::Dot {
                             target: hmr_api_id,
                             name: b"reexports".into(),
@@ -528,9 +564,10 @@ fn take_reexports(
                         },
                         Loc::EMPTY,
                     ),
-                    Expr::init(
+                    Expr::allocate(
+                        bump,
                         E::Array {
-                            items: bun_alloc::AstAlloc::vec_from_iter(table),
+                            items: ExprNodeList::from_slice_in(&table, bump),
                             is_single_line: true,
                             ..Default::default()
                         },

@@ -499,6 +499,37 @@ export default function () {
     expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("()=>{if(first)second()}");
   });
 
+  test.concurrent("a prerendered route sees the files of its HTML import and the text from a plugin", async () => {
+    const fileSystemRouterTypes = [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
+    using dir = tempDir("bake-production-html-import", {
+      "app.ts": `
+        const load = () => ({ contents: require("./required.ts").a7, loader: "text" });
+        const plugin = { name: "p", setup: build => void build.onLoad({ filter: /late\\.txt$/ }, load) };
+        export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes })}, plugins: [plugin] } };
+      `,
+      "required.ts": Array.from({ length: 50 }, (_, i) => `export const a${i} = "v" + String({ x: ${i} }.x);`).join(
+        "\n",
+      ),
+      "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default } });`,
+      "page.html": `<!doctype html><script type="module" src="./client.ts"></script>`,
+      "client.ts": `console.log("client");`,
+      "late.txt": "",
+      "routes/index.ts": `
+        import page from "../page.html";
+        import late from "../late.txt";
+        export default [late, ...page.files.map(file => file.loader).sort()].join();
+      `,
+    });
+
+    const { stderr, exitCode } = await Bun.$`${bunExe()} build --app ./app.ts`
+      .env(bunEnv)
+      .cwd(String(dir))
+      .quiet()
+      .nothrow();
+    expect({ stderr: String(stderr), exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("v7,html,js");
+  });
+
   // A production build has no client references without a separate SSR graph.
   // The build used to abort instead of reporting the file: in the parser when it
   // wraps an exported value, and in the linker when it has nothing to wrap.

@@ -1319,9 +1319,7 @@ fn workspace_ref_literal(
             log,
             &bun_paths::Path::resolve(&[root_dir, relative_dir, b"package.json"]),
             GetJSONOptions {
-                init_reset_store: false,
                 guess_indentation: true,
-                ..Default::default()
             },
         ) else {
             continue;

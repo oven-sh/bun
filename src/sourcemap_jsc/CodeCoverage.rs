@@ -1133,9 +1133,9 @@ impl ByteRangeMapping {
 #[inline(never)]
 fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableString> {
     bun_removable_features::removable_definition!(TestCommand, print_for_coverage);
-    let arena = bun_alloc::Arena::new();
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let _ast_scope = ast_memory_allocator.enter();
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &bun_alloc::AstArena::new_in(&backing_arena);
+    let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
 
     let source = bun_ast::Source::init_path_string(path, text);
     let mut options = bun_js_parser::ParserOptions::init(Default::default(), bun_ast::Loader::Js);
@@ -1144,7 +1144,7 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
     options.features.top_level_await = true;
     let define = bun_js_parser::Define::default();
     let log = bun_ast::Log::init();
-    let parser = bun_js_parser::Parser::init(options, &log, &source, &define, &arena).ok()?;
+    let parser = bun_js_parser::Parser::init(options, &log, &source, &define, arena).ok()?;
     let bun_js_parser::Result::Ast(mut ast) = parser.parse().ok()? else {
         return None;
     };
@@ -1159,7 +1159,7 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
     // `is_bun_platform`: the chunk is an `InternalSourceMap`, not VLQ text.
     bun_js_printer::print_ast(
         &mut bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init()),
-        &arena,
+        arena,
         &ast,
         symbols,
         &source,

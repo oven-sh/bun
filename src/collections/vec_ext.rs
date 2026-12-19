@@ -75,15 +75,10 @@ pub trait VecExt<T>: Sized {
     fn deep_clone_with<F>(&self, clone_one: F) -> Self
     where
         F: FnMut(&T) -> T;
-    fn try_deep_clone_with<F, E>(&self, clone_one: F) -> Result<Self, E>
-    where
-        F: FnMut(&T) -> Result<T, E>,
-        E: From<AllocError>;
 }
 
 // Generic over `A` so the impl serves both `Vec<T>` (Global) and
-// `Vec<T, AstAlloc>` (AST-arena lists — `ExprNodeList`/`DeclList`/
-// `PropertyList`). `A: Default` lets every constructor produce the right
+// `Vec<T, AstAlloc>` (`DeclList`). `A: Default` lets every constructor produce the right
 // allocator without a value in hand; both `Global` and `AstAlloc` are ZSTs
 // with `Default`, so `A::default()` is free.
 impl<T, A: Allocator + Default> VecExt<T> for Vec<T, A> {
@@ -131,7 +126,7 @@ impl<T, A: Allocator + Default> VecExt<T> for Vec<T, A> {
         // destructors but still frees the buffer back to the `MimallocArena`
         // (real `mi_free`, not a bump no-op) — without this the scratch buffer
         // leaks until arena reset, and the parser's per-node
-        // `BumpVec → AstVec` pattern (decls/properties/args/items) turns that
+        // `BumpVec → AstVec` pattern (decls) turns that
         // into O(nodes) dead arena bytes (≈+11% transpile RSS on a 5.7 MB
         // input). Freeing here makes the scratch slot O(1): mimalloc recycles
         // the same size-class block on the next iteration.
@@ -239,17 +234,6 @@ impl<T, A: Allocator + Default> VecExt<T> for Vec<T, A> {
             v.push(clone_one(item));
         }
         v
-    }
-    fn try_deep_clone_with<F, E>(&self, mut clone_one: F) -> Result<Self, E>
-    where
-        F: FnMut(&T) -> Result<T, E>,
-        E: From<AllocError>,
-    {
-        let mut v = Vec::with_capacity_in(self.len(), A::default());
-        for item in self.iter() {
-            v.push(clone_one(item)?);
-        }
-        Ok(v)
     }
 }
 

@@ -189,7 +189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             },
             &DefineExpr::Injected(data) => (Expr { data, loc })
-                .deep_clone_no_detach(self.arena, self.stack_check)
+                .deep_clone(self.arena, self.stack_check)
                 .unwrap_or_else(|_| {
                     self.log().add_error(
                         Some(self.source),

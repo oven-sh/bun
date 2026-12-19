@@ -4,9 +4,8 @@
 
 use core::cell::OnceCell;
 
-use bun_alloc::Arena;
+use bun_alloc::{Arena, AstArena};
 use bun_collections::HashMap;
-use bun_collections::VecExt;
 use bun_dotenv as dot_env;
 use bun_js_parser as js_ast;
 use bun_js_parser::lower::defer_requires::is_in_known_package;
@@ -65,7 +64,7 @@ impl<'host, 'a> ParserHost<'host, 'a> {
 bun_core::declare_linked! {
     fn __bun_call_macro(
         host: &mut ParserHost<'_, '_>,
-        arena: &Arena,
+        arena: &AstArena,
         import_record_path: &[u8],
         source_dir: &[u8],
         log: &bun_ast::Log,
@@ -79,7 +78,7 @@ bun_core::declare_linked! {
 impl js_ast::Host for ParserHost<'_, '_> {
     fn call_macro(
         &mut self,
-        arena: &Arena,
+        arena: &AstArena,
         import_record_path: &[u8],
         source_dir: &[u8],
         log: &bun_ast::Log,
@@ -195,8 +194,7 @@ impl<'a> Transpiler<'a> {
     ///
     /// The prior bitwise
     /// `ptr::copy_nonoverlapping` aliased every `Box`/`Vec` between parent and
-    /// worker; reassigning any of them on the worker (e.g.
-    /// `resolver.caches = ...`) ran `Drop` on the parent's allocation. This
+    /// worker; reassigning any of them on the worker ran `Drop` on the parent's allocation. This
     /// constructor instead handles each field explicitly: `Copy`/raw-pointer
     /// fields are copied, owned fields are deep-cloned via
     /// [`options::BundleOptions::for_worker`] / [`Resolver::for_worker`], and
@@ -244,30 +242,6 @@ impl<'a> Transpiler<'a> {
         &mut self,
     ) -> crate::Result<*mut dyn bun_resolver::install_types::AutoInstaller> {
         self.resolver.get_package_manager().map_err(Into::into)
-    }
-
-    /// Reset the thread-local AST block stores (`Expr`/`Stmt`) and the side
-    /// `AstAlloc` arena.
-    pub(crate) fn reset_store(&self) {
-        bun_ast::Expr::data_store_reset();
-        bun_ast::Stmt::data_store_reset();
-        // Side-arena for `AstAlloc` (e.g. `Vec<Property>` inside arena
-        // `E::Object`) — same lifetime as the block-store. Only the bundler
-        // resets it; install/`--define` (which also use the block-store) hold
-        // `StoreRef`s across reset, see `store_ast_alloc_heap` doc. Must mirror
-        // the block-store's early-return gate (`has_node_arena()`,
-        // Stmt.rs `Store::reset`):
-        // `ParseTask`/`RuntimeTranspilerStore` call this from inside an
-        // `ASTMemoryAllocator::Scope` (where the block-store reset is a no-op
-        // and the active `AstAlloc` state belongs to that scope, NOT the
-        // side module). If we ran `store_ast_alloc_heap::reset()` there it
-        // would bulk-free whatever side-state buffers earlier main-thread
-        // transpiles left while `--define`/install still hold `StoreRef`s
-        // into them (and the side module's debug assert that *its* state is
-        // the installed one would fire).
-        if !bun_ast::ast_memory_allocator::has_node_arena() {
-            bun_ast::store_ast_alloc_heap::reset();
-        }
     }
 
     fn _resolve_entry_point<'e>(
@@ -465,15 +439,6 @@ impl<'a> Transpiler<'a> {
         // and `force_node_env` stays `Unspecified` (tsconfig jsx stays in control).
         let had_explicit_node_env =
             env_loader.get_node_env().is_some() || self.text_of_defined_node_env().is_some();
-
-        // `parse_env_json` needs a thread-local AST store to build
-        // `E::String` nodes in. That work
-        // is now done lazily inside `parse_define_expr`, only on the JSON-parse
-        // slow path — the common case (`bun run` with no user `--define`)
-        // resolves every define through the literal fast path and never
-        // allocates an AST store. A store lazily created on the slow path is
-        // reclaimed by the next `Store::begin()` (every subsequent file parse),
-        // so the dropped `defer reset` is a no-op in practice.
 
         // Spec passed `&this.options.env` as a separate arg; `load_defines` now
         // reads `&self.env` internally so the disjoint borrow is resolved
@@ -808,7 +773,7 @@ impl ParseOptions<'_, '_> {
 }
 
 pub struct ParseOptions<'a, 'b> {
-    pub arena: &'a Arena,
+    pub arena: &'a AstArena<'a>,
     pub log: &'a bun_ast::Log,
     pub dirname_fd: FD,
     pub file_descriptor: Option<FD>,
@@ -1041,35 +1006,12 @@ impl<'a> Transpiler<'a> {
         })
     }
 
-    /// The part of [`Transpiler::init`] that the rest of the process relies on: the AST stores of this thread, the
-    /// `FileSystem` and the env loader.
+    /// The part of [`Transpiler::init`] that the rest of the process relies on: the `FileSystem` and the env loader.
     pub fn prepare(
         log: &bun_ast::Log,
         absolute_working_dir: Option<&[u8]>,
         env_loader_: Option<*mut dot_env::Loader>,
     ) -> crate::Result<*mut dot_env::Loader> {
-        bun_ast::expr::data::Store::create();
-        bun_ast::stmt::data::Store::create();
-        // These two `create()`s are eager (not deferred to the first `parse()`)
-        // because option setup below needs the AST stores *unconditionally*:
-        // `from_api` → `defines_from_transform_options` always materialises at
-        // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
-        // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which asserts that the store exists). So there is no
-        // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `create()` only marks the store — the first
-        // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
-        // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
-        // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) allocates nothing.
-        // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
-        // object-literal JSON is parsed below (during option setup) and the
-        // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
-        // so its embedded `Vec<Property>` must stay on the global heap.
-        // `reset_store()`'s first call lazily `enter()`s (the side arena's
-        // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
-        // *do* get the side arena from the first parsed file onward.
-
         Fs::FileSystem::init(absolute_working_dir)?;
 
         let env_loader: *mut dot_env::Loader = match env_loader_ {
@@ -1392,12 +1334,6 @@ impl<'a> Transpiler<'a> {
                 };
                 opts.macro_remap = Some(macro_remap);
 
-                // spec calls `transpiler.resolver.caches.js.parse`.
-                // The resolver-side `cache::JavaScript` is a fieldless
-                // shell with no `parse` body (resolver/lib.rs:1664);
-                // the real `parse` lives on `crate::cache::JavaScript`. Both
-                // are stateless unit structs, so calling the bundler-crate one
-                // directly is equivalent.
                 let parsed = crate::cache::JavaScript::init().parse(
                     arena,
                     opts,
@@ -1509,7 +1445,7 @@ impl<'a> Transpiler<'a> {
 fn parse_other_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
     path: &bun_paths::fs::Path<'_>,
     target: options::Target,
     log: &bun_ast::Log,
@@ -1520,6 +1456,14 @@ fn parse_other_loader<'a>(
     // `bun_ast::Expr` via the deep-convert `From` bridge
     // (Expr.rs:1265) so the StoreRef-backed accessors below work.
     let value_expr: bun_ast::Expr = match loader {
+        options::Loader::Json | options::Loader::Jsonc if !keep_json_and_toml_as_one_statement => {
+            let parsed = match loader {
+                options::Loader::Jsonc => bun_parsers::json::ParsedJson::parse_jsonc(source, log),
+                _ => bun_parsers::json::ParsedJson::parse_json(source, log),
+            }
+            .ok()?;
+            bun_parsers::json::materialize(&parsed.root, source, log, arena).ok()?
+        }
         options::Loader::Jsonc => {
             // We allow importing tsconfig.*.json or jsconfig.*.json with comments
             // These files implicitly become JSONC files, which aligns with the behavior of text editors.
@@ -1618,7 +1562,7 @@ fn parse_other_loader<'a>(
                 },
                 bun_ast::Loc { start: 0 },
             );
-            let stmts = bun_ast::StoreSlice::new_mut(arena.alloc_slice_copy(&[stmt]));
+            let stmts = bun_ast::AstArenaVec::from_slice_in(&[stmt], arena).into();
             break 'parts Box::new([bun_ast::Part {
                 stmts,
                 ..Default::default()
@@ -1709,7 +1653,8 @@ fn parse_other_loader<'a>(
 
                 // `print_decls` aborts on a `var` with no declarations (`{"default": 1}`).
                 if count > 0 {
-                    let stmt0 = bun_ast::Stmt::alloc(
+                    let stmt0 = bun_ast::Stmt::allocate(
+                        arena,
                         bun_ast::S::Local {
                             decls: bun_alloc::AstAlloc::vec_from_iter(decls),
                             kind: bun_ast::S::Kind::KVar,
@@ -1717,14 +1662,16 @@ fn parse_other_loader<'a>(
                         },
                         bun_ast::Loc { start: 0 },
                     );
-                    let stmt1 = bun_ast::Stmt::alloc(
+                    let stmt1 = bun_ast::Stmt::allocate(
+                        arena,
                         bun_ast::S::ExportClause {
                             items: bun_ast::StoreSlice::new_mut(&mut export_clauses[..count]),
                             is_single_line: false,
                         },
                         bun_ast::Loc { start: 0 },
                     );
-                    let stmt2 = bun_ast::Stmt::alloc(
+                    let stmt2 = bun_ast::Stmt::allocate(
+                        arena,
                         bun_ast::S::ExportDefault {
                             value: bun_ast::StmtOrExpr::Expr(expr),
                             default_name: bun_ast::LocRef {
@@ -1747,7 +1694,8 @@ fn parse_other_loader<'a>(
         }
 
         {
-            let stmt = bun_ast::Stmt::alloc(
+            let stmt = bun_ast::Stmt::allocate(
+                arena,
                 bun_ast::S::ExportDefault {
                     value: bun_ast::StmtOrExpr::Expr(expr),
                     default_name: bun_ast::LocRef {
@@ -1782,13 +1730,15 @@ fn parse_other_loader<'a>(
 fn parse_text_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
 ) -> Option<ParseResult<'a>> {
-    let expr = bun_ast::Expr::init(
+    let expr = bun_ast::Expr::allocate(
+        arena,
         bun_ast::E::EString::init(&source.contents),
         bun_ast::Loc::EMPTY,
     );
-    let stmt = bun_ast::Stmt::alloc(
+    let stmt = bun_ast::Stmt::allocate(
+        arena,
         bun_ast::S::ExportDefault {
             value: bun_ast::StmtOrExpr::Expr(expr),
             default_name: bun_ast::LocRef {
@@ -1818,7 +1768,7 @@ fn parse_text_loader<'a>(
 fn parse_md_loader<'a>(
     source: &bun_ast::Source<'a>,
     loader: options::Loader,
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
     log: &bun_ast::Log,
 ) -> Option<ParseResult<'a>> {
     let html: &[u8] = match bun_md::root::render_to_html(&source.contents) {
@@ -1836,8 +1786,9 @@ fn parse_md_loader<'a>(
             return None;
         }
     };
-    let expr = bun_ast::Expr::init(bun_ast::E::EString::init(html), bun_ast::Loc::EMPTY);
-    let stmt = bun_ast::Stmt::alloc(
+    let expr = bun_ast::Expr::allocate(arena, bun_ast::E::EString::init(html), bun_ast::Loc::EMPTY);
+    let stmt = bun_ast::Stmt::allocate(
+        arena,
         bun_ast::S::ExportDefault {
             value: bun_ast::StmtOrExpr::Expr(expr),
             default_name: bun_ast::LocRef {
@@ -1960,7 +1911,7 @@ impl<'a> Transpiler<'a> {
     fn print_with_source_map_maybe(
         &self,
         enable_source_map: bool,
-        print_arena: &Arena,
+        print_arena: &AstArena,
         mut ast: bun_ast::Ast,
         source: &bun_ast::Source,
         writer: &mut js_printer::BufferPrinter,
@@ -2035,7 +1986,7 @@ impl<'a> Transpiler<'a> {
     fn print_esm_cold(
         &self,
         enable_source_map: bool,
-        print_arena: &Arena,
+        print_arena: &AstArena,
         writer: &mut js_printer::BufferPrinter,
         ast: &bun_ast::Ast,
         symbols: bun_ast::symbol::Map,
@@ -2080,7 +2031,7 @@ impl<'a> Transpiler<'a> {
     fn print_ast_esm_ascii(
         &self,
         enable_source_map: bool,
-        print_arena: &Arena,
+        print_arena: &AstArena,
         writer: &mut js_printer::BufferPrinter,
         ast: &bun_ast::Ast,
         symbols: bun_ast::symbol::Map,
@@ -2153,7 +2104,7 @@ impl<'a> Transpiler<'a> {
     #[inline(never)]
     pub fn print(
         &self,
-        print_arena: &Arena,
+        print_arena: &AstArena,
         result: ParseResult,
         writer: &mut js_printer::BufferPrinter,
         format: js_printer::Format,
@@ -2178,7 +2129,7 @@ impl<'a> Transpiler<'a> {
     #[inline(never)]
     pub fn print_with_source_map(
         &self,
-        print_arena: &Arena,
+        print_arena: &AstArena,
         result: ParseResult,
         writer: &mut js_printer::BufferPrinter,
         format: js_printer::Format,
@@ -2262,8 +2213,6 @@ impl<'a> Transpiler<'a> {
         self.resolve_queue.reserve(entries.len());
         for _entry in entries.iter() {
             let entry = Self::normalize_entry_point_path(_entry);
-
-            let _reset = bun_ast::StoreResetGuard::new();
 
             let result = match self.resolver.resolve(
                 top_level_dir,
@@ -2386,9 +2335,8 @@ impl<'a> Transpiler<'a> {
         let mut arena = Arena::new();
         let mut runtime_cache = Default::default();
         for (index, item) in queue.iter().enumerate() {
-            bun_ast::Expr::data_store_reset();
-            bun_ast::Stmt::data_store_reset();
-            bun_ast::store_ast_alloc_heap::reset();
+            let spill_arena = Arena::new();
+            let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(&spill_arena);
             if index.is_multiple_of(FILES_PER_ARENA_RESET) {
                 arena.reset();
             }
@@ -2550,8 +2498,9 @@ impl<'a> Transpiler<'a> {
                 };
 
                 let mut data_url_body = Vec::new();
+                let arena = AstArena::new_in(arena);
                 let parse_opts = ParseOptions {
-                    arena,
+                    arena: &arena,
                     log: self.log(),
                     path: bun_paths::fs::Path::init(file_path_text),
                     loader,
@@ -2609,7 +2558,7 @@ impl<'a> Transpiler<'a> {
                 let mut writer = js_printer::BufferPrinter::init(buffer_writer);
 
                 let helpers = crate::inline_runtime::replace_runtime_import(
-                    arena,
+                    &arena,
                     &self.options,
                     runtime_cache,
                     &mut result,
@@ -2632,7 +2581,7 @@ impl<'a> Transpiler<'a> {
                 let ParseResult { ast, source, .. } = result;
                 self.print_with_source_map_maybe(
                     has_source_map,
-                    arena,
+                    &arena,
                     ast,
                     &source,
                     &mut writer,

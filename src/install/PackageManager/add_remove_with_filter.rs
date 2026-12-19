@@ -226,7 +226,6 @@ pub(super) fn fetch_entry_in<'a>(
         log,
         &target.package_json_path,
         GetJSONOptions {
-            init_reset_store: false,
             guess_indentation: true,
         },
     ) {

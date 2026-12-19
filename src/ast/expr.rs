@@ -1,15 +1,12 @@
-//! AST crate: arena-allocated nodes (`*mut E::*`) live in `Data::Store`
-//! (a typed slab) and are bulk-freed by `Store::reset()`. `Expr` and
-//! `Data` carry the arena lifetime.
+//! The nodes behind `Expr` and `Data` live in the arena that `Expr::allocate` was given.
 
 use core::fmt;
 
 use crate::Loc;
-use bun_alloc::Arena as Bump;
-use bun_collections::VecExt;
+use bun_alloc::{Arena, AstArena};
 use bun_core::{self};
 
-use crate::{DebugOnlyDisabler, E, G, Op, Ref, Symbol};
+use crate::{E, G, Op, Ref, Symbol};
 use bun_alloc::ArenaVecExt as _;
 // Re-export so downstream crates can name `ast::expr::StoreRef` (some callers
 // route through `expr::`).
@@ -116,37 +113,18 @@ impl Expr {
             }
         }
     }
-
-    /// Associated wrapper so downstream crates
-    /// can call `crate::Expr::data_store_reset()` without naming the
-    /// thread-local Store module path.
-    #[inline]
-    pub fn data_store_reset() {
-        data::Store::reset();
-    }
-
-    /// Initializes the thread-local expression-data `Store` for the current
-    /// thread; counterpart of `data_store_reset()`.
-    #[inline]
-    pub fn data_store_create() {
-        data::Store::create();
-    }
 }
 
 impl Expr {
-    pub fn deep_clone(&self, bump: &Bump) -> Result<Expr, crate::Error> {
-        let _g = bun_alloc::ast_alloc::DetachAstHeap::new();
-        self.deep_clone_no_detach(bump, bun_core::StackCheck::init())
-    }
     #[inline]
-    pub fn deep_clone_no_detach(
+    pub fn deep_clone(
         &self,
-        bump: &Bump,
+        bump: &AstArena,
         stack_check: bun_core::StackCheck,
     ) -> Result<Expr, crate::Error> {
         Ok(Expr {
             loc: self.loc,
-            data: self.data.deep_clone_no_detach(bump, stack_check)?,
+            data: self.data.deep_clone(bump, stack_check)?,
         })
     }
 
@@ -178,7 +156,7 @@ impl Expr {
     }
     #[inline]
     pub fn is_string(&self) -> bool {
-        matches!(self.data, Data::EString(_))
+        matches!(self.data, Data::EString(_) | Data::EStringJSON(_))
     }
 
     /// Calls `is_match` with every expression that is in tail position when `self` is the value of a `return`.
@@ -211,19 +189,13 @@ impl Expr {
         })
     }
 
-    /// Materialize an immutable JSON leaf/container value as an `Expr`.
-    pub fn from_json_value(value: &E::JsonValue, loc: Loc) -> Expr {
+    /// `value` is a row of a tape that is no longer appended to. The result points into that tape.
+    fn from_json_value(value: &E::JsonValue, loc: Loc) -> Expr {
         match value {
             E::JsonValue::Null => Expr::init(E::Null, loc),
             E::JsonValue::Boolean(value) => Expr::init(E::Boolean { value: *value }, loc),
             E::JsonValue::Number(n) => Expr::init(*n, loc),
-            E::JsonValue::String(s) => Expr::init(
-                E::String {
-                    data: *s,
-                    ..Default::default()
-                },
-                loc,
-            ),
+            E::JsonValue::String(s) => Expr::init(E::StringJSON::new(s), loc),
             E::JsonValue::Object(o) => Expr {
                 loc,
                 data: Data::EObjectJSON(*o),
@@ -348,25 +320,30 @@ impl Expr {
 
     #[inline]
     pub fn as_utf8_string_literal(&self) -> Option<&[u8]> {
-        if let Data::EString(s) = &self.data {
-            debug_assert!(s.next.is_none());
-            return Some(&s.data);
+        match &self.data {
+            Data::EString(s) => {
+                debug_assert!(s.next.is_none());
+                Some(&s.data)
+            }
+            Data::EStringJSON(s) => Some(s.data().slice()),
+            _ => None,
         }
-        None
     }
 
     #[inline(never)]
-    pub fn as_string<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
+    pub fn as_string<'b>(&self, bump: &'b Arena) -> Option<&'b [u8]> {
         match &self.data {
             Data::EString(str) => Some(str.string(bump)),
+            Data::EStringJSON(str) => Some(str.data().slice()),
             _ => None,
         }
     }
 
     #[inline]
-    pub fn as_string_cloned<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
+    pub fn as_string_cloned<'b>(&self, bump: &'b Arena) -> Option<&'b [u8]> {
         match &self.data {
             Data::EString(str) => Some(str.string_cloned(bump)),
+            Data::EStringJSON(str) => Some(bump.alloc_slice_copy(&str.data())),
             _ => None,
         }
     }
@@ -425,7 +402,7 @@ impl Expr {
     /// Don't use this if you care about performance.
     ///
     /// Sets the value of a property, creating it if it doesn't exist.
-    pub fn set(&mut self, _bump: &Bump, name: &[u8], value: Expr) {
+    pub fn set(&mut self, bump: &AstArena, name: &[u8], value: Expr) {
         debug_assert!(matches!(self.data, Data::EObject(_)));
         let Data::EObject(obj) = &mut self.data else {
             unreachable!()
@@ -442,10 +419,11 @@ impl Expr {
             }
         }
 
-        VecExt::append(
-            &mut obj.properties,
+        obj.properties.push(
+            bump,
             G::Property {
-                key: Some(Expr::init(
+                key: Some(Expr::allocate(
+                    bump,
                     E::String {
                         data: Str::new(name),
                         ..Default::default()
@@ -461,7 +439,7 @@ impl Expr {
     /// Don't use this if you care about performance.
     ///
     /// Sets the value of a property to a string, creating it if it doesn't exist.
-    pub fn set_string(expr: &mut Expr, _bump: &Bump, name: &[u8], value: &[u8]) {
+    pub fn set_string(expr: &mut Expr, bump: &AstArena, name: &[u8], value: &[u8]) {
         debug_assert!(matches!(expr.data, Data::EObject(_)));
         let Data::EObject(obj) = &mut expr.data else {
             unreachable!()
@@ -473,7 +451,8 @@ impl Expr {
                 continue;
             };
             if key_str.eql_bytes(name) {
-                prop.value = Some(Expr::init(
+                prop.value = Some(Expr::allocate(
+                    bump,
                     E::String {
                         data: Str::new(value),
                         ..Default::default()
@@ -484,17 +463,19 @@ impl Expr {
             }
         }
 
-        VecExt::append(
-            &mut obj.properties,
+        obj.properties.push(
+            bump,
             G::Property {
-                key: Some(Expr::init(
+                key: Some(Expr::allocate(
+                    bump,
                     E::String {
                         data: Str::new(name),
                         ..Default::default()
                     },
                     Loc::EMPTY,
                 )),
-                value: Some(Expr::init(
+                value: Some(Expr::allocate(
+                    bump,
                     E::String {
                         data: Str::new(value),
                         ..Default::default()
@@ -515,7 +496,7 @@ impl Expr {
         None
     }
 
-    pub fn get_string_cloned<'b>(&self, bump: &'b Bump, name: &[u8]) -> Option<&'b [u8]> {
+    pub fn get_string_cloned<'b>(&self, bump: &'b Arena, name: &[u8]) -> Option<&'b [u8]> {
         match self.as_property(name) {
             Some(q) => q.expr.as_string_cloned(bump),
             None => None,
@@ -575,27 +556,20 @@ impl ArrayIterator {
 // raw-ptr returns). Those drafts were dropped; only the methods without a live
 // counterpart remain.
 impl Expr {
-    #[inline]
-    pub fn as_string_literal<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
-        let Data::EString(s) = &self.data else {
-            return None;
-        };
-        Some(s.string(bump))
-    }
-
     /// `as_string_hash` for JSON-parsed trees (always UTF-8, no rope) where no
-    /// `Bump` is in scope. Debug-asserts the UTF-8 invariant; release falls
+    /// arena is in scope. Debug-asserts the UTF-8 invariant; release falls
     /// back to a transient arena for the UTF-16 path.
     #[inline]
     pub fn as_string_hash_utf8(&self, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
             Data::EString(str) if str.is_utf8() => Some(hash_fn(&str.data)),
+            Data::EStringJSON(str) => Some(hash_fn(&str.data())),
             Data::EString(_) => {
                 debug_assert!(
                     false,
                     "as_string_hash_utf8: UTF-16 EString from JSON parser"
                 );
-                let bump = Bump::new();
+                let bump = Arena::new();
                 self.as_string_hash(&bump, hash_fn)
             }
             _ => None,
@@ -603,7 +577,7 @@ impl Expr {
     }
 
     #[inline]
-    pub(crate) fn as_string_hash(&self, bump: &Bump, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
+    pub(crate) fn as_string_hash(&self, bump: &Arena, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
             Data::EString(str) => {
                 if str.is_utf8() {
@@ -638,15 +612,15 @@ impl Expr {
     // PERF: `Op::Code` does not derive `ConstParamTy` (Op.rs owns the enum);
     // pass at runtime here. Revisit once `Code` gains `ConstParamTy` — call
     // sites are a handful of literal ops.
-    pub fn join_with_left_associative_op(op: Op::Code, a: Expr, b: Expr) -> Expr {
+    pub fn join_with_left_associative_op(bump: &AstArena, op: Op::Code, a: Expr, b: Expr) -> Expr {
         use crate::simplify::{binary, operands_of};
 
-        fn join(op: Op::Code, a: Expr, b: Expr, rotations_left: &mut u32) -> Expr {
+        fn join(bump: &AstArena, op: Op::Code, a: Expr, b: Expr, rotations_left: &mut u32) -> Expr {
             if *rotations_left > 0 {
                 // "(a, b) op c" => "a, b op c"
                 if let Some((before, last)) = operands_of(a, Op::Code::BinComma) {
                     *rotations_left -= 1;
-                    return before.join_with_comma(join(op, last, b, rotations_left));
+                    return before.join_with_comma(bump, join(bump, op, last, b, rotations_left));
                 }
             }
 
@@ -657,33 +631,33 @@ impl Expr {
             while let Some((left, right)) = operands_of(first, op) {
                 // Rotating only a part of "b" would add parentheses for each operand that joins it
                 if chain.len() as u32 == *rotations_left {
-                    return binary(op, a, b);
+                    return binary(bump, op, a, b);
                 }
                 chain.push(right);
                 first = left;
             }
             *rotations_left -= chain.len() as u32;
-            let mut joined = binary(op, a, first);
+            let mut joined = binary(bump, op, a, first);
             while let Some(right) = chain.pop() {
-                joined = join(op, joined, right, rotations_left);
+                joined = join(bump, op, joined, right, rotations_left);
             }
             joined
         }
 
         // Rotating copies "b", so a chain that grows from the right would take quadratic memory.
         // With this limit it gets parentheses once for every 128 operands.
-        join(op, a, b, &mut 128)
+        join(bump, op, a, b, &mut 128)
     }
 
-    // Uses the thread-local `data::Store`, so no allocator parameter is needed.
-    pub fn join_with_comma(self, b: Expr) -> Expr {
+    pub fn join_with_comma(self, bump: &AstArena, b: Expr) -> Expr {
         if self.is_missing() {
             return b;
         }
         if b.is_missing() {
             return self;
         }
-        Expr::init(
+        Expr::allocate(
+            bump,
             E::Binary {
                 op: crate::OpCode::BinComma,
                 left: self,
@@ -693,15 +667,15 @@ impl Expr {
         )
     }
 
-    pub fn join_all_with_comma(all: &[Expr]) -> Expr {
+    pub fn join_all_with_comma(bump: &AstArena, all: &[Expr]) -> Expr {
         debug_assert!(!all.is_empty());
         match *all {
             [only] => only,
-            [first, second] => Expr::join_with_comma(first, second),
+            [first, second] => first.join_with_comma(bump, second),
             _ => {
                 let mut expr = all[0];
                 for it in &all[1..] {
-                    expr = Expr::join_with_comma(expr, *it);
+                    expr = expr.join_with_comma(bump, *it);
                 }
                 expr
             }
@@ -748,11 +722,7 @@ impl Expr {
 
 /// Trait implemented by every `E::*` payload type to construct an `Expr`.
 pub trait IntoExprData: Sized {
-    /// Construct `Data` using the thread-local `Data::Store` arena.
-    fn into_data_store(self) -> Data;
-    /// Construct `Data` using a caller-supplied arena.
-    /// Be careful to free the memory (or use an arena that does it for you).
-    fn into_data_alloc(self, bump: &Bump) -> Data;
+    fn into_data(self, bump: &AstArena) -> Data;
 }
 
 macro_rules! impl_into_expr_data_boxed {
@@ -760,12 +730,8 @@ macro_rules! impl_into_expr_data_boxed {
         $(
             impl IntoExprData for E::$ty {
                 #[inline]
-                fn into_data_store(self) -> Data {
-                    Data::$variant(data::Store::append(self))
-                }
-                #[inline]
-                fn into_data_alloc(self, bump: &Bump) -> Data {
-                    Data::$variant(StoreRef::from_bump(bump.alloc(self)))
+                fn into_data(self, bump: &AstArena) -> Data {
+                    Data::$variant(StoreRef::new_in(self, bump))
                 }
             }
         )*
@@ -775,11 +741,13 @@ macro_rules! impl_into_expr_data_boxed {
 macro_rules! impl_into_expr_data_inline {
     ($($ty:ident => $variant:ident),* $(,)?) => {
         $(
+            impl From<E::$ty> for Data {
+                #[inline]
+                fn from(payload: E::$ty) -> Data { Data::$variant(payload) }
+            }
             impl IntoExprData for E::$ty {
                 #[inline]
-                fn into_data_store(self) -> Data { Data::$variant(self) }
-                #[inline]
-                fn into_data_alloc(self, _bump: &Bump) -> Data { Data::$variant(self) }
+                fn into_data(self, _bump: &AstArena) -> Data { Data::$variant(self) }
             }
         )*
     };
@@ -801,8 +769,6 @@ impl_into_expr_data_boxed! {
     JSXText => EJsxText,
     BigInt => EBigInt,
     Object => EObject,
-    ObjectJSON => EObjectJSON,
-    ArrayJSON => EArrayJSON,
     Spread => ESpread,
     Template => ETemplate,
     RegExp => ERegExp,
@@ -826,48 +792,16 @@ impl_into_expr_data_inline! {
     Number => ENumber,
     RequireResolveString => ERequireResolveString,
     RequireString => ERequireString,
-}
-
-// E::Identifier — with the packed-flag layout the struct is a single `Ref`,
-// so the copy is trivial.
-impl IntoExprData for E::Identifier {
-    #[inline]
-    fn into_data_store(self) -> Data {
-        Data::EIdentifier(self)
-    }
-    #[inline]
-    fn into_data_alloc(self, _bump: &Bump) -> Data {
-        Data::EIdentifier(self)
-    }
-}
-
-impl IntoExprData for E::ImportIdentifier {
-    #[inline]
-    fn into_data_store(self) -> Data {
-        Data::EImportIdentifier(self)
-    }
-    #[inline]
-    fn into_data_alloc(self, _bump: &Bump) -> Data {
-        Data::EImportIdentifier(self)
-    }
-}
-
-impl IntoExprData for E::CommonJSExportIdentifier {
-    #[inline]
-    fn into_data_store(self) -> Data {
-        Data::ECommonjsExportIdentifier(self)
-    }
-    #[inline]
-    fn into_data_alloc(self, _bump: &Bump) -> Data {
-        // `base` rides inside `ref_`, so a single-word copy carries both.
-        Data::ECommonjsExportIdentifier(self)
-    }
+    Identifier => EIdentifier,
+    ImportIdentifier => EImportIdentifier,
+    CommonJSExportIdentifier => ECommonjsExportIdentifier,
+    StringJSON => EStringJSON,
 }
 
 // E::EString — special debug assert + boxed
 impl IntoExprData for E::EString {
     #[inline]
-    fn into_data_store(self) -> Data {
+    fn into_data(self, bump: &AstArena) -> Data {
         #[cfg(debug_assertions)]
         {
             // Sanity check: assert string is not a null ptr
@@ -875,16 +809,7 @@ impl IntoExprData for E::EString {
                 debug_assert!(self.data.as_ptr() as usize > 0);
             }
         }
-        Data::EString(data::Store::append(self))
-    }
-    fn into_data_alloc(self, bump: &Bump) -> Data {
-        #[cfg(debug_assertions)]
-        {
-            if !self.data.is_empty() && self.is_utf8() {
-                debug_assert!(self.data.as_ptr() as usize > 0);
-            }
-        }
-        Data::EString(StoreRef::from_bump(bump.alloc(self)))
+        Data::EString(StoreRef::new_in(self, bump))
     }
 }
 
@@ -892,34 +817,26 @@ impl IntoExprData for E::EString {
 // `Clone` (rope `next` ptr), so this is a shallow field-copy.
 impl IntoExprData for &E::EString {
     #[inline]
-    fn into_data_store(self) -> Data {
-        Data::EString(data::Store::append(self.shallow_clone()))
-    }
-    #[inline]
-    fn into_data_alloc(self, bump: &Bump) -> Data {
-        Data::EString(StoreRef::from_bump(bump.alloc(self.shallow_clone())))
+    fn into_data(self, bump: &AstArena) -> Data {
+        Data::EString(StoreRef::new_in(self.shallow_clone(), bump))
     }
 }
 
 impl Expr {
-    /// When the lifetime of an Expr.Data's pointer must exist longer than reset() is called, use this function.
-    /// Be careful to free the memory (or use an arena that does it for you)
-    /// Also, prefer Expr.init or Expr.alloc when possible. This will be slower.
     #[inline]
-    pub fn allocate<T: IntoExprData>(bump: &Bump, st: T, loc: Loc) -> Expr {
-        data::Store::assert();
+    pub fn allocate<T: IntoExprData>(bump: &AstArena, st: T, loc: Loc) -> Expr {
         Expr {
             loc,
-            data: st.into_data_alloc(bump),
+            data: st.into_data(bump),
         }
     }
 
+    /// For a payload that `Data` holds inline.
     #[inline]
-    pub fn init<T: IntoExprData>(st: T, loc: Loc) -> Expr {
-        data::Store::assert();
+    pub fn init<T: Into<Data>>(st: T, loc: Loc) -> Expr {
         Expr {
             loc,
-            data: st.into_data_store(),
+            data: st.into(),
         }
     }
 
@@ -933,8 +850,9 @@ impl Expr {
         matches!(self.data, Data::EMissing(_))
     }
     #[inline]
-    pub fn assign(a: Expr, b: Expr) -> Expr {
-        Expr::init(
+    pub fn assign(bump: &AstArena, a: Expr, b: Expr) -> Expr {
+        Expr::allocate(
+            bump,
             E::Binary {
                 op: crate::OpCode::BinAssign,
                 left: a,
@@ -944,8 +862,6 @@ impl Expr {
         )
     }
 }
-
-pub type Disabler = DebugOnlyDisabler<Expr>;
 
 impl Expr {
     #[inline]
@@ -1013,6 +929,7 @@ pub enum Tag {
     EInlinedEnum,
     ENameOfSymbol,
     EJsxText,
+    EStringJSON,
 }
 
 impl Tag {
@@ -1023,6 +940,7 @@ impl Tag {
             Tag::ENull
                 | Tag::EUndefined
                 | Tag::EString
+                | Tag::EStringJSON
                 | Tag::EBoolean
                 | Tag::EBranchBoolean
                 | Tag::ENumber
@@ -1040,7 +958,7 @@ impl Tag {
             Tag::EBoolean | Tag::EBranchBoolean => b"boolean",
             Tag::ENumber => b"number",
             Tag::EBigInt => b"bigint",
-            Tag::EString => b"string",
+            Tag::EString | Tag::EStringJSON => b"string",
             Tag::EFunction | Tag::EArrow => b"function",
             _ => return None,
         })
@@ -1051,7 +969,7 @@ impl Tag {
     /// Human-readable variant name for diagnostics (`"string"`, `"boolean"`, …).
     pub fn type_name(self) -> &'static str {
         match self {
-            Tag::EString => "string",
+            Tag::EString | Tag::EStringJSON => "string",
             Tag::EArray | Tag::EArrayJSON => "array",
             Tag::EUnary => "unary",
             Tag::EBinary => "binary",
@@ -1105,7 +1023,7 @@ impl Expr {
     // `assign` lives in the `init`/`allocate` impl block above.
 
     #[inline]
-    pub(crate) fn at<T: IntoExprData>(&self, t: T) -> Expr {
+    pub(crate) fn at<T: Into<Data>>(&self, t: T) -> Expr {
         Expr::init(t, self.loc)
     }
 
@@ -1113,9 +1031,10 @@ impl Expr {
     // will potentially be simplified to avoid generating unnecessary extra "!"
     // operators. For example, calling this with "!!x" will return "!x" instead
     // of returning "!!!x".
-    pub fn not(&self) -> Expr {
-        self.maybe_simplify_not().unwrap_or_else(|| {
-            Expr::init(
+    pub fn not(&self, bump: &AstArena) -> Expr {
+        self.maybe_simplify_not(bump).unwrap_or_else(|| {
+            Expr::allocate(
+                bump,
                 E::Unary {
                     op: crate::OpCode::UnNot,
                     value: *self,
@@ -1136,7 +1055,7 @@ impl Expr {
     /// whole operator (i.e. the "!x") if it can be simplified, or false if not.
     /// It's separate from "Not()" above to avoid allocation on failure in case
     /// that is undesired.
-    pub fn maybe_simplify_not(&self) -> Option<Expr> {
+    pub fn maybe_simplify_not(&self, bump: &AstArena) -> Option<Expr> {
         let expr = self;
         match expr.data {
             Data::ENull(_) | Data::EUndefined(_) => {
@@ -1178,14 +1097,14 @@ impl Expr {
                     crate::OpCode::BinStrictNe => crate::OpCode::BinStrictEq,
                     // "!(a, b)" => "a, !b"
                     crate::OpCode::BinComma => {
-                        return Some(ex.left.join_with_comma(ex.right.not()));
+                        return Some(ex.left.join_with_comma(bump, ex.right.not(bump)));
                     }
                     _ => return None,
                 };
-                return Some(expr.at(E::Binary { op, ..*ex }));
+                return Some(Expr::allocate(bump, E::Binary { op, ..*ex }, expr.loc));
             }
             Data::EInlinedEnum(inlined) => {
-                return inlined.value.maybe_simplify_not();
+                return inlined.value.maybe_simplify_not(bump);
             }
             _ => {}
         }
@@ -1193,7 +1112,7 @@ impl Expr {
         None
     }
 
-    pub fn to_string_expr_without_side_effects(&self, bump: &Bump) -> Option<Expr> {
+    pub fn to_string_expr_without_side_effects(&self, bump: &AstArena) -> Option<Expr> {
         let expr = self;
         let unwrapped = expr.unwrap_inlined();
         let slice: Option<&[u8]> = match unwrapped.data {
@@ -1226,7 +1145,8 @@ impl Expr {
             _ => None,
         };
         slice.map(|s| {
-            Expr::init(
+            Expr::allocate(
+                bump,
                 E::String {
                     data: s.into(),
                     ..Default::default()
@@ -1277,7 +1197,7 @@ impl PrimitiveType {
 // ───────────────────────────────────────────────────────────────────────────
 
 /// Tagged union of expression payloads. Pointer variants are arena-allocated
-/// `StoreRef<E::*>` (thin `NonNull` into `expr::data::Store` / a bump arena);
+/// `StoreRef<E::*>` (thin `NonNull` into a bump arena);
 /// inline variants are stored by value. `StoreRef` is `Copy` + `Deref`, so
 /// `Data` is `Copy` and `let Data::EBinary(b) = data; b.op` works.
 #[derive(Clone, Copy, bun_core::EnumTag)]
@@ -1343,6 +1263,8 @@ pub enum Data {
     ENameOfSymbol(StoreRef<E::NameOfSymbol>),
 
     EJsxText(StoreRef<E::JSXText>),
+
+    EStringJSON(E::StringJSON),
 }
 
 // ── Layout guards ─────────────────────────────────────────────────────────
@@ -1458,7 +1380,7 @@ impl Data {
     pub fn is_e_object(&self) -> bool {
         matches!(self, Data::EObject(_))
     }
-    /// `E::Number` is an inline (non-Store) payload, so this returns it by
+    /// `E::Number` is an inline payload, so this returns it by
     /// value.
     #[inline]
     pub fn as_e_number(&self) -> Option<E::Number> {
@@ -1633,7 +1555,7 @@ impl Data {
 fn json_value_deep_clone(
     value: &E::JsonValue,
     loc: Loc,
-    bump: &Bump,
+    bump: &AstArena,
     stack_check: bun_core::StackCheck,
 ) -> Result<Expr, crate::Error> {
     Ok(match value {
@@ -1643,13 +1565,15 @@ fn json_value_deep_clone(
         }
         E::JsonValue::Object(o) => Expr {
             loc,
-            data: Data::EObjectJSON(*o).deep_clone_no_detach(bump, stack_check)?,
+            data: Data::EObjectJSON(*o).deep_clone(bump, stack_check)?,
         },
         E::JsonValue::Array(a) => Expr {
             loc,
-            data: Data::EArrayJSON(*a).deep_clone_no_detach(bump, stack_check)?,
+            data: Data::EArrayJSON(*a).deep_clone(bump, stack_check)?,
         },
-        _ => Expr::from_json_value(value, loc),
+        E::JsonValue::Null | E::JsonValue::Boolean(_) | E::JsonValue::Number(_) => {
+            Expr::from_json_value(value, loc)
+        }
     })
 }
 
@@ -1675,9 +1599,9 @@ impl Data {
 // Data — heavy transform/analysis methods (clone/deep_clone/fold/etc).
 
 impl Data {
-    fn deep_clone_no_detach(
+    fn deep_clone(
         &self,
-        bump: &Bump,
+        bump: &AstArena,
         stack_check: bun_core::StackCheck,
     ) -> Result<Data, crate::Error> {
         if !stack_check.is_safe_to_recurse() {
@@ -1688,84 +1612,85 @@ impl Data {
             Data::EArray(el) => {
                 let items = el
                     .items
-                    .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?;
-                let item = bump.alloc(E::Array {
+                    .try_deep_clone_with(bump, |e| e.deep_clone(bump, stack_check))?;
+                let item = E::Array {
                     items,
                     comma_after_spread: el.comma_after_spread,
                     was_originally_macro: el.was_originally_macro,
                     is_single_line: el.is_single_line,
                     is_parenthesized: el.is_parenthesized,
                     close_bracket_loc: el.close_bracket_loc,
-                });
-                Ok(Data::EArray(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EArray(StoreRef::new_in(item, bump)))
             }
             Data::EObjectJSON(el) => {
                 let el = el.get();
                 let rows = el.properties();
                 let value_locs = el.value_locs();
-                let mut properties: G::PropertyList =
-                    Vec::with_capacity_in(rows.len(), bun_alloc::AstAlloc);
+                let mut properties = G::PropertyList::with_capacity_in(rows.len(), bump);
                 for (i, row) in rows.iter().enumerate() {
                     let key_bytes: &[u8] = bump.alloc_slice_copy(row.key.slice());
                     let value_loc = value_locs.map_or(row.key_loc, |l| l[i]);
-                    properties.push(G::Property {
-                        key: Some(Expr::allocate(
-                            bump,
-                            E::EString::init(key_bytes),
-                            row.key_loc,
-                        )),
-                        value: Some(json_value_deep_clone(
-                            &row.value,
-                            value_loc,
-                            bump,
-                            stack_check,
-                        )?),
-                        kind: G::PropertyKind::Normal,
-                        initializer: None,
-                        ..Default::default()
-                    });
+                    properties.push(
+                        bump,
+                        G::Property {
+                            key: Some(Expr::allocate(
+                                bump,
+                                E::EString::init(key_bytes),
+                                row.key_loc,
+                            )),
+                            value: Some(json_value_deep_clone(
+                                &row.value,
+                                value_loc,
+                                bump,
+                                stack_check,
+                            )?),
+                            kind: G::PropertyKind::Normal,
+                            initializer: None,
+                            ..Default::default()
+                        },
+                    );
                 }
-                let item = bump.alloc(E::Object {
+                let item = E::Object {
                     properties,
                     is_single_line: el.is_single_line,
                     close_brace_loc: el.close_brace_loc,
                     ..Default::default()
-                });
-                Ok(Data::EObject(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EObject(StoreRef::new_in(item, bump)))
             }
             Data::EArrayJSON(el) => {
                 let el = el.get();
                 let rows = el.items();
                 let item_locs = el.item_locs();
-                let mut items: crate::ExprNodeList =
-                    Vec::with_capacity_in(rows.len(), bun_alloc::AstAlloc);
+                let mut items = crate::ExprNodeList::with_capacity_in(rows.len(), bump);
                 for (i, value) in rows.iter().enumerate() {
                     let loc = item_locs.map_or(crate::Loc::EMPTY, |l| l[i]);
-                    items.push(json_value_deep_clone(value, loc, bump, stack_check)?);
+                    items.push(bump, json_value_deep_clone(value, loc, bump, stack_check)?);
                 }
-                let item = bump.alloc(E::Array {
+                let item = E::Array {
                     items,
                     is_single_line: el.is_single_line,
                     close_bracket_loc: el.close_bracket_loc,
                     ..Default::default()
-                });
-                Ok(Data::EArray(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EArray(StoreRef::new_in(item, bump)))
             }
             Data::EUnary(el) => {
-                let item = bump.alloc(E::Unary {
+                let item = E::Unary {
                     op: el.op,
-                    value: el.value.deep_clone_no_detach(bump, stack_check)?,
+                    value: el.value.deep_clone(bump, stack_check)?,
                     flags: el.flags,
-                });
-                Ok(Data::EUnary(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EUnary(StoreRef::new_in(item, bump)))
             }
             Data::EBinary(el) => {
-                let item = bump.alloc(E::Binary {
+                let item = E::Binary {
                     op: el.op,
-                    left: el.left.deep_clone_no_detach(bump, stack_check)?,
-                    right: el.right.deep_clone_no_detach(bump, stack_check)?,
-                });
-                Ok(Data::EBinary(StoreRef::from_bump(item)))
+                    left: el.left.deep_clone(bump, stack_check)?,
+                    right: el.right.deep_clone(bump, stack_check)?,
+                };
+                Ok(Data::EBinary(StoreRef::new_in(item, bump)))
             }
             Data::EClass(el) => {
                 // `properties` is an arena-owned `StoreSlice<Property>`.
@@ -1776,12 +1701,12 @@ impl Data {
                 }
                 let properties = crate::StoreSlice::new_mut(properties.into_bump_slice_mut());
 
-                let item = bump.alloc(E::Class {
+                let item = E::Class {
                     class_keyword: el.class_keyword,
                     ts_decorators: G::deep_clone_decorators(&el.ts_decorators, bump, stack_check)?,
                     class_name: el.class_name,
                     extends: match &el.extends {
-                        Some(e) => Some(e.deep_clone_no_detach(bump, stack_check)?),
+                        Some(e) => Some(e.deep_clone(bump, stack_check)?),
                         None => None,
                     },
                     body_loc: el.body_loc,
@@ -1789,68 +1714,68 @@ impl Data {
                     properties,
                     decorators: el.decorators,
                     has_auto_accessor: el.has_auto_accessor,
-                });
-                Ok(Data::EClass(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EClass(StoreRef::new_in(item, bump)))
             }
             Data::ENew(el) => {
-                let item = bump.alloc(E::New {
-                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
+                let item = E::New {
+                    target: el.target.deep_clone(bump, stack_check)?,
                     args: el
                         .args
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
+                        .try_deep_clone_with(bump, |e| e.deep_clone(bump, stack_check))?,
                     can_be_unwrapped_if_unused: el.can_be_unwrapped_if_unused,
                     close_parens_loc: el.close_parens_loc,
                     is_in_tail_position: el.is_in_tail_position,
-                });
-                Ok(Data::ENew(StoreRef::from_bump(item)))
+                };
+                Ok(Data::ENew(StoreRef::new_in(item, bump)))
             }
             Data::EFunction(el) => {
-                let item = bump.alloc(E::Function {
+                let item = E::Function {
                     func: el.func.deep_clone(bump, stack_check)?,
-                });
-                Ok(Data::EFunction(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EFunction(StoreRef::new_in(item, bump)))
             }
             Data::ECall(el) => {
-                let item = bump.alloc(E::Call {
-                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
+                let item = E::Call {
+                    target: el.target.deep_clone(bump, stack_check)?,
                     args: el
                         .args
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
+                        .try_deep_clone_with(bump, |e| e.deep_clone(bump, stack_check))?,
                     optional_chain: el.optional_chain,
                     kind: el.kind,
                     close_paren_loc: el.close_paren_loc,
                     can_be_unwrapped_if_unused: el.can_be_unwrapped_if_unused,
                     was_jsx_element: el.was_jsx_element,
-                });
-                Ok(Data::ECall(StoreRef::from_bump(item)))
+                };
+                Ok(Data::ECall(StoreRef::new_in(item, bump)))
             }
             Data::EDot(el) => {
-                let item = bump.alloc(E::Dot {
-                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
+                let item = E::Dot {
+                    target: el.target.deep_clone(bump, stack_check)?,
                     name: el.name,
                     name_loc: el.name_loc,
                     optional_chain: el.optional_chain,
                     can_be_removed_if_unused: el.can_be_removed_if_unused,
                     call_can_be_unwrapped_if_unused: el.call_can_be_unwrapped_if_unused,
                     is_import_property_use: el.is_import_property_use,
-                });
-                Ok(Data::EDot(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EDot(StoreRef::new_in(item, bump)))
             }
             Data::EIndex(el) => {
-                let item = bump.alloc(E::Index {
-                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
-                    index: el.index.deep_clone_no_detach(bump, stack_check)?,
+                let item = E::Index {
+                    target: el.target.deep_clone(bump, stack_check)?,
+                    index: el.index.deep_clone(bump, stack_check)?,
                     optional_chain: el.optional_chain,
                     is_import_property_use: el.is_import_property_use,
-                });
-                Ok(Data::EIndex(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EIndex(StoreRef::new_in(item, bump)))
             }
             Data::EArrow(el) => {
                 let mut args = bun_alloc::ArenaVec::with_capacity_in(el.args.len(), bump);
                 for i in 0..el.args.len() {
                     args.push(el.args[i].deep_clone(bump, stack_check)?);
                 }
-                let item = bump.alloc(E::Arrow {
+                let item = E::Arrow {
                     args: crate::StoreSlice::new(args.into_bump_slice()),
                     body: G::FnBody {
                         loc: el.body.loc,
@@ -1860,50 +1785,53 @@ impl Data {
                     has_rest_arg: el.has_rest_arg,
                     prefer_expr: el.prefer_expr,
                     flags: el.flags,
-                });
-                Ok(Data::EArrow(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EArrow(StoreRef::new_in(item, bump)))
             }
             Data::EJsxElement(el) => {
-                let item = bump.alloc(E::JSXElement {
+                let item = E::JSXElement {
                     tag: match &el.tag {
-                        Some(tag) => Some(tag.deep_clone_no_detach(bump, stack_check)?),
+                        Some(tag) => Some(tag.deep_clone(bump, stack_check)?),
                         None => None,
                     },
                     properties: el
                         .properties
-                        .try_deep_clone_with(|p| p.deep_clone(bump, stack_check))?,
+                        .try_deep_clone_with(bump, |p| p.deep_clone(bump, stack_check))?,
                     children: el
                         .children
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
+                        .try_deep_clone_with(bump, |e| e.deep_clone(bump, stack_check))?,
                     flags: el.flags,
                     close_tag_loc: el.close_tag_loc,
-                });
-                Ok(Data::EJsxElement(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EJsxElement(StoreRef::new_in(item, bump)))
             }
             Data::EObject(el) => {
-                let item = bump.alloc(E::Object {
-                    properties: el
-                        .properties
-                        .try_deep_clone_with(|p| p.deep_clone(bump, stack_check))?,
+                // A loop in this frame takes less stack for each level than `try_deep_clone_with`.
+                let mut properties = G::PropertyList::from_slice_in(&el.properties, bump);
+                for property in properties.iter_mut() {
+                    *property = property.deep_clone(bump, stack_check)?;
+                }
+                let item = E::Object {
+                    properties,
                     comma_after_spread: el.comma_after_spread,
                     is_single_line: el.is_single_line,
                     is_parenthesized: el.is_parenthesized,
                     was_originally_macro: el.was_originally_macro,
                     close_brace_loc: el.close_brace_loc,
-                });
-                Ok(Data::EObject(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EObject(StoreRef::new_in(item, bump)))
             }
             Data::ESpread(el) => {
-                let item = bump.alloc(E::Spread {
-                    value: el.value.deep_clone_no_detach(bump, stack_check)?,
-                });
-                Ok(Data::ESpread(StoreRef::from_bump(item)))
+                let item = E::Spread {
+                    value: el.value.deep_clone(bump, stack_check)?,
+                };
+                Ok(Data::ESpread(StoreRef::new_in(item, bump)))
             }
             Data::ETemplate(el) => {
-                let item = bump.alloc(E::Template {
+                let item = E::Template {
                     tag: match &el.tag {
                         Some(tag) => Some(E::TemplateTag {
-                            expr: tag.expr.deep_clone_no_detach(bump, stack_check)?,
+                            expr: tag.expr.deep_clone(bump, stack_check)?,
                             ..*tag
                         }),
                         None => None,
@@ -1912,70 +1840,74 @@ impl Data {
                     // `TemplateContents` is POD-shaped; `shallow_clone` is the
                     // safe field-wise copy.
                     head: el.head.shallow_clone(),
-                });
-                Ok(Data::ETemplate(StoreRef::from_bump(item)))
+                };
+                Ok(Data::ETemplate(StoreRef::new_in(item, bump)))
             }
             Data::ERegExp(el) => {
-                let item = bump.alloc(E::RegExp {
+                let item = E::RegExp {
                     value: el.value,
                     flags_offset: el.flags_offset,
-                });
-                Ok(Data::ERegExp(StoreRef::from_bump(item)))
+                };
+                Ok(Data::ERegExp(StoreRef::new_in(item, bump)))
             }
             Data::EAwait(el) => {
-                let item = bump.alloc(E::Await {
-                    value: el.value.deep_clone_no_detach(bump, stack_check)?,
-                });
-                Ok(Data::EAwait(StoreRef::from_bump(item)))
+                let item = E::Await {
+                    value: el.value.deep_clone(bump, stack_check)?,
+                };
+                Ok(Data::EAwait(StoreRef::new_in(item, bump)))
             }
             Data::EYield(el) => {
-                let item = bump.alloc(E::Yield {
+                let item = E::Yield {
                     value: match &el.value {
-                        Some(value) => Some(value.deep_clone_no_detach(bump, stack_check)?),
+                        Some(value) => Some(value.deep_clone(bump, stack_check)?),
                         None => None,
                     },
                     is_star: el.is_star,
-                });
-                Ok(Data::EYield(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EYield(StoreRef::new_in(item, bump)))
             }
             Data::EIf(el) => {
-                let item = bump.alloc(E::If {
-                    test: el.test.deep_clone_no_detach(bump, stack_check)?,
-                    yes: el.yes.deep_clone_no_detach(bump, stack_check)?,
-                    no: el.no.deep_clone_no_detach(bump, stack_check)?,
-                });
-                Ok(Data::EIf(StoreRef::from_bump(item)))
+                let item = E::If {
+                    test: el.test.deep_clone(bump, stack_check)?,
+                    yes: el.yes.deep_clone(bump, stack_check)?,
+                    no: el.no.deep_clone(bump, stack_check)?,
+                };
+                Ok(Data::EIf(StoreRef::new_in(item, bump)))
             }
             Data::EImport(el) => {
-                let item = bump.alloc(E::Import {
-                    expr: el.expr.deep_clone_no_detach(bump, stack_check)?,
-                    options: el.options.deep_clone_no_detach(bump, stack_check)?,
+                let item = E::Import {
+                    expr: el.expr.deep_clone(bump, stack_check)?,
+                    options: el.options.deep_clone(bump, stack_check)?,
                     import_record_index: el.import_record_index,
                     namespace_ref: el.namespace_ref,
-                });
-                Ok(Data::EImport(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EImport(StoreRef::new_in(item, bump)))
             }
             Data::EBigInt(el) => {
-                let item = bump.alloc(E::BigInt { value: el.value });
-                Ok(Data::EBigInt(StoreRef::from_bump(item)))
+                let item = E::BigInt { value: el.value };
+                Ok(Data::EBigInt(StoreRef::new_in(item, bump)))
             }
             Data::EString(el) => {
-                let item = bump.alloc(E::String {
+                let item = E::String {
                     data: el.data,
                     prefer_template: el.prefer_template,
                     next: el.next,
                     end: el.end,
                     rope_len: el.rope_len,
                     content: el.content,
-                });
-                Ok(Data::EString(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EString(StoreRef::new_in(item, bump)))
+            }
+            Data::EStringJSON(el) => {
+                let item = E::EString::init(bump.alloc_slice_copy(&el.data()));
+                Ok(Data::EString(StoreRef::new_in(item, bump)))
             }
             Data::EInlinedEnum(el) => {
-                let item = bump.alloc(E::InlinedEnum {
+                let item = E::InlinedEnum {
                     value: el.value,
                     comment: el.comment,
-                });
-                Ok(Data::EInlinedEnum(StoreRef::from_bump(item)))
+                };
+                Ok(Data::EInlinedEnum(StoreRef::new_in(item, bump)))
             }
             _ => Ok(this),
         }
@@ -2161,6 +2093,10 @@ impl Data {
                 } else {
                     hasher.update(bun_core::slice_as_bytes(current.slice16()));
                 }
+                hasher.update(b"\x00");
+            }
+            Data::EStringJSON(e) => {
+                hasher.update(&e.data());
                 hasher.update(b"\x00");
             }
             Data::ERequireString(e) => {
@@ -2553,7 +2489,7 @@ impl EqlKindT for StrictEql {
 /// Minimal parser surface needed by `Data::eql` — only the arena and the
 /// module ref are touched. Blanket-impl'd for every `P<...>` instantiation below.
 pub trait EqlParser {
-    fn arena(&self) -> &Bump;
+    fn arena(&self) -> &Arena;
     fn module_ref(&self) -> Ref;
 }
 // `impl EqlParser for P<...>` lives in `bun_js_parser` (next to `P`).
@@ -2696,56 +2632,6 @@ impl Data {
         Equality::Unknown
     }
 }
-
-// ───────────────────────────────────────────────────────────────────────────
-// Store
-// ───────────────────────────────────────────────────────────────────────────
-
-// `new_store!` emits `pub mod expr_store { pub struct Store; ... }`.
-crate::new_store!(
-    expr_store,
-    [
-        E::Array,
-        E::Unary,
-        E::Binary,
-        E::Class,
-        E::New,
-        E::Function,
-        E::Call,
-        E::Dot,
-        E::Index,
-        E::Arrow,
-        E::JSXElement,
-        E::Number,
-        E::Object,
-        E::ObjectJSON,
-        E::ArrayJSON,
-        E::Spread,
-        E::TemplatePart,
-        E::Template,
-        E::RegExp,
-        E::Await,
-        E::Yield,
-        E::If,
-        E::Import,
-        E::PrivateIdentifier,
-        E::BigInt,
-        E::EString,
-        E::InlinedEnum,
-        E::NameOfSymbol,
-        E::JSXText,
-    ],
-    512
-);
-
-pub mod data {
-    use super::*;
-    crate::thread_local_ast_store!(expr_store::Store, "Expr");
-}
-
-/// Compatibility shim: callers in this file use `Store::method()`
-/// (impl-on-struct namespace). Forward to the real `data::Store` module.
-pub use data::Store;
 
 // ───────────────────────────────────────────────────────────────────────────
 // Helpers

@@ -9,7 +9,7 @@ use crate::load::data_modules::parse_json;
 use crate::load::loaders::loader_name;
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
-use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Msg, Source};
+use bun_ast::{ImportKind, Loader, Loc, Log, Msg, ScopedAstAlloc, Source};
 use bun_js_parser::{Define, ExpandedImportMetaGlob, ImportMetaGlobMode, Parser, ParserOptions};
 use bun_options_types::jsx;
 use bun_options_types::tsconfig::TSConfig;
@@ -452,9 +452,9 @@ fn parse_without_bundler(
     define: Option<&Define>,
     import_meta_glob: ImportMetaGlobMode<'_>,
 ) -> bool {
-    let arena = Arena::new();
-    let mut store = ASTMemoryAllocator::borrowing(&arena);
-    let _scope = store.enter();
+    let backing_arena = Arena::new();
+    let arena = backing_arena.alloc_ast_arena();
+    let _scope = ScopedAstAlloc::with_spill(arena);
     let source = Source::init_path_string(file.module.path, file.contents);
     let mut options = create_parser_options(file.loader, file.settings);
     options.bundle = true;
@@ -476,7 +476,7 @@ fn parse_without_bundler(
     };
     let log = Log::init();
     let parsed =
-        Parser::init(options, &log, &source, define, &arena).and_then(|parser| parser.parse());
+        Parser::init(options, &log, &source, define, arena).and_then(|parser| parser.parse());
     parsed.is_ok() && !log.has_errors()
 }
 

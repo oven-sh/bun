@@ -1,5 +1,4 @@
 use bun_ast::{E, Expr};
-use bun_collections::VecExt as _;
 use bun_collections::index_sort;
 use bun_core::strings;
 use bun_semver::{PinnedVersion, Version};
@@ -175,7 +174,6 @@ fn apply_to_target(
 ) -> crate::Result<()> {
     let root = fetch_entry_root(manager, target);
     {
-        let _guard = bun_ast::expr::Disabler::scope();
         let arena = &manager.ast_arena;
         for edit in edits {
             match &edit.site {
@@ -206,7 +204,7 @@ fn apply_to_target(
     Ok(())
 }
 
-fn rewrite_property(arena: &bun_alloc::Arena, object: &mut Expr, edit: &PackageJsonEdit) {
+fn rewrite_property(arena: &bun_alloc::AstArena, object: &mut Expr, edit: &PackageJsonEdit) {
     let Some(object) = object.data.e_object_mut() else {
         return;
     };
@@ -220,7 +218,7 @@ fn rewrite_property(arena: &bun_alloc::Arena, object: &mut Expr, edit: &PackageJ
     }
 }
 
-fn rewrite_value(arena: &bun_alloc::Arena, value: &mut Option<Expr>, edit: &PackageJsonEdit) {
+fn rewrite_value(arena: &bun_alloc::AstArena, value: &mut Option<Expr>, edit: &PackageJsonEdit) {
     let Some(literal) = value.as_ref().and_then(Expr::as_utf8_string_literal) else {
         return;
     };

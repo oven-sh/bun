@@ -54,12 +54,10 @@ impl PostinstallOptimizer {
         };
 
         while let Some(entry) = array.next() {
-            let js_ast::ExprData::EString(s) = &entry.data else {
+            let Some(str) = entry.as_utf8_string_literal() else {
                 continue;
             };
-            debug_assert!(s.next.is_none());
-            debug_assert!(s.is_utf8());
-            let str = s.slice8();
+            debug_assert!(entry.data.e_string().is_none_or(|s| s.is_utf8()));
             if str.is_empty() {
                 continue;
             }

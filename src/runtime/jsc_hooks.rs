@@ -488,15 +488,6 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
     debug_assert!(state.cron_jobs.get().is_empty());
     drop(state);
-    // Free the thread-local AST stores created by `Transpiler::init`
-    // (via `Store::create()`). They live in TLS without a Drop, so each worker
-    // thread would leak its lazily-allocated block chain when
-    // the thread exits. `deinit()` is a no-op if a bundler arena currently owns
-    // the allocator (`has_node_arena()`) or the store was never
-    // created. After the `RuntimeState` drop above nothing on this thread
-    // touches the stores again.
-    bun_ast::expr::data::Store::deinit();
-    bun_ast::stmt::data::Store::deinit();
 }
 
 /// Imports each `--preload` script once the one before has loaded, and loads `then` after the last. The promise
@@ -1883,14 +1874,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Binary
         | L::Text
         | L::Md => {
-            let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
-
-            // `Transpiler::reset_store`. Inline only the
-            // block-store half; `AstAlloc` gets its own per-transpile state
-            // below, so the side module's long-lived state is not touched.
-            bun_ast::Expr::data_store_reset();
-            bun_ast::Stmt::data_store_reset();
-
             let hash = bun_watcher::Watcher::get_hash(path.text);
             let (main, main_hash) = (jsc_vm.main(), jsc_vm.main_hash.get());
             let is_main = main.is_some_and(|main| {
@@ -1901,18 +1884,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             // ── Arena take/give-back ────────────────────────────────────────
             // Reuse the per-VM arena. `give_back_arena` is cleared on the
             // ParseError path, which leaves it for the caller to inspect.
-            let arena: Box<bun_alloc::Arena> = jsc_vm
+            let backing_arena: Box<bun_alloc::Arena> = jsc_vm
                 .module_loader
                 .transpile_source_code_arena
                 .take()
                 .unwrap_or_else(|| Box::new(bun_alloc::Arena::new()));
-            // Captured before `arena` moves into `arena_guard` (the Box
-            // interior is address-stable across the move).
-            let arena_heap = arena.heap_ptr();
             let give_back_arena = Cell::new(true);
             // Note: a scopeguard so `?`-early-returns still run the cleanup.
             let arena_guard = scopeguard::guard(
-                (jsc_vm, arena, give_back_arena, args.flags),
+                (jsc_vm, backing_arena, give_back_arena, args.flags),
                 |(jsc_vm, mut arena, give_back, flags)| {
                     let slot = &jsc_vm.module_loader.transpile_source_code_arena;
                     if !give_back.get() {
@@ -1978,7 +1958,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             // Per-transpile `AstAlloc` state spilling into the transpile
             // arena. Declared after `arena_guard` so it drops before the
             // guard can reset that heap.
-            let _ast_alloc_scope = bun_alloc::ast_alloc::ScopedAstAlloc::with_spill(arena_heap);
+            let _ast_alloc_scope = bun_ast::ScopedAstAlloc::with_spill(&arena_guard.1);
 
             let mut cache = RuntimeTranspilerCache::default();
 
@@ -2055,9 +2035,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && bun_jsc::runtime_transpiler_store::set_break_point_on_first_line();
 
                 let options = &jsc_vm.transpiler.get().options;
+                let mut buffer = core::mem::MaybeUninit::uninit();
+                let arena = &bun_alloc::AstArena::with_buffer_in(&mut buffer, &arena_guard.1);
                 let mut data_url_body = Vec::new();
                 let mut parse_options = ParseOptions {
-                    arena: &arena_guard.1,
+                    arena,
                     log: args.log,
                     path: *path,
                     loader,
@@ -2471,7 +2453,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
-                        &arena_guard.1,
+                        arena,
                         parse_result,
                         &mut printer,
                         bun_js_printer::Format::EsmAscii,

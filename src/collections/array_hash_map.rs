@@ -329,10 +329,10 @@ impl<A: Allocator + Clone + Default> MapAllocator for A {}
 ///
 /// `A` routes the three column `Vec`s and (for `StringArrayHashMap`) the
 /// per-key `Box<[u8], A>` through the same allocator, so an
-/// `ArrayHashMap<_, _, _, AstAlloc>` is bulk-freed by the AST arena's
+/// `ArrayHashMap<_, _, _, AstAlloc>` is bulk-freed by the AST heap's
 /// `mi_heap_destroy` instead of leaking on the global heap when its owning AST
 /// node never has `Drop` run (the `BabyList` pattern — same motivation as
-/// `Vec<T, AstAlloc>` for `G::DeclList`/`PropertyList`, and
+/// `Vec<T, AstAlloc>` for `G::DeclList`, and
 /// `StringHashMap<V, AstAlloc>` for `Scope::members`).
 pub struct ArrayHashMap<K, V, C = AutoContext, A: MapAllocator = Global> {
     keys: Vec<K, A>,

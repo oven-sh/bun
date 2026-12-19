@@ -21,7 +21,7 @@ use crate::hir::environment_config::EnvironmentConfig;
 use crate::hir::environment_config::{
     ExhaustiveDepsReportMode, ExternalFunctionConfig, InstrumentationConfig,
 };
-use bun_alloc::{AstAlloc, AstVec};
+use bun_alloc::{AstAlloc, AstArena, AstVec};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{
@@ -59,6 +59,7 @@ pub enum JsxImportKind {
 /// getters and finishes (returning an owned `HirFunction`) before codegen
 /// takes any `&mut self`, so the two never overlap.
 pub trait Host {
+    fn arena(&self) -> &AstArena<'_>;
     fn symbols(&self) -> &[Symbol<'_>];
     fn module_members(&self) -> &Members<'_>;
     fn module_generated(&self) -> &[Ref];
@@ -1138,7 +1139,7 @@ fn set_flag(flags: &mut flags::FunctionSet, flag: flags::Function, on: bool) {
     }
 }
 
-fn build_outlined_decl(outlined: CodegenFunction) -> Stmt {
+fn build_outlined_decl(arena: &AstArena, outlined: CodegenFunction) -> Stmt {
     let mut fn_flags = flags::FUNCTION_NONE;
     if outlined.is_async {
         fn_flags |= flags::Function::IsAsync;
@@ -1149,7 +1150,8 @@ fn build_outlined_decl(outlined: CodegenFunction) -> Stmt {
     if outlined.has_rest_arg {
         fn_flags |= flags::Function::HasRestArg;
     }
-    Stmt::alloc(
+    Stmt::allocate(
+        arena,
         S::Function {
             func: G::Fn {
                 name: outlined.id,
@@ -1359,7 +1361,7 @@ pub struct CompileResult {
 pub fn maybe_compile_pending(
     state: &mut ReactCompilerState,
     host: &mut dyn Host,
-    arena: &bun_alloc::Arena,
+    arena: &AstArena,
     pending: &PendingCompile,
     body: &mut [Stmt],
     name: Option<&[u8]>,
@@ -1392,7 +1394,7 @@ pub fn maybe_compile_pending(
 fn compile_pending(
     state: &mut ReactCompilerState,
     host: &mut dyn Host,
-    arena: &bun_alloc::Arena,
+    arena: &AstArena,
     pending: &PendingCompile,
     body: &mut [Stmt],
     name: Option<&[u8]>,
@@ -1433,7 +1435,7 @@ fn compile_pending(
 fn maybe_compile_node(
     state: &mut ReactCompilerState,
     host: &mut dyn Host,
-    arena: &bun_alloc::Arena,
+    arena: &AstArena,
     node: FunctionNode<'_>,
     name: Option<&[u8]>,
     in_react_hoc: bool,
@@ -1532,7 +1534,9 @@ fn maybe_compile_node(
                 return None;
             }
             for o in core::mem::take(&mut codegen_fn.outlined) {
-                state.outlined_decls.push(build_outlined_decl(o.func));
+                state
+                    .outlined_decls
+                    .push(build_outlined_decl(arena, o.func));
             }
             state.any_compiled = true;
             Some(codegen_fn)

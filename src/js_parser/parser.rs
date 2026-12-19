@@ -1619,7 +1619,7 @@ impl Default for DeferredArrowArgErrors {
 }
 
 pub fn new_lazy_export_ast<'bump>(
-    bump: &'bump bun_alloc::Arena,
+    bump: &'bump bun_alloc::AstArena<'bump>,
     define: &'bump Define,
     opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
@@ -1640,7 +1640,7 @@ pub fn new_lazy_export_ast<'bump>(
 }
 
 pub fn new_lazy_export_ast_impl<'bump>(
-    bump: &'bump bun_alloc::Arena,
+    bump: &'bump bun_alloc::AstArena<'bump>,
     define: &'bump Define,
     opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
@@ -1749,7 +1749,7 @@ pub struct ReactRefresh {
     /// The last hook that was scanned. This is used when visiting
     /// `.s_local`, as we must hash the variable destructure if the
     /// hook's result is assigned directly to a local.
-    // ARENA: identity-compared against Store-allocated AST node.
+    // ARENA: identity-compared against an arena-allocated AST node.
     pub(crate) last_hook_seen: Option<js_ast::StoreRef<E::Call>>,
 
     /// The hook calls of the function being visited.

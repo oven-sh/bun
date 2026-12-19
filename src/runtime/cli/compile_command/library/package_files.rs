@@ -1,7 +1,7 @@
 use core::fmt;
 
 use bstr::BStr;
-use bun_alloc::Arena;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::{E, Expr, ExprData, Loc, Log};
 use bun_bundler::options::{OutputFile, OutputKind};
 use bun_core::strings::index_of_any;
@@ -183,13 +183,13 @@ fn find_exported_files(root_directory: &[u8], output_files: &[OutputFile]) -> Ve
 
 #[derive(Copy, Clone)]
 struct JsonBuilder<'a> {
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
 }
 
 impl JsonBuilder<'_> {
     fn string(self, value: &[u8]) -> Expr {
         let value = E::String::init(self.arena.alloc_slice_copy(value));
-        Expr::init(value, Loc::EMPTY)
+        Expr::allocate(self.arena, value, Loc::EMPTY)
     }
 
     fn relative_path(self, path: &[u8]) -> Expr {
@@ -197,7 +197,7 @@ impl JsonBuilder<'_> {
     }
 
     fn object(self, object: E::Object) -> Expr {
-        Expr::init(object, Loc::EMPTY)
+        Expr::allocate(self.arena, object, Loc::EMPTY)
     }
 
     fn compiler_option(self, value: &Json) -> Expr {
@@ -211,7 +211,7 @@ impl JsonBuilder<'_> {
     fn array(self, items: &mut dyn Iterator<Item = Expr>) -> Expr {
         let mut array = E::Array::default();
         items.for_each(|it| array.push(self.arena, it));
-        Expr::init(array, Loc::EMPTY)
+        Expr::allocate(self.arena, array, Loc::EMPTY)
     }
 
     fn put(self, object: &mut E::Object, key: &[u8], value: Expr) {
@@ -652,11 +652,12 @@ pub(super) fn find_own_names(
     root_directory: &[u8],
     output_files: &[OutputFile],
 ) -> Vec<Vec<u8>> {
-    let (project, arena, log) = (Project::find(directory), Arena::new(), Log::init());
-    let Ok(Some(existing)) = project.parse_package_json(&arena) else {
+    let (project, backing_arena, log) = (Project::find(directory), Arena::new(), Log::init());
+    let arena = &AstArena::new_in(&backing_arena);
+    let Ok(Some(existing)) = project.parse_package_json(arena) else {
         return Vec::new();
     };
-    let json = JsonBuilder { arena: &arena };
+    let json = JsonBuilder { arena };
     let written = WrittenFiles {
         json,
         exported: &find_exported_files(root_directory, output_files),
@@ -688,10 +689,10 @@ pub(super) fn write_package_json(
     output_files: &[OutputFile],
     log: &Log,
 ) -> Result<Vec<u8>, bun_js_printer::Error> {
-    bun_ast::initialize_store();
-    let arena = Arena::new();
-    let json = JsonBuilder { arena: &arena };
-    let existing = request.project.parse_package_json(&arena).ok().flatten();
+    let backing_arena = Arena::new();
+    let arena = &AstArena::new_in(&backing_arena);
+    let json = JsonBuilder { arena };
+    let existing = request.project.parse_package_json(arena).ok().flatten();
     let exported = find_exported_files(request.root_directory, output_files);
     let mut paths = exported.iter().flat_map(|it| [&it.javascript, &it.subpath]);
     if let Some(path) = paths.find(|it| index_of_any(it, URL_SYNTAX).is_some()) {

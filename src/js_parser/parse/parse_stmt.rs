@@ -243,7 +243,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 prev_if.no = Some(if_stmt);
             }
 
-            // Set current if for next iteration. The S::If was just allocated via Stmt::alloc;
+            // Set current if for next iteration. The S::If was just allocated;
             // recover its arena handle through the StmtData payload.
             current_if = match if_stmt.data {
                 js_ast::StmtData::SIf(s_if) => Some(s_if),

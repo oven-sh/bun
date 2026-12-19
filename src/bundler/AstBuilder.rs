@@ -5,7 +5,7 @@
 //! For in-depth details on the fields, most of these are documented
 //! inside of `js_parser`
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::AstArena;
 
 use bun_alloc::AllocError as OOM;
 use bun_ast::{ImportKind, ImportRecord};
@@ -32,7 +32,7 @@ use crate::options;
 use bun_paths::fs::{Path as FsPath, PathName};
 
 pub(crate) struct AstBuilder<'a, 'bump> {
-    pub(crate) bump: &'bump Bump,
+    pub(crate) bump: &'bump AstArena<'bump>,
     pub(crate) source: &'a Source<'a>,
     pub(crate) source_index: u32,
     pub(crate) stmts: Vec<Stmt>,
@@ -56,7 +56,7 @@ pub(crate) struct AstBuilder<'a, 'bump> {
 // `bun_js_parser`, these stubs are the surface it would formalize.
 impl<'a, 'bump> AstBuilder<'a, 'bump> {
     pub(crate) fn init(
-        bump: &'bump Bump,
+        bump: &'bump AstArena<'bump>,
         source: &'a Source<'a>,
         hot_reloading: bool,
     ) -> Result<Self, OOM> {
@@ -193,11 +193,11 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
     }
 
     pub(crate) fn new_stmt<T: StatementData>(&self, data: T) -> Stmt {
-        Stmt::alloc::<T>(data, Loc::EMPTY)
+        Stmt::allocate::<T>(self.bump, data, Loc::EMPTY)
     }
 
     pub(crate) fn new_expr<T: IntoExprData>(&self, data: T) -> Expr {
-        Expr::init::<T>(data, Loc::EMPTY)
+        Expr::allocate::<T>(self.bump, data, Loc::EMPTY)
     }
 
     pub(crate) fn new_external_symbol(&mut self, name: &'bump [u8]) -> Result<Ref, OOM> {
@@ -342,7 +342,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                     hmr_stmts.push(self.store_in_namespace(original_name, local));
                                 } else {
                                     export_props.push(G::Property {
-                                        key: Some(Expr::init(
+                                        key: Some(Expr::allocate(
+                                            self.bump,
                                             E::String::init(original_name),
                                             binding.loc,
                                         )),
@@ -361,7 +362,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                         // convertStmt: AstBuilder only emits the `.expr` arm
                         // (`registerClientReference(...)`), which is not
                         // `can_be_moved()`: the body adds it to the namespace.
-                        hmr_stmts.push(self.store_in_namespace(b"default", st.value.to_expr()));
+                        hmr_stmts
+                            .push(self.store_in_namespace(b"default", st.value.to_expr(self.bump)));
                     }
                     _ => hmr_stmts.push(*stmt),
                 }
@@ -370,13 +372,19 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             // ConvertESMExportsForHmr.finalize:
             if has_exports {
                 // `hmr.namespace = { ... };`
-                hmr_stmts.push(Stmt::alloc(
+                hmr_stmts.push(Stmt::allocate(
+                    self.bump,
                     S::SExpr {
                         value: Expr::assign(
+                            self.bump,
                             self.hmr_namespace(),
-                            Expr::init(
+                            Expr::allocate(
+                                self.bump,
                                 E::Object {
-                                    properties: bun_alloc::AstAlloc::vec_from_iter(export_props),
+                                    properties: G::PropertyList::from_slice_in(
+                                        &export_props,
+                                        self.bump,
+                                    ),
                                     ..Default::default()
                                 },
                                 Loc::EMPTY,
@@ -499,7 +507,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
 
     /// `hmr.namespace`
     fn hmr_namespace(&self) -> Expr {
-        Expr::init(
+        Expr::allocate(
+            self.bump,
             E::Dot {
                 target: Expr::init_identifier(self.hmr_api_ref, Loc::EMPTY),
                 name: b"namespace".into(),
@@ -512,10 +521,13 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
 
     /// `hmr.namespace.name = value;`
     fn store_in_namespace(&self, name: &[u8], value: Expr) -> Stmt {
-        Stmt::alloc(
+        Stmt::allocate(
+            self.bump,
             S::SExpr {
                 value: Expr::assign(
-                    Expr::init(
+                    self.bump,
+                    Expr::allocate(
+                        self.bump,
                         E::Dot {
                             target: self.hmr_namespace(),
                             name: name.into(),

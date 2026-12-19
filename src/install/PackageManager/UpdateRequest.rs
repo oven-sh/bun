@@ -20,9 +20,7 @@ pub struct UpdateRequest {
     pub version: dependency::Version,
     pub(crate) source: VersionSource<'static>,
     pub failed: bool,
-    /// This must be cloned to handle when the AST store resets.
-    /// ARENA-owned (AST `Expr.Data` store);
-    /// only valid while the store that allocated it is alive.
+    /// A node of a cached package.json tree.
     pub(crate) e_string: Option<bun_ast::StoreRef<js_ast::E::String>>,
 }
 

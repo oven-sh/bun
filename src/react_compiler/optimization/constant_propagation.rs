@@ -24,6 +24,8 @@
 //!
 //! Analogous to TS `Optimization/ConstantPropagation.ts`.
 
+use bun_alloc::AstArena;
+
 use crate::collections::IdMap;
 use crate::diagnostics::JsString;
 use crate::hir::assert_terminal_blocks_exist::assert_terminal_successors_exist;
@@ -84,12 +86,17 @@ type Constants = IdMap<IdentifierId, Constant>;
 // Public entry point
 // =============================================================================
 
-pub(crate) fn constant_propagation(func: &mut HirFunction, env: &mut Environment) {
+pub(crate) fn constant_propagation(
+    arena: &AstArena,
+    func: &mut HirFunction,
+    env: &mut Environment,
+) {
     let mut constants: Constants = IdMap::new();
-    constant_propagation_impl(func, env, &mut constants);
+    constant_propagation_impl(arena, func, env, &mut constants);
 }
 
 fn constant_propagation_impl(
+    arena: &AstArena,
     func: &mut HirFunction,
     env: &mut Environment,
     constants: &mut Constants,
@@ -99,7 +106,7 @@ fn constant_propagation_impl(
     }
 
     loop {
-        let have_terminals_changed = apply_constant_propagation(func, env, constants);
+        let have_terminals_changed = apply_constant_propagation(arena, func, env, constants);
         if !have_terminals_changed {
             break;
         }
@@ -148,6 +155,7 @@ fn constant_propagation_impl(
 }
 
 fn apply_constant_propagation(
+    arena: &AstArena,
     func: &mut HirFunction,
     env: &mut Environment,
     constants: &mut Constants,
@@ -180,7 +188,7 @@ fn apply_constant_propagation(
                 continue;
             }
             let instr = &mut instructions[instr_id.0 as usize];
-            let result = evaluate_instruction(constants, instr, env);
+            let result = evaluate_instruction(arena, constants, instr, env);
             if let Some(value) = result {
                 constants.insert(instr.lvalue.identifier, value);
             }
@@ -293,6 +301,7 @@ fn evaluate_phi(phi: &Phi, constants: &Constants, env: &Environment) -> Option<C
 // =============================================================================
 
 fn evaluate_instruction(
+    arena: &AstArena,
     constants: &mut Constants,
     instr: &mut Instruction,
     env: &mut Environment,
@@ -321,7 +330,7 @@ fn evaluate_instruction(
                         let object = object.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::String(crate::hir::StoreStr::new(
-                            bun_ast::data_store_dupe_str(s.as_bytes().expect("guarded")),
+                            arena.alloc_slice_copy(s.as_bytes().expect("guarded")),
                         ));
                         instr.value = InstructionValue::PropertyLoad {
                             object,
@@ -364,7 +373,7 @@ fn evaluate_instruction(
                         let store_value = value.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::String(crate::hir::StoreStr::new(
-                            bun_ast::data_store_dupe_str(s.as_bytes().expect("guarded")),
+                            arena.alloc_slice_copy(s.as_bytes().expect("guarded")),
                         ));
                         instr.value = InstructionValue::PropertyStore {
                             object,
@@ -515,7 +524,7 @@ fn evaluate_instruction(
                 } else {
                     bun_ast::math::libm_pow
                 };
-                let result = evaluate_binary_op(*operator, lhs, rhs, pow);
+                let result = evaluate_binary_op(arena, *operator, lhs, rhs, pow);
                 if let Some(ref prim) = result {
                     let loc = *loc;
                     instr.value = InstructionValue::Primitive {
@@ -574,7 +583,7 @@ fn evaluate_instruction(
                     }
                 }
                 let loc = *loc;
-                let value = PrimitiveValue::String(JsString::from_wtf8_bytes(&result));
+                let value = PrimitiveValue::String(JsString::from_wtf8_bytes(arena, &result));
                 instr.value = InstructionValue::Primitive {
                     value: value.clone(),
                     loc,
@@ -629,7 +638,7 @@ fn evaluate_instruction(
             }
 
             let loc = *loc;
-            let value = PrimitiveValue::String(JsString::from_wtf8_bytes(&result));
+            let value = PrimitiveValue::String(JsString::from_wtf8_bytes(arena, &result));
             instr.value = InstructionValue::Primitive {
                 value: value.clone(),
                 loc,
@@ -655,12 +664,12 @@ fn evaluate_instruction(
         }
         InstructionValue::FunctionExpression { lowered_func, .. } => {
             let func_id = lowered_func.func;
-            process_inner_function(func_id, env, constants);
+            process_inner_function(arena, func_id, env, constants);
             None
         }
         InstructionValue::ObjectMethod { lowered_func, .. } => {
             let func_id = lowered_func.func;
-            process_inner_function(func_id, env, constants);
+            process_inner_function(arena, func_id, env, constants);
             None
         }
         InstructionValue::StartMemoize { deps, .. } => {
@@ -734,12 +743,17 @@ fn evaluate_instruction(
 // Inner function processing
 // =============================================================================
 
-fn process_inner_function(func_id: FunctionId, env: &mut Environment, constants: &mut Constants) {
+fn process_inner_function(
+    arena: &AstArena,
+    func_id: FunctionId,
+    env: &mut Environment,
+    constants: &mut Constants,
+) {
     let mut inner = std::mem::replace(
         &mut env.functions[func_id.0 as usize],
         placeholder_function(),
     );
-    constant_propagation_impl(&mut inner, env, constants);
+    constant_propagation_impl(arena, &mut inner, env, constants);
     env.functions[func_id.0 as usize] = inner;
 }
 
@@ -871,6 +885,7 @@ fn is_truthy(value: &PrimitiveValue) -> bool {
 // =============================================================================
 
 fn evaluate_binary_op(
+    arena: &AstArena,
     operator: BinaryOperator,
     lhs: &PrimitiveValue,
     rhs: &PrimitiveValue,
@@ -890,13 +905,17 @@ fn evaluate_binary_op(
                         let mut joined = Vec::with_capacity(lb.len() + rb.len());
                         joined.extend_from_slice(lb);
                         joined.extend_from_slice(rb);
-                        Some(PrimitiveValue::String(JsString::from_wtf8_bytes(&joined)))
+                        Some(PrimitiveValue::String(JsString::from_wtf8_bytes(
+                            arena, &joined,
+                        )))
                     }
                     _ => {
                         // Concatenate as code units: JS `+` can pair up
                         // surrogate halves split across the operands.
                         let units = [l.estring().code_units(), r.estring().code_units()].concat();
-                        Some(PrimitiveValue::String(JsString::from_code_units(&units)))
+                        Some(PrimitiveValue::String(JsString::from_code_units(
+                            arena, &units,
+                        )))
                     }
                 }
             }

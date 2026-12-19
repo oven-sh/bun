@@ -35,4 +35,22 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
       expect({ name, ...(await run(output, name)) }).toEqual({ name, ...expected });
     }
   });
+
+  test.skipIf(isASAN)("input that outgrows the heap", async () => {
+    using directory = tempDir("bun-static-found", {});
+    const [source, output] = [join(import.meta.dir, "found/system/floods.js"), `${directory}/main`];
+    const built = await run(
+      bunExe(),
+      join(import.meta.dir, "../cli.ts"),
+      source,
+      "-o",
+      output,
+      "--without",
+      "inference",
+    );
+    expect(built).toMatchObject({ exitCode: 0 });
+    const names = ["response", "output", "unreadOutput"];
+    const stdout = names.map(name => `${name} RangeError\n`).join("");
+    expect(await run(output, ...names)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
 });

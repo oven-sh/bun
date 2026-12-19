@@ -147,7 +147,9 @@ class Output {
     if (bytes && (this.room -= bytes.length) < 0) (this.overflow(), this.source.close());
     if (this.#state) return (this.#give(bytes, error), this.#settle?.());
     this.#early.push([bytes, error]);
-    if (bytes) this.source.pull(this.#take);
+    if (bytes && this.#early.length > 8 && $prelude.isHeapNearlyFull())
+      ((this.#early = [[null, new RangeError("Out of memory")]]), this.source.close());
+    else if (bytes) this.source.pull(this.#take);
   };
   #give(bytes, error) {
     const state = this.#state;

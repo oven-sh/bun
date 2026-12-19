@@ -69,6 +69,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_spread: runs("ov", BOOLEAN),
   dyn_assign: runs("ov", BOOLEAN),
   dyn_entries: pure("vi", ({ dynamic }) => T.join(T.instanceOf(dynamic.array), VOID())),
+  dyn_define_all: runs("ova", BOOLEAN),
   dyn_define_plainly: runs("okva", BOOLEAN),
   dyn_is_constructor: pure("v", BOOLEAN),
   dyn_apply: runs("fvav", ANY),

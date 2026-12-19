@@ -1415,7 +1415,7 @@ export class Lowering {
   }
   /** What an async generator was resumed with. */
   protected takeRequest(mode: Reg, sent: Reg) {
-    const request = this.invoke(this.promise, HIDDEN + "first");
+    const request = this.invoke(this.promise, HIDDEN + "oldest");
     this.move(mode, this.get(request, this.const("mode")));
     this.move(sent, this.get(request, this.const("value")));
   }

@@ -474,6 +474,7 @@ END_UNSANITIZED
 
 static void* start(void) {
   started = sys_clock(true);
+  state.memos = memos;
   void** function = state.functions;
 #define X(name, effects) *function++ = (void*)name;
   RUNTIME_FUNCTIONS(X)

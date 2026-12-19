@@ -125,7 +125,9 @@ export function linearize(
     if (p.inline === false) return false;
     if (sizes.get(p) === Infinity) recursive.add(p);
     if (!sizes.has(p)) sizes.set(p, Infinity).set(p, sizeOf(p.body));
-    return !recursive.has(p) && (p.inline || sizes.get(p)! <= (sites.get(p.name) === 1 ? CALLED_ONCE : small));
+    return (
+      !recursive.has(p) && (p.inline || sizes.get(p)! <= (p.small ?? (sites.get(p.name) === 1 ? CALLED_ONCE : small)))
+    );
   }
   /** A large one that does not fit as a whole is better off by itself, where its own calls are still inlined. */
   const lastLineFor = (p: Procedure) =>

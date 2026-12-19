@@ -5,7 +5,6 @@ import { isIndex, type Class, type Instance } from "../infer";
 import { evaluates } from "../library";
 import { hasDirective } from "../lower";
 import { flagsOf, type Plan } from "../plan";
-
 import { HIDDEN, prefixOfName, PRIVATE } from "../scope";
 import { isHidden, type Key } from "../snapshot";
 import type { OpenInference } from "./infer";
@@ -18,7 +17,7 @@ export const [FIXED_LENGTH, READ_ONLY, PERMANENT, IRREGULAR, CLOSED, EXOTIC, BUI
 const [ODD, GUARDED] = [1 << 12, 1 << 14];
 /** Offsets in a `FunctionInfo` or a `PartInfo`, and in a `FunctionKind`. */
 export const INFO = { direct: 0, captures: 4, kind: 12, name: 16 };
-export const KIND = { shape: 0, proto: 4, slots: 8, entry: 12 };
+export const KIND = { shape: 0, proto: 4, slots: 8, entry: 12, constructs: 16 };
 /** Where an inferred function has those, from its `FunctionInfo` on. */
 export const [OWN_KIND, OWN_SLOTS] = [16, 36];
 export const TAG = { hidden: 10, cell: 11, object: 16, function: 18, array: 20, arguments: 21, bytes: 32 };
@@ -137,8 +136,12 @@ export class OpenImage extends ShapedImage {
   }
 
   /** A `Site`, followed by the message for a nullish object. */
-  site(key: Key, message: number): number {
-    return this.array([-1, 0, 0, 0, this.dynamicKey(key), 0, message, message / 2 ** 32]);
+  site(key: Key, message: number, count = 1): number {
+    return this.array(
+      Array(count)
+        .fill([-1, 0, 0, 0, this.dynamicKey(key), 0, message, message / 2 ** 32])
+        .flat(),
+    );
   }
   /** A `FunctionInfo`, followed by its kind and the slots that a closure starts with. */
   info(c: Class, captures: number): number {

@@ -18,6 +18,8 @@ export interface Procedure {
   params: Node[];
   body: Node;
   inline?: boolean;
+  /** The size up to which it is inlined, if that is not the usual one. */
+  small?: number;
   /** No stack trace that is made below it is of interest. */
   endsTraces?: boolean;
   /** Its frame lasts until the program ends, or past an error for want of memory. */

@@ -1,6 +1,6 @@
 // The instructions that open/infer.ts has left to the runtime, with their fast paths.
 
-import { argument, as, Emitter, ENTRIES, INDEX, nameOf, OPERATORS, type Value } from "../emit";
+import { argument, as, Emitter, ENTRIES, INDEX, isRare, nameOf, OPERATORS, type Value } from "../emit";
 import { TRACKED } from "../frames";
 import { STRING_TAG } from "../image";
 import { keyOf, type Arm, type Class, type Field, type Instance } from "../infer";
@@ -15,6 +15,7 @@ import {
   bitOr,
   call,
   choose,
+  constant,
   eq,
   goto,
   int,
@@ -37,6 +38,7 @@ import {
   signed,
   slot,
   sub,
+  threw,
   toDouble,
   unlikely,
   unsigned,
@@ -50,12 +52,13 @@ import {
 } from "../lir";
 import { captureKey, DENSE, FRAME_KEYS, IDLE_SLOTS, isIdleKey, Lowering, MAX_IDLE } from "../lower";
 import type { Ownership } from "../ownership";
-import { written } from "../plan";
+import { targets, written } from "../plan";
 import {
   convert,
   DATA,
   EXTRA,
   HEADER,
+  isNonzero,
   isNumber,
   isReference,
   LENGTH,
@@ -73,10 +76,31 @@ import {
 } from "../primitives";
 import { RUNTIME } from "../runtime";
 import { isHidden, type Key } from "../snapshot";
-import { isQuiet, type Block, type Instr } from "../ssa";
+import { base, isQuiet, type Block, type Instr } from "../ssa";
 import { DEEP } from "../tails";
 import { TooWide } from "../tools";
 import * as T from "../types";
+import {
+  answer,
+  findsMemo,
+  half,
+  hasRoom,
+  hits,
+  IS_OWN,
+  keepsAnswer,
+  MEMO,
+  MEMO_KEY,
+  MEMO_WHERE,
+  setShape,
+  SITE,
+  storeBySite,
+  storeSlot,
+  takesStore,
+  UNUSUAL,
+  valueByMemo,
+  word,
+} from "./caches";
+import { Flow } from "./flow";
 import { guessHeat } from "./heat";
 import {
   BUILTIN,
@@ -99,13 +123,19 @@ import { DYNAMIC_NATIVES } from "./natives";
 const ENTRY = ["callee", "receiver", "count", "arguments", "target"].map(name => parameter(name));
 const [COUNT, ARGUMENTS] = ENTRY.slice(2);
 const FOUND = variable("dynamic result");
+const BODY = variable("body");
 const HOT_BLOCKS = 16;
+/** The most that a guessed callee may cost for it to be inlined, and in a loop. */
+const [SMALL_CALLEE, SMALL_IN_LOOP] = [16, 48];
+const MAX_INLINED_ENTRY = 400;
+/** For all guessed callees of a program together. */
+const INLINING_BUDGET = 12000;
+/** As in dynamic.h. */
+const MAX_EXPECTED = 48;
 const NEW = variable("new");
 const isInteger = (v: Value) => v.rep === "i64" || !!v.integer;
 const integerIn = (code: Node): Value => ({ code, rep: "i64", type: T.int(-T.WIDE, T.WIDE) });
 const boxed = (v: Value) => as(v, "V");
-/** The runtime and generated code see these at different widths. */
-const word = (base: Node | number, offset: number, rep = "R") => place(rep, base, offset);
 /** The shape and the prototype are stored as one, or a cache's load of both would have to wait. */
 const storeWords = (o: Node, offset: number, words: (Node | number)[], body: number): Code =>
   words.map((x, n) =>
@@ -114,6 +144,8 @@ const storeWords = (o: Node, offset: number, words: (Node | number)[], body: num
       : n !== body + 1 && store(word(o, offset + 4 * n), x),
   );
 const elementAt = (array: Node) => place("V", add(load(DATA(array)), mul(INDEX, 8)), 0, "element");
+const GETTER = variable("getter");
+const findsGetter = (pair: Node) => seq(set(GETTER, load(word(load(DATA(pair)), 0, "V"))), ne(GETTER, 0));
 const BYTES: T.Kind = { bits: 0, has: c => c.name === "Uint8Array" || c.name === "Buffer" };
 const byteOf = (array: Node) => place("u8", add(load(DATA(array)), INDEX), 0);
 const listFlags = (array: Node) => load(word(load(word(array, 16)), 0));
@@ -137,12 +169,16 @@ export class OpenEmitter extends Emitter {
   #heat: ReturnType<typeof guessHeat>;
   /** The message of the check in front of the current instruction, which is left to its slow path. */
   #message = 0;
+  #flow?: Flow;
+  /** The loops of the current function, each as its blocks. */
+  #loops: Set<Block>[] = [];
 
   constructor(ownership: Ownership) {
     super(ownership, new OpenImage(ownership.plan));
     this.inference = this.image.inference;
     this.#heat = guessHeat(this.inference);
     const { parts, source } = this.inference.snapshot;
+    if (!parts) this.#flow = new Flow(this.plan);
     this.guessesNumbers = !this.inference.isCoarse || (parts?.isShort ?? source.length < SHORT_SOURCE);
     this.smallProcedure = this.inference.isCoarse ? 30 : 150;
     for (const c of this.inference.any.cls)
@@ -162,13 +198,16 @@ export class OpenEmitter extends Emitter {
     this.#exits.clear();
     this.#hot.clear();
     this.#mixesBits = !f.fn.prelude && f.instrs().filter(i => i.op === "binary" && T.BITWISE.has(i.x)).length >= 4;
-    for (const head of this.#isCold(f) ? f.blocks : []) {
+    this.#loops = f.blocks.flatMap(head => {
       const body = new Set(head.preds.filter(p => p.id >= head.id && p.taken.has(head)));
-      for (const b of body) if (b !== head && body.size <= HOT_BLOCKS) for (const p of b.preds) body.add(p);
-      if (body.size <= HOT_BLOCKS) for (const b of body) this.#hot.add(b);
-    }
+      for (const b of body) if (b !== head) for (const p of b.preds) body.add(p);
+      return body.size ? body : [];
+    });
+    for (const body of this.#loops) if (body.size <= HOT_BLOCKS) for (const b of body) this.#hot.add(b);
     const made = super.function(f);
     this.#isCompact = false;
+    // Only a guessed call names an entry.
+    if (f.callee.code!.isEntry) made.small = MAX_INLINED_ENTRY;
     const tracking = this.#trackCallee(f);
     if (tracking) made.inline = false;
     const body = seq(
@@ -205,6 +244,31 @@ export class OpenEmitter extends Emitter {
   protected override block(b: Block, integers: Integers) {
     this.#isCompact = this.#isCold(this.instance) && !this.#hot.has(b);
     return super.block(b, integers);
+  }
+  #isReference(v: Value) {
+    return v.type.bits & ~T.STRING ? isReference(boxed(v)) : YES;
+  }
+  #tagOf(o: Node) {
+    return node("Load16Z", "w", [o], low(load(HEADER(o))).x);
+  }
+  /** An object that is no array. */
+  #hasBodyInFront(o: Node) {
+    return and(isReference(o), below(sub(this.#tagOf(o), TAG.object), TAG.array - TAG.object));
+  }
+  protected override isKind(v: Value, kind: string | T.Kind): Node {
+    if (!isDynamic(v.type)) return super.isKind(v, kind);
+    const part = T.kindPart(v.type, kind, true);
+    const tags = part.cls.flatMap(c => this.plan.tags.get(c) ?? []).sort((a, b) => a - b);
+    if (part.bits & T.STRING) tags.unshift(STRING_TAG);
+    const isRange = tags.length > 0 && tags.every((tag, n) => tag === tags[0] + n);
+    if (part.bits & ~T.STRING || !(isRange || tags.length === 2) || !T.hasRef(T.kindPart(v.type, kind, false)))
+      return super.isKind(v, kind);
+    return and(
+      this.#isReference(v),
+      once(this.#tagOf(boxed(v)), tag =>
+        isRange && tags[1] ? below(sub(tag, tags[0]), tags.length) : or(...tags.map(n => eq(tag, n))),
+      ),
+    );
   }
   #exit(code: Code) {
     const all = seq(code);
@@ -243,8 +307,14 @@ export class OpenEmitter extends Emitter {
     return seq(call(name, args.map(int), result), result);
   }
   protected override truthy(v: Value): Node {
-    if (!isDynamic(v.type) || v.rep !== "V" || !this.#isCompact) return super.truthy(v);
-    return this.#outlined("truthy", "w", [v.code], x => ret(this.truthy(this.#any(x))));
+    if (!isDynamic(v.type) || v.rep !== "V") return super.truthy(v);
+    if (this.#isCompact) return this.#outlined("truthy", "w", [v.code], x => ret(this.truthy(this.#any(x))));
+    const x = v.code;
+    const isZero = (tag: Node) => or(...v.type.cls.filter(c => c.falsy).map(c => eq(tag, this.plan.tags.get(c) ?? 0)));
+    const ofReference = once(this.#tagOf(x), tag =>
+      choose(eq(tag, STRING_TAG), ne(lengthOf(x), 0), not(unlikely(isZero(tag)))),
+    );
+    return choose(below(x, 16), eq(x, 3), choose(isNumber(x), isNonzero(unbox(x)), ofReference));
   }
   protected override finishProgram(procedures: Procedure[]) {
     procedures.push(...this.#procedures.values());
@@ -286,7 +356,7 @@ export class OpenEmitter extends Emitter {
   protected override instantiate(c: Class, prototype: object, body: (o: Value) => Code): Code {
     if (!c.dynamic) return super.instantiate(c, prototype, body);
     return [
-      set(NEW, native("dyn_create", this.image.address(prototype))),
+      set(NEW, this.#create(int(this.image.address(prototype)), this.#roomFor(this.instr))),
       body({ code: NEW, rep: "P", type: T.instanceOf(c) }),
     ];
   }
@@ -355,12 +425,53 @@ export class OpenEmitter extends Emitter {
     const inBounds = seq(set(INDEX, this.index(this.#number(key))), below(INDEX, lengthOf(boxed(array))));
     return and(this.isKind(array, kind), this.isKind(key, "number"), inBounds);
   }
-  /** The length of an array or a string is where the shape of another object is. */
-  #hits(o: Node, site: Node, body = 4) {
-    return eq(load(word(o, body, "i64")), load(word(site, 0, "i64")));
+  /** Sets BODY to that in which a lookup starts, for the more common kinds of values, and MEMO to what may know the rest. */
+  #recalls(o: Node, key: Node, ifNoRecord?: Code) {
+    if (this.hasParts) return NO;
+    const { String, Number } = this.inference.snapshot.realm;
+    const is = (body: Node | number) => seq(set(BODY, body), ifNoRecord, YES);
+    const ofReference = once(this.#tagOf(o), tag =>
+      choose(
+        likely(below(sub(tag, TAG.object), TAG.array - TAG.object)),
+        seq(set(BODY, add(o, 4)), YES),
+        choose(
+          eq(tag, STRING_TAG),
+          is(this.image.address(String.prototype) + 4),
+          and(below(sub(tag, TAG.array), TAG.bytes + 1 - TAG.array), is(add(o, 16))),
+        ),
+      ),
+    );
+    const hasBody = choose(
+      likely(isReference(o)),
+      ofReference,
+      and(isNumber(o), is(this.image.address(Number.prototype) + 4)),
+    );
+    return likely(and(hasBody, findsMemo("reads", BODY, key)));
   }
-  #answer(o: Node, site: Node, body = 4) {
-    return load(word(add(bitAnd(load(word(o, body + 8)), load(word(site, 8))), load(word(site, 12))), 0, "V"));
+  /** As `set_quickly`, and for functions too. It returns if it can. */
+  #storeByMemo(o: Node, key: Node, v: Node, defines: boolean, mayDoSo = YES): Code {
+    const body = add(o, 4);
+    const isKnown = and(
+      this.#hasBodyInFront(o),
+      findsMemo("stores", body, key),
+      eq(MEMO_KEY, add(key, defines ? UNUSUAL : 0)),
+      mayDoSo,
+    );
+    const end = shl(load(word(load(word(body, 0)), 4)), 3);
+    return when(
+      this.hasParts ? NO : isKnown,
+      when(
+        IS_OWN,
+        when(likely(hasRoom(body, MEMO_WHERE)), [storeSlot(body, MEMO_WHERE, v), ret()]),
+        once(end, offset =>
+          when(likely(hasRoom(body, offset)), [
+            setShape(body, MEMO_WHERE, load(word(MEMO, 4))),
+            storeSlot(body, offset, v),
+            ret(),
+          ]),
+        ),
+      ),
+    );
   }
   #unlessNullish(o: Node, message: Node, stored?: Node) {
     return when(unlikely(below(o, 2)), [call("type_error", [add(message, o)]), stored ? ret() : ret(int(0))]);
@@ -379,8 +490,14 @@ export class OpenEmitter extends Emitter {
       const isPresent = (list: Value, at: Value) =>
         and(this.#isElement(list, at), seq(set(FOUND, load(elementAt(boxed(list)))), ne(FOUND, 4)));
       const slowly = this.#outlined(`${verb}_computed`, "i", [o, boxed(index), this.#message], (o, key, message) => [
-        when(isPresent(this.#any(o), this.#any(key)), ret(FOUND)),
-        when(this.#isElement(this.#any(o), this.#any(key), BYTES), ret(convert(load(byteOf(o)), "i64", "V"))),
+        when(
+          isNumber(key),
+          [
+            when(isPresent(this.#any(o), this.#any(key)), ret(FOUND)),
+            when(this.#isElement(this.#any(o), this.#any(key), BYTES), ret(convert(load(byteOf(o)), "i64", "V"))),
+          ],
+          when(and(this.#mayBeCached(key), this.#recalls(o, key), eq(MEMO_KEY, key)), ret(valueByMemo(BODY))),
+        ),
         this.#unlessNullish(o, message),
         ret(native(`dyn_${verb}`, o, key)),
       ]);
@@ -388,6 +505,7 @@ export class OpenEmitter extends Emitter {
         this.#outlined(`${verb}_index`, "i", [o, as(index, "i64"), this.#message], (o, n, message) => {
           const at = integerIn(n);
           return [
+            when(this.#findsIndex(o, n, true), ret(load(word(FOUND, 0, "V")))),
             when(this.#isElement(this.#any(o), at, "string"), ret(primitive("str_unit", primitive("str_code", o, n)))),
             when(
               this.#isElement(this.#any(o), at, "%typed"),
@@ -407,11 +525,16 @@ export class OpenEmitter extends Emitter {
             ret(native(`dyn_${verb}`, o, boxed(at))),
           ];
         });
+      const read = (at: Place) =>
+        at.rep[0] === "f"
+          ? this.madeNumber(purify(convert(load(at), at.rep, "f64")), "f64")
+          : this.madeNumber(load(at), "i64");
+      const unlessGuessed = (usual: Code) => this.#guessedViews(i, object, index)?.(read, usual) ?? usual;
       if (!isInteger(index) || this.#isCompact)
-        return this.#either(isPresent(object, index), () => this.#found(FOUND), slowly);
+        return unlessGuessed(this.#either(isPresent(object, index), () => this.#found(FOUND), slowly));
       const isCopied = i.block.instrs.some(to => to.op === "set" && to.args[2] === i && this.#copiesBytes(to));
       const isByte = this.isGuessedNumber || isCopied ? this.#isElement(object, index, BYTES) : NO;
-      return when(
+      const usual = when(
         likely(isPresent(object, index)),
         this.#found(FOUND),
         this.#orWord(
@@ -422,6 +545,7 @@ export class OpenEmitter extends Emitter {
           this.#either(isByte, () => this.madeNumber(load(byteOf(o)), "i64"), atIndex()),
         ),
       );
+      return unlessGuessed(usual);
     }
     const hasLength = (v: Value) =>
       likely(
@@ -429,20 +553,46 @@ export class OpenEmitter extends Emitter {
       );
     if (key === "length" && i.dynamic === "pure")
       return this.made(choose(hasLength(object), lengthOf(o), native("dyn_length", o)), "i64");
-    const site = int(this.image.site(key, this.#message));
-    const slowly = this.#outlined(`${verb}_${key === "length" ? key : "named"}`, "i", [o, site], (o, site) => [
+    const getters = key === "length" || i.dynamic === "pure" ? [] : this.#inlinable(i, this.#flow?.getters(key));
+    // The second site is for accessors.
+    const site = int(this.image.site(key, this.#message, getters.length ? 2 : 1));
+    const way =
+      key === "length"
+        ? key
+        : getters.length
+          ? "accessor"
+          : this.#isCompact || this.hasParts || isHidden(key)
+            ? "named"
+            : "missed";
+    const slowly = this.#outlined(`${verb}_${way}`, "i", [o, site], (o, site) => [
       key === "length" && when(hasLength(this.#any(o)), ret(convert(lengthOf(o), "i64", "V"))),
-      when(likely(isReference(o)), [
-        when(this.#hits(o, site), ret(this.#answer(o, site))),
-        when(and(this.isKind(this.#any(o), "%indexed"), this.#hits(o, site, 16)), ret(this.#answer(o, site, 16))),
-      ]),
-      this.#unlessNullish(o, load(word(site, 24, "i64"))),
+      way !== "missed" &&
+        when(likely(isReference(o)), [
+          when(hits(o, site), ret(answer(o, site))),
+          this.hasParts &&
+            when(and(this.isKind(this.#any(o), "%indexed"), hits(o, site, 16)), ret(answer(o, site, 16))),
+        ]),
+      once(load(word(site, SITE.key)), key =>
+        when(this.#recalls(o, key, when(hits(BODY, site, 0), ret(answer(BODY, site, 0)))), [
+          when(likely(and(eq(MEMO_KEY, key), keepsAnswer(site))), ret(valueByMemo(BODY))),
+          when(verb === "get" ? and(eq(MEMO_KEY, add(key, UNUSUAL)), findsGetter(valueByMemo(BODY))) : NO, [
+            way === "accessor" &&
+              when(
+                not(likely(keepsAnswer(add(site, SITE.size)))),
+                native("dyn_note_accessor", BODY, add(site, SITE.size)),
+              ),
+            ret(this.#enter(GETTER, o, [])),
+          ]),
+        ]),
+      ),
+      this.#unlessNullish(o, load(word(site, SITE.message, "i64"))),
       ret(native(`dyn_${verb}_at`, o, site)),
     ]);
+    const at = boxed(object);
     if (key === "length") {
       // The prelude checks bounds with it.
       const isStored = or(hasLength(object), this.instance.fn.prelude ? this.isKind(object, "%typed") : NO);
-      return this.#either(isStored, () => this.madeNumber(lengthOf(o), "i64"), slowly);
+      return this.#either(isStored, () => this.madeNumber(lengthOf(at), "i64"), slowly);
     }
     const known = this.#modelSlot(object, key);
     if (known) return this.#either(known[0], () => this.#found(load(known[1])), slowly);
@@ -455,31 +605,73 @@ export class OpenEmitter extends Emitter {
       if (method) return this.#either(this.isKind(object, "string"), () => this.result(this.literal(method)), slowly);
       const holder = int(this.image.address(snapshot.realm.String.prototype));
       return this.#either(
-        and(this.isKind(object, "string"), this.#hits(holder, site)),
-        () => this.#found(this.#answer(holder, site)),
+        and(this.isKind(object, "string"), hits(holder, site)),
+        () => this.#found(answer(holder, site)),
         slowly,
       );
     }
     const body = isMemberOf(snapshot.realm.Array) ? 16 : 4;
-    const isCandidate =
-      body === 16 ? this.isKind(object, "%indexed") : object.type.bits & ~T.STRING ? isReference(o) : YES;
-    return this.#either(
-      likely(and(isCandidate, this.#hits(o, site, body))),
-      () => this.#found(this.#answer(o, site, body)),
-      slowly,
+    const isCached = and(
+      body === 16 ? this.isKind(object, "%indexed") : this.#isReference(object),
+      hits(at, site, body),
+    );
+    if (!getters.length) return this.#either(likely(isCached), () => this.#found(answer(at, site, body)), slowly);
+    const second = add(site, SITE.size);
+    const isAccessor = and(this.#isReference(object), hits(at, second), findsGetter(answer(at, second)));
+    const getter: Value = { code: GETTER, rep: "P", type: T.instanceOf(this.inference.dynamic.function) };
+    return when(
+      isCached,
+      this.#found(answer(at, site, body)),
+      this.#callGuessed(getters, getter, o, [], this.#checked(slowly), isAccessor),
     );
   }
-  #has(i: Instr, o: Node, index: Node): Code {
-    const [key, isOwn] = [keyOf(i.args[1]), +(i.x === "own")];
+  /** No memo has a string of the heap, and none knows the length of an array. */
+  #mayBeCached(key: Node) {
+    return and(below(key, RUNTIME.HEAP), ne(key, this.image.address("length")));
+  }
+  #has(i: Instr, object: Value, index: Node): Code {
+    const [key, isOwn, o] = [keyOf(i.args[1]), +(i.x === "own"), boxed(object)];
     if (!isName(key) || key === "length") return this.#checked(native("dyn_has", o, index, isOwn), "B");
     const site = int(this.image.site(key, 0));
     const isFound = isOwn ? ne(load(word(site, 8)), 0) : ne(load(word(site, 12)), this.image.undefined);
     const known = this.#modelSlot(this.#any(o), key);
     return when(
-      this.#isCompact ? NO : (known?.[0] ?? likely(and(isReference(o), this.#hits(o, site)))),
+      this.#isCompact ? NO : (known?.[0] ?? likely(and(this.#isReference(object), hits(boxed(object), site)))),
       this.made(known ? YES : isFound, "B"),
       this.#checked(native("dyn_has_at", o, site, isOwn), "B"),
     );
+  }
+  /** Sets FOUND to the address of the value, if an ordinary object has a plain one under this index. */
+  #findsIndex(o: Node, n: Node, reads: boolean) {
+    if (this.hasParts) return NO;
+    return and(
+      isReference(o),
+      eq(this.#tagOf(o), TAG.object),
+      seq(set(FOUND, native("dyn_index_slot", o, n, +reads)), ne(FOUND, 0)),
+    );
+  }
+  /** Tries the kinds of typed arrays that seem to get to an access, if those are few. */
+  #guessedViews(i: Instr, array: Value, index: Value) {
+    const all = this.#isCompact ? [] : (this.#flow?.arrays(i.args[0]) ?? []);
+    const typed = all.filter(c => c.kind === "typed" && c.name !== "Uint8ClampedArray");
+    const groups = [...Map.groupBy(typed, c => this.plan.elementRep(c))];
+    const seemsTyped = typed.length === all.length;
+    if (
+      !groups.length ||
+      groups.length > 2 ||
+      !(index.type.bits & T.NUMBER) ||
+      !(seemsTyped || T.within(index.type, T.NUMBER))
+    )
+      return;
+    return (body: (element: Place) => Code, otherwise: Code, fits = YES) =>
+      groups.reduce((rest, [rep, [only]]) => {
+        const isElement = and(
+          this.#isElement(array, index, rep === "u8" ? BYTES : { bits: 0, has: c => c === only }),
+          fits,
+        );
+        const at = place(rep, add(load(DATA(boxed(array))), mul(INDEX, this.plan.sizeOf(rep))), 0);
+        return when(isElement, body(at), rest);
+      }, otherwise);
   }
   /** Runs the code for the element at INDEX of a typed array of the more common kinds. */
   #byView(o: Node, body: (element: Place) => Code): Code {
@@ -519,6 +711,16 @@ export class OpenEmitter extends Emitter {
       this.inference.snapshot.source.slice(fn.node.start, fn.node.end),
     ));
   }
+  #setInViews(object: Value, index: Value, value: Value, otherwise: Code) {
+    if (!(value.type.bits & T.NUMBER)) return;
+    const number = this.double(this.#number(value));
+    const write = (at: Place) =>
+      store(
+        at,
+        at.rep[0] === "f" ? convert(number, "f64", at.rep) : isInteger(value) ? low(as(value, "i64")) : toInt32(number),
+      );
+    return this.#guessedViews(this.instr, object, index)?.(write, otherwise, this.isKind(value, "number"));
+  }
   #setAt(verb: string, object: Value, index: Value, value: Value): Code {
     const slowly = this.#outlined(
       `${verb}_index`,
@@ -541,12 +743,13 @@ export class OpenEmitter extends Emitter {
           ),
           [set(INDEX, n), store(elementAt(o), v), store(LENGTH(o), add(n, 1)), ret()],
         ),
+        when(this.#findsIndex(o, n, false), [store(word(FOUND, 0, "V"), v), ret()]),
         this.#unlessNullish(o, message, v),
         native(`dyn_${verb}`, o, boxed(integerIn(n)), v, ...(verb === "set" ? [0] : [])),
       ],
     );
     const o = boxed(object);
-    return when(
+    const usual = when(
       likely(and(this.#isElement(object, index), eq(allFlags(o), 0))),
       this.put(elementAt(o), value),
       this.#orWord(
@@ -563,13 +766,14 @@ export class OpenEmitter extends Emitter {
         ),
       ),
     );
+    return this.#setInViews(object, index, value, usual) ?? usual;
   }
   #set(i: Instr, object: Value, index: Value, value: Value): Code {
     const key = keyOf(i.args[1]);
     const verb = i.x ? "define" : isQuiet(i) ? "offer" : "set";
     if (isInteger(index) && !this.#isCompact && !i.x) return this.#setAt(verb, object, index, value);
-    if (!isName(key))
-      return this.#checked(
+    if (!isName(key)) {
+      const slowly = this.#checked(
         this.#outlined(
           `${verb}_computed`,
           "v",
@@ -585,55 +789,125 @@ export class OpenEmitter extends Emitter {
                 ret(),
               ]),
             ]),
+            when(below(key, RUNTIME.HEAP), this.#storeByMemo(o, key, v, !!i.x)),
             this.#unlessNullish(o, message, v),
             isQuiet(i) ? native("dyn_offer", o, key, v) : native("dyn_set", o, key, v, +!!i.x),
           ],
         ),
       );
+      return (!i.x && this.#setInViews(object, index, value, slowly)) || slowly;
+    }
     const [isKnown = NO, at] = this.#modelSlot(object, key) ?? [];
-    return this.#either(
-      isKnown,
-      () => this.put(at!, value),
-      this.#outlined(
-        `${verb}_named`,
-        "v",
-        [boxed(object), this.image.site(key, this.#message), boxed(value)],
-        (o, site, v) => {
-          // As `store_as`.
-          const [next, offset] = [load(word(site, 8)), load(word(site, 12))];
-          const at = word(add(load(word(o, 12)), offset), 0, "V");
-          return [
-            when(likely(and(isReference(o), this.#hits(o, site), below(offset, mul(shr(load(word(o, 16)), 1), 8)))), [
-              when(eq(next, 0), store(at, v), [
-                store(at, v),
-                store(word(o, 4, "i64"), bitOr(next, shl(load(word(site, 4)), 32))),
-              ]),
-              ret(),
-            ]),
-            this.#unlessNullish(o, load(word(site, 24, "i64")), v),
-            native(`dyn_${verb}_at`, o, site, v),
-          ];
-        },
-      ),
-    );
+    const site = int(this.image.site(key, this.#message));
+    const slowly = this.#outlined(`${verb}_named`, "v", [boxed(object), site, boxed(value)], (o, site, v) => {
+      const key = load(word(site, SITE.key));
+      const isOfArray = and(this.isKind(this.#any(o), "%array"), ne(key, this.image.address("length")));
+      return [
+        when(likely(and(isReference(o), takesStore(add(o, 4), site))), [storeBySite(add(o, 4), site, v), ret()]),
+        this.#storeByMemo(o, key, v, !!i.x, keepsAnswer(site)),
+        when(this.hasParts ? NO : and(isOfArray, takesStore(add(o, 16), site)), [
+          storeBySite(add(o, 16), site, v),
+          ret(),
+        ]),
+        this.#unlessNullish(o, load(word(site, SITE.message, "i64")), v),
+        native(`dyn_${verb}_at`, o, site, v),
+      ];
+    });
+    return this.#either(isKnown, () => this.put(at!, value), slowly);
   }
   #enter(callee: Node, receiver: Node, args: Node[], target?: Node): Node {
     const list = args.length ? slot("arguments", 8 * Math.max(args.length, 4)) : int(0);
     const field = (base: Node, offset: number) => load(place("R", base, offset, "constant"));
     const info = field(callee, 20);
     const entry = this.hasParts ? field(field(info, INFO.kind), KIND.entry) : field(info, OWN_KIND + KIND.entry);
+    const enter = node(
+      "CCall",
+      "i",
+      [entry, callee, target ? int(0) : receiver, int(args.length), list, target ?? int(0)],
+      "writes",
+    );
+    const constructs = and(this.isKind(this.#any(callee), "function"), ne(field(info, OWN_KIND + KIND.constructs), 0));
     return seq(
       args.map((v, n) => store(place("V", list, 8 * n, "arguments"), v)),
       target
-        ? native("dyn_construct", callee, args.length, list, target)
-        : node("CCall", "i", [entry, callee, receiver, int(args.length), list, int(0)], "writes"),
+        ? choose(
+            this.#isCompact || this.hasParts ? NO : likely(constructs),
+            enter,
+            native("dyn_construct", callee, args.length, list, target),
+          )
+        : enter,
     );
+  }
+  #costs = new Map<Instance, number>();
+  /** Roughly in steps of four machine instructions, with what it calls directly. */
+  #costOf(f: Instance): number {
+    if (this.#costs.has(f)) return this.#costs.get(f)!;
+    this.#costs.set(f, Infinity);
+    let cost = 0;
+    for (const i of f.instrs()) {
+      if (cost > SMALL_IN_LOOP) break;
+      for (const callee of targets(i))
+        cost += isRare(callee) || T.isNever(callee.result.type) ? 1 : this.#costOf(callee);
+      if (!f.callee.code!.isEntry) cost += i.dynamic ? 3 : +!/^(const|param|ph?i|jmp|br|ret|nonnull|keep)$/.test(i.op);
+    }
+    return (this.#costs.set(f, cost), cost);
+  }
+  #inlined = new Set<Instr>();
+  #budget = INLINING_BUDGET;
+  /** Those of the functions that an instruction seems to call which are worth a test. */
+  #inlinable(i: Instr, all: Class[] = []) {
+    const { entries, codes } = this.inference;
+    if (this.#isCompact || this.instance.fn.prelude || !all.length || all.length > 2) return [];
+    // The callee's slow paths would spill it in this frame, where the collector finds it long after its last use.
+    if (i.args.some(v => T.hasRef(v.type) && /^(call|new)$/.test(base(v).op))) return [];
+    const most = this.#loops.some(body => body.has(i.block)) ? SMALL_IN_LOOP : SMALL_CALLEE;
+    // The loop for tail calls takes the frame that calls it for that of the entry.
+    const fits = (entry: Instance) =>
+      !entry.fn.classNode &&
+      entry.fn !== this.instance.fn &&
+      !this.ownership.tails.open.has(entry) &&
+      this.#costOf(entry) <= most;
+    if (!all.every(c => (this.#flow!.closures.has(c) || codes.get(c.singleton) === c) && fits(entries.get(c)!)))
+      return [];
+    // An instruction asks more than once, and has to get the same answer.
+    if (this.#budget > 0 && !this.#inlined.has(i)) {
+      this.#inlined.add(i);
+      for (const c of all) this.#budget -= 4 + this.#costOf(entries.get(c)!);
+    }
+    return this.#inlined.has(i) ? all : [];
+  }
+  #guessedCallees(i: Instr) {
+    return i.op === "call" && !i.x.spread ? this.#inlinable(i, this.#flow?.functions(i.args[0])) : [];
+  }
+  /** Calls the entry of `callee` by its name if it is one of these, so that it can be inlined. */
+  #callGuessed(guesses: Class[], callee: Value, receiver: Node, args: Node[], otherwise: Code, isReady = YES): Code {
+    const f = boxed(callee);
+    return guesses.reduce((rest, c, n) => {
+      const closure = this.#flow!.closures.get(c);
+      const isIt = and(
+        isReady,
+        closure
+          ? and(this.isKind(callee, "function"), eq(half(f, 20), this.#infoOf(closure)))
+          : eq(f, this.image.address(c.singleton)),
+      );
+      const list = slot(`guessed ${this.instr.id}`, 8 * Math.max(args.length, 1));
+      return when(
+        n ? isIt : likely(isIt),
+        [
+          args.map((v, n) => store(place("V", list, 8 * n, "arguments"), v)),
+          call(nameOf(this.inference.entries.get(c)!), [f, receiver, int(args.length), list, int(0)], FOUND),
+          when(unlikely(threw(load(this.throwing))), this.unwind()),
+          this.made(FOUND, "V"),
+        ],
+        rest,
+      );
+    }, otherwise);
   }
   #call(i: Instr, [callee, receiver, ...args]: Node[]): Code {
     const target = i.op === "call" ? undefined : i.x.hasTarget ? receiver : callee;
     if (i.x.spread) return this.#checked(native("dyn_apply", callee, receiver, args[0], target ?? 0));
     if (!this.#checksItself(i)) return this.#checked(this.#enter(callee, receiver, args, target));
-    return this.#checked(
+    const general = this.#checked(
       this.#outlined(
         `call${args.length}`,
         "i",
@@ -648,12 +922,14 @@ export class OpenEmitter extends Emitter {
         ],
       ),
     );
+    return this.#callGuessed(this.#guessedCallees(i), this.value(i.args[0]), receiver, args, general);
   }
   /** Whether it does the `nonnull` or `callable` in front of it. */
   #checksItself(i: Instr) {
-    return (
-      i.dynamic === "runs" && (i.op === "get" || i.op === "set" || (i.op === "call" && this.#isCompact && !i.x.spread))
-    );
+    if (i.dynamic !== "runs") return false;
+    return i.op === "call"
+      ? (this.#isCompact && !i.x.spread) || this.#guessedCallees(i).length > 0
+      : i.op === "get" || i.op === "set";
   }
   #operator(i: Instr, a: Value, b?: Value): Code {
     const general = this.image.address(this.inference.operator(i));
@@ -675,7 +951,15 @@ export class OpenEmitter extends Emitter {
           );
         }),
       );
-    const slowly = this.#checked(native(i.x === "+" ? "dyn_add" : "dyn_operate", general, boxed(a), b ? boxed(b) : 0));
+    const slowly = this.#checked(
+      i.op === "leq"
+        ? this.#looselyEqual(general, a, b!)
+        : i.op === "tostring"
+          ? this.#outlined(`text_of${general}`, "i", [boxed(a)], x =>
+              ret(choose(isReference(x), native("dyn_operate", general, x, 0), native("to_string", x))),
+            )
+          : native(i.x === "+" ? "dyn_add" : "dyn_operate", general, boxed(a), b ? boxed(b) : 0),
+    );
     if (i.op === "tostring" || (i.x === "+" && T.constantOf(b!.type)?.value === ""))
       return when(likely(this.isKind(a, "string")), this.#found(boxed(a)), slowly);
     const areNumbers = and(this.isKind(a, "number"), b ? this.isKind(b, "number") : YES);
@@ -701,6 +985,89 @@ export class OpenEmitter extends Emitter {
         : this.made((OPERATORS[i.op] ?? eq)(this.double(x), this.double(y)), "B");
     return when(i.x === "+" || i.op === "leq" ? areNumbers : likely(areNumbers), fast, otherwise);
   }
+  #looselyEqual(general: number, a: Value, b: Value) {
+    return this.#outlined(`loosely_equal${general}`, "i", [boxed(a), boxed(b)], (x, y) => {
+      const both = (kind: string) => and(this.isKind(this.#any(x), kind), this.isKind(this.#any(y), kind));
+      return [
+        when(or(below(x, 2), below(y, 2)), ret(convert(below(bitOr(x, y), 2), "B", "V"))),
+        when(or(both("%object"), both("symbol"), below(bitOr(x, y), 4)), ret(convert(eq(x, y), "B", "V"))),
+        ret(native("dyn_operate", general, x, y)),
+      ];
+    });
+  }
+  #users = new WeakMap<Instance, Map<Instr, Instr[]>>();
+  /** The number of names that the code near by stores in a new object. */
+  #roomFor(made: Instr) {
+    const [keys, seen] = [new Set<Key | undefined>(), new Set<Instr>()];
+    const pass = (f: Instance, n: number) =>
+      f.blocks[0].instrs.forEach(i => i.op === "param" && i.x === n && follow(i, f));
+    const follow = (v: Instr, f: Instance) => {
+      if (seen.size > 12 || seen.size === seen.add(v).size) return;
+      const users = this.#users.getOrInsertComputed(f, () => {
+        const all = new Map<Instr, Instr[]>();
+        for (const i of f.instrs())
+          if (/^(set|phi|call)$/.test(i.op))
+            for (const a of i.op === "phi" ? i.args : [i.args[+(i.op === "call")]])
+              all.getOrInsert(base(a), []).push(i);
+        return all;
+      });
+      for (const i of users.get(v) ?? [])
+        if (i.op === "set") keys.add(keyOf(i.args[1]));
+        else if (i.op === "phi") follow(i, f);
+        else for (const callee of targets(i)) pass(callee, 1);
+    };
+    if (made.op === "new") for (const callee of targets(made)) pass(callee, 1);
+    follow(made, this.instance);
+    return Math.min(keys.size, MAX_EXPECTED);
+  }
+  /** As `dyn_create`, where that has settled on just as many slots for the heirs of this prototype. */
+  #create(proto: Node, wanted: number) {
+    if (this.#isCompact || this.hasParts) return native("dyn_create", proto);
+    const room = Math.max(wanted, 2);
+    return this.#outlined(`create${room}`, "i", [proto], proto => [
+      this.#tryCreate(proto, room),
+      ret(native("dyn_create", proto)),
+    ]);
+  }
+  #tryCreate(proto: Node, room: number) {
+    // Its `expected`, below a `credit` that is full.
+    const expected = sub(load(word(load(word(proto, 4)), 28, "u16")), 0xff00);
+    const isSame = room > 2 ? eq(expected, room) : below(expected, 3);
+    return when(
+      likely(and(isReference(proto), eq(this.#tagOf(proto), TAG.object), isSame)),
+      ret(this.#cell(TAG.object, 20 + 8 * room, this.image.shape([]), proto, add(NEW, 20), room << 1)),
+    );
+  }
+  /** As `dyn_instance`. */
+  #instanceFor(target: Node, wanted: number) {
+    const room = Math.max(wanted, 2);
+    return this.#outlined(`instance${room}`, "i", [target], target => {
+      const key = int(this.image.address("prototype"));
+      const isKnown = and(
+        eq(this.#tagOf(target), TAG.function),
+        findsMemo("reads", add(target, 4), key),
+        eq(MEMO_KEY, key),
+      );
+      return [
+        when(
+          likely(isKnown),
+          once(valueByMemo(add(target, 4)), proto => this.#tryCreate(proto, room)),
+        ),
+        ret(native("dyn_instance", target)),
+      ];
+    });
+  }
+  /** A native function whose usual case takes no call of the runtime. */
+  #quickNative(i: Instr, [a, b]: Value[]): Node | undefined {
+    if (i.x === "dyn_like") return this.#like(a, b.type.only);
+    if (this.hasParts) return;
+    if (i.x === "dyn_instance") return this.#instanceFor(boxed(a), this.#roomFor(i));
+    if (i.x === "dyn_create" && a.type.cls.length) return this.#create(boxed(a), this.#roomFor(i));
+    if (i.x !== "dyn_prototype" || this.#isCompact) return;
+    const proto = load(word(boxed(a), 8));
+    const hasOne = and(this.#hasBodyInFront(boxed(a)), ne(proto, 0));
+    return choose(likely(hasOne), proto, native(i.x, boxed(a)));
+  }
   #native(i: Instr, args: Value[]): Code {
     if (i.x === "dyn_is_like") return this.made(this.#modelSlot(args[0], Object.keys(args[1].type.only)[0])![0], "B");
     const { params } = DYNAMIC_NATIVES[i.x];
@@ -711,14 +1078,11 @@ export class OpenEmitter extends Emitter {
           ? YES
           : this.isKind(v, { o: "%object", f: "function", a: "%array" }[letter]!);
     const code =
-      i.x === "dyn_like"
-        ? this.#like(args[0], args[1].type.only)
-        : native(
-            i.x,
-            ...args.map((v, n) =>
-              params[n] === "i" ? as(v, "i64") : params[n] === "k" ? this.#key(i.args[n]) : boxed(v),
-            ),
-          );
+      this.#quickNative(i, args) ??
+      native(
+        i.x,
+        ...args.map((v, n) => (params[n] === "i" ? as(v, "i64") : params[n] === "k" ? this.#key(i.args[n]) : boxed(v))),
+      );
     return [
       args.map((v, n) => when(unlikely(not(fits(v, params[n]))), this.trap(`this operand of ${i.x}`))),
       this.#checked(code, this.plan.rep(i.type)),
@@ -756,6 +1120,12 @@ export class OpenEmitter extends Emitter {
       word(load(word(o, 12)), 8 * Object.keys(model).indexOf(key as string), "V"),
     ];
   }
+  #infoOf(closure: Instr) {
+    return this.image.info(
+      this.inference.codes.get(closure)!,
+      this.#laidOut(closure.x.code.keys ?? closure.x.keys).length,
+    );
+  }
   /** As `dyn_function`. */
   #function(info: number, captures: number) {
     if (this.#isCompact || this.hasParts) return native("dyn_function", info);
@@ -780,6 +1150,13 @@ export class OpenEmitter extends Emitter {
           this.#checksItself(next) &&
           next.args[0] === i.args[0] &&
           (next.op === "call") === (i.op === "callable");
+        if (!isFused && i.op === "callable" && isDynamic(a.type))
+          return this.typeError(
+            not(this.isKind(a, "function")),
+            this.complaint(i),
+            a,
+            T.kindPart(a.type, "function", false),
+          );
         if (!isFused) break;
         return void (this.#message = this.message(this.complaint(i)));
       }
@@ -787,7 +1164,9 @@ export class OpenEmitter extends Emitter {
         return;
       case "argument": {
         const fixed = { [CALLEE]: ENTRY[0], [RECEIVER]: ENTRY[1], [TARGET]: ENTRY[4] }[i.x as number];
-        return this.#found(fixed ?? choose(below(int(i.x), COUNT), load(word(ARGUMENTS, 8 * i.x, "V")), 0));
+        return this.#found(
+          fixed ?? choose(below(int(i.x), COUNT), load(place("V", ARGUMENTS, 8 * i.x, "arguments")), 0),
+        );
       }
       case "any":
         return this.result(a);
@@ -845,7 +1224,7 @@ export class OpenEmitter extends Emitter {
       case "set":
         return this.#set(i, a, b, c);
       case "has":
-        return this.#has(i, boxed(a), boxed(b));
+        return this.#has(i, a, boxed(b));
       case "delete":
         return this.#checked(native("dyn_delete", boxed(a), boxed(b)));
       case "call":
@@ -916,7 +1295,7 @@ export class OpenEmitter extends Emitter {
         const captured = (key: Key) => (i.x.keys.includes(key) ? boxed(args[i.x.keys.indexOf(key)]) : 0);
         const idle = keys.slice(0, MAX_IDLE).reduce((bits, key, n) => bits | (+isIdleKey(key) << n), 0);
         return this.#make(
-          this.#function(image.info(inference.codes.get(i)!, keys.length), keys.length),
+          this.#function(this.#infoOf(i), keys.length),
           !!idle && [store(word(NEW, 4), image.shape([])), store(word(NEW, IDLE_SLOTS), idle)],
           keys.map((key, n) => store(place("V", NEW, 24 + 8 * n, "capture"), captured(key))),
         );

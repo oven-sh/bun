@@ -600,6 +600,7 @@ function defineProperty(o, name, d) {
 function defineProperties(o, descriptors) {
   "use shared";
   if (!$is(o, "object")) return throwTypeError("Properties can only be defined on Objects.");
+  if ($c_dyn_define_all(o, descriptors, DESCRIPTOR_FIELDS)) return o;
   const pairs = [];
   const from = toObject(descriptors);
   for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS))

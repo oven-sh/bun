@@ -2705,16 +2705,16 @@ class AsyncGenerator {
     fulfill($shift(this.$$requests).promise, { value, done: false });
     return this.$$requests.length > 0 || ((this.$$state = "waiting"), false);
   }
-  $$first() {
+  $$oldest() {
     return $at(this.$$requests, 0);
   }
   $$sent() {
-    const { mode, value } = this.$$first();
+    const { mode, value } = $at(this.$$requests, 0);
     if (mode === 2) throw value;
     return value;
   }
   $$returns() {
-    return this.$$first().mode === 1;
+    return $at(this.$$requests, 0).mode === 1;
   }
   $$finish(value) {
     "use shared";
@@ -2737,7 +2737,7 @@ class AsyncGenerator {
     if (!this.$$requests.length) return;
     let given;
     try {
-      given = toPromise(this.$$first().value);
+      given = toPromise($at(this.$$requests, 0).value);
     } catch (error) {
       return this.$$fail(error);
     }

@@ -506,8 +506,9 @@ array     header │ length │ data │ capacity │ shape │ prototype │ sl
 They are traced. `static_tier/dynamic.h` has the common operations, and calls `HOOKS` of `runtime/open/objects.js` for proxies, handles and refusals.
 
 - **A shape** is a list of keys and attributes. It does not include the prototype, so classes that are made at run time make no new shapes. Dictionaries and prototypes have one of their own. A shape shares its list with its first successor, and a spread of many keys makes no shapes for the steps between.
-- **A cache** is data, not code: a shape, a prototype and where the value is. Behind each site's one entry is a global table. Changing the keys of a prototype clears the caches of those keys only.
+- **A cache** is data, not code: a shape, a prototype and where the value is. Behind each site's one entry is a global table. Changing the keys of a prototype clears the caches of those keys only. Generated code reads both (`src/open/caches.ts`).
 - **A function** has an entry that takes a callee, `this`, a count, the arguments and `new.target`. The entry calls an ordinary instance, which callers that know their callee call directly.
+- **A guess** of `src/open/flow.ts` names the functions, getters and kinds of typed arrays that seem to reach an instruction. The code tests for those, and inlines a small callee or the access. Nothing depends on a guess being right.
 - **An array is regular** if its storage says everything about it, which is all that the fast paths handle. One flag of its shape says that it is sparse, has elements with attributes, may inherit some,
   or has a `constructor`, an iterator or a `length` of its own. `runtime/open/arrays.js` then follows the specification. The prototypes above regular arrays are guarded: an element there, or a change to a member in `GUARDS`,
   makes **all** arrays irregular for the rest of the run. Where inference sees that coming, the program's arrays escape. In the prelude, `length` is that of the storage, and `lengthOfAny` is the property.

@@ -1175,6 +1175,7 @@ pub struct FnOnlyDataVisit {
     /// has been shadowed and is now inaccessible.
     pub(crate) is_this_nested: bool,
     pub(crate) is_this_possibly_uninitialized: bool,
+    pub(crate) reads_this: bool,
 }
 
 /// Due to ES6 destructuring patterns, there are many cases where it's

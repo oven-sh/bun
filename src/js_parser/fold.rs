@@ -268,6 +268,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     },
                                 );
                             p.note_tracked_namespace_use(im.namespace_ref);
+                            p.note_namespace_method_call(im.namespace_ref, name_static, used_as);
                         }
                     }
                 }
@@ -275,6 +276,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // `require("str").foo` — record the alias; the expression is left as-is.
                     if can_track_dynamic_import_member {
                         if let Some(ns) = p.require_namespace_ref(req) {
+                            p.note_namespace_method_call(ns, name_static, used_as);
                             p.import_items_for_namespace.get_mut(&ns).unwrap().put(
                                 name,
                                 LocRef {
@@ -291,6 +293,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // `ns.a` becomes an import item of that record, below.
                     let mut dynamic_record = None;
                     if p.dynamic_import_namespace_locals.contains_key(&id.ref_) {
+                        p.note_namespace_method_call(id.ref_, name_static, used_as);
                         if can_track_dynamic_import_member {
                             dynamic_record = p.dynamic_import_item_record(id.ref_, name);
                         }

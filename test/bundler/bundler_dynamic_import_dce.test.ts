@@ -749,24 +749,174 @@ describe("bundler", () => {
     run: { file: "/out/entry.js", stdout: "A B" },
   });
 
-  // Accepted divergence (rolldown and esbuild's static `import * as ns; ns.f()`
-  // behave the same): a method called through the namespace receives the
-  // narrowed namespace as `this`.
-  itBundled("dynamic_import_dce/MethodCallThisIsNarrowedNamespace", {
+  itBundled("dynamic_import_dce/MethodCallThisIsWholeNamespace", {
     files: {
       "/entry.js": /* js */ `
         console.log((await import("./x.js")).who(), typeof (await import("./x.js")).self().other);
       `,
-      "/x.js": `export function who() { return "who"; } export function self() { return this; } export const other = "DROPPED";`,
+      "/x.js": `export function who() { return "who"; } export function self() { return this; } export const other = "other";`,
     },
     splitting: true,
     format: "esm",
     outdir: "/out",
-    run: { file: "/out/entry.js", stdout: "who undefined" },
+    run: { file: "/out/entry.js", stdout: "who string" },
+  });
+
+  // Each case loads its own module as `X`, and its `use` has to return that module's "ok".
+  function itCallsMethods(
+    name: string,
+    cases: Record<string, { use?: string; module?: string }>,
+    sibling: string,
+    files: Record<string, string> = {},
+  ) {
+    let entry = "";
+    for (const [key, { use, module }] of Object.entries(cases)) {
+      const body = (use ?? `const ns = await import(X); return ns.f();`).replaceAll("X", `"./${key}.js"`);
+      entry += `console.log("${key}", await (async () => { ${body} })().catch(e => e.name));\n`;
+      files[`/${key}.js`] = `${module ?? `export function f() { return this.g; }`}\nexport const g = "${sibling}";`;
+    }
+    for (const [variant, options] of Object.entries<Partial<BundlerTestInput>>({
+      esm: {},
+      cjs: { format: "cjs" },
+      minify: { minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true },
+      splitting: { splitting: true, target: "bun" },
+    })) {
+      itBundled(`dynamic_import_dce/${name}_${variant}`, {
+        files: { "/entry.js": `(async () => {\n${entry}})();`, ...files },
+        ...options,
+        outdir: "/out",
+        run: {
+          file: "/out/entry.js",
+          stdout: Object.keys(cases)
+            .map(key => `${key} ok`)
+            .join("\n"),
+        },
+        onAfterBundle(api) {
+          expect(readAllOutputs(api.outdir)).not.toContain("DROPPED");
+        },
+      });
+    }
+  }
+
+  itCallsMethods(
+    "MethodCallPassesThis",
+    {
+      importLocal: {},
+      importDirect: { use: `return (await import(X)).f();` },
+      requireLocal: { use: `const ns = require(X); return ns.f();` },
+      requireDirect: { use: `return require(X).f();` },
+      thenCallback: { use: `return import(X).then(ns => ns.f());` },
+      promiseAll: { use: `const [ns] = await Promise.all([import(X)]); return ns.f();` },
+      conditional: { use: `const ns = globalThis.no ? null : require(X); return ns.f();` },
+      rest: { use: `const { ...ns } = await import(X); return ns.f();` },
+      index: { use: `const ns = await import(X); return ns["f"]();` },
+      optionalCall: { use: `const ns = await import(X); return ns.f?.();` },
+      optionalMember: { use: `const ns = await import(X); return ns?.f();` },
+      tag: { use: "const ns = await import(X); return ns.f``;" },
+      identity: {
+        use: `const ns = await import(X); const { g } = ns; return ns.f() === ns.f().f() && !(0, ns.f)()?.g && g;`,
+        module: `export function f() { return this; }`,
+      },
+    },
+    "ok",
+  );
+
+  const callDefault = `const ns = await import(X); return ns.default();`;
+  itCallsMethods(
+    "MethodReadsThis",
+    {
+      expression: { module: `export const f = function () { return this.g; };` },
+      inArrow: { module: `export function f() { return (() => this.g)(); }` },
+      inParameter: { module: `export function f(a = this.g) { return a; }` },
+      inClassKey: { module: `export function f() { return Object.keys(new (class { [this.g] = 1; })())[0]; }` },
+      inEval: { module: `export { f } from "./lib/eval.js";` },
+      inJSXTag: { module: `export { f } from "./lib/tag.jsx";` },
+      alias: { module: `export const f = impl; function impl() { return this.g; }` },
+      reassigned: { module: `export let f = () => {}; f = function () { return this.g; };` },
+      redeclared: { module: `export var f = () => {}; var f = function () { return this.g; };` },
+      hoisted: { module: `if (!globalThis.no) { var f = function () { return this.g; }; } export { f };` },
+      afterUsing: { module: `using a = null; export const f = function () { return this.g; };` },
+      defaultFunction: { use: callDefault, module: `export default function () { return this.g; }` },
+      defaultAlias: { use: callDefault, module: `export default impl; function impl() { return this.g; }` },
+      reExport: { module: `export { f } from "./lib/esm.js";` },
+      importAlias: { module: `import * as lib from "./lib/esm.js"; export const f = lib.f;` },
+      exportStar: { module: `export * from "./lib/esm.js";` },
+      redirect: { use: `const ns = require("./lib/redirect.cjs"); return ns.f();` },
+      commonJS: { module: `export { f } from "./lib/wrapped.cjs";` },
+      liftedCommonJS: { module: `export { f } from "./lib/lifted.cjs";` },
+    },
+    "ok",
+    {
+      "/lib/esm.js": `export function f() { return this.g; }`,
+      "/lib/eval.js": `export function f() { return eval("this.g"); }`,
+      "/lib/tag.jsx": `/* @jsxRuntime classic @jsx h */ const h = tag => tag; export function f() { return <this.g />; }`,
+      "/lib/redirect.cjs": `module.exports = require("../redirect.js");`,
+      "/lib/wrapped.cjs": `function f() { return this.g; } module.exports = { f };`,
+      "/lib/lifted.cjs": `exports.f = function () { return this.g; };`,
+    },
+  );
+
+  itBundled("dynamic_import_dce/MethodCallLoadsWholeBarrel", {
+    files: {
+      "/entry.js": `const ns = await import("barrel"); console.log(ns.f());`,
+      "/node_modules/barrel/package.json": `{ "name": "barrel", "sideEffects": false }`,
+      "/node_modules/barrel/index.js": `export { f } from "./f.js"; export { g } from "./g.js";`,
+      "/node_modules/barrel/f.js": `export function f() { return this.g(); }`,
+      // This call is only seen once `f` is known to read `this`.
+      "/node_modules/barrel/g.js": `export const g = () => require("./h.js").h();`,
+      "/node_modules/barrel/h.js": `export function h() { return this.i; } export const i = "ok";`,
+    },
+    run: { stdout: "ok" },
+  });
+
+  itBundled("dynamic_import_dce/MethodOfLiftedCommonJSWithoutThisStillNarrows", {
+    files: {
+      "/entry.js": `const ns = await import("./x.js"); console.log(ns.f());`,
+      "/x.js": `export { f } from "./lifted.cjs"; export const g = "DROPPED";`,
+      "/lifted.cjs": `exports.f = function () { return "ok"; };`,
+    },
+    run: { stdout: "ok" },
     onAfterBundle(api) {
-      expect(readAllOutputs(api.outdir)).not.toContain("DROPPED");
+      api.expectFile("/out.js").not.toContain("DROPPED");
     },
   });
+
+  itCallsMethods(
+    "MethodCallWithoutThisStillNarrows",
+    {
+      declaration: { module: `export function f() { return "ok"; } export function other() { return this; }` },
+      arrow: { module: `export const other = function () { return this; }, f = () => "ok";` },
+      factory: { module: `const make = a => () => a; export const f = make("ok");` },
+      nestedMethod: { module: `export function f() { return { a: "ok", b() { return this.a; } }.b(); }` },
+      nestedClass: {
+        module: `export function f() { return new (class { a = "ok"; b = this.a; static { this.c = 1; } })().b; }`,
+      },
+      shadowedStar: { module: `export * from "./lib/esm.js"; export const f = () => "ok";` },
+      starCycle: {
+        use: `const ns = await import(X); return ns.f?.() ?? "ok";`,
+        module: `export * from "./lib/cycle.js";`,
+      },
+      besideCommonJSStar: { module: `export * from "./lib/arrow.js"; export * from "./lib/wrapped.cjs";` },
+      destructured: { use: `const { f } = await import(X); return f.call({ g: "ok" });` },
+      otherReceiver: { use: `const ns = await import(X); return ns.f.call({ g: "ok" });` },
+      deadCall: { use: `const ns = await import(X); if (false) ns.f(); return "ok";` },
+      constructed: {
+        use: `const ns = await import(X); return new ns.f().a;`,
+        module: `export function f() { this.a = "ok"; }`,
+      },
+      barrel: { use: `const ns = await import("barrel"); return ns.f();` },
+    },
+    "DROPPED",
+    {
+      "/lib/esm.js": `export function f() { return this.g; }`,
+      "/lib/cycle.js": `export * from "./cycle.js";`,
+      "/lib/arrow.js": `export const f = () => "ok";`,
+      "/lib/wrapped.cjs": `module.exports = { other: 1 };`,
+      "/node_modules/barrel/package.json": `{ "name": "barrel", "sideEffects": false }`,
+      "/node_modules/barrel/index.js": `export { f } from "./f.js"; export { g } from "./not-loaded.js";`,
+      "/node_modules/barrel/f.js": `export function f() { return "ok"; }`,
+    },
+  );
 
   // ── ported from webpack / rspack (cases/chunks/statical-dynamic-import*,
   //    cjs-tree-shaking/*, configCases/tree-shaking/side-effects-free-dynamic-import*) ──

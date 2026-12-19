@@ -132,8 +132,8 @@ const expectedFailures: Record<string, Record<string, string>> = {
   },
   "test/bundler/bundler_dynamic_import_dce.test.ts": {
     [`${dynamicImport}GatedRequireBuildTimeTrue`]: "TS2304: nothing declares FEATURE_ON",
-    [`${dynamicImport}MethodCallThisIsNarrowedNamespace`]:
-      "as under `bun run`, `this` has every export, and in a bundle it doesn't",
+    [`${dynamicImport}MethodCallLoadsWholeBarrel`]:
+      "--aot loads only the names that are read off a barrel, so `this` lacks the others",
     [`${dynamicImport}NoSplitThenableImportee`]: callsThen,
     [`${dynamicImport}ElideThenExport_esm`]: callsThen,
     [`${dynamicImport}ElideThenExport_esmMinify`]: callsThen,

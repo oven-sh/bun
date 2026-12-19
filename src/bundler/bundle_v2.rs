@@ -2385,6 +2385,13 @@ pub mod bv2_impl {
                 );
             }
 
+            if self.graph.pending_items == 0
+                && !self.graph.cancelled
+                && self.dev_server_handle().is_none()
+            {
+                self.untrack_namespaces_used_as_this();
+            }
+
             if self.graph.pending_items == 0 {
                 if self.drain_deferred_tasks() {
                     return false;
@@ -3252,7 +3259,7 @@ pub mod bv2_impl {
         fn set_existing_entry_point(&mut self, slot: u32, source_index: IndexInt) {
             self.set_entry_point(slot, bun_ast::Index::init(source_index));
             barrel_imports::request_every_export(self, source_index);
-            self.schedule_barrel_imports_after_plugin_resolve(source_index);
+            self.reschedule_barrel_imports(source_index);
         }
 
         /// An onResolve callback named the module of an entry point: `answer` holds its path.
@@ -4784,15 +4791,12 @@ pub mod bv2_impl {
             let patched = at_plugins.patched;
             self.records_at_plugins.swap_remove(&importer_source_index);
             if patched {
-                self.schedule_barrel_imports_after_plugin_resolve(importer_source_index);
+                self.reschedule_barrel_imports(importer_source_index);
             }
         }
 
-        /// Re-run the idempotent barrel seeding pass after a plugin `onResolve` result patches a record that the importer's parse-completion pass saw unresolved and skipped (#40606).
-        fn schedule_barrel_imports_after_plugin_resolve(
-            &mut self,
-            importer_source_index: IndexInt,
-        ) {
+        /// Re-run the idempotent barrel seeding pass after the importer's requests changed, as when a plugin `onResolve` result patches a record that the importer's parse-completion pass saw unresolved and skipped (#40606).
+        pub(crate) fn reschedule_barrel_imports(&mut self, importer_source_index: IndexInt) {
             if !self.is_barrel_optimization_enabled() {
                 return;
             }

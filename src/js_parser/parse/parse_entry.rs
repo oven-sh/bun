@@ -1553,6 +1553,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             struct PerRecord {
                 escaped: bool,
                 aliases: Vec<bun_ast::StoreStr>,
+                called_aliases: Vec<bun_ast::StoreStr>,
                 items: Vec<bun_ast::ast_result::DynamicImportItem>,
                 /// A name is read some other way (a `{...rest}` copy, a local
                 /// that stays one), so the call's value must hold it.
@@ -1605,6 +1606,9 @@ impl<'a, 'log> Parser<'a, 'log> {
                         .is_some()
                 {
                     continue;
+                }
+                if let Some(called) = p.namespace_method_calls.get(&ns_ref) {
+                    rec.called_aliases.extend_from_slice(called);
                 }
                 let Some(map) = p.import_items_for_namespace.get(&ns_ref) else {
                     continue;
@@ -1670,11 +1674,13 @@ impl<'a, 'log> Parser<'a, 'log> {
                 rec.aliases.shared_sort_by(|a, b| a.slice().cmp(b.slice()));
                 rec.aliases.dedup_by(|a, b| a.slice() == b.slice());
                 let aliases = arena.alloc_slice_copy(&rec.aliases);
+                let called_aliases = arena.alloc_slice_copy(&rec.called_aliases);
                 let items = arena.alloc_slice_copy(&rec.items);
                 p.dynamic_import_aliases.put(
                     import_record_id,
                     bun_ast::ast_result::DynamicImportUse {
                         aliases: bun_ast::StoreSlice::new(aliases),
+                        called_aliases: bun_ast::StoreSlice::new(called_aliases),
                         items: bun_ast::StoreSlice::new(items),
                         needs_namespace_object: rec.needs_value
                             || p.dynamic_import_needs_object

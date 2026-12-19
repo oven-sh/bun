@@ -268,6 +268,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.pop_scope();
         self.pop_scope();
 
+        if self.fn_only_data_visit.reads_this {
+            func.flags.insert(flags::Function::ReadsThis);
+        }
+
         self.react_compiler_may_replace_body = rc_candidate.prev_may_replace_body;
         self.fn_or_arrow_data_visit = old_fn_or_arrow_data;
         self.fn_only_data_visit = old_fn_only_data;
@@ -1295,6 +1299,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // The value of "this" is shadowed inside property values
                 let old_is_this_captured = self.fn_only_data_visit.is_this_nested;
+                let old_reads_this = self.fn_only_data_visit.reads_this;
                 self.fn_only_data_visit.is_this_nested = true;
 
                 let is_constructor = lower_class::is_constructor(property);
@@ -1330,6 +1335,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // manual restore for the two `defer`s above
                 self.current_scope.forbid_arguments = false;
                 self.fn_only_data_visit.is_this_nested = old_is_this_captured;
+                self.fn_only_data_visit.reads_this = old_reads_this;
             }
 
             if self.should_mangle() {

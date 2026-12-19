@@ -252,6 +252,8 @@ impl Default for ScopeUseList {
 pub struct DynamicImportUse {
     /// The export names read off the result, sorted and deduplicated.
     pub aliases: crate::StoreSlice<crate::StoreStr>,
+    /// The ones called as `ns.name()`, which passes the result as `this`.
+    pub called_aliases: crate::StoreSlice<crate::StoreStr>,
     /// The import items those names are read through: a local a pattern
     /// binds (`const { z } = …`) or a read off a namespace local (`ns.z`).
     pub items: crate::StoreSlice<DynamicImportItem>,

@@ -322,6 +322,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// beside the real count rather than decremented from it so the minifier's
     /// single-use substitution still sees every use.
     pub(crate) namespace_tracked_uses: HashMap<Ref, u32>,
+    /// Per namespace ref, the `name` of each `ns.name()`.
+    pub(crate) namespace_method_calls: HashMap<Ref, Vec<js_ast::StoreStr>>,
     pub(crate) unwrap_all_requires: bool,
 
     pub(crate) commonjs_named_exports: bun_ast::ast_result::CommonJSNamedExports,
@@ -1200,6 +1202,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         let n = self.namespace_tracked_uses.entry(ns).or_default();
         *n = n.saturating_add(1);
+    }
+
+    /// See `DynamicImportUse::called_aliases`.
+    pub(crate) fn note_namespace_method_call(
+        &mut self,
+        ns: Ref,
+        name: js_ast::StoreStr,
+        used_as: UsedAs,
+    ) {
+        if used_as.is_callee() && !self.is_control_flow_dead {
+            self.namespace_method_calls
+                .entry(ns)
+                .or_default()
+                .push(name);
+        }
     }
 
     /// `ns` in a position that only tests it for null/truthiness (`if (ns)`,
@@ -8672,6 +8689,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             dynamic_import_copied_locals: Default::default(),
             dynamic_import_destructured_locals: Default::default(),
             namespace_tracked_uses: Default::default(),
+            namespace_method_calls: Default::default(),
             unwrap_all_requires,
             commonjs_named_exports: Default::default(),
             commonjs_module_exports_assigned_deoptimized: false,

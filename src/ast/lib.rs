@@ -2813,6 +2813,9 @@ pub mod flags {
 
         /// `@__NO_SIDE_EFFECTS__`
         HasNoSideEffectsComment,
+
+        /// Set by the visit pass. A nested arrow function or a direct `eval` counts.
+        ReadsThis,
     }
     pub type FunctionSet = EnumSet<Function>;
     pub const FUNCTION_NONE: FunctionSet = EnumSet::empty();

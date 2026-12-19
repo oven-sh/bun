@@ -146,6 +146,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(super) fn resolve_this(p: &mut Self, e: &mut Expr) {
         p.this_expr_count = p.this_expr_count.wrapping_add(1);
+        p.fn_only_data_visit.reads_this = true;
         if let Some(exp) = p.value_for_this(e.loc) {
             *e = exp;
             return;
@@ -264,6 +265,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !e_.must_keep_due_to_with_stmt()
             && used_as != UsedAs::DeleteTarget
         {
+            // "<this.Item />" is parsed as an identifier
+            p.fn_only_data_visit.reads_this |= name == b"this";
+
             if let Some(DefineData { expr: value, flags }) = p.define.for_identifier(name) {
                 if let Some(value) = value
                     && p.substitute_define(e, &[name], value, *flags, used_as)
@@ -1253,6 +1257,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     },
                 );
                 p.note_tracked_namespace_use(id.ref_);
+                p.note_namespace_method_call(id.ref_, e_.name, used_as);
             }
         }
 
@@ -1608,6 +1613,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && p.symbols[ident.ref_.inner_index() as usize].original_name == b"eval"
                 {
                     e_.kind = E::CallKind::DirectEval;
+                    p.fn_only_data_visit.reads_this = true;
 
                     // Pessimistically assume that if this looks like a CommonJS module
                     // (e.g. no "export" keywords), a direct call to "eval" means that

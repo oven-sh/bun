@@ -3847,6 +3847,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         // Its own chunk: the name is a binding of the loaded module.
         record.source_index.is_valid()
             && !is_external_dynamic_import(self.code_splitting, self.entry_point_kinds, record, source_index)
+            // See `untrack_namespaces_used_as_this`.
+            && self.ast.items_dynamic_import_aliases()[source_index as usize].contains(&record_index)
             // `require()` returns this export, not the namespace.
             && !(record.kind == ImportKind::Require
                 && self.resolved_exports[record.source_index.get() as usize]

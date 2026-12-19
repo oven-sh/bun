@@ -5,15 +5,16 @@
 //! where it ends and what's wrong with it, and those nodes are dropped. Where reparser.go clones it (`reparse`), it's
 //! parsed a second time, into the file.
 //!
-//! All of this only runs with `Options::reads_jsdoc`. Without it, a node that can have comments costs one flag test.
+//! All of this only runs with `JsDocComments::Read`. Without it, a node that can have comments costs one flag test.
 
+use super::module::ImportOrExport;
 use super::reparse::Host;
 use super::runtime_syntax::{CodeDialect, class_in_comment};
 use super::stmt::{ModifiersOf, Start};
 use super::{Checkpoint, ListKind, Parser, ctx, take_span};
 use crate::lexer::Mark;
 use crate::token::T;
-use crate::{Options, Rejection};
+use crate::{Language, Options, Rejection};
 use bun_core::strings;
 use bun_sema::atom::{Atom, known};
 use bun_sema::check::jsdoc::syntax::{
@@ -24,18 +25,6 @@ use bun_sema::hir::*;
 use bun_sema::util::SharedSort;
 use smallvec::SmallVec;
 
-/// What's known about a JSDoc comment before it's read.
-mod flags {
-    /// `isJSDocLikeText`
-    pub(super) const JSDOC_LIKE: u8 = 1 << 0;
-    /// `TokenFlagsPrecedingJSDocWithSeeOrLink`
-    pub(super) const SEE_OR_LINK: u8 = 1 << 1;
-    /// A comment without this flag has no `@augments` or `@extends` tag.
-    pub(super) const AUGMENTS: u8 = 1 << 2;
-    /// A comment without this flag has no `@param`, `@arg` or `@argument` tag.
-    pub(super) const PARAM: u8 = 1 << 3;
-}
-
 /// `GetJSDocCommentRanges`: the JSDoc comments before a token.
 pub(super) struct Attached<'a> {
     /// The comments that were read, with or without tags, in order.
@@ -45,8 +34,6 @@ pub(super) struct Attached<'a> {
     /// From the start of the first JSDoc comment to the end of the last, whether they were read or not. `None` if there
     /// are none.
     pub(super) range: Option<TextRange>,
-    /// `jsdocScannerInfoHasSeeOrLink`
-    pub(super) has_see_or_link: bool,
 }
 
 /// How much of a reparsed node the checker visits, which determines which errors about it are reported.
@@ -63,8 +50,8 @@ pub(super) enum Reach {
 /// The parser's state for a file's JSDoc comments (`Parser::jsdoc`).
 #[derive(Default)]
 pub(crate) struct State {
-    /// `flags`: a comment that has one of these is read. If 0, no comment is read and `Parser::reads_jsdoc` is false.
-    pub(super) wanted: u8,
+    /// True if the JSDoc comments are read. Same as `Parser::reads_jsdoc`.
+    pub(super) reads: bool,
     /// True while the lexer is inside a comment, where nodes don't have comments.
     pub(super) is_in_comment: bool,
     /// `reparseList` for all open statement lists. Each list owns the entries past the length it saw when it began.
@@ -73,6 +60,8 @@ pub(crate) struct State {
     pub(super) attached: Vec<u32>,
     /// The type of a `@type` tag, keyed by the property's index in `Stacks::props`.
     pub(super) property_types: Vec<(u32, TypeNodeId)>,
+    /// The specifiers of the import types in the comments that were read, whether or not their tags are reparsed.
+    import_types: Vec<SpecifierUse>,
     /// The functions that have a `FullSignature`.
     pub(super) full_signatures: bun_sema::util::FxHashSet<u32>,
     /// The functions whose `@param` tags were compared with their parameters.
@@ -80,19 +69,17 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// `typescript_flags` is the result of `read_by_checker` for a file that's being parsed a second time.
-    pub(crate) fn new(options: &Options, has_interner: bool, typescript_flags: u8) -> State {
-        let is_script = options.is_javascript && !options.is_json;
+    /// `reads_typescript` is the result of `is_read_by_checker` for a file that's being parsed a second time.
+    pub(crate) fn new(options: &Options, has_interner: bool, reads_typescript: bool) -> State {
+        let is_script = options.language.is_javascript_code();
         let is_other_dialect =
             is_script && (options.dialect.ecmascript && !options.compiles || options.dialect.flow);
-        let reads = options.reads_jsdoc && has_interner && !options.is_json && !is_other_dialect;
-        let wanted = match reads {
-            false => 0,
-            true if is_script => flags::JSDOC_LIKE,
-            true => typescript_flags,
-        };
+        let reads = options.jsdoc == crate::JsDocComments::Read
+            && has_interner
+            && options.language != Language::Json
+            && !is_other_dialect;
         State {
-            wanted,
+            reads: reads && (is_script || reads_typescript),
             ..State::default()
         }
     }
@@ -104,6 +91,7 @@ pub(crate) struct Lens {
     reparsed: u32,
     attached: u32,
     property_types: u32,
+    import_types: u32,
     full_signatures: u32,
     documented_functions: u32,
     hosts: u32,
@@ -112,7 +100,7 @@ pub(crate) struct Lens {
     member_comments: u32,
     param_errors: u32,
     functions_with_param_tags: u32,
-    unmatched_augments_tags: u32,
+    augments_tags: u32,
 }
 
 impl Lens {
@@ -123,6 +111,7 @@ impl Lens {
             reparsed: state.reparsed.len() as u32,
             attached: state.attached.len() as u32,
             property_types: state.property_types.len() as u32,
+            import_types: state.import_types.len() as u32,
             full_signatures: state.full_signatures.len() as u32,
             documented_functions: state.documented_functions.len() as u32,
             hosts: file.jsdoc_hosts.len() as u32,
@@ -131,7 +120,7 @@ impl Lens {
             member_comments: file.jsdoc_member_comments.len() as u32,
             param_errors: file.jsdoc_param_errors.len() as u32,
             functions_with_param_tags: file.functions_with_param_tags.len() as u32,
-            unmatched_augments_tags: file.unmatched_augments_tags.len() as u32,
+            augments_tags: file.augments_tags.len() as u32,
         }
     }
 
@@ -143,6 +132,7 @@ impl Lens {
         state.reparsed.truncate(lens.reparsed as usize);
         state.attached.truncate(lens.attached as usize);
         state.property_types.truncate(lens.property_types as usize);
+        state.import_types.truncate(lens.import_types as usize);
         // Anything inserted since the checkpoint is a function that was added since then.
         if state.full_signatures.len() > lens.full_signatures as usize {
             state.full_signatures.retain(|&func| func < fns);
@@ -158,8 +148,7 @@ impl Lens {
         file.jsdoc_param_errors.truncate(lens.param_errors as usize);
         file.functions_with_param_tags
             .truncate(lens.functions_with_param_tags as usize);
-        file.unmatched_augments_tags
-            .truncate(lens.unmatched_augments_tags as usize);
+        file.augments_tags.truncate(lens.augments_tags as usize);
     }
 }
 
@@ -195,6 +184,7 @@ fn finish_jsdoc_lists(file: &mut FileBuilder, src: &[u8], comments: &[Comment]) 
         file.jsdoc_hosts.clear();
     }
     file.jsdoc_types.shared_sort_unstable_by_key(|it| it.0);
+    file.augments_tags.shared_sort_by_key(|tag| tag.class);
     file.jsdoc_modifiers.shared_sort_unstable_by_key(|it| it.0);
     file.jsdoc_member_comments
         .shared_sort_unstable_by_key(|it| it.0);
@@ -202,6 +192,19 @@ fn finish_jsdoc_lists(file: &mut FileBuilder, src: &[u8], comments: &[Comment]) 
     if file.import_attributes.len() > 1 {
         file.import_attributes.shared_sort_by_key(|it| it.0);
         file.import_attributes.dedup_by_key(|it| it.0);
+    }
+}
+
+/// `ForEachDynamicImportOrRequireCall` finds an import type in its comment, so it doesn't matter if the tag has an effect.
+fn add_ignored_import_types(file: &mut FileBuilder, import_types: &[SpecifierUse]) {
+    if import_types.is_empty() {
+        return;
+    }
+    let mut listed: bun_sema::util::FxHashSet<u32> =
+        file.specifier_uses.iter().map(|it| it.pos).collect();
+    for &it in import_types.iter().filter(|it| listed.insert(it.pos)) {
+        let kind = SpecifierKind::IgnoredImportType;
+        file.specifier_uses.push(SpecifierUse { kind, ..it });
     }
 }
 
@@ -218,6 +221,7 @@ struct Outer<'a> {
     last_nullable_type: (TypeNodeId, u32),
     parameter_question_pos: u32,
     has_top_level_await: bool,
+    names_await_at_top_level: bool,
     dialect: CodeDialect,
     /// `saveDiagnosticsLength`
     diagnostics: usize,
@@ -225,20 +229,22 @@ struct Outer<'a> {
     stray_decorators: (usize, usize),
 }
 
-/// A parse that only keeps its parse errors.
+/// A parse that only keeps its parse errors and the specifiers of its import types.
 struct FirstParse {
     checkpoint: Checkpoint,
     diagnostics: usize,
 }
 
 /// The result of `parseJSDocType`.
-struct JsDocType {
-    /// Without the `...` and the `=`.
-    ty: TypeNodeId,
-    has_dots: bool,
-    has_equals: bool,
-    /// True if no token was consumed.
-    is_missing: bool,
+enum JsDocType {
+    /// No token was consumed.
+    Missing(TypeNodeId),
+    Written {
+        /// Without the `...` and the `=`.
+        ty: TypeNodeId,
+        has_dots: bool,
+        has_equals: bool,
+    },
 }
 
 /// `isJSDocLikeText`
@@ -251,86 +257,51 @@ fn can_have_tags(comment: &[u8]) -> bool {
     comment.ends_with(b"*/") && strings::contains_char(comment, b'@')
 }
 
-/// `scanJSDocCommentForTags`, which looks for `@see` and `@link`. This also looks for the tags the checker reads in a
-/// TypeScript file.
-fn scan_jsdoc_comment_for_tags(mut comment: &[u8]) -> u8 {
-    let mut found = 0;
+/// False if the comment has no `@param`, `@arg` or `@argument` tag.
+fn can_have_param_tag(mut comment: &[u8]) -> bool {
     while let Some(at) = strings::index_of_char_usize(comment, b'@') {
         comment = comment.get(at + 1..).unwrap_or_default();
         let len = comment
             .iter()
             .take_while(|c| c.is_ascii_alphabetic())
             .count();
-        found |= match (comment.get(..len).unwrap_or_default(), comment.get(len)) {
+        match (comment.get(..len).unwrap_or_default(), comment.get(len)) {
             // `ScanJSDocToken` decodes an escape in a name.
-            (_, Some(b'\\')) => flags::AUGMENTS | flags::PARAM,
-            // `hasJSDocTag`
-            (
-                b"see" | b"link" | b"linkcode" | b"linkplain",
-                None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'}' | b'*'),
-            ) => flags::SEE_OR_LINK,
-            (b"augments" | b"extends", _) => flags::AUGMENTS,
-            (b"param" | b"arg" | b"argument", _) => flags::PARAM,
-            _ => 0,
-        };
+            (_, Some(b'\\')) | (b"param" | b"arg" | b"argument", _) => return true,
+            _ => {}
+        }
     }
-    found
+    false
 }
 
-/// What `read_by_checker` answers if every `@` of `text` with the name of a tag behind it is a tag of a JSDoc comment.
-pub(crate) fn guess_what_checker_reads(text: &[u8], is_declaration_file: bool) -> u8 {
-    let (mut has_param, mut has_augments, mut has_see_or_link) = (false, false, false);
+/// What `is_read_by_checker` answers if every `@` of `text` with the name of a tag behind it is a tag of a JSDoc
+/// comment.
+pub(crate) fn guess_is_read_by_checker(text: &[u8]) -> bool {
+    if !strings::contains(text, b"arguments") && !strings::contains(text, b"\\u") {
+        return false;
+    }
     let mut rest = text;
     while let Some(at) = strings::index_of_char(rest, b'@') {
         rest = &rest[at as usize + 1..];
-        let is = |name: &[u8]| rest.starts_with(name);
-        has_param |= is(b"param") || is(b"arg");
-        has_augments |= is(b"augments") || is(b"extends");
-        has_see_or_link |= is(b"see") || is(b"link");
-    }
-    if has_param
-        && !is_declaration_file
-        && (strings::contains(text, b"arguments") || strings::contains(text, b"\\u"))
-    {
-        return flags::JSDOC_LIKE;
-    }
-    match has_augments && has_see_or_link {
-        true => flags::AUGMENTS,
-        false => 0,
-    }
-}
-
-pub(crate) fn tags_in(text: &[u8], comments: &[Comment]) -> u8 {
-    let mut found = 0;
-    for &Comment {
-        pos: start, end, ..
-    } in comments
-    {
-        let comment = text.get(start as usize..end as usize).unwrap_or_default();
-        if is_jsdoc_like(comment) {
-            found |= scan_jsdoc_comment_for_tags(comment);
+        if rest.starts_with(b"param") || rest.starts_with(b"arg") {
+            return true;
         }
     }
-    found
+    false
 }
 
-/// Returns the `flags` that select which JSDoc comments of a TypeScript file have to be read. Only the checker reads
-/// their tags, in two functions. `found` is `tags_in` all comments of `text`.
-pub(crate) fn read_by_checker(text: &[u8], found: u8, is_declaration_file: bool) -> u8 {
-    // `checkUnmatchedJSDocParameters` reports nothing in TypeScript, but for a function with a `@param` tag
-    // `containsArgumentsReference` resolves the identifiers named `arguments` in the body. `getAllJSDocTags` needs to
-    // know whether each comment has tags.
-    if found & flags::PARAM != 0
-        && !is_declaration_file
-        && (strings::contains(text, b"arguments") || strings::contains(text, b"\\u"))
-    {
-        return flags::JSDOC_LIKE;
-    }
-    // `checkGrammarClassDeclarationHeritageClauses`, which reads `EagerJSDoc`.
-    if found & flags::AUGMENTS != 0 && found & flags::SEE_OR_LINK != 0 {
-        return flags::AUGMENTS;
-    }
-    0
+/// True if the JSDoc comments of a TypeScript file have to be read. `comments` is every comment in `text`.
+///
+/// `checkUnmatchedJSDocParameters` reports nothing in TypeScript, but for a function with a `@param` tag
+/// `containsArgumentsReference` resolves the identifiers named `arguments` in the body. `getAllJSDocTags` needs to know
+/// whether each comment has tags.
+pub(crate) fn is_read_by_checker(text: &[u8], comments: &[Comment]) -> bool {
+    (strings::contains(text, b"arguments") || strings::contains(text, b"\\u"))
+        && comments.iter().any(|comment| {
+            let comment = text.get(comment.pos as usize..comment.end as usize);
+            let comment = comment.unwrap_or_default();
+            is_jsdoc_like(comment) && can_have_param_tag(comment)
+        })
 }
 
 /// Maps a `Scan` token to the token kinds the JSDoc parser distinguishes.
@@ -370,7 +341,7 @@ fn is_jsdoc_only_token(at: JSDocScannerState) -> bool {
 
 // ───────────────────────────── calls from jsdoc.go into parser.go ─────────────────────────────
 
-impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Syntax for Parser<'_, GENERAL> {
     fn next_token(&mut self, from: usize) -> JSDocScannerState {
         if self.has_failed() {
             return self.rejected_state();
@@ -384,14 +355,21 @@ impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, C
         let pos = at.start as u32;
         let first = self.begin_first_parse();
         let parsed = self.jsdoc_type(at);
-        let shape = match (parsed.has_dots, parsed.has_equals) {
-            (false, false) => self.shape_of(parsed.ty, pos),
-            (true, false) => TypeShape::VARIADIC,
-            (false, true) => TypeShape::OPTIONAL,
-            (true, true) => TypeShape::VARIADIC | TypeShape::OPTIONAL,
+        let shape = match parsed {
+            JsDocType::Missing(ty) => self.shape_of(ty, pos),
+            JsDocType::Written {
+                ty,
+                has_dots,
+                has_equals,
+            } => match (has_dots, has_equals) {
+                (false, false) => self.shape_of(ty, pos),
+                (true, false) => TypeShape::VARIADIC,
+                (false, true) => TypeShape::OPTIONAL,
+                (true, true) => TypeShape::VARIADIC | TypeShape::OPTIONAL,
+            },
         };
         let mut after = self.end_first_parse(&first);
-        if parsed.is_missing && !self.has_failed() {
+        if matches!(parsed, JsDocType::Missing(_)) && !self.has_failed() {
             after = at;
         }
         let expr = TypeExpr {
@@ -497,9 +475,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, C
         self.lx.errors.clear();
         self.f.diagnostics.truncate(mark);
     }
+
+    fn drop_tag(&mut self, tag: &syntax::Tag<'_>) {
+        let is_in_tag = |it: &mut SpecifierUse| (tag.pos..tag.end).contains(&it.pos);
+        while self.jsdoc.import_types.pop_if(is_in_tag).is_some() {}
+    }
 }
 
-impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS> {
+impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// The lexer's `ScannerState`.
     fn state(&self) -> JSDocScannerState {
         if self.has_failed() {
@@ -541,6 +524,11 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     fn resume(&mut self, at: JSDocScannerState) {
         if self.has_failed() {
             return;
+        }
+        // A keyword with an escape keeps its error in the lexer until the parser moves past it or takes it as a name.
+        // If the lexer is at this token, the scan below reports that error a second time.
+        if self.lx.start as usize == at.start {
+            self.lx.discard_escaped_keyword_error();
         }
         // Scan from the token's start, not its full start. Whether a `*` in the preceding trivia was skipped depends on
         // what `skips_jsdoc_asterisks` was when the token was first scanned.
@@ -585,7 +573,13 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         let mut reported = self.f.diagnostics.split_off(from);
         // `checkTypeReferenceNode`: `A.<T>` is `A<T>` in a JSDoc comment.
         reported.retain(|it| it.kind == DiagnosticKind::Parse && it.code != 8020);
+        let uses = self.f.specifier_uses.iter().copied();
+        let import_types: SmallVec<[SpecifierUse; 4]> = uses
+            .skip(first.checkpoint.file.specifier_uses as usize)
+            .filter(|it| it.kind == SpecifierKind::ImportType)
+            .collect();
         self.rollback(&first.checkpoint);
+        self.jsdoc.import_types.extend(import_types);
         self.f.diagnostics.append(&mut reported);
         // `rollback` moved the lexer, so put the token back at the end of the text.
         if let Some(why) = self.lx.rejection {
@@ -635,23 +629,17 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             let pos = at.full_start as u32;
             let name = self.f.entity_name(std::iter::once((known::empty, pos)));
             let args = IdList::EMPTY;
-            return JsDocType {
-                ty: self.add_type(TypeNodeKind::Ref { name, args }, pos, pos),
-                has_dots: false,
-                has_equals: false,
-                is_missing: true,
-            };
+            return JsDocType::Missing(self.add_type(TypeNodeKind::Ref { name, args }, pos, pos));
         }
         self.lx.skips_jsdoc_asterisks = true;
         self.resume(at);
         let has_dots = self.eat(T::DotDotDot);
         let ty = self.type_or_type_predicate();
         self.lx.skips_jsdoc_asterisks = false;
-        JsDocType {
+        JsDocType::Written {
             ty,
             has_dots,
             has_equals: self.eat(T::Equals),
-            is_missing: false,
         }
     }
 
@@ -664,17 +652,13 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         let mut shape = TypeShape::empty();
         match node.kind {
             TypeNodeKind::Array(_) => shape |= TypeShape::ARRAY,
-            TypeNodeKind::Ref { name, args } if name.len() == 1 => {
-                match self.f.texts(name).next() {
-                    Some(known::Array | known::ReadonlyArray) => {
-                        shape |= TypeShape::ARRAY_REFERENCE;
-                    }
-                    // A `ParenthesizedType` has no node of its own. It starts before its type's node.
-                    Some(known::r#const) if args.is_empty() && node.pos == pos => {
-                        shape |= TypeShape::CONST;
-                    }
-                    _ => {}
-                }
+            // A `ParenthesizedType` has no node of its own. It starts before its type's node.
+            TypeNodeKind::Ref { name, args }
+                if args.is_empty()
+                    && node.pos == pos
+                    && self.f.texts(name).eq([known::r#const]) =>
+            {
+                shape |= TypeShape::CONST;
             }
             _ => {}
         }
@@ -757,7 +741,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             }
         }
         let attributes_base = self.f.import_attributes.len();
-        let mode = self.import_attributes_of_declaration(false);
+        let mode = self.import_attributes_of_declaration(ImportOrExport::Import);
         let attributes = self.attributes_since(attributes_base);
         self.lx.skips_jsdoc_asterisks = false;
         // The specifiers store the index the declaration was expected to get.
@@ -784,7 +768,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             named: take_span!(self, import_specs, specs),
             has_named_imports,
             type_only: true,
-            is_deferred: false,
+            phase: ImportPhase::Evaluation,
             mode,
             stmt: StmtId::NONE,
             attributes,
@@ -853,6 +837,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             last_nullable_type: self.last_nullable_type,
             parameter_question_pos: self.parameter_question_pos,
             has_top_level_await: self.has_top_level_await,
+            names_await_at_top_level: self.names_await_at_top_level,
             dialect: self.enter_typescript_dialect(),
             diagnostics: self.f.diagnostics.len(),
             stray_decorators: (self.s.stray_decorators.len(), self.f.stray_decorators.len()),
@@ -889,8 +874,10 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         self.last_nullable_type = outer.last_nullable_type;
         self.parameter_question_pos = outer.parameter_question_pos;
         self.has_top_level_await = outer.has_top_level_await;
-        // `/** @import inside (@media) */`: a decorator that no class follows becomes a statement in front of the one that is being parsed.
-        // A mistake in a comment of a JavaScript file stops nothing, so that statement would run.
+        self.names_await_at_top_level = outer.names_await_at_top_level;
+        // `/** @type {{ [function (@d this) {}]: 1 }} */`: the decorator of a `this` parameter becomes a statement in
+        // front of the one that is being parsed. A mistake in a comment of a JavaScript file stops nothing, so that
+        // statement would run.
         self.s.stray_decorators.truncate(outer.stray_decorators.0);
         self.f.stray_decorators.truncate(outer.stray_decorators.1);
         self.jsdoc.is_in_comment = false;
@@ -938,7 +925,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         // "move jsdoc diagnostics to jsdocDiagnostics -- for JS files only". Done once, no matter how many nodes the
         // comment is attached to.
         if self.f.diagnostics.len() > outer.diagnostics {
-            if self.f.is_js && !self.jsdoc.attached.contains(&start) {
+            if self.f.is_js() && !self.jsdoc.attached.contains(&start) {
                 self.jsdoc.attached.push(start);
                 for error in self.f.diagnostics.iter_mut().skip(outer.diagnostics) {
                     error.kind = DiagnosticKind::JsDoc;
@@ -965,7 +952,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         let parsed = self.jsdoc_type(expr.entry);
         self.keep_checker_errors(outer.diagnostics, reach);
         self.leave_comment(outer);
-        let mut ty = parsed.ty;
+        let (JsDocType::Missing(mut ty) | JsDocType::Written { mut ty, .. }) = parsed;
         let Some(&TypeNode { end, .. }) = self.f.types.get(ty.idx()) else {
             return TypeNodeId::NONE;
         };
@@ -977,7 +964,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             let kind = TypeNodeKind::JSDoc {
                 ty,
                 kind: JSDocTypeKind::Variadic,
-                is_postfix: false,
+                fixity: Fixity::Prefix,
             };
             ty = self.add_type(kind, expr.pos, end);
         }
@@ -985,7 +972,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             let kind = TypeNodeKind::JSDoc {
                 ty,
                 kind: JSDocTypeKind::Optional,
-                is_postfix: true,
+                fixity: Fixity::Postfix,
             };
             ty = self.add_type(kind, expr.pos, end);
         }
@@ -996,12 +983,13 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     pub(super) fn reparse_jsdoc_type_arguments(
         &mut self,
         args: TypeArguments,
+        reach: Reach,
     ) -> IdList<TypeNodeId> {
         let Some(outer) = self.enter_comment_containing(args.entry.start) else {
             return IdList::EMPTY;
         };
         let list = self.jsdoc_type_arguments(args.entry);
-        self.keep_checker_errors(outer.diagnostics, Reach::Checked);
+        self.keep_checker_errors(outer.diagnostics, reach);
         self.leave_comment(outer);
         list
     }
@@ -1039,7 +1027,6 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             docs: SmallVec::new(),
             last_has_tags: false,
             range: None,
-            has_see_or_link: false,
         };
         // `GetLeadingCommentRanges`: the comments after the first line break, or after the start of the file.
         let mut is_collecting = with_trailing || full_start == 0;
@@ -1059,14 +1046,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                 src.get(before..start as usize).unwrap_or_default(),
             );
             before = end as usize;
-            let is_jsdoc = is_jsdoc_like(comment);
-            // In JavaScript every comment is read, and nothing needs `SEE_OR_LINK`.
-            let found = match is_jsdoc && !self.f.is_js {
-                true => flags::JSDOC_LIKE | scan_jsdoc_comment_for_tags(comment),
-                false => flags::JSDOC_LIKE,
-            };
-            attached.has_see_or_link |= found & flags::SEE_OR_LINK != 0;
-            if !is_collecting || !is_jsdoc {
+            if !is_collecting || !is_jsdoc_like(comment) {
                 // A line comment ends with its line.
                 is_collecting |= comment.starts_with(b"//");
                 continue;
@@ -1076,7 +1056,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                 end,
             });
             attached.last_has_tags = false;
-            if found & self.jsdoc.wanted != 0 && can_have_tags(comment) {
+            if self.jsdoc.reads && can_have_tags(comment) {
                 let doc = self.read_comment(start, end);
                 attached.last_has_tags = !doc.tags.is_empty();
                 attached.docs.push(doc);
@@ -1105,7 +1085,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             return;
         }
         let attached = self.jsdoc_before(token, full_start, with_trailing);
-        if self.f.is_js
+        if self.f.is_js()
             && let Some(comments) = attached.range
         {
             let mut tags = attached.docs.iter().flat_map(|doc| &doc.tags);
@@ -1128,7 +1108,10 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     #[inline(never)]
     pub(crate) fn end_of_file_jsdoc(&mut self, reparsed: usize) {
         let (token, full_start) = (self.f.source_len, self.full_start());
+        let import_types = self.jsdoc.import_types.len();
         self.with_jsdoc(token, full_start, false, &mut Host::Other);
+        // `GetNodeAtPosition` doesn't descend into a token, so it only finds what's reparsed.
+        self.jsdoc.import_types.truncate(import_types);
         self.list_reparsed(reparsed);
     }
 
@@ -1190,7 +1173,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     #[cold]
     #[inline(never)]
     pub(crate) fn parameters_jsdoc(&mut self, params: Span<ParamId>) {
-        if !self.f.is_js || self.jsdoc.is_in_comment {
+        if !self.f.is_js() || self.jsdoc.is_in_comment {
             return;
         }
         for id in params.iter() {
@@ -1275,7 +1258,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     #[cold]
     #[inline(never)]
     pub(crate) fn parenthesized_jsdoc(&mut self, open: u32, expression: ExprId) -> ExprId {
-        if !self.f.is_js {
+        if !self.f.is_js() {
             return expression;
         }
         let full_start = full_start_before(&self.lx.comments, open);
@@ -1395,9 +1378,12 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
     #[cold]
     #[inline(never)]
     pub(crate) fn finish_jsdoc(&mut self) {
-        if self.f.is_js {
+        if self.f.is_js() {
             self.f.jsdoc_asterisks = std::mem::take(&mut self.lx.jsdoc_asterisks);
             finish_jsdoc_lists(&mut self.f, self.lx.src, &self.lx.comments);
+            if !self.lx.compiles() {
+                add_ignored_import_types(&mut self.f, &self.jsdoc.import_types);
+            }
         }
     }
 }

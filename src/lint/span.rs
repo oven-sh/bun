@@ -6,6 +6,7 @@ pub struct Span {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { Span: (u32, u32), |it| (it.start, it.end); }
 
 impl Span {
     #[inline]

@@ -1,7 +1,7 @@
 // One folder for all tests of a file, and one build for each command line that they ask for.
 import { afterAll, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes } from "harness";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 import { raiseDefaultTimeout } from "./default-timeout";
@@ -37,6 +37,15 @@ export async function inTurn<T>(work: () => Promise<T>): Promise<T> {
     if (next) next();
     else free++;
   }
+}
+
+/**
+ * Runs `work` with a folder of its own, which is gone when it ends: an executable is as large as Bun.
+ * For cases that run one after the other. What waits inside a case waits on the clock of that case.
+ */
+export async function inFolderOfItsOwn<T>(name: string, work: (folder: string) => Promise<T>): Promise<T> {
+  await using dir = tempDirWithBunTypes(name, {});
+  return await work(realpathSync(String(dir)));
 }
 
 export function sharedBuilds(name: string, files: Record<string, string>) {

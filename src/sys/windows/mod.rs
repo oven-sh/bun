@@ -237,7 +237,6 @@ pub use bun_windows_sys::WCHAR;
 pub use bun_windows_sys::externs::STARTF_USESTDHANDLES;
 /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (consoleapi.h).
 pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 0x0004;
-pub const MOVEFILE_COPY_ALLOWED: DWORD = 0x2;
 pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x1;
 pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 /// `FSCTL_SET_SPARSE` (winioctl.h).
@@ -266,7 +265,9 @@ pub use bun_windows_sys::{
     FILE_FLAG_OVERLAPPED, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY,
 };
-pub use bun_windows_sys::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_TRAVERSE};
+pub use bun_windows_sys::{
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+};
 
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 
@@ -501,6 +502,24 @@ pub fn CreateEventW() -> Result<OwnedHandle, Win32Error> {
     OwnedHandle::try_from(event).map_err(|_| Win32Error::get())
 }
 
+/// `object_name` is a full NT object name.
+pub fn NtOpenEvent(object_name: &[u16], desired_access: DWORD) -> Result<OwnedHandle, NTSTATUS> {
+    let mut handle: HANDLE = ptr::null_mut();
+    let object = nt::Object::Named {
+        root: None,
+        name: object_name,
+    };
+    let rc = nt::with_object_attributes(object, |attributes| {
+        // SAFETY: both pointers are valid for the call.
+        unsafe { ntdll::NtOpenEvent(&raw mut handle, desired_access, attributes) }
+    });
+    if !NT_SUCCESS(rc) {
+        return Err(rc);
+    }
+    // SAFETY: an out-param that success fills with a new handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 pub fn set_event(event: &OwnedHandle) {
     kernel32::SetEvent(event.as_raw_handle());
 }
@@ -623,9 +642,21 @@ pub fn NtCreateFile(
     object_name: &[u16],
     options: NtCreateFileOptions,
 ) -> Result<OwnedHandle, NTSTATUS> {
+    // SAFETY: a new file inherits what is null here.
+    unsafe { NtCreateFileAs(root_directory, object_name, options, ptr::null_mut()) }
+}
+
+/// SAFETY: `security_descriptor`, which is for a file that this makes, is null or valid for the call.
+unsafe fn NtCreateFileAs(
+    root_directory: Option<HANDLE>,
+    object_name: &[u16],
+    options: NtCreateFileOptions,
+    security_descriptor: *mut c_void,
+) -> Result<OwnedHandle, NTSTATUS> {
     let mut io: IO_STATUS_BLOCK = bun_core::ffi::zeroed();
     let mut handle: HANDLE = ptr::null_mut();
     let rc = nt::with_file_object_attributes(root_directory, object_name, |attributes| {
+        attributes.SecurityDescriptor = security_descriptor;
         // SAFETY: every pointer is null or valid for the call.
         unsafe {
             ntdll::NtCreateFile(
@@ -791,7 +822,7 @@ pub fn CopyFileW(source: &WStr, dest: &WStr, fail_if_exists: bool) -> Result<(),
 
 /// `bun.windows.translateNTStatusToErrno` — thin wrapper over the canonical
 /// table in `bun_errno::windows::translate_ntstatus_to_errno`. This crate only
-/// adds the debug-build `Output::debug_warn` diagnostics (which `bun_errno`
+/// adds the debug-build `debug_warn!` diagnostics (which `bun_errno`
 /// cannot emit without an upward dep).
 pub fn translate_nt_status_to_errno(err: NTSTATUS) -> E {
     // Both `NTSTATUS` newtypes are `#[repr(transparent)] (pub u32)`; round-trip
@@ -1157,18 +1188,17 @@ fn lowbox_dos_name_fallback(
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
     };
-    if !(nt.len() > device.len()
-        && nt[..device.len()] == device[..]
-        && nt[device.len()] == u16::from(b'\\'))
-    {
+    let Some(rest) = nt
+        .strip_prefix(&device[..])
+        .filter(|rest| rest.first() == Some(&u16::from(b'\\')))
+    else {
         bun_sys::syslog!(
             "GetFinalPathNameByHandleW({:p}) = denied (not on system volume: {})",
             hFile,
             bun_core::fmt::utf16(nt)
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
-    }
-    let rest = &nt[device.len()..];
+    };
     let total = 2 + rest.len();
     if total >= out_buffer.len() {
         return Err(GetFinalPathNameByHandleError::NameTooLong);
@@ -1353,16 +1383,9 @@ pub fn DeleteFileBun(sub_path_w: &[u16], options: DeleteFileOptions) -> bun_sys:
         windows::FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT // would we ever want to delete the target instead?
     };
 
-    let object_name = if sub_path_w.starts_with(&[b'.' as u16, 0]) {
-        // Windows does not recognize this, but it does work with empty string.
-        &sub_path_w[..0]
-    } else {
-        sub_path_w
-    };
-
     let opened = NtCreateFile(
         options.dir.filter(|_| !bun_paths::is_absolute(sub_path_w)),
-        object_name,
+        sub_path_w,
         NtCreateFileOptions {
             access_mask: windows::SYNCHRONIZE | windows::DELETE,
             disposition: windows::FILE_OPEN,
@@ -1526,144 +1549,6 @@ pub fn create_kill_on_close_job() -> Option<OwnedHandle> {
     let job = CreateJobObjectA().ok()?;
     set_job_limit_flags(&job, JOB_LIMIT_FLAGS_KILL_TREE_ON_CLOSE).ok()?;
     Some(job)
-}
-
-pub mod rescle {
-    use super::*;
-
-    unsafe extern "C" {
-        fn rescle__setWindowsMetadata(
-            exe_path: *const u16,    // exe_path
-            icon_path: *const u16,   // icon_path (nullable)
-            title: *const u16,       // title (nullable)
-            publisher: *const u16,   // publisher (nullable)
-            version: *const u16,     // version (nullable)
-            description: *const u16, // description (nullable)
-            copyright: *const u16,   // copyright (nullable)
-        ) -> c_int;
-    }
-
-    #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-    pub enum RescleError {
-        #[error("InvalidVersionFormat")]
-        InvalidVersionFormat,
-        #[error("FailedToLoadExecutable")]
-        FailedToLoadExecutable,
-        #[error("FailedToSetIcon")]
-        FailedToSetIcon,
-        #[error("FailedToSetProductName")]
-        FailedToSetProductName,
-        #[error("FailedToSetCompanyName")]
-        FailedToSetCompanyName,
-        #[error("FailedToSetDescription")]
-        FailedToSetDescription,
-        #[error("FailedToSetCopyright")]
-        FailedToSetCopyright,
-        #[error("FailedToSetFileVersion")]
-        FailedToSetFileVersion,
-        #[error("FailedToSetProductVersion")]
-        FailedToSetProductVersion,
-        #[error("FailedToSetFileVersionString")]
-        FailedToSetFileVersionString,
-        #[error("FailedToSetProductVersionString")]
-        FailedToSetProductVersionString,
-        #[error("FailedToCommit")]
-        FailedToCommit,
-        #[error("WindowsMetadataEditError")]
-        WindowsMetadataEditError,
-        #[error(transparent)]
-        Utf16(#[from] bun_core::strings::ToUTF16Error),
-    }
-
-    pub fn set_windows_metadata(
-        exe_path: &WStr,
-        icon: Option<&[u8]>,
-        title: Option<&[u8]>,
-        publisher: Option<&[u8]>,
-        version: Option<&[u8]>,
-        description: Option<&[u8]>,
-        copyright: Option<&[u8]>,
-    ) -> Result<(), RescleError> {
-        const _: () = assert!(cfg!(windows));
-
-        // Validate version string format if provided
-        if let Some(v) = version {
-            // Empty version string is invalid
-            if v.is_empty() {
-                return Err(RescleError::InvalidVersionFormat.into());
-            }
-
-            // Basic validation: check format and ranges
-            let mut parts_count: u32 = 0;
-            for part in bun_core::strings::tokenize(v, b".") {
-                if parts_count >= 4 {
-                    return Err(RescleError::InvalidVersionFormat.into());
-                }
-                let Ok(_num) = bun_core::fmt::parse_int::<u16>(part, 10) else {
-                    return Err(RescleError::InvalidVersionFormat.into());
-                };
-                // u16 already ensures value is 0-65535
-                parts_count += 1;
-            }
-            if parts_count == 0 {
-                return Err(RescleError::InvalidVersionFormat.into());
-            }
-        }
-
-        // Allocate UTF-16 strings (global mimalloc; allocator param dropped)
-
-        let icon_path = icon.map(|icon| {
-            let mut path = bun_paths::OSPath::from(bun_paths::without_trailing_sep(icon));
-            bun_paths::to_native_in_place(path.as_mut_slice());
-            path
-        });
-        let icon_w: Option<&bun_core::WStr> = icon_path.as_deref();
-
-        let title_w = title
-            .map(|t| bun_core::strings::to_utf16_alloc_for_real(t, false, true))
-            .transpose()?;
-        let publisher_w = publisher
-            .map(|p| bun_core::strings::to_utf16_alloc_for_real(p, false, true))
-            .transpose()?;
-        let version_w = version
-            .map(|v| bun_core::strings::to_utf16_alloc_for_real(v, false, true))
-            .transpose()?;
-        let description_w = description
-            .map(|d| bun_core::strings::to_utf16_alloc_for_real(d, false, true))
-            .transpose()?;
-        let copyright_w = copyright
-            .map(|cr| bun_core::strings::to_utf16_alloc_for_real(cr, false, true))
-            .transpose()?;
-
-        // SAFETY: all pointers are NUL-terminated wide strings or null
-        let status = unsafe {
-            rescle__setWindowsMetadata(
-                exe_path.as_ptr(),
-                icon_w.map_or(ptr::null(), |iw| iw.as_ptr()),
-                title_w.as_ref().map_or(ptr::null(), |tw| tw.as_ptr()),
-                publisher_w.as_ref().map_or(ptr::null(), |pw| pw.as_ptr()),
-                version_w.as_ref().map_or(ptr::null(), |vw| vw.as_ptr()),
-                description_w.as_ref().map_or(ptr::null(), |dw| dw.as_ptr()),
-                copyright_w.as_ref().map_or(ptr::null(), |cw| cw.as_ptr()),
-            )
-        };
-        match status {
-            0 => Ok(()),
-            -1 => Err(RescleError::FailedToLoadExecutable.into()),
-            -2 => Err(RescleError::FailedToSetIcon.into()),
-            -3 => Err(RescleError::FailedToSetProductName.into()),
-            -4 => Err(RescleError::FailedToSetCompanyName.into()),
-            -5 => Err(RescleError::FailedToSetDescription.into()),
-            -6 => Err(RescleError::FailedToSetCopyright.into()),
-            -7 => Err(RescleError::FailedToSetFileVersion.into()),
-            -8 => Err(RescleError::FailedToSetProductVersion.into()),
-            -9 => Err(RescleError::FailedToSetFileVersionString.into()),
-            -10 => Err(RescleError::FailedToSetProductVersionString.into()),
-            -11 => Err(RescleError::InvalidVersionFormat.into()),
-            -12 => Err(RescleError::FailedToCommit.into()),
-            _ => Err(RescleError::WindowsMetadataEditError.into()),
-        }
-    }
 }
 
 /// In 100-ns ticks.
@@ -2207,7 +2092,7 @@ pub(crate) mod fs;
 pub use fs::{
     HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
     guess_handle, is_delete_pending, is_device_path, is_disk_file, is_same_object, mkdtemp,
-    open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
+    open_osfhandle, reopen_buffered, stat_with_exact_times, symlink_dir, verbatim_path,
 };
 mod interrupt;
 pub use interrupt::Interrupt;
@@ -2233,6 +2118,7 @@ mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;
 mod registry;
+pub mod rescle;
 pub mod system;
 mod user;
 pub use user::home_directory;

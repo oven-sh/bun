@@ -14,9 +14,8 @@ struct H2App {
     std::unique_ptr<Http2Context> http2Context;
 
     template <bool SSL>
-    static H2App *create(TemplatedApp<SSL> *parent, bool allowHttp1, unsigned idleTimeoutSecs = 0) {
-        if (!parent || parent->constructorFailed()) return nullptr;
-        auto ctx = std::make_unique<Http2Context>(Loop::get(), idleTimeoutSecs);
+    static H2App *create(TemplatedApp<SSL> *parent, bool allowHttp1, unsigned idleTimeoutSecs, uint64_t maxRequestBodySize) {
+        auto ctx = std::make_unique<Http2Context>(Loop::get(), idleTimeoutSecs, maxRequestBodySize);
         parent->attachHttp2(ctx.get(), allowHttp1);
         return new H2App{std::move(ctx)};
     }
@@ -46,7 +45,6 @@ struct H2App {
     bool drain() { return http2Context->drain(); }
 
     void clearRoutes() { http2Context->clearRoutes(); }
-    void *getNativeHandle() { return http2Context.get(); }
 };
 
 }

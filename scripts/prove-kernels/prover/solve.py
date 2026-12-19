@@ -5,34 +5,56 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from itertools import product
+from itertools import islice, product
 
 import bitwuzla
 import z3
 
-from . import integers
+from . import integers, proved
 from .values import variable, variables
 
 SECONDS_MAX = int(os.environ.get("PROVE_TIMEOUT", 300))
 UNSAT_ASSUMPTIONS = bitwuzla.Option.PRODUCE_UNSAT_ASSUMPTIONS
+# A factor for all time limits, and the solver.
+EFFORTS = [(1, os.environ.get("PROVE_SOLVER")), (4, None), (4, "z3")][: 1 + int(os.environ.get("PROVE_RETRIES", 0))]
+effort = EFFORTS[0]
+
+
+def efforts():
+    """More with each turn, for what is still unknown."""
+    global effort
+    for effort in EFFORTS:
+        yield effort is EFFORTS[-1]
+    effort = EFFORTS[0]
+
+
+def printed(condition):
+    """`sexpr()` takes 50 times as long, but does not forget to quote names that start with a digit."""
+    text = z3.Z3_benchmark_to_smtlib_string(condition.ctx_ref(), "", "ALL", "unknown", "", 0, None, condition.as_ast())
+    unquoted = re.findall(r"^\(declare-fun (\d\S*) \(\) (?:Bool|\(_ BitVec (\d+))", text, re.M)
+    pairs = [tuple(z3.BitVec(it, int(b)) if b else z3.Bool(it) for it in (a, f"|{a}|")) for a, b in unquoted]
+    if pairs:
+        return printed(z3.substitute(condition, *pairs))
+    # Bitwuzla wants two arguments.
+    return re.sub(r"\|[^|]*\||\((and|or) ", lambda it: it[0] + {"and": "true ", "or": "false "}.get(it[1], ""), text)
 
 
 def parsed(conditions, seconds, *options):
-    solver, settings = z3.Solver(), bitwuzla.Options()
-    solver.add(*conditions)
-    settings.set(bitwuzla.Option.TIME_LIMIT_PER, int(1000 * seconds))
+    text, settings = printed(z3.And(True, True, *conditions)), bitwuzla.Options()
+    settings.set(bitwuzla.Option.TIME_LIMIT_PER, int(1000 * seconds * effort[0]))
+    settings.set(bitwuzla.Option.SEED, settings.get(bitwuzla.Option.SEED) * effort[0])
     for it in options:
         settings.set(it, True)
     parser = bitwuzla.Parser(bitwuzla.TermManager(), settings)
-    parser.parse("(set-logic ALL)\n" + re.sub(r"\((bv\w+)_i\b", r"(\1", solver.sexpr()), True, False)
+    parser.parse(re.sub(r"\((bv\w+)_i\b", r"(\1", text), True, False)
     return parser
 
 
 def check(conditions, seconds=SECONDS_MAX):
     """`sat` with values by name, `unsat` or `unknown`."""
-    if os.environ.get("PROVE_SOLVER") == "z3":
+    if effort[1] == "z3":
         solver = z3.Solver()
-        solver.set(timeout=int(1000 * seconds))
+        solver.set(timeout=int(1000 * seconds * effort[0]))
         solver.add(*conditions)
         result = str(solver.check())
         model = solver.model() if result == "sat" else []
@@ -42,6 +64,16 @@ def check(conditions, seconds=SECONDS_MAX):
     result = str(parser.bitwuzla().check_sat())
     declared = [it for it in parser.get_declared_funs() if result == "sat" and not it.sort().is_fun()]
     return result, {it.symbol().strip("|"): int(parser.bitwuzla().get_value(it).value(10)) for it in declared}
+
+
+def check_each(fact_sets, conditions, seconds):
+    """With one solver, which learns from one for the next."""
+    common = set.intersection(*map(set, fact_sets))
+    all_ = {key: it for facts in fact_sets for key, it in facts.items()}
+    guarded = [it if key in common else z3.Implies(z3.Bool(f"fact!{key}"), it) for key, it in all_.items()]
+    parser = parsed(guarded + conditions, seconds)
+    guards = {it.symbol(): it for it in parser.get_declared_funs()}
+    return [str(parser.bitwuzla().check_sat(*(guards[f"fact!{a}"] for a in it.keys() - common))) for it in fact_sets]
 
 
 @dataclass
@@ -69,6 +101,16 @@ def widenings(goal, facts):
         yield facts
 
 
+def is_excluded(condition, facts):
+    """Without trying hard."""
+    keys = [proved.claim(f"excluded: {it}", condition, facts) for it in (False, True)]
+    if not any(map(proved.has, keys)):
+        nearest = islice(widenings(condition, facts), 2)
+        result = any((last := check([*it.values(), condition], 1)[0]) == "unsat" for it in nearest)
+        return last != "unknown" and proved.add(keys[result]) or result
+    return proved.has(keys[1])
+
+
 # How much longer than the other method that with integers may take.
 patience_with_integers = 10
 
@@ -79,7 +121,7 @@ def decide(conditions, seconds_max=SECONDS_MAX):
     for seconds in [it for it in (0.1, 1, 10) if it < seconds_max] + [seconds_max]:
         result, model = check(conditions, seconds)
         if result == "unknown" == as_integers:
-            result, model = integers.check(conditions, min(patience_with_integers * seconds, seconds_max))
+            result, model = integers.check(conditions, min(patience_with_integers * seconds, seconds_max) * effort[0])
             as_integers = result
         if result in ("sat", "unsat"):
             return result, model
@@ -179,4 +221,5 @@ def prove(obligation, needs_congruence=True):
             result, facts = attempt(goal, given, SECONDS_MAX, True)
     result = {"unsat": "proved", "sat": "refuted"}.get(result, result)
     model = check([*facts.values(), z3.Not(goal)], 20)[1] if result == "refuted" else {}
+    result = "unknown" if result == "refuted" and not model and facts else result
     return Verdict(result, frozenset(facts.keys() & given.keys()), time.time() - start, model)

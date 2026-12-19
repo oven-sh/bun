@@ -178,6 +178,18 @@ impl Decoder {
         self.idle_steps
     }
 
+    /// Whether a step with so much input and room decodes nothing.
+    pub fn only_copies(&self, input_len: usize, room: usize) -> bool {
+        let Stage::Body(frame) = &self.stage else {
+            return input_len == 0;
+        };
+        let needed = match frame.next {
+            Part::BlockContent { left, .. } => left.saturating_sub(self.gathered.len()),
+            _ => 2,
+        };
+        input_len < needed || self.ring.end - self.ring.start > room
+    }
+
     /// Stops at the end of a frame. Returns how much it consumed. An error takes back what it wrote, and stays.
     pub fn step(&mut self, input: &[u8], out: &mut Output<'_>) -> (usize, Result<Status>) {
         let written = out.written();

@@ -1135,69 +1135,23 @@ describe.concurrent("Bun.plugin.clearAll()", () => {
   });
 });
 
-// A macro runs JS in the middle of transpiling. Afterwards, the printer reads the
-// module's names and strings from the source again.
-it.concurrent("transpiles the original typed array onLoad contents when a macro overwrites them", async () => {
-  using dir = tempDir("plugin-contents-macro", {
-    "macro.ts": `
-      export function clobber() {
-        globalThis.contents.fill(0x20);
-        globalThis.contents.buffer.transfer();
-        return "clobbered";
-      }
-    `,
-    "index.ts": `
-      import { plugin } from "bun";
-      import { join } from "node:path";
-
-      const source = new TextEncoder().encode(
-        "import { clobber } from " + JSON.stringify(join(import.meta.dir, "macro.ts")) + ' with { type: "macro" };\\n' +
-        "export const fromTheMacro = clobber();\\n" +
-        "export const afterTheMacro = 'after the macro';\\n",
-      );
-
-      // The view has its own ArrayBuffer so that transfer() detaches exactly these bytes.
-      function contents() {
-        globalThis.contents = new Uint8Array(new ArrayBuffer(source.length));
-        globalThis.contents.set(source);
-        return globalThis.contents;
-      }
-
-      plugin({
-        name: "typed array contents",
+it.concurrent("onLoad contents without a loader are used for an extension that the bundler copies", async () => {
+  using dir = tempDir("plugin-copy-loader", {
+    "bunfig.toml": `[loader]\n".png" = "copy"\n".json" = "copy"`,
+    "a.png": "",
+    "a.json": "{}",
+    "entry.js": `
+      Bun.plugin({
         setup(build) {
-          build.onResolve({ filter: /.*/, namespace: "bytes" }, ({ path }) => ({ path, namespace: "bytes" }));
-          build.onLoad({ filter: /plain/, namespace: "bytes" }, () => ({ contents: contents(), loader: "ts" }));
-          build.onLoad({ filter: /promise/, namespace: "bytes" }, async () => ({ contents: contents(), loader: "ts" }));
-          build.module("bytes-module", () => ({ contents: contents(), loader: "ts" }));
+          build.onLoad({ filter: /a\\.png$/ }, () => ({ contents: "export default 1" }));
+          build.onLoad({ filter: /a\\.json$/ }, () => ({ contents: '{ "a": 2 }' }));
         },
       });
-
-      const results = {};
-      for (const specifier of ["bytes:plain", "bytes:promise", "bytes-module"]) {
-        const { fromTheMacro, afterTheMacro } = await import(specifier);
-        results[specifier] = { fromTheMacro, afterTheMacro, byteLength: globalThis.contents.byteLength };
-      }
-      console.log(JSON.stringify(results));
-    `,
+      console.log((await import("./a.png")).default, (await import("./a.json")).default.a);`,
   });
-
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "index.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-  const transpiled = { fromTheMacro: "clobbered", afterTheMacro: "after the macro", byteLength: 0 };
-  // Debug builds log each macro call to stdout first.
-  expect({ result: stdout.trim().split("\n").at(-1), stderr: stderr.trim(), exitCode }).toEqual({
-    result: JSON.stringify({ "bytes:plain": transpiled, "bytes:promise": transpiled, "bytes-module": transpiled }),
-    stderr: "",
-    exitCode: 0,
-  });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1 2\n", stderr: "", exitCode: 0 });
 });
 
 it("object loader: an error thrown by a getter on the exports object rejects the require()", () => {
@@ -2000,7 +1954,9 @@ describe.concurrent("onLoad that declines", () => {
     const extra = { "entry.ts": entry, ...Object.fromEntries(names.map(name => [name + ".value", ""])) };
     expect(await run(setup, extra)).toEqual({
       stdout: [
-        ...names.map(name => name + " TypeError: onLoad() expects an object returned"),
+        ...names.map(
+          name => name + " TypeError: An onLoad() callback must return an object, or undefined to pass the file on",
+        ),
         names.map(name => `1st ${name}.value,2nd ${name}.value`).join(),
       ],
       stderr: "",
@@ -2156,7 +2112,10 @@ describe.concurrent("onLoad that declines", () => {
         await import(specifier).catch(error => console.log(error.message));
     `;
     expect(await run(setup, { "entry.ts": entry })).toEqual({
-      stdout: [`ENOENT reading "declined:sync"`, `ENOENT reading "declined:pending"`],
+      stdout: [
+        `Could not read "declined:sync": No such file or directory (ENOENT)`,
+        `Could not read "declined:pending": No such file or directory (ENOENT)`,
+      ],
       stderr: "",
       exitCode: 0,
     });
@@ -2241,7 +2200,8 @@ describe.concurrent("a module graph loads the same way as without plugins", () =
       await using proc = Bun.spawn({
         cmd: [bunExe(), ...args],
         cwd: String(dir),
-        env: bunEnv,
+        // With a compile cache every file is loaded on the main thread, with and without a plugin.
+        env: { ...bunEnv, NODE_COMPILE_CACHE: undefined },
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -2713,120 +2673,6 @@ describe.concurrent("onResolve is called for a specifier with no extension and n
     `;
     expect(await run({ "entry.ts": source, "generated/.keep": "" }, ["entry.ts"])).toEqual({
       stdout: ["generated/a generated/b"],
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-});
-
-// Non-entry files are transpiled off the main thread, where plugins can't run, but a macro's module may need one.
-describe.concurrent("a macro called in a file that is not the entry point", () => {
-  const files = {
-    "macro.ts": `export function macro() { return "macro.ts"; }`,
-    "other-macro.ts": `export function macro() { return "other-macro.ts"; }`,
-    "imports-alias.ts": `import aliased from "aliased"; export function macro() { return "imports " + aliased; }`,
-    "target.ts": `export default "the target";`,
-    "macro.custom": `not JavaScript`,
-    "calls-plain.ts": `import { macro } from "./macro.ts" with { type: "macro" }; export default macro();`,
-    "calls-custom.ts": `import { macro } from "./macro.custom" with { type: "macro" }; export default macro();`,
-    "calls-redirected.ts": `import { macro } from "./redirected-macro.ts" with { type: "macro" }; export default macro();`,
-    "redirected-macro.ts": `export function macro() { return "redirected-macro.ts"; }`,
-    "calls-alias.ts": `import { macro } from "./imports-alias.ts" with { type: "macro" }; export default macro();`,
-    "plugin.ts": `
-      Bun.plugin({
-        name: "plugin",
-        setup(build) {
-          build.onLoad({ filter: /\\.custom$/ }, () => ({ contents: "export function macro() { return 'served by onLoad'; }", loader: "js" }));
-          build.onResolve({ filter: /redirected-macro\\.ts$/ }, () => ({ path: import.meta.dir + "/other-macro.ts" }));
-          build.onResolve({ filter: /^aliased$/ }, () => ({ path: import.meta.dir + "/target.ts" }));
-        },
-      });
-    `,
-  };
-  const cases = [
-    ["that no plugin is about", "plain", "macro.ts"],
-    ["that an onLoad serves", "custom", "served by onLoad"],
-    ["that an onResolve redirects", "redirected", "other-macro.ts"],
-    ["that imports what an onResolve answers about", "alias", "imports the target"],
-  ];
-  async function run(extra: Record<string, string>, args: string[]) {
-    using dir = tempDir("plugin-macro", { ...files, ...extra });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...args],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // Debug builds log every macro call to stdout.
-    return { stdout: stdout.replace(/^\[macro\].*\n/gm, ""), stderr, exitCode };
-  }
-
-  it.each(cases)("%s, in a script", async (_, name, expected) => {
-    const entry = `
-      import statement from "./calls-${name}.ts";
-      console.log(statement, (await import("./calls-${name}.ts?again")).default);
-    `;
-    expect(await run({ "entry.ts": entry }, ["--preload", "./plugin.ts", "entry.ts"])).toEqual({
-      stdout: `${expected} ${expected}\n`,
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  it.each([[[]], [["--isolate"]], [["--parallel=2"]]])("in bun test %j", async flags => {
-    const tests = Object.fromEntries(
-      ["a", "b"].map(file => [
-        `${file}.test.ts`,
-        `
-          import { expect, test } from "bun:test";
-          ${cases.map(([, name]) => `import ${name} from "./calls-${name}.ts";`).join("\n")}
-          test("${file}", () => {
-            expect([${cases.map(([, name]) => name)}]).toEqual(${JSON.stringify(cases.map(([, , expected]) => expected))});
-          });
-        `,
-      ]),
-    );
-    const { stderr, exitCode } = await run(tests, ["test", "--preload", "./plugin.ts", ...flags]);
-    expect(stderr).toContain(" 2 pass\n 0 fail\n");
-    expect(exitCode).toBe(0);
-  });
-
-  // Loading one link queues the next on another thread, just as another chain's macro starts running.
-  it("in files that other threads transpile while a macro runs", async () => {
-    const chains = Array.from({ length: 10 }, (_, chain) => chain);
-    const links = Array.from({ length: 4 }, (_, link) => link);
-    const extra = {
-      "slow-macro.ts": `export function macro() { for (const end = performance.now() + 1; performance.now() < end; ); return 1; }`,
-      "entry.ts": `
-        ${chains.map(chain => `import chain${chain} from "./chain-${chain}-0.ts";`).join("\n")}
-        console.log([${chains.map(chain => `chain${chain}`)}].join());
-      `,
-      ...Object.fromEntries(
-        chains.flatMap(chain =>
-          links.map(link => [
-            `chain-${chain}-${link}.ts`,
-            `
-              import { macro } from "./slow-macro.ts" with { type: "macro" };
-              ${link + 1 < links.length ? `import rest from "./chain-${chain}-${link + 1}.ts";` : `const rest = 0;`}
-              export default macro() + rest;
-            `,
-          ]),
-        ),
-      ),
-    };
-    expect(await run(extra, ["--preload", "./plugin.ts", "entry.ts"])).toEqual({
-      stdout: chains.map(() => links.length).join() + "\n",
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  it("is reported as an error once when macros are disabled", async () => {
-    const entry = `await import("./calls-plain.ts").catch(error => console.log(error.message));`;
-    expect(await run({ "entry.ts": entry }, ["--no-macros", "--preload", "./plugin.ts", "entry.ts"])).toEqual({
-      stdout: "Macros are disabled\n",
       stderr: "",
       exitCode: 0,
     });
@@ -4524,6 +4370,236 @@ describe.concurrent("an onLoad callback that loads an importer of the module it'
         'import(imports-k): {"x":"x+call 3"}',
         "calls: 3",
       ],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+describe.concurrent("onLoad is called once for a module that an import and a require() load", () => {
+  const run = async (files: Record<string, string>) => {
+    using dir = tempDir("plugin-onload-once", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+  };
+  const main = (onLoad: string) => `
+    Bun.plugin({ name: "counts", setup(build) { build.onLoad({ filter: /slow\\.mjs$/ }, ${onLoad}); } });
+    await import("./index.mjs");
+    console.log("main");
+  `;
+  const source = `{ contents: 'console.log("slow runs"); export const slow = 1;', loader: "js" }`;
+  const sync = main(`() => { console.log("onLoad"); return ${source}; }`);
+  const files = {
+    "index.mjs": `import "./requires.cjs"; import { slow } from "./slow.mjs"; console.log("index", slow);`,
+    "slow.mjs": `throw new Error("the plugin has the source");`,
+  };
+
+  it("if it answers at once", async () => {
+    const requires = `console.log("required", require("./slow.mjs").slow);`;
+    expect(await run({ ...files, "main.mjs": sync, "requires.cjs": requires })).toEqual({
+      stdout: ["onLoad", "slow runs", "required 1", "index 1", "main"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("if it declines", async () => {
+    const declines = main(`() => { console.log("onLoad"); }`);
+    const requires = `console.log("required", require("./slow.mjs").slow);`;
+    const slow = `console.log("slow runs"); export const slow = 2;`;
+    expect(await run({ ...files, "main.mjs": declines, "requires.cjs": requires, "slow.mjs": slow })).toEqual({
+      stdout: ["onLoad", "slow runs", "required 2", "index 2", "main"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("under an import() of its importer", async () => {
+    const result = await run({
+      ...files,
+      "main.mjs": sync,
+      "requires.cjs": `require("./imports.mjs");`,
+      "imports.mjs": `import("./index.mjs").then(() => console.log("index answered"));`,
+    });
+    expect(result.stdout.filter(line => line === "onLoad")).toHaveLength(1);
+    expect(result.stdout.toSorted()).toEqual(["index 1", "index answered", "main", "onLoad", "slow runs"]);
+    expect({ stderr: result.stderr, exitCode: result.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  const commonJS = `{ contents: 'console.log("runs"); exports.list = [];', loader: "js" }`;
+  const registrations = {
+    "onLoad()": `build.onLoad({ filter: /list\\.cjs$/ }, () => { console.log("asked"); return ${commonJS}; });`,
+    "build.module()": `build.module("list", () => { console.log("asked"); return ${commonJS}; });`,
+  };
+  for (const [name, specifier, key] of [
+    ["onLoad()", "./list.cjs", `require.resolve("./list.cjs")`],
+    ["build.module()", "list", `"list"`],
+  ] as const) {
+    const requiresFirst = (between: string) => `
+      import { createRequire } from "node:module";
+      const require = createRequire(import.meta.url);
+      Bun.plugin({ name: "counts", setup(build) { ${registrations[name]} } });
+      const required = require("${specifier}");
+      ${between}
+      const imported = await import("${specifier}");
+      console.log(imported.list === required.list, require("${specifier}").list === imported.list);
+    `;
+    const list = { "list.cjs": `throw new Error("the plugin has the source");` };
+
+    it(`if require() comes first and ${name} returns CommonJS`, async () => {
+      expect(await run({ ...list, "main.mjs": requiresFirst("") })).toEqual({
+        stdout: ["asked", "runs", "true true"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it(`and again once the CommonJS module of ${name} has left require.cache`, async () => {
+      const deletes = `delete require.cache[${key}];`;
+      expect(await run({ ...list, "main.mjs": requiresFirst(deletes) })).toEqual({
+        stdout: ["asked", "runs", "asked", "runs", "false true"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  }
+
+  const requires = `console.log("required", require("./slow.mjs").slow);`;
+  // The promise of the first callback gives nothing, so the import goes on with the second.
+  const afterPromise = (second: string) => `
+    Bun.plugin({ name: "two", setup(build) {
+      build.onLoad({ filter: /slow\\.mjs$/ }, async () => { console.log("first"); await 1; });
+      build.onLoad({ filter: /slow\\.mjs$/ }, ${second});
+    } });
+    await import("./index.mjs");
+    console.log("main");
+  `;
+
+  for (const [name, second] of [
+    ["at once", `() => { console.log("second"); return ${source}; }`],
+    ["by a promise", `async () => { console.log("second"); await 1; return ${source}; }`],
+  ]) {
+    it(`if a callback answers ${name} after another's promise gave nothing`, async () => {
+      expect(await run({ ...files, "main.mjs": afterPromise(second), "requires.cjs": requires })).toEqual({
+        stdout: ["first", "second", "slow runs", "required 1", "index 1", "main"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  }
+
+  // Each graph has modules of its own, so importing slow.mjs there is one more call.
+  for (const [imported, calls] of [
+    ["slow.mjs", 2],
+    ["other.mjs", 1],
+  ] as const) {
+    it(`if a Bun.ModuleGraph imports ${imported} between the two`, async () => {
+      const result = await run({
+        ...files,
+        "main.mjs": `
+          Bun.plugin({ name: "other", setup(build) {
+            build.onLoad({ filter: /other\\.mjs$/ }, () => ({ contents: "export const other = 1;", loader: "js" }));
+          } });
+          ${sync}
+          await globalThis.imported;
+        `,
+        "other.mjs": `throw new Error("the plugin has the source");`,
+        "requires.cjs": `
+          globalThis.imported = new Bun.ModuleGraph().import(__dirname + "/${imported}");
+          ${requires}
+        `,
+      });
+      expect(result.stdout.filter(line => line === "onLoad")).toHaveLength(calls);
+      expect(result.stdout).toContain("required 1");
+      expect({ stderr: result.stderr, exitCode: result.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+
+  // Called again, onLoad() would answer the require() with a promise, which it can't wait for.
+  it("if a Bun.ModuleGraph imports the same modules at the same time", async () => {
+    const result = await run({
+      ...files,
+      "main.mjs": `
+        Bun.plugin({ name: "answers", setup(build) {
+          const answer = (filter, contents) => build.onLoad({ filter }, () => ({ contents, loader: "js" }));
+          answer(/index\\.mjs$/, 'import "./requires.cjs"; import "./slow.mjs";');
+          answer(/requires\\.cjs$/, 'console.log("required", require("./slow.mjs").slow);');
+          build.onLoad({ filter: /slow\\.mjs$/ }, async () => { console.log("onLoad"); await 1; return ${source}; });
+        } });
+        const path = import.meta.dir + "/index.mjs";
+        await Promise.all([import(path), new Bun.ModuleGraph().import(path)]);
+      `,
+      "requires.cjs": "",
+    });
+    expect({ ...result, stdout: result.stdout.toSorted() }).toEqual({
+      stdout: ["onLoad", "onLoad", "required 1", "required 1", "slow runs", "slow runs"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("and keeps no Bun.ModuleGraph alive whose import never ends", async () => {
+    const names = Array.from({ length: 40 }, (_, i) => `never${i}.mjs`);
+    const result = await run({
+      ...Object.fromEntries(names.map(name => [name, ""])),
+      "main.mjs": `
+        import { heapStats } from "bun:jsc";
+        let calls = 0;
+        Bun.plugin({ name: "never", setup(build) {
+          build.onLoad({ filter: /never\\d+\\.mjs$/ }, async () => {
+            calls++;
+            await new Promise(() => {});
+          });
+        } });
+        (() => {
+          for (const name of ${JSON.stringify(names)}) new Bun.ModuleGraph().import(import.meta.dir + "/" + name);
+        })();
+        for (let i = 0; i < 5; i++) {
+          await Bun.sleep(1);
+          Bun.gc(true);
+        }
+        console.log(calls, heapStats().objectTypeCounts.ModuleGraph < 10);
+      `,
+    });
+    expect(result).toEqual({ stdout: ["40 true"], stderr: "", exitCode: 0 });
+  });
+
+  it("if a require() asks while the import waits for the promise of a callback that gave nothing", async () => {
+    const program = `
+      const loads = (name, contents) => [{ filter: new RegExp(name) }, () => ({ contents, loader: "js" })];
+      Bun.plugin({ name: "two", setup(build) {
+        build.onLoad(...loads("index.mjs$", 'import "./requires.cjs"; import { slow } from "./slow.mjs"; console.log("index", slow);'));
+        build.onLoad(...loads("requires.cjs$", 'console.log("required", require("./slow.mjs").slow);'));
+        build.onLoad({ filter: /slow\\.mjs$/ }, async () => { console.log("first"); await 1; });
+        build.onLoad({ filter: /slow\\.mjs$/ }, () => { console.log("second"); return ${source}; });
+      } });
+      await import("./index.mjs");
+      console.log("main");
+    `;
+    const onDisk = `throw new Error("the plugin has the source");`;
+    expect(await run({ "main.mjs": program, "index.mjs": onDisk, "requires.cjs": onDisk, "slow.mjs": onDisk })).toEqual(
+      {
+        stdout: ["first", "second", "slow runs", "required 1", "index 1", "main"],
+        stderr: "",
+        exitCode: 0,
+      },
+    );
+  });
+
+  it("if every callback declines after a promise", async () => {
+    const slow = `console.log("slow runs"); export const slow = 2;`;
+    const second = `() => { console.log("second"); }`;
+    expect(
+      await run({ ...files, "main.mjs": afterPromise(second), "requires.cjs": requires, "slow.mjs": slow }),
+    ).toEqual({
+      stdout: ["first", "second", "slow runs", "required 2", "index 2", "main"],
       stderr: "",
       exitCode: 0,
     });

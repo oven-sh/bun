@@ -67,7 +67,7 @@ export async function spawned(
   limit?: number,
   hasOwnConsole = false,
 ) {
-  const behindTheFlag = cmd.indexOf("--aot") + 1 || (cmd[1] === "compile" && !cmd.includes("--library") ? 2 : 0);
+  const behindTheFlag = cmd.indexOf("--aot") + 1 || (cmd[1] === "compile" ? 2 : 0);
   if (moreBuildFlags.length && behindTheFlag) cmd = cmd.toSpliced(behindTheFlag, 0, ...moreBuildFlags);
   // Where collections are forced a sweep overwrites dead cells.
   if (env.BUN_JSC_slowPathAllocsBetweenGCs || collectsEveryMillisecond(env))

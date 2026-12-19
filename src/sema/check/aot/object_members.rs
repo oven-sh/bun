@@ -9,6 +9,7 @@ use crate::bind::Decl;
 use crate::hir::{ExprId, MemberKey};
 use crate::program::Sym;
 use crate::types::{IndexInfo, MapperId, Origin, Prop, PropSource, TypeData, TypeId};
+use bun_sort::SharedSort;
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -136,25 +137,22 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         &mut self,
         instance: TypeId,
         base: TypeId,
-    ) -> Result<Option<(Vec<MemberTypedOtherwise>, Option<MethodsAbove>)>, GaveUp> {
+    ) -> Option<(Vec<MemberTypedOtherwise>, Option<MethodsAbove>)> {
         let instance = self.resolve_object_type(instance);
         let base = self.resolve_object_type(base);
         let (&TypeData::Ref { target: class, .. }, &TypeData::Ref { target: above, .. }) =
             (self.c.data(instance), self.c.data(base))
         else {
-            return Ok(None);
+            return None;
         };
         let Some((declared, Some(extended))) = self.c.declared_by_plain_class(class) else {
-            return Ok(None);
+            return None;
         };
-        let Some((typed_by_this, declared_above)) = self
+        let (typed_by_this, declared_above) = self
             .names_typed_by_this(above)
-            .filter(|_| extended == above)
-        else {
-            return Ok(None);
-        };
+            .filter(|_| extended == above)?;
         if typed_by_this.len() * 4 > declared_above {
-            return Ok(None);
+            return None;
         }
         let inherited = typed_by_this.iter().copied();
         let mut names: Vec<Atom> = (declared.shape.props.iter().map(|prop| prop.name))
@@ -194,25 +192,23 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 (to.name, from.checked, to.checked)
                 && from != checked
             {
-                let Some(place) = self.c.place_in_list_of_plain_class(above, in_base) else {
-                    return Ok(None);
-                };
+                let place = self.c.place_in_list_of_plain_class(above, name)?;
                 let member = MemberTypedOtherwise {
                     kind_in_base: to.kind,
                     checked: from,
                     in_base: checked,
                     is_method_above: methods.contains(&name),
                 };
-                found.push(((place, self.atom_bytes(name)), member));
+                found.push((place, member));
             }
         }
-        found.sort_unstable_by_key(|member| member.0);
+        found.shared_sort_by_key(|member| member.0);
         let found = found.into_iter().map(|member| member.1).collect();
         let methods = MethodsAbove {
             class: above,
             count: methods.len(),
         };
-        Ok(Some((found, is_every_type_known.then_some(methods))))
+        Some((found, is_every_type_known.then_some(methods)))
     }
 
     fn names_typed_by_this(&mut self, class: Sym) -> Option<(&'c [Atom], usize)> {
@@ -295,10 +291,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     /// The place of each property in the order in which plain stores create them, by its number. Empty: the order of the numbers.
-    pub(super) fn compute_creation_places(&mut self, ty: TypeId) -> Result<Vec<u32>, GaveUp> {
+    pub(super) fn compute_creation_places(&mut self, ty: TypeId) -> Vec<u32> {
         let ty = self.resolve_object_type(ty);
         let Some(members) = self.c.members(ty) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         let props = &members.shape().props;
         let is_assigned = |prop: &Prop| match prop.source {
@@ -309,7 +305,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             _ => false,
         };
         if !props.iter().any(is_assigned) {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let mut file = None;
         let mut numbered = Vec::with_capacity(props.len());
@@ -336,7 +332,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             numbered.push((number, assignment));
         }
         let Some(file) = file else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
         let ordered =
@@ -345,7 +341,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         for (place, (number, _)) in (0u32..).zip(ordered) {
             places[number as usize] = place;
         }
-        Ok(places)
+        places
     }
 
     pub(super) fn compute_listed_member_types(

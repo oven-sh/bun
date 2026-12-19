@@ -17,7 +17,6 @@ use crate::error::{Damage, Error, Result};
 /// How far back a match may start.
 #[derive(Clone, Copy)]
 pub(super) struct Reach {
-    /// What the header allows.
     pub(super) max: usize,
     /// So many bytes are there to copy from, at the position `from`.
     pub(super) available: usize,

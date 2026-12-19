@@ -15,7 +15,7 @@ crate::declare_scope!(strings, hidden);
 /// the `reserve + set_len + copy_u8_into_u16` triple repeated across the
 /// UTF-8→UTF-16 paths into one audited block.
 #[inline]
-fn append_u8_as_u16(dst: &mut Vec<u16>, src: &[u8]) {
+pub(super) fn append_u8_as_u16(dst: &mut Vec<u16>, src: &[u8]) {
     if src.is_empty() {
         return;
     }
@@ -171,15 +171,12 @@ pub fn to_utf8_list_with_type_bun<const SKIP_TRAILING_REPLACEMENT: bool>(
 use crate::strings_impl::EncodeIntoResult;
 
 /// Thin wrapper over the canonical T0 `crate::strings_impl::allocate_latin1_into_utf8_with_list`.
-/// Kept `Result`-typed for source-compat with existing callers (TextEncoder /
-/// encoding.rs / ConsoleObject) — the bun_core impl is infallible per
-/// PORTING.md §Allocators (panic-on-OOM), so this is always `Ok`.
-pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Result<Vec<u8>, AllocError> {
-    Ok(crate::strings_impl::allocate_latin1_into_utf8_with_list(
+pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Vec<u8> {
+    crate::strings_impl::allocate_latin1_into_utf8_with_list(
         Vec::with_capacity(latin1_.len()),
         0,
         latin1_,
-    ))
+    )
 }
 
 // ─── CANONICAL: UTF-16 codepoint decode ─────────────────────────────────────
@@ -198,13 +195,16 @@ pub struct UTF16Replacement {
     pub code_point: u32,
     pub len: U3Fast,
 
-    /// Explicit fail boolean to distinguish between a Unicode Replacement Codepoint
-    /// that was already in there
-    /// and a genuine error.
-    pub fail: bool,
-
-    pub(crate) can_buffer: bool,
+    sequence: Sequence,
     pub(crate) is_lead: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sequence {
+    Valid,
+    Invalid,
+    /// The UTF-8 input ends where more of it could make the sequence valid.
+    Truncated,
 }
 
 impl Default for UTF16Replacement {
@@ -212,14 +212,32 @@ impl Default for UTF16Replacement {
         Self {
             code_point: unicode_replacement,
             len: 0,
-            fail: false,
-            can_buffer: true,
+            sequence: Sequence::Valid,
             is_lead: false,
         }
     }
 }
 
 impl UTF16Replacement {
+    /// `len` bytes start a sequence, and the next of the `remaining_len` bytes does not continue it.
+    #[inline]
+    fn not_continued(len: U3Fast, remaining_len: usize) -> Self {
+        Self {
+            len,
+            sequence: match remaining_len <= usize::from(len) {
+                true => Sequence::Truncated,
+                false => Sequence::Invalid,
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Tells a genuine error from a U+FFFD that was in the input.
+    #[inline]
+    pub fn failed(self) -> bool {
+        self.sequence != Sequence::Valid
+    }
+
     #[inline]
     pub fn utf8_width(self) -> U3Fast {
         match self.code_point {
@@ -242,12 +260,7 @@ fn convert_utf8_bytes_into_utf16_with_length(
             debug_assert!(sequence[0] >= 0xC0);
             debug_assert!(sequence[0] <= 0xDF);
             if sequence[1] < 0x80 || sequence[1] > 0xBF {
-                return UTF16Replacement {
-                    len: 1,
-                    fail: true,
-                    can_buffer: remaining_len < 2,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(1, remaining_len);
             }
             UTF16Replacement {
                 len,
@@ -261,42 +274,22 @@ fn convert_utf8_bytes_into_utf16_with_length(
             match sequence[0] {
                 0xE0 => {
                     if sequence[1] < 0xA0 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 0xED => {
                     if sequence[1] < 0x80 || sequence[1] > 0x9F {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 _ => {
                     if sequence[1] < 0x80 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
             }
             if sequence[2] < 0x80 || sequence[2] > 0xBF {
-                return UTF16Replacement {
-                    len: 2,
-                    fail: true,
-                    can_buffer: remaining_len < 3,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(2, remaining_len);
             }
             UTF16Replacement {
                 len,
@@ -311,22 +304,12 @@ fn convert_utf8_bytes_into_utf16_with_length(
             match sequence[0] {
                 0xF0 => {
                     if sequence[1] < 0x90 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 0xF4 => {
                     if sequence[1] < 0x80 || sequence[1] > 0x8F {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 // invalid code point
@@ -334,38 +317,22 @@ fn convert_utf8_bytes_into_utf16_with_length(
                 0..=0xEF | 0xF5..=u8::MAX => {
                     return UTF16Replacement {
                         len: 1,
-                        fail: true,
-                        can_buffer: false,
+                        sequence: Sequence::Invalid,
                         ..Default::default()
                     };
                 }
                 _ => {
                     if sequence[1] < 0x80 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
             }
 
             if sequence[2] < 0x80 || sequence[2] > 0xBF {
-                return UTF16Replacement {
-                    len: 2,
-                    fail: true,
-                    can_buffer: remaining_len < 3,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(2, remaining_len);
             }
             if sequence[3] < 0x80 || sequence[3] > 0xBF {
-                return UTF16Replacement {
-                    len: 3,
-                    fail: true,
-                    can_buffer: remaining_len < 4,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(3, remaining_len);
             }
             UTF16Replacement {
                 len,
@@ -381,7 +348,7 @@ fn convert_utf8_bytes_into_utf16_with_length(
         // 1 or 0 are both invalid here
         _ => UTF16Replacement {
             len: 1,
-            fail: true,
+            sequence: Sequence::Invalid,
             ..Default::default()
         },
     }
@@ -390,12 +357,12 @@ fn convert_utf8_bytes_into_utf16_with_length(
 // This variation matches WebKit behavior.
 // fn convertUTF8BytesIntoUTF16(sequence: *const [4]u8, remaining_len: usize) UTF16Replacement {
 pub(super) fn convert_utf8_bytes_into_utf16(bytes: &[u8]) -> UTF16Replacement {
-    let sequence: [u8; 4] = match bytes.len() {
-        0 => unreachable!(),
-        1 => [bytes[0], 0, 0, 0],
-        2 => [bytes[0], bytes[1], 0, 0],
-        3 => [bytes[0], bytes[1], bytes[2], 0],
-        _ => bytes[..4].try_into().expect("infallible: size matches"),
+    let sequence: [u8; 4] = match *bytes {
+        [] => unreachable!(),
+        [a] => [a, 0, 0, 0],
+        [a, b] => [a, b, 0, 0],
+        [a, b, c] => [a, b, c, 0],
+        [a, b, c, d, ..] => [a, b, c, d],
     };
     debug_assert!(sequence[0] > 127);
     let sequence_length = non_ascii_sequence_length(sequence[0]);
@@ -418,12 +385,6 @@ pub fn utf8_codepoint_with_fffd(bytes: &[u8]) -> UTF16Replacement {
         ..r
     }
 }
-
-// SWAR body moved down into `crate::strings_impl` (T0) so the canonical
-// `copy_latin1_into_utf8` is the spec-faithful fast path. Re-export here so
-// `pub use unicode_draft::copy_latin1_into_utf8_stop_on_non_ascii` in
-// `immutable.rs` keeps resolving.
-pub use crate::strings_impl::copy_latin1_into_utf8_stop_on_non_ascii;
 
 pub fn copy_cp1252_into_utf16(buf_: &mut [MaybeUninit<u16>], latin1_: &[u8]) -> EncodeIntoResult {
     let buf_total = buf_.len();
@@ -525,11 +486,7 @@ pub fn copy_latin1_into_ascii(dest: &mut [u8], src: &[u8]) {
         let mut idx = 0usize;
         // using the pointer instead of the length is super important for the codegen
         while idx < end_vector_len {
-            let buf = u64::from_ne_bytes(
-                remain[idx * 8..idx * 8 + 8]
-                    .try_into()
-                    .expect("infallible: size matches"),
-            );
+            let buf = u64::from_ne_bytes(crate::bytes_at(remain, idx * 8));
             // this gets auto-vectorized
             const MASK: u64 = 0x7f7f7f7f7f7f7f7f;
             to[idx * 8..idx * 8 + 8].copy_from_slice(&(buf & MASK).to_ne_bytes());
@@ -618,33 +575,6 @@ impl BOM {
             }
         }
     }
-
-    /// This is required for the fs `use_shared_buffer` flag. we cannot free that pointer.
-    /// The returned slice will always point to the base of the input.
-    ///
-    /// Requires an arraylist in case it must be grown.
-    pub fn remove_and_convert_to_utf8_without_dealloc<'a>(self, list: &'a mut Vec<u8>) -> &'a [u8] {
-        match self {
-            BOM::Utf8 => {
-                let n = Self::UTF8_BYTES.len();
-                let len = list.len();
-                list.copy_within(n.., 0);
-                &list[..len - n]
-            }
-            BOM::Utf16Le => {
-                // See `remove_and_convert_to_utf8_and_free` — `&list[2..]` has no
-                // u16-alignment guarantee, so use the byte-level transcode helper.
-                let out = crate::strings_impl::to_utf8_alloc_from_le_bytes(
-                    &list[Self::UTF16_LE_BYTES.len()..],
-                );
-                list.clear();
-                list.extend_from_slice(&out);
-                // Return the list slice (not `out`, the new alloc) to honor the
-                // "always points to the base of the input" doc comment.
-                &list[..]
-            }
-        }
-    }
 }
 
 // https://github.com/WebKit/WebKit/blob/443e796d1538654c34f2690e39600c70c8052b63/Source/WebCore/PAL/pal/text/TextCodecUTF8.cpp#L69
@@ -678,7 +608,7 @@ pub enum DecodedUtf8 {
 
 /// `None` unless `bytes` is valid UTF-8 without a code point above U+00FF, and there is memory for the result.
 #[inline(always)]
-pub(super) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
+pub(crate) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
     debug_assert!(bytes[..first_non_ascii_idx].is_ascii());
     match bytes.get(first_non_ascii_idx) {
         // `None` if the caller has cut the lead byte off.
@@ -742,17 +672,41 @@ fn non_ascii_utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<
     .then_some(out)
 }
 
+/// How many bytes at the end of `bytes` more input could make a well-formed sequence.
+fn incomplete_utf8_tail_len(bytes: &[u8]) -> usize {
+    let last = &bytes[bytes.len().saturating_sub(3)..];
+    // No sequence continues with such a byte, so one starts there whatever comes before it.
+    let Some(lead) = last.iter().rposition(|&byte| byte >= 0xC0) else {
+        return 0;
+    };
+    let tail = &last[lead..];
+    if non_ascii_sequence_length(tail[0]) as usize > tail.len()
+        && convert_utf8_bytes_into_utf16(tail).sequence == Sequence::Truncated
+    {
+        tail.len()
+    } else {
+        0
+    }
+}
+
 pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH: bool>(
     bytes: &[u8],
 ) -> Result<(DecodedUtf8, [u8; 3], u8), ToUTF16Error> {
     let Some(first_non_ascii_idx) = super::first_non_ascii_usize(bytes) else {
         return Ok((DecodedUtf8::Ascii, [0; 3], 0));
     };
-    let (whole, buffered, buffered_len) = match bytes {
-        [whole @ .., lead @ (0xC2 | 0xC3)] if !FLUSH => (whole, [*lead, 0, 0], 1),
-        _ => (bytes, [0; 3], 0),
+    let buffered_len = if FLUSH {
+        0
+    } else {
+        incomplete_utf8_tail_len(bytes)
     };
-    if let Some(latin1) = utf8_to_latin1(whole, first_non_ascii_idx) {
+    let (bytes, tail) = bytes.split_at(bytes.len() - buffered_len);
+    let mut buffered = [0; 3];
+    buffered[..buffered_len].copy_from_slice(tail);
+    let buffered_len = u8::try_from(buffered_len).expect("int cast");
+    // Another thread may have written a lead byte in front of it since.
+    let first_non_ascii_idx = first_non_ascii_idx.min(bytes.len());
+    if let Some(latin1) = utf8_to_latin1(bytes, first_non_ascii_idx) {
         return Ok((DecodedUtf8::Latin1(latin1), buffered, buffered_len));
     }
 
@@ -778,7 +732,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
                     bytes.len(),
                     out_length
                 );
-                return Ok((DecodedUtf8::Utf16(out), [0; 3], 0));
+                return Ok((DecodedUtf8::Utf16(out), buffered, buffered_len));
             }
 
             // SAFETY: simdutf converts sequentially and the first error is at or
@@ -806,7 +760,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         .try_reserve(remaining.len())
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
 
-    let mut non_ascii: Option<u32> = Some(0);
+    let mut non_ascii = first_non_ascii(remaining);
     while let Some(i) = non_ascii {
         let i = i as usize;
         {
@@ -814,40 +768,10 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
             remaining = &remaining[i..];
         }
 
-        let sequence: [u8; 4] = match remaining.len() {
-            0 => unreachable!(),
-            1 => [remaining[0], 0, 0, 0],
-            2 => [remaining[0], remaining[1], 0, 0],
-            3 => [remaining[0], remaining[1], remaining[2], 0],
-            _ => remaining[..4].try_into().expect("infallible: size matches"),
-        };
-
-        let converted_length = non_ascii_sequence_length(sequence[0]);
-
-        let converted =
-            convert_utf8_bytes_into_utf16_with_length(sequence, converted_length, remaining.len());
-
-        if !FLUSH {
-            if converted.fail
-                && converted.can_buffer
-                && (converted_length as usize) > remaining.len()
-            {
-                let buffered: [u8; 3] = match remaining.len() {
-                    1 => [remaining[0], 0, 0],
-                    2 => [remaining[0], remaining[1], 0],
-                    3 => [remaining[0], remaining[1], remaining[2]],
-                    _ => unreachable!(),
-                };
-                return Ok((
-                    DecodedUtf8::Utf16(output),
-                    buffered,
-                    u8::try_from(remaining.len()).expect("int cast"),
-                ));
-            }
-        }
+        let converted = convert_utf8_bytes_into_utf16(remaining);
 
         if FAIL_IF_INVALID {
-            if converted.fail {
+            if converted.failed() {
                 debug_assert!(converted.code_point == unicode_replacement);
                 return Err(ToUTF16Error::InvalidByteSequence);
             }
@@ -871,7 +795,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         bytes.len(),
         output.len()
     );
-    Ok((DecodedUtf8::Utf16(output), [0; 3], 0))
+    Ok((DecodedUtf8::Utf16(output), buffered, buffered_len))
 }
 
 #[inline]
@@ -893,7 +817,7 @@ fn utf16_codepoint_with_fffd_and_first_input_char(char: u16, input: &[u16]) -> U
         let c1 = input[1];
         if !u16_is_trail(c1) {
             return UTF16Replacement {
-                fail: true,
+                sequence: Sequence::Invalid,
                 len: 1,
                 code_point: unicode_replacement,
                 is_lead: true,
@@ -909,7 +833,7 @@ fn utf16_codepoint_with_fffd_and_first_input_char(char: u16, input: &[u16]) -> U
     } else if u16_is_trail(char) {
         // return error.UnexpectedSecondSurrogateHalf;
         UTF16Replacement {
-            fail: true,
+            sequence: Sequence::Invalid,
             len: 1,
             code_point: unicode_replacement,
             ..Default::default()
@@ -1003,11 +927,6 @@ static CP1252_TO_UTF16_CONVERSION_TABLE: [u16; 256] = [
 fn cp1252_to_codepoint_bytes_assume_not_ascii16(char: u32) -> u16 {
     CP1252_TO_UTF16_CONVERSION_TABLE[(char as u8) as usize]
 }
-
-// `copy_utf16_into_utf8` (the non-generic wrapper) lives canonically in
-// `crate::strings_impl`; re-exported at `crate::string::immutable`. The
-// `_impl<const ALLOW_TRUNCATED>` variant below is what hot paths
-// (encoding.rs, Sink.rs, websocket_client.rs) call directly.
 
 /// Q: What does the `allow_truncated_utf8_sequence` parameter do?
 /// A: If the output buffer can't fit everything, this function will write
@@ -1205,7 +1124,7 @@ pub fn element_length_utf8_into_utf16(utf8: &[u8]) -> usize {
 
 pub fn wtf8_sequence(code_point: u32) -> [u8; 4] {
     match code_point {
-        0..=0x7f => [u8::try_from(code_point).expect("int cast"), 0, 0, 0],
+        0..=0x7f => code_point.to_le_bytes(),
         0x80..=0x7ff => [
             (0xc0 | (code_point >> 6)) as u8,
             (0x80 | (code_point & 0x3f)) as u8,

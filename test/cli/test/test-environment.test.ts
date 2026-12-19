@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, Heap, tempDir } from "harness";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -67,11 +67,15 @@ const logEnvironment = `
   });
 `;
 
-async function bunTest(cwd: string, ...args: string[]) {
+function bunTest(cwd: string, ...args: string[]) {
+  return bunTestWithEnv({}, cwd, ...args);
+}
+
+async function bunTestWithEnv(env: Record<string, string>, cwd: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", ...args],
     cwd,
-    env: { ...bunEnv, NODE_PATH: undefined },
+    env: { ...bunEnv, NODE_PATH: undefined, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -1022,6 +1026,361 @@ describe.concurrent("test environment", () => {
     }
   });
 
+  describe("the windows that happy-dom holds", () => {
+    // As in happy-dom 18 and later: it holds a window until that's destroyed, which window.close() doesn't do to this one.
+    const holdsWindows = (abort = "async () => {}", extension = "js") => ({
+      "node_modules/happy-dom/package.json": JSON.stringify({ name: "happy-dom", main: `lib/index.${extension}` }),
+      [`node_modules/happy-dom/lib/window/WindowBrowserContext.${extension}`]: `
+        exports.browserFrames = Symbol("browserFrames");
+        exports.default = class { static [exports.browserFrames] = new Map(); };`,
+      [`node_modules/happy-dom/lib/index.${extension}`]: `
+        const { default: WindowBrowserContext, browserFrames } = require("./window/WindowBrowserContext.${extension}");
+        const frames = WindowBrowserContext[browserFrames];
+        class HTMLElement {}
+        // The heap snapshot has no edges for what require.cache holds.
+        globalThis.keptByPackage = HTMLElement;
+        let aborts = 0, finish;
+        exports.PropertySymbol = { browserFrames };
+        exports.Window = class Window {
+          constructor(options) {
+            frames.set(this, options);
+            this.document = {};
+            this.HTMLElement = HTMLElement;
+            this.Window = Window;
+            this.location = new URL("http://a/");
+            this.URL = class URLOfWindow extends require("node:url").URL {};
+            this.Float32Array = Float32Array;
+            this.held = () => [...frames.values()].filter(Boolean).length;
+            this.finishAborting = () => finish?.();
+            this.closed = false;
+            this.closeNow = () => void (this.closed = frames.delete(this));
+            this.close = () => {};
+            this.happyDOM = { abort: ${abort}, close: async () => console.log("destroys, which calls code of the file") };
+          }
+        };`,
+      "bunfig.toml": `[test]\nenvironment = "happy-dom"\n`,
+    });
+    const file = `
+      import { test } from "bun:test";
+      test("sees, then changes", async () => {
+        finishAborting();
+        await new Promise(setImmediate);
+        console.log(held(), location.constructor.name, Float32Array.name);
+        HTMLElement.prototype.focus = () => {};
+        globalThis.Float32Array = class Replaced {};
+        new Window({});
+      });`;
+    const files = { "1.test.js": file, "2.test.js": file };
+    const onlyItsOwn = "1 URL Float32Array";
+
+    describe.each(["--isolate", "--isolate=modules"])("%s", flag => {
+      test.each(["js", "cjs"])("are let go without being destroyed: index.%s", async extension => {
+        using dir = tempDir("test-environment", { ...holdsWindows(undefined, extension), ...files });
+        const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+        expect(stdout).toEqual([onlyItsOwn, onlyItsOwn]);
+        expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+        expect(exitCode).toBe(0);
+      });
+
+      test("are there until their tasks are aborted", async () => {
+        using dir = tempDir("test-environment", {
+          ...holdsWindows(`async () => { await Promise.resolve(); console.log("aborted", this.held()); }`),
+          "1.test.js": file,
+        });
+        const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+        expect(stdout).toEqual([onlyItsOwn, "aborted 2"]);
+        expect(summary(stderr)).toEqual(["1 pass", "0 fail"]);
+        expect(exitCode).toBe(0);
+      });
+
+      test.each([
+        ["fails", `() => (aborts++ ? undefined : Promise.reject(new Error("abort")))`],
+        ["ends during the next file", `() => (aborts++ ? undefined : new Promise(resolve => (finish = resolve)))`],
+      ])("are those of the file after aborting %s", async (_, abort) => {
+        using dir = tempDir("test-environment", { ...holdsWindows(abort), ...files });
+        const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+        expect(stdout).toEqual([onlyItsOwn, onlyItsOwn]);
+        expect(summary(stderr)).toEqual(["2 pass", "0 fail", "1 error"]);
+        expect(exitCode).toBe(1);
+      });
+    });
+
+    test("--isolate: don't keep the global of a file alive", async () => {
+      using dir = tempDir("test-environment", {
+        ...holdsWindows(),
+        ...files,
+        "3.test.js": `// ${VITEST} node
+          import { generateHeapSnapshotForDebugging } from "bun:jsc";
+          import { test } from "bun:test";
+          ${Heap}
+          test("globals", () => console.log(new Heap({ followers: false }).pathsTo("GlobalObject").join("\\n")), 60_000);`,
+      });
+      // An in-flight JIT compilation roots the code it compiles, which would show up in the snapshot.
+      const { stdout, stderr, exitCode } = await bunTestWithEnv(
+        { BUN_JSC_useConcurrentJIT: "0" },
+        String(dir),
+        "--isolate",
+      );
+      // The global of the last file and the one that the package is loaded into.
+      expect(stdout).toEqual([onlyItsOwn, onlyItsOwn, ...Array(2).fill("root(ProtectedValues) GlobalObject")]);
+      expect(summary(stderr)).toEqual(["3 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("--isolate=modules: read what a preload assigned while --rerun-each opens another for the file", async () => {
+      using dir = tempDir("test-environment", {
+        ...holdsWindows(),
+        "preload.js": `globalThis.Float32Array = class OfPreload {};`,
+        "1.test.js": `
+          import { test } from "bun:test";
+          test("closes", () => {
+            console.log(Float32Array.name);
+            closeNow();
+          });`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(
+        String(dir),
+        "--preload=./preload.js",
+        "--rerun-each=2",
+        "--isolate=modules",
+      );
+      expect(stdout).toEqual(["OfPreload", "OfPreload"]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test.each([[], ["--isolate"], ["--isolate=modules"]])(
+    "what a file makes is an instance of the classes that happy-dom sees: %s",
+    async (...args) => {
+      const file = `
+        import { expect, test } from "bun:test";
+        import * as url from "node:url";
+        const values = {
+          Buffer: Buffer.from("a"),
+          Date: new Date(0),
+          Error: new TypeError("a"),
+          Promise: (async () => {})(),
+          ReadableStream: new ReadableStream(),
+          RegExp: /a/,
+          URL: new url.URL("http://a/"),
+          URLSearchParams: new url.URLSearchParams("a"),
+        };
+        test.each(Object.keys(values))("%s", name => {
+          expect(Object.keys(values).filter(other => isInstance(values[other], name))).toEqual([name]);
+          expect(isInstance(ownInstance(name), name)).toBe(true);
+          expect(isInstanceOfSubclass(values[name], name)).toBe(false);
+          expect([null, undefined, 1, "a", {}].filter(value => isInstance(value, name))).toEqual([]);
+        });`;
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "node_modules/happy-dom/index.js": `
+          const classes = { Buffer, Date, Error, Promise, ReadableStream, RegExp, URL, URLSearchParams };
+          exports.Window = class Window {
+            document = {};
+            happyDOM = { cancelAsync() {} };
+            isInstance = (value, name) => value instanceof classes[name];
+            isInstanceOfSubclass = (value, name) => value instanceof class extends classes[name] {};
+            ownInstance = name => Object.create(classes[name].prototype);
+          };`,
+        "bunfig.toml": `[test]\nenvironment = "happy-dom"\n`,
+        "1.test.js": file,
+        "2.test.js": file,
+      });
+      const { stderr, exitCode } = await bunTest(String(dir), ...args);
+      expect(summary(stderr)).toEqual(["16 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  describe("the classes that the windows of happy-dom share", () => {
+    const sharesClasses = (abort = "async () => {}") => ({
+      ...fakePackages,
+      "node_modules/happy-dom/index.js": `
+        class Node { remove() {} get nodeName() { return "node"; } static ELEMENT_NODE = 1; }
+        class HTMLElement extends Node { focus() {} }
+        class Text extends Node {}
+        class History { back() {} }
+        const NodeFilter = { SHOW_ALL: -1 };
+        exports.Window = class Window {
+          document = {};
+          happyDOM = { abort: ${abort} };
+          closed = false;
+          close() {}
+          closeNow = () => void (this.closed = true);
+          WritableStream = require("node:stream").Writable;
+          Uint8Array = Uint8Array;
+          HTMLElement = HTMLElement;
+          Text = class extends Text {};
+          history = new History();
+          NodeFilter = NodeFilter;
+          Window = Window;
+        };`,
+      "bunfig.toml": `[test]\nenvironment = "happy-dom"\n`,
+      "preload.js": `HTMLElement.prototype.preloads = (HTMLElement.prototype.preloads ?? 0) + 1;`,
+    });
+    const file = `
+      import { test } from "bun:test";
+      test("sees, then changes", () => {
+        const Node = Object.getPrototypeOf(HTMLElement);
+        const symbol = Symbol.for("patched");
+        const added = [
+          HTMLElement, HTMLElement.prototype, HTMLElement.prototype.focus, Node.prototype, Object.getPrototypeOf(Text.prototype),
+          Object.getPrototypeOf(history), NodeFilter, Window.prototype, Uint8Array.prototype,
+        ];
+        console.log(
+          added.map(object => Number(Object.hasOwn(object, symbol))).join(""),
+          HTMLElement.prototype.focus.name,
+          typeof Node.prototype.remove,
+          new HTMLElement().nodeName,
+          Node.ELEMENT_NODE,
+          NodeFilter.SHOW_ALL,
+          HTMLElement.prototype.preloads,
+        );
+        HTMLElement.prototype.focus = function patched() {};
+        added.push(HTMLElement.prototype.focus);
+        for (const object of added) Object.defineProperty(object, symbol, { value: true });
+        delete Node.prototype.remove;
+        Object.defineProperty(Node.prototype, "nodeName", { get: () => "patched" });
+        Node.ELEMENT_NODE = 2;
+        NodeFilter.SHOW_ALL = 0;
+      });`;
+    const files = { "1.test.js": file, "2.test.js": file, "3.test.js": file };
+    const untouched = "000000000 focus function node 1 -1 1";
+    const changed = "111111111 patched undefined patched 2 0 1";
+
+    test.each([
+      [["--isolate"], [untouched, untouched, untouched]],
+      [["--isolate=modules"], [untouched, untouched, untouched]],
+      [[], [untouched, changed, changed]],
+    ])("are as the package made them for each isolated file: %j", async (flags, seen) => {
+      using dir = tempDir("test-environment", { ...sharesClasses(), ...files });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--preload=./preload.js", ...flags);
+      expect(stdout).toEqual(seen);
+      expect(summary(stderr)).toEqual(["3 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("--isolate: also with two copies of the package, which share builtins", async () => {
+      const shares = sharesClasses();
+      using dir = tempDir("test-environment", {
+        ...shares,
+        "b/node_modules/happy-dom/package.json": shares["node_modules/happy-dom/package.json"],
+        "b/node_modules/happy-dom/index.js": shares["node_modules/happy-dom/index.js"],
+        "a/1.test.js": file,
+        "b/2.test.js": file,
+        "b/3.test.js": file,
+        "c/4.test.js": file,
+      });
+      const paths = ["./a/1.test.js", "./b/2.test.js", "./b/3.test.js", "./c/4.test.js"];
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--preload=./preload.js", "--isolate", ...paths);
+      expect(stdout).toEqual([untouched, untouched, untouched, untouched]);
+      expect(summary(stderr)).toEqual(["4 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test.each(["--isolate", "--isolate=modules"])(
+      "keep what a preload patched while --rerun-each opens another window for the file: %s",
+      async flag => {
+        const closes = `
+          import { test } from "bun:test";
+          test("closes", () => {
+            console.log(HTMLElement.prototype.preloads, closed);
+            closeNow();
+          });`;
+        using dir = tempDir("test-environment", {
+          ...sharesClasses(),
+          "1.test.js": closes,
+          "2.test.js": closes,
+        });
+        const { stdout, stderr, exitCode } = await bunTest(
+          String(dir),
+          "--preload=./preload.js",
+          "--rerun-each=2",
+          flag,
+        );
+        expect(stdout).toEqual(["1 false", "1 false", "1 false", "1 false"]);
+        expect(summary(stderr)).toEqual(["4 pass", "0 fail"]);
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test("--isolate: also when the closed window finishes closing during the next run of the file", async () => {
+      const shares = sharesClasses();
+      using dir = tempDir("test-environment", {
+        ...shares,
+        "node_modules/happy-dom/index.js": `${shares["node_modules/happy-dom/index.js"]}
+          const { Window } = exports;
+          let finish, aborts = 0;
+          exports.Window = class extends Window {
+            happyDOM = { abort: () => (aborts++ ? undefined : new Promise(resolve => (finish = resolve))) };
+            finishClosing = () => finish?.();
+          };`,
+        "1.test.js": `
+          import { test } from "bun:test";
+          test("closes", async () => {
+            finishClosing();
+            await new Promise(setImmediate);
+            console.log(HTMLElement.prototype.preloads);
+            closeNow();
+          });`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(
+        String(dir),
+        "--preload=./preload.js",
+        "--rerun-each=2",
+        "--isolate",
+      );
+      expect(stdout).toEqual(["1", "1"]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail", "1 error"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.each(["--isolate", "--isolate=modules"])("keep a method that cannot be put back: %s", async flag => {
+      using dir = tempDir("test-environment", {
+        ...sharesClasses(),
+        "1.test.js": `
+          import { test } from "bun:test";
+          test("freezes", () => {
+            HTMLElement.prototype.focus = function patched() {};
+            Object.freeze(HTMLElement.prototype);
+          });`,
+        "2.test.js": `
+          import { test } from "bun:test";
+          test("calls", () => console.log(HTMLElement.prototype.focus.name));`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+      expect(stdout).toEqual(["patched"]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("--isolate=modules: do not include those of a builtin module, which is shared as it is without a DOM", async () => {
+      const counts = `
+        import { test } from "bun:test";
+        import { Writable } from "node:stream";
+        test("counts", () => console.log((Writable.prototype.files = (Writable.prototype.files ?? 0) + 1)));`;
+      using dir = tempDir("test-environment", {
+        ...sharesClasses(),
+        "1.test.js": counts,
+        "2.test.js": `// ${VITEST} node\n${counts}`,
+        "3.test.js": counts,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate=modules");
+      expect(stdout).toEqual(["1", "2", "3"]);
+      expect(summary(stderr)).toEqual(["3 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test.each(["--isolate", "--isolate=modules"])("also after a window that never closed: %s", async flag => {
+      using dir = tempDir("test-environment", { ...sharesClasses("() => new Promise(() => {})"), ...files });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--preload=./preload.js", flag);
+      expect(stdout).toEqual([untouched, untouched, untouched]);
+      expect(summary(stderr)).toEqual(["3 pass", "0 fail", "3 errors"]);
+      expect(exitCode).toBe(1);
+    });
+  });
+
   test("--isolate: a file that leaves fake timers on does not keep its window from closing", async () => {
     using dir = tempDir("test-environment", {
       ...fakePackages,
@@ -1044,6 +1403,46 @@ describe.concurrent("test environment", () => {
     });
     const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
     expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["close happy-dom#1", "2.test.js node "]);
+    expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("--isolate: a task that the last test of a file queued runs while the file still has its window", async () => {
+    using dir = tempDir("test-environment", {
+      ...fakePackages,
+      // As in the real happy-dom, abort() waits on a timer, so the event loop turns while the window closes.
+      "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+        const { setTimeout } = globalThis;
+        const { Window } = exports;
+        exports.Window = class extends Window {
+          constructor(...args) {
+            super(...args);
+            this.happyDOM.abort = () => new Promise(resolve => setTimeout(resolve, 1));
+          }
+        };`,
+      "1.test.js": `// ${VITEST} happy-dom
+        import { test } from "bun:test";
+        test("queues a task", async () => {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = () => {
+            console.log("task", typeof document);
+            port1.close();
+          };
+          await new Promise(resolve => {
+            setTimeout(() => {
+              port2.postMessage(0);
+              resolve();
+            }, 0);
+          });
+        });`,
+      "2.test.js": logEnvironment,
+    });
+    const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+    expect(stdout.filter(line => !line.startsWith("open "))).toEqual([
+      "task object",
+      "close happy-dom#1",
+      "2.test.js node ",
+    ]);
     expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
     expect(exitCode).toBe(0);
   });
@@ -1156,6 +1555,325 @@ describe.concurrent("test environment", () => {
     expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["object", "undefined"]);
     expect(summary(stderr)).toEqual(["2 pass", "0 fail", "1 error"]);
     expect(exitCode).toBe(1);
+  });
+
+  // With --isolate no other file runs on a file's global, so the names of its window are never taken off it.
+  describe("the names of a window stay on the global of its file", () => {
+    // --parallel prints its workers' stdout on stderr.
+    test.each(["--isolate", "--parallel=2"])(
+      "%s: a timer that a file left pending runs with the file's document while the window closes",
+      async flag => {
+        using dir = tempDir("test-environment", {
+          ...fakePackages,
+          // Like the real happy-dom, abort() settles after the runner turned the event loop. Here, when the file's timer ran.
+          "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+            const { Window } = exports;
+            exports.Window = class extends Window {
+              constructor(...args) {
+                super(...args);
+                const { promise, resolve } = Promise.withResolvers();
+                this.document.leftTimerRan = resolve;
+                this.happyDOM.abort = () => promise;
+              }
+            };`,
+          "1.test.js": `// ${VITEST} happy-dom
+            import { test } from "bun:test";
+            test("leaves a timer", async () => {
+              const page = document;
+              await new Promise(resolve => {
+                setTimeout(() => {
+                  setTimeout(() => {
+                    console.log("timer", typeof document);
+                    page.leftTimerRan();
+                  }, 0);
+                  resolve();
+                }, 0);
+              });
+            });`,
+          "2.test.js": logEnvironment,
+        });
+        const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+        expect([...stdout, ...stderr.split("\n")].filter(line => /^(?:timer|close) /.test(line))).toEqual([
+          "timer object",
+          "close happy-dom#1",
+        ]);
+        expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test.each(["--isolate", "--isolate=modules"])(
+      "%s: an animation loop that a pending timer starts does not keep the window from closing",
+      async flag => {
+        using dir = tempDir("test-environment", {
+          ...fakePackages,
+          // Like the real happy-dom, abort() cancels the frames there are, and settles once there are none.
+          "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+            const { setTimeout, clearTimeout } = globalThis;
+            const { Window } = exports;
+            exports.Window = class extends Window {
+              constructor(...args) {
+                super(...args);
+                let frame;
+                let settle = [];
+                const check = () => setTimeout(() => frame || settle.forEach(resolve => resolve()), 1);
+                this.requestAnimationFrame = callback => {
+                  frame = setTimeout(() => {
+                    frame = undefined;
+                    callback();
+                    check();
+                  }, 1);
+                };
+                this.happyDOM.abort = () => {
+                  clearTimeout(frame);
+                  frame = undefined;
+                  check();
+                  return new Promise(resolve => settle.push(resolve));
+                };
+              }
+            };`,
+          "1.test.js": `// ${VITEST} happy-dom
+            import { test } from "bun:test";
+            test("environment", () => {
+              // Animation libraries look it up once, too.
+              const request = requestAnimationFrame;
+              setTimeout(function loop() {
+                request(loop);
+              }, 0);
+            });`,
+          "2.test.js": logEnvironment,
+        });
+        const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+        expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["close happy-dom#1", "2.test.js node "]);
+        expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test("--isolate: a request that a pending timer starts while the window closes can finish", async () => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        // Like the real happy-dom, abort() aborts the requests there are, and waits for later ones.
+        // The response takes 300 ms because only a slow one shows a close that aborts again after a while.
+        "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+          const { setTimeout } = globalThis;
+          const { Window } = exports;
+          exports.Window = class extends Window {
+            constructor(...args) {
+              super(...args);
+              let pending;
+              let settle = [];
+              this.fetch = () => {
+                pending = Promise.withResolvers();
+                setTimeout(() => {
+                  pending.resolve();
+                  settle.forEach(resolve => resolve());
+                }, 300);
+                return pending.promise;
+              };
+              this.happyDOM.abort = () => {
+                pending?.reject(new Error("aborted"));
+                return new Promise(resolve => {
+                  settle.push(resolve);
+                  setTimeout(() => pending || resolve(), 20);
+                });
+              };
+            }
+          };`,
+        "1.test.js": `// ${VITEST} happy-dom
+          import { test } from "bun:test";
+          test("environment", () => {
+            setTimeout(() => fetch("/").then(() => console.log("done", typeof document)), 0);
+          });`,
+        "2.test.js": logEnvironment,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual([
+        "done object",
+        "close happy-dom#1",
+        "2.test.js node ",
+      ]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test.each(["happy-dom", "jsdom"])("--isolate: code that a %s window calls while it closes", async name => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+          const { setTimeout } = globalThis;
+          const { Window } = exports;
+          exports.Window = class extends Window {
+            constructor(...args) {
+              super(...args);
+              const { document } = this;
+              this.happyDOM.abort = async () => {
+                document.whileClosing("abort");
+                await new Promise(resolve => setTimeout(resolve, 1));
+                document.whileClosing("after the timer of abort");
+              };
+              this.close = () => document.whileClosing("close");
+            }
+          };`,
+        "node_modules/jsdom/index.js": `${fakePackages["node_modules/jsdom/index.js"]}
+          const { JSDOM } = exports;
+          exports.JSDOM = class extends JSDOM {
+            constructor(...args) {
+              super(...args);
+              const { document } = this.window;
+              this.window.close = () => document.whileClosing("close");
+            }
+          };`,
+        "1.test.js": `// ${VITEST} ${name}
+          import { test } from "bun:test";
+          test("environment", () => {
+            document.whileClosing = step => console.log(step + ":", typeof document);
+          });`,
+        "2.test.js": logEnvironment,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual([
+        ...(name === "happy-dom" ? ["abort: object", "after the timer of abort: object"] : []),
+        "close: object",
+        "2.test.js node ",
+      ]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("--isolate: a socket that a file left open closes after the window, with the names still there", async () => {
+      const file = (name: string) => `// ${VITEST} ${name}
+        import { test } from "bun:test";
+        test("leaves a socket open", async () => {
+          const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+          await Bun.connect({
+            hostname: "127.0.0.1",
+            port: server.port,
+            socket: {
+              data() {},
+              close: () => console.log("socket closed", typeof document === "undefined" ? "node" : environment),
+            },
+          });
+        });`;
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "1.test.js": file("happy-dom"),
+        "2.test.js": file("jsdom"),
+        "3.test.js": logEnvironment,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual([
+        "abort happy-dom#1",
+        "close happy-dom#1",
+        "socket closed happy-dom#1",
+        "close jsdom#1",
+        "socket closed jsdom#1",
+        "3.test.js node ",
+      ]);
+      expect(summary(stderr)).toEqual(["3 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    // The global is set up a second time only here, so this is where the names of the closed window come off.
+    test.each([
+      ["settles", ""],
+      ["rejects", `throw new Error("cannot abort happy-dom");`],
+    ])(
+      "--isolate --rerun-each: a file that closed its window gets a new one, when the close %s",
+      async (_, rejection) => {
+        using dir = tempDir("test-environment", {
+          ...fakePackages,
+          "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+            const { Window } = exports;
+            exports.Window = class extends Window {
+              constructor(...args) {
+                super(...args);
+                const { document } = this;
+                this.close = () => (this.closed = true);
+                this.happyDOM.abort = async () => {
+                  document.whileClosing();
+                  ${rejection}
+                };
+              }
+            };`,
+          "a.test.js": `// ${VITEST} happy-dom
+            import { afterAll, test } from "bun:test";
+            document.whileClosing = () => console.log("closing", typeof document);
+            afterAll(() => close());
+            test("environment", () => console.log("test", environment));`,
+        });
+        const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate", "--rerun-each=2");
+        expect(stdout.map(line => line.split(" ").slice(0, 2).join(" "))).toEqual([
+          "open happy-dom#1",
+          "test happy-dom#1",
+          "closing object",
+          "open happy-dom#2",
+          "test happy-dom#2",
+          "closing object",
+        ]);
+        expect(summary(stderr)).toEqual(["2 pass", "0 fail", ...(rejection ? ["2 errors"] : [])]);
+        expect(exitCode).toBe(rejection ? 1 : 0);
+      },
+    );
+
+    test.each([
+      ["a comment", `// ${VITEST} happy-dom`, {}],
+      ["bunfig.toml", "", { "bunfig.toml": `[test]\nenvironment = "happy-dom"\n` }],
+    ])(
+      "--isolate --rerun-each: a name that can't be taken off globalThis fails the next run of the file (environment from %s)",
+      async (_, comment, bunfig) => {
+        using dir = tempDir("test-environment", {
+          ...fakePackages,
+          ...bunfig,
+          "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+            const { Window } = exports;
+            exports.Window = class extends Window {
+              constructor(...args) {
+                super(...args);
+                this.close = () => (this.closed = true);
+              }
+            };`,
+          "a.test.js": `${comment}
+            import { afterAll, test } from "bun:test";
+            afterAll(() => {
+              close();
+              Object.seal(globalThis);
+            });
+            test("environment", () => console.log("test", environment));`,
+        });
+        const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate", "--rerun-each=2");
+        expect(stderr).toContain(
+          `error: Cannot tear down the "happy-dom" test environment: globalThis.Request can no longer be redefined\n`,
+        );
+        expect(warnings(stderr)).toEqual([]);
+        expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["test happy-dom#1", "abort happy-dom#1"]);
+        expect(summary(stderr)).toEqual(["1 pass", "1 fail", "1 error"]);
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    test("--isolate: a file that seals globalThis still has its window closed", async () => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+          const { setTimeout } = globalThis;
+          const { Window } = exports;
+          exports.Window = class extends Window {
+            constructor(...args) {
+              super(...args);
+              this.happyDOM.abort = () => new Promise(resolve => setTimeout(resolve, 1));
+            }
+          };`,
+        "1.test.js": `// ${VITEST} happy-dom
+          import { test } from "bun:test";
+          test("happy-dom", () => void Object.seal(globalThis));`,
+        "2.test.js": logEnvironment,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["close happy-dom#1", "2.test.js node "]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("--preload", () => {
@@ -1357,8 +2075,7 @@ describe.concurrent("test environment with the real", () => {
             left: false,
             innerWidth: 1024,
             matchMedia: false,
-            // happy-dom's classes belong to the package, which a process loads once. jsdom makes them for each window.
-            prototype: ${name === "happy-dom"},
+            prototype: false,
             documentOfA: false,
             sameDocument: false,
             window: true,
@@ -1909,6 +2626,61 @@ describe.concurrent("test environment with the real", () => {
     },
   );
 
+  test.each([[], ["--isolate"], ["--isolate=modules"]])(
+    "happy-dom: takes the streams, dates and search params of a file: %s",
+    async (...args) => {
+      const file = `// ${VITEST} happy-dom
+        import { test, expect } from "bun:test";
+        import { URLSearchParams } from "node:url";
+
+        test("a stream", async () => {
+          const body = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("hi"));
+              controller.close();
+            },
+          });
+          expect(await new Response(body).text()).toBe("hi");
+        });
+
+        test("a date", () => {
+          const input = document.createElement("input");
+          input.type = "date";
+          input.valueAsDate = new Date(0);
+          expect(input.value).toBe("1970-01-01");
+        });
+
+        test("search params", () => {
+          expect(new Response(new URLSearchParams("a=1")).headers.get("content-type")).toStartWith("application/x-www-form-urlencoded");
+        });
+      `;
+      using dir = project({ "1.test.js": file, "2.test.js": file });
+      const { stderr, exitCode } = await bunTest(String(dir), ...args);
+      expect(summary(stderr)).toEqual(["6 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test("happy-dom: with --isolate a file sees nothing of what the file before it patched", async () => {
+    const file = `// ${VITEST} happy-dom
+      import { test } from "bun:test";
+      test("patches", () => {
+        const prototypes = [HTMLElement, Navigator, NodeList, Text, Document, EventTarget].flatMap(({ prototype }) => [
+          prototype,
+          Object.getPrototypeOf(prototype),
+        ]);
+        console.log(HTMLElement.prototype.focus.name, prototypes.filter(prototype => "left" in prototype).length);
+        HTMLElement.prototype.focus = function patched() {};
+        for (const prototype of prototypes) Object.defineProperty(prototype, "left", { value: 1, configurable: true });
+      });
+    `;
+    using dir = project({ "1.test.js": file, "2.test.js": file, "3.test.js": file });
+    const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+    expect(stdout).toEqual(["focus 0", "focus 0", "focus 0"]);
+    expect(summary(stderr)).toEqual(["3 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
   // React 19 calls reportError() where there is one. Node has none, so under vitest React dispatches the event itself.
   test.each(["jsdom", "happy-dom"])("%s: reportError() dispatches an error event at the window", async name => {
     using dir = project({
@@ -2002,6 +2774,57 @@ describe.concurrent("test environment with the real", () => {
     expect(verdicts(stderr)).toEqual({ "with a window": "pass", "without one": "pass" });
     expect(exitCode).toBe(0);
   });
+
+  // The window's reportError() is for the code of the file. A builtin module never calls it: under vitest, what a
+  // listener of a Node module throws is an 'uncaughtException', and the runner takes it whatever listens at the window.
+  // With --isolate a module first loads after the window has put its reportError() on globalThis.
+  test.each([
+    ["jsdom", []],
+    ["happy-dom", []],
+    ["happy-dom", ["--isolate"]],
+  ])(
+    "%s: what a listener of a builtin module throws fails the test, whatever the window hears %j",
+    async (name, args) => {
+      using dir = project({
+        "report.test.js": `// ${VITEST} ${name}
+        import { test } from "bun:test";
+        import { channel } from "node:diagnostics_channel";
+        import { once } from "node:events";
+        import net from "node:net";
+        test("a subscriber that throws", async () => {
+          window.addEventListener("error", event => event.preventDefault());
+          const dc = channel("test-environment");
+          dc.subscribe(() => {
+            throw new Error("from the subscriber");
+          });
+          dc.publish({});
+          await new Promise(resolve => setImmediate(resolve));
+        });
+        test("a 'data' listener that throws", async () => {
+          window.addEventListener("error", event => event.preventDefault());
+          const server = net.createServer(socket => socket.end("x"));
+          await once(server.listen(0, "127.0.0.1"), "listening");
+          const client = net.connect(server.address().port, "127.0.0.1");
+          client.on("data", () => {
+            throw new Error("from the 'data' listener");
+          });
+          await once(client, "close");
+          server.close();
+        });
+        test("the next test", () => {});
+      `,
+      });
+      const { stderr, exitCode } = await bunTest(String(dir), ...args);
+      expect(stderr).toContain("error: from the subscriber");
+      expect(stderr).toContain("error: from the 'data' listener");
+      expect(verdicts(stderr)).toEqual({
+        "a subscriber that throws": "fail",
+        "a 'data' listener that throws": "fail",
+        "the next test": "pass",
+      });
+      expect(exitCode).toBe(1);
+    },
+  );
 
   describe("a window closed by a file", () => {
     const file = (name: string, code: string) => `// ${VITEST} ${name}

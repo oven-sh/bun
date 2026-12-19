@@ -3,7 +3,7 @@ use crate::css_parser::compat::Feature;
 use crate::css_parser::targets::Targets;
 use crate::css_parser::{PrintErr, Printer, StyleContext, VendorPrefix};
 use crate::{CSSStringFns, IdentFns};
-type SymbolList = Vec<bun_ast::Symbol>;
+type SymbolList<'a> = Vec<bun_ast::Symbol<'a>>;
 
 use bun_collections::ArrayHashMap;
 
@@ -49,24 +49,18 @@ pub(crate) fn is_equivalent<'bump>(
                     (a_comp, b_comp)
                 {
                     break 'blk a_pe.is_equivalent(b_pe);
-                } else if matches!(
-                    (a_comp, b_comp),
-                    (Component::Any { .. }, Component::Is(_))
-                        | (Component::Is(_), Component::Any { .. })
-                        | (Component::Any { .. }, Component::Any { .. })
-                        | (Component::Is(_), Component::Is(_))
-                ) {
-                    let a_selectors = match a_comp {
-                        Component::Any { selectors, .. } => &selectors[..],
-                        Component::Is(v) => &v[..],
-                        _ => unreachable!(),
-                    };
-                    let b_selectors = match b_comp {
-                        Component::Any { selectors, .. } => &selectors[..],
-                        Component::Is(v) => &v[..],
-                        _ => unreachable!(),
-                    };
-                    break 'blk is_equivalent(a_selectors, b_selectors);
+                } else if let (
+                    Component::Any {
+                        selectors: a_list, ..
+                    }
+                    | Component::Is(a_list),
+                    Component::Any {
+                        selectors: b_list, ..
+                    }
+                    | Component::Is(b_list),
+                ) = (a_comp, b_comp)
+                {
+                    break 'blk is_equivalent(a_list, b_list);
                 } else {
                     break 'blk Component::eql(a_comp, b_comp);
                 }
@@ -200,7 +194,7 @@ const RTL_LANGS: &[&[u8]] = &[
     b"nqo", b"pnb", b"ps", b"sd", b"ug", b"ur", b"yi",
 ];
 
-fn downlevel_dir<'bump>(dir: parser::Direction, targets: &Targets) -> Component<'bump> {
+pub(crate) fn downlevel_dir<'bump>(dir: parser::Direction, targets: &Targets) -> Component<'bump> {
     // Convert :dir to :lang. If supported, use a list of languages in a single :lang,
     // otherwise, use :is/:not, which may be further downleveled to e.g. :-webkit-any.
     if !targets.should_compile_same(Feature::LangSelectorList) {
@@ -735,20 +729,20 @@ pub(crate) mod serialize {
             let mut compound = compound_;
 
             // Skip implicit :scope in relative selectors (e.g. :has(:scope > foo) -> :has(> foo))
-            if is_relative && compound.len() >= 1 && matches!(compound[0], Component::Scope) {
+            if is_relative && let [Component::Scope, rest @ ..] = compound {
                 if let Some(combinator) = combinators.next() {
                     serialize_combinator(combinator, dest)?;
                 }
-                compound = &compound[1..];
+                compound = rest;
                 is_relative = false;
             }
 
             // https://drafts.csswg.org/cssom/#serializing-selectors
-            if compound.is_empty() {
+            let Some(leading) = compound.first() else {
                 continue;
-            }
+            };
 
-            let has_leading_nesting = first && matches!(compound[0], Component::Nesting);
+            let has_leading_nesting = matches!(leading, Component::Nesting);
             let first_index: usize = if has_leading_nesting { 1 } else { 0 };
             let compound_position = if first {
                 start
@@ -770,7 +764,7 @@ pub(crate) mod serialize {
             let (can_elide_namespace, first_non_namespace) = if first_index >= compound.len() {
                 (true, first_index)
             } else {
-                match compound[0] {
+                match leading {
                     Component::ExplicitAnyNamespace
                     | Component::ExplicitNoNamespace
                     | Component::Namespace { .. } => (false, first_index + 1),
@@ -1122,22 +1116,6 @@ pub(crate) mod serialize {
         dest: &mut Printer,
         context: Option<&StyleContext>,
     ) -> Result<(), PrintErr> {
-        match pseudo_class {
-            PseudoClass::Lang { languages } => {
-                dest.write_str(b":lang(")?;
-                dest.write_comma_separated(languages.iter(), |d, lang| {
-                    d.serialize_identifier(lang)
-                })?;
-                return dest.write_str(b")");
-            }
-            PseudoClass::Dir { direction } => {
-                dest.write_str(b":dir(")?;
-                direction.to_css(dest)?;
-                return dest.write_str(b")");
-            }
-            _ => {}
-        }
-
         #[inline]
         fn write_prefixed(
             d: &mut Printer,
@@ -1253,11 +1231,8 @@ pub(crate) mod serialize {
             // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-autofill
             PseudoClass::Autofill(prefix) => write_prefixed(dest, *prefix, b"autofill")?,
 
-            PseudoClass::Local { selector } => serialize_selector(selector, dest, context, false)?,
-            PseudoClass::Global { selector } => {
-                let css_module = dest.css_module.take();
-                serialize_selector(selector, dest, context, false)?;
-                dest.css_module = css_module;
+            PseudoClass::Local { selector } | PseudoClass::Global { selector } => {
+                serialize_selector(selector, dest, context, false)?
             }
 
             // https://webkit.org/blog/363/styling-scrollbars/
@@ -1278,8 +1253,18 @@ pub(crate) mod serialize {
             }
             PseudoClass::WindowInactive => dest.write_str(b":window-inactive")?,
 
-            PseudoClass::Lang { .. } => unreachable!(),
-            PseudoClass::Dir { .. } => unreachable!(),
+            PseudoClass::Lang { languages } => {
+                dest.write_str(b":lang(")?;
+                dest.write_comma_separated(languages.iter(), |d, lang| {
+                    d.serialize_identifier(lang)
+                })?;
+                return dest.write_str(b")");
+            }
+            PseudoClass::Dir { direction } => {
+                dest.write_str(b":dir(")?;
+                direction.to_css(dest)?;
+                return dest.write_str(b")");
+            }
             PseudoClass::Custom { name } => {
                 dest.write_char(b':')?;
                 return dest.serialize_identifier(name);
@@ -1480,8 +1465,7 @@ pub(crate) mod serialize {
 }
 
 pub(crate) fn should_unwrap_is(selectors: &[parser::Selector]) -> bool {
-    if selectors.len() == 1 {
-        let first = &selectors[0];
+    if let [first] = selectors {
         if !has_type_selector(first) && is_simple(first) {
             return true;
         }

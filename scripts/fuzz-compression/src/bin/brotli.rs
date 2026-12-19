@@ -17,7 +17,7 @@ const WINDOW_BITS: usize = 2;
 const LARGE_WINDOW: usize = 6;
 const STREAM_OFFSET: usize = 9;
 /// Most qualities work on a copy of short input.
-const COPIED_BELOW: usize = 1 << 16;
+const COPIED_UP_TO: usize = 1 << 16;
 
 /// `FUZZ_QUALITIES=0,1,5`
 static QUALITIES: LazyLock<Vec<u32>> = LazyLock::new(|| match std::env::var("FUZZ_QUALITIES") {
@@ -95,9 +95,14 @@ impl Options {
         self.parameters[LARGE_WINDOW] == Some(1) && self.quality() > 2
     }
 
-    /// As in the reference, the two lowest qualities need 18.
+    /// As in the reference, the two lowest qualities announce 18.
     fn window_bits(&self) -> u32 {
-        let min = if self.quality() < 2 { 18 } else { 10 };
+        let is_first = self.parameters[STREAM_OFFSET].is_none();
+        let min = if self.quality() < 2 && is_first {
+            18
+        } else {
+            10
+        };
         self.parameters[WINDOW_BITS]
             .unwrap_or(22)
             .clamp(min, if self.is_large() { 30 } else { 24 })
@@ -179,11 +184,7 @@ fn expand(program: &[u8], options: &Options) -> (Vec<u8>, Vec<u8>) {
     while !program.0.is_empty() {
         texts::append_part(&mut program, &mut both, dictionary_len + max);
     }
-    while *race::IS_ON
-        && options.driver % 8 == 0
-        && options.quality() > 1
-        && both.len() < COPIED_BELOW
-    {
+    while *race::IS_ON && options.driver % 8 == 0 && both.len() <= COPIED_UP_TO {
         both.push(0);
         both.extend_from_within(both.len() / 3..);
     }
@@ -340,7 +341,7 @@ fn in_steps(
             it if 15 - it < options.shares[1] => EmitMetadata,
             _ => Process,
         };
-        let mut input = &piece[..];
+        let (mut input, so_far) = (&piece[..], listener.stream.len());
         loop {
             options.calls -= 1;
             let asked = match options.driver / 8 % 8 {
@@ -373,6 +374,11 @@ fn in_steps(
                 Ok(Done) => {
                     assert!(input.is_empty() && !encoder.set_parameter(0, 0));
                     listener.check(asked);
+                    // They keep nothing back but the bits of a byte that is not full.
+                    if options.quality() < 2 && options.calls > 0 {
+                        assert!(encoder.room_in_block() == 0);
+                        assert!(!piece.is_empty() || listener.stream.len() <= so_far + 2);
+                    }
                     if asked == Finish {
                         let mut again = |mut input| {
                             append_with(&mut out, 0, |it| encoder.compress(Flush, &mut input, it))

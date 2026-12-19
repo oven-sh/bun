@@ -3,7 +3,7 @@
 //! Lives in `bun_ast` so `Ast` (which holds `Vec<ImportRecord>`) is
 //! self-contained and `bun_js_printer` can drop its `bun_js_parser` dep.
 
-use crate::Range;
+use crate::{Loc, Range};
 use bun_paths::fs::Path;
 
 // Re-exported here (canonical at crate root) so callers that path through
@@ -14,7 +14,10 @@ pub struct ImportRecord<'a> {
     pub range: Range,
     pub path: Path<'a>,
     pub kind: ImportKind,
+    pub phase: ImportPhase,
     pub tag: Tag,
+    pub attributes: ImportAttributes<'a>,
+    /// The loader that `attributes` ask for. The bundler sets it to the loader of the resolved file.
     pub loader: Option<Loader>,
 
     pub source_index: Index,
@@ -27,6 +30,65 @@ pub struct ImportRecord<'a> {
     /// Pack all boolean flags into 4 bytes to reduce padding overhead.
     /// Previously 15 separate bool fields caused ~14-16 bytes of padding waste.
     pub flags: Flags,
+}
+
+/// The numbers are `JSC::ModulePhase`.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, strum::FromRepr)]
+pub enum ImportPhase {
+    #[default]
+    Evaluation = 0,
+    /// <https://github.com/tc39/proposal-defer-import-eval>
+    Defer = 1,
+    /// <https://github.com/tc39/proposal-source-phase-imports>
+    Source = 2,
+}
+
+#[derive(Copy, Clone)]
+pub struct ImportAttribute<'a> {
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+    pub key_loc: Loc,
+    pub value_loc: Loc,
+}
+
+/// The entries of `with { ... }`, or of its deprecated spelling `assert { ... }`.
+#[derive(Copy, Clone, Default)]
+pub struct ImportAttributes<'a> {
+    pub entries: &'a [ImportAttribute<'a>],
+}
+
+impl<'a> ImportAttributes<'a> {
+    pub fn find(self, key: &[u8]) -> Option<&'a ImportAttribute<'a>> {
+        self.entries.iter().rfind(|entry| entry.key == key)
+    }
+
+    pub fn has(self, key: &[u8], value: &[u8]) -> bool {
+        self.find(key).is_some_and(|entry| entry.value == value)
+    }
+
+    pub fn loader(self) -> Option<Loader> {
+        match Loader::from_type_attribute(self.find(b"type")?.value)? {
+            Loader::Sqlite if self.has(b"embed", b"true") => Some(Loader::SqliteEmbedded),
+            loader => Some(loader),
+        }
+    }
+
+    /// Those that only a plugin can give a meaning.
+    pub fn unsupported(self) -> impl Iterator<Item = &'a ImportAttribute<'a>> {
+        self.entries.iter().filter(move |entry| match entry.key {
+            b"type" => self.loader().is_none(),
+            b"embed" | b"bunBakeGraph" => false,
+            _ => true,
+        })
+    }
+}
+
+impl<'a> ImportRecord<'a> {
+    pub fn set_attributes(&mut self, attributes: ImportAttributes<'a>) {
+        self.attributes = attributes;
+        self.loader = attributes.loader();
+    }
 }
 
 bitflags::bitflags! {
@@ -79,11 +141,6 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
-        /// "import defer * as ns from 'path'" — defer evaluation of the
-        /// imported module until a property on the namespace object is
-        /// accessed. Requires `CONTAINS_IMPORT_STAR`.
-        const PHASE_DEFER = 1 << 14;
-
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.
         const IMPORTS_CHUNK = 1 << 15;
@@ -112,6 +169,35 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
+
+        /// `require()` of an ES module that has an export named "module.exports":
+        /// the call returns that export and not the namespace.
+        const RETURNS_MODULE_EXPORTS = 1 << 22;
+
+        /// Dev server: a stylesheet failed, and `path` got its path in place of the specifier.
+        const HAS_PATH_OF_FAILED_STYLESHEET = 1 << 23;
+
+        /// A page's `<link as="worker">`. If the file is bundled in a function, the page doesn't call it.
+        const IS_PRELOADED_WORKER = 1 << 24;
+
+        /// An import statement that an eager `import.meta.glob()` became.
+        const IS_FROM_GLOB = 1 << 25;
+
+        /// The source calls `require` by another name, so a path that is not found is left to run time.
+        const WAS_ALIASED_REQUIRE = 1 << 26;
+
+        /// A source phase import of a bundled WebAssembly file. Where `phase` is no longer
+        /// `Source`, the source is the default export of the module that it now imports.
+        const IMPORTS_BUNDLED_SOURCE = 1 << 27;
+
+        /// Dev server: the file passes this specifier to `import.meta.hot.accept`.
+        const IS_HOT_ACCEPTED = 1 << 28;
+
+        /// A split `import()`: the target's chunk exports the namespace object as `default`.
+        const CROSS_CHUNK_IMPORT_DEFAULT = 1 << 29;
+
+        /// An `import()` of a CommonJS module that `require()` runs again after it threw.
+        const KEEPS_ERROR_OF_COMMONJS = 1 << 30;
     }
 }
 

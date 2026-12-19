@@ -2,7 +2,7 @@
 
 The hot loops of Bun's zlib, Brotli and zstd codecs are SIMD C++, assembly and `unsafe` Rust, without bounds checks. This tool proves that they do not need any.
 
-A test tries some inputs, and a fuzzer tries many. This covers **all** inputs, sizes and numbers of iterations, including those that take a hash collision or a race with another thread. Nothing here ships, and CI does not run it.
+A test tries some inputs, and a fuzzer tries many. This covers **all** inputs, sizes and numbers of iterations, including those that take a hash collision or a race with another thread. Nothing here ships. It is too slow for CI, which [only notices](#after-a-change) if it has not been run.
 
 ## How it works
 
@@ -66,14 +66,14 @@ What `'^zlib:copy'` makes of some bugs:
 
 **Exact**: it computes what a transcription of the RFC (`kernels/*_rfc.py`) computes.
 
-After a change to a file, run its row. Each covers x64 and arm64, and all SIMD targets that have code. Times are for two cores.
+Each row covers x64 and arm64, and all SIMD targets that have code. Times are for two cores.
 
 | Code                                                                      | Property                                                              | Command                                                                | Hours      |
 | ------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------- |
 | `highway_deflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^deflate'`                                             | 3          |
 | `highway_zlib.cpp`, `highway_checksums.cpp`                               | safe                                                                  | `./prove_ir.py '^(zlib\|checksums)'`                                   | 0.3        |
 | `highway_inflate.cpp`                                                     | safe                                                                  | `./prove_ir.py '^inflate'`                                             | 3          |
-| `highway_brotli_quick.cpp` (quality 2-9)                                  | safe                                                                  | `./prove_ir.py '^brotli_quick'`                                        | 4          |
+| `highway_brotli_quick.cpp` (quality 0-9)                                  | safe                                                                  | `./prove_ir.py '^brotli_quick'`                                        | 4          |
 | `highway_brotli.cpp` (10-11)                                              | safe                                                                  | `./prove_ir.py '^brotli_encoder'`                                      | 0.2        |
 | `highway_zstd_stages.cpp` (level 1-4, entropy coding), `highway_zstd.cpp` | safe                                                                  | `./prove_ir.py '^zstd_(search\|encoder)'`                              | 3          |
 | `highway_zstd_ladder.cpp` (5-22)                                          | safe                                                                  | `./prove_ir.py '^zstd_ladder'`                                         | 4          |
@@ -87,7 +87,7 @@ After a change to a file, run its row. Each covers x64 and arm64, and all SIMD t
 - The safe Rust around the kernels (but for the row above), and the bindings in `src/runtime` and `src/http`.
 - That the Brotli 2-9 encoder never trips an `assert!` of its wrapper, and `Words::shared`, `Spare::size` and `Drop` in that.
 - Stack sizes, timing and speculative execution.
-- It compiles for Linux, with its own copy of the flags that matter (`prover/ir/build.py`), such as `-fwrapv`. Keep them in step with `scripts/build/flags.ts`.
+- Other systems than Linux, and the precompiled header. The flags are in `prover/flags.json`, which a source lint compares with those of the build.
 
 ## Why believe it
 
@@ -106,11 +106,21 @@ A green run is only as good as the prover (`prover/`, 9,000 lines), the solvers,
 On Linux x64, after `bun bd`, with LLVM's tools, `qemu-aarch64` and an arm64 sysroot in `/usr/aarch64-linux-gnu`:
 
 ```sh
-pip install z3-solver bitwuzla capstone pyelftools
-./prove_ir.py '^zlib:copy_match/x64'
+pip install -r requirements.txt
+./prove_ir.py '^zlib:copy_match/x64' --module zlib
 ```
 
-The argument is a regular expression for the names of kernels. The exit code is 0 if all is proved. `PROVE_TIMEOUT` (seconds for a query, the times above are with 600), `PROVE_BUILD_DIR` (one for each run at a time), `PROVE_SOLVER=z3` and `BUN_CODEGEN_DIR` change the defaults.
+The argument is a regular expression for the names of kernels. `--module` saves compiling what other files in `kernels/` are about. The exit code is 0 if all is proved. With `PROVE_CACHE=<directory>/<file>`, what has been proved once is not proved again. `PROVE_TIMEOUT` (seconds for a query), `PROVE_RETRIES`, `PROVE_BUILD_DIR` (one for each run at a time), `PROVE_SOLVER=z3` and `BUN_CODEGEN_DIR` change the defaults.
+
+## After a change
+
+`proved.json` has a hash of each file with code that is proved, without comment lines and indentation. A source lint compares them with the files. `./update.py` proves what depends on the files that have changed, on all cores, and writes the new hashes.
+
+- It needs Linux on x64, and AVX-512 for `checksums` and `zstd_encoder`. If you cannot run it, set the hash to `null`. The lint passes then, the reviewer sees it, and the next run catches up.
+- It remembers what is proved in `build/prove-kernels/proved`, by the formula, the solvers and the code that asks them (`DECIDERS` in `prover/proved.py`), and only asks the solvers what is new. On 32 cores, everything takes 2.5 hours the first time and 25 minutes the second, and the kernels of one file 5 to 60 minutes and then 1 to 10.
+- What is `unknown` is tried with four times the time, and then with z3. Running it again goes on from there.
+- Run `./update.py --all` after an upgrade of LLVM, Rust or Highway, or a change to the prover, its `flags.json`, a specification, `highway_dispatch.h` or what the kernels use of `src/highway/lib.rs`, `bun_pod` and `bun_core`. The lint does not look at these.
+- `minutes.txt` has the time for a kernel, from the first pattern that matches. It only serves to balance the jobs.
 
 ## When it fails
 

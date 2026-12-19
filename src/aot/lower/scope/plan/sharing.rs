@@ -2,7 +2,8 @@ use bun_sema::bind::{CodeUnit, InitialState, ScopeId, ScopeKind, SymbolId};
 use bun_sema::check::aot::ClassRef;
 use bun_sema::hir::{ExprId, FnKind};
 use bun_sema::program::Sym;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use super::loop_updates::is_stored_only_by_own_loop_update;
@@ -11,7 +12,7 @@ use super::{BindingSharing, Context, NormalizedUses};
 use crate::ir::{ClassSlot, VariableKey};
 use crate::lower::captures::{CapturedBinding, is_initialized_before};
 use crate::lower::class;
-use crate::lower::scope::analysis::{find_by_key, sort_unique};
+use crate::lower::scope::analysis::sort_unique;
 use crate::lower::scope::dead_zone::find_constant_initializer;
 use crate::lower::scope::{
     BindingForm, BindingRef, Initialization, ScopeSlot, WalkedFunctionId, order_by_number,
@@ -32,7 +33,7 @@ fn find_registries(
     let held = variables.iter().zip(answers).filter(|it| it.1);
     let held = held.map(|(&(scope, symbol), _)| (scope, BindingRef::Symbol(symbol)));
     let mut registries: Vec<(ScopeId, BindingRef)> = held.collect();
-    registries.sort_unstable();
+    registries.sort_numbers();
     registries
 }
 
@@ -59,7 +60,7 @@ pub(super) fn compute_sharing(
         BindingRef::Slot(..) => forms.len(),
     });
     let first_slot = by_binding.partition_point(|entry| matches!(entry.0, BindingRef::Symbol(_)));
-    by_binding[first_slot..].sort_unstable();
+    by_binding[first_slot..].sort_numbers();
     let mut sharing = BindingSharing::default();
     let mut may_hold_registries: Vec<(ScopeId, SymbolId)> = Vec::new();
     for mut run in by_binding.chunk_by(|first, second| first.0 == second.0) {
@@ -131,9 +132,7 @@ pub(super) fn compute_sharing(
             }
         }
     }
-    sharing
-        .captured
-        .sort_unstable_by_key(|captured| captured.binding);
+    sharing.captured.sort_by_number(|captured| captured.binding);
     let registries = find_registries(context, &may_hold_registries);
     hold_in_every_closure(context, &registries, &mut sharing.captured_uses);
     sharing.registries = registries;
@@ -145,10 +144,10 @@ pub(super) fn compute_sharing(
         sharing.captured_uses =
             order_by_number(captured_uses, function_count, |(user, _)| user.index());
     } else {
-        sharing.captured_uses.sort_unstable();
+        sharing.captured_uses.sort_numbers();
     }
     sharing.variables.shared_sort_unstable();
-    sharing.shared.sort_unstable();
+    sharing.shared.sort_numbers();
     sharing
 }
 
@@ -198,7 +197,7 @@ fn describe_captured_binding(
             precedes_hoisted_functions: false,
         });
     }
-    let is_entered_once_per_instance = context.has_instances
+    let is_entered_once_per_instance = context.instances.is_some()
         && context.is_entered_once_per_instance(context.scope_of(binding))
         && !matches!(binding, BindingRef::Slot(_, ScopeSlot::ModuleInstance));
     CapturedBinding {
@@ -332,9 +331,11 @@ pub(super) fn is_immutable(context: &Context<'_, '_>, binding: BindingRef) -> bo
             slot @ (ClassSlot::ClassObject
             | ClassSlot::ClassToken
             | ClassSlot::ComputedKey(_)
-            | ClassSlot::PrivateMethod(_)),
+            | ClassSlot::PrivateMethod(_)
+            | ClassSlot::TokenOfMorePrivateNames(_)),
         ) => !class::is_filled_by_decorators(context.input.hir, slot),
-        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState) => false,
+        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState)
+        | ScopeSlot::TemplateObject(_) => false,
         _ => true,
     }
 }
@@ -401,7 +402,8 @@ fn create_variable_key(context: &Context<'_, '_>, binding: BindingRef) -> Option
             | ScopeSlot::WithObject
             | ScopeSlot::EvalVariables
             | ScopeSlot::ParameterEvalVariables
-            | ScopeSlot::ModuleInstance,
+            | ScopeSlot::ModuleInstance
+            | ScopeSlot::TemplateObject(_),
         ) => None,
     }
 }
@@ -427,7 +429,8 @@ fn find_initialization(context: &Context<'_, '_>, binding: BindingRef) -> Option
             ClassSlot::ClassObject
             | ClassSlot::ClassToken
             | ClassSlot::ComputedKey(_)
-            | ClassSlot::PrivateMethod(_),
+            | ClassSlot::PrivateMethod(_)
+            | ClassSlot::TokenOfMorePrivateNames(_),
         ) => {
             let time = find_by_key(&walk.slot_initializations, (scope, slot))?;
             Some(Initialization {
@@ -457,7 +460,7 @@ fn collect_exported_symbols(context: &Context<'_, '_>, forms: &[BindingForm]) ->
         body_scopes.push(context.file_scope);
     }
     if !body_scopes.is_empty() {
-        body_scopes.sort_unstable();
+        body_scopes.sort_numbers();
         let commonjs = input.modules.commonjs();
         for (symbol, &form) in (0..).map(SymbolId).zip(forms) {
             if form == BindingForm::Stored

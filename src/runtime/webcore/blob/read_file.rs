@@ -5,12 +5,10 @@ use core::mem::MaybeUninit;
 use scopeguard::ScopeGuard;
 
 #[cfg(not(windows))]
-use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step, Target};
+use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step};
+use crate::webcore::blob::{Blob, SizeType, Store};
 #[cfg(not(windows))]
-use crate::webcore::blob::store::Data;
-use crate::webcore::blob::{Blob, SizeType};
-#[cfg(not(windows))]
-use crate::webcore::blob::{MAX_SIZE, Store};
+use crate::webcore::blob::{MAX_SIZE, part_of_file, part_of_pipe};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -20,7 +18,6 @@ use bun_io::fd_wait::{Interest, JobFd};
 #[cfg(not(windows))]
 use bun_jsc as jsc;
 use bun_jsc::{AnyPromise, JSGlobalObject, JSPromiseStrong, JSValue, JsResult, SystemError};
-#[cfg(not(windows))]
 use bun_ptr::RefPtr;
 #[cfg(not(windows))]
 use bun_sys::Fd;
@@ -36,8 +33,8 @@ pub(crate) use super::windows::ReadFile;
 /// Modelled as a trait so each instantiation monomorphizes.
 pub(crate) trait ReadFileToJs {
     fn from_owned(b: &Blob, g: &JSGlobalObject, by: Box<[u8]>) -> JsResult<JSValue>;
-    /// SAFETY: `by` is a view of the store backing `b`.
-    unsafe fn from_store(b: &Blob, g: &JSGlobalObject, by: *mut [u8]) -> JsResult<JSValue>;
+    /// `b` has no store attached, and `store` owns the bytes downloaded from S3.
+    fn from_store(b: &Blob, g: &JSGlobalObject, store: &RefPtr<Store>) -> JsResult<JSValue>;
 }
 
 pub(crate) struct NewReadFileHandler<F: ReadFileToJs> {
@@ -116,10 +113,6 @@ impl PendingReadFileCompletion {
     }
 }
 
-// SAFETY: it holds JS-thread state (promise, Blob); it is only ever completed or cancelled on
-// the JS thread, as a Job's `Js` side.
-unsafe impl bun_jsc::job::JsAffine for PendingReadFileCompletion {}
-
 pub(crate) type ReadFileResult = Result<Box<[u8]>, Box<SystemError>>;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -129,11 +122,12 @@ pub(crate) type ReadFileResult = Result<Box<[u8]>, Box<SystemError>>;
 #[cfg(not(windows))]
 pub(crate) struct ReadFile {
     store: RefPtr<Store>,
-    file: Target,
     /// What the store knew when the read was asked for.
     cached_mode: bun_sys::Mode,
     offset: SizeType,
     max_length: SizeType,
+    /// `part_of_pipe`
+    max_length_of_pipe: SizeType,
     buffer: Vec<u8>,
     could_block: bool,
 }
@@ -146,12 +140,13 @@ impl ReadFile {
         cx: &bun_jsc::JsThread<'_>,
     ) {
         let store = blob.store().expect("infallible: store present").clone();
+        let (offset, max_length) = part_of_file(blob);
         let read = ReadFile {
-            file: Target::of(&store),
-            cached_mode: store.data.as_file().mode,
+            cached_mode: store.data.as_file().mode(),
             store,
-            offset: blob.offset.get(),
-            max_length: blob.size.get(),
+            offset,
+            max_length,
+            max_length_of_pipe: part_of_pipe(blob),
             buffer: Vec::new(),
             could_block: false,
         };
@@ -201,19 +196,21 @@ impl FdOp for ReadFile {
     type Js = PendingReadFileCompletion;
 
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
-        let fd = fd_job::open(&self.file.get(), bun_sys::O::RDONLY, false)?;
+        let file = self.store.data.as_file();
+        let fd = fd_job::open(&file.pathlike, bun_sys::O::RDONLY, false)?;
         let stat = bun_sys::fstat(fd.get())?;
 
-        if let Data::File(file) = Store::data_mut(&self.store) {
-            let mtime = bun_sys::PosixStat::init(&stat).mtime();
-            file.last_modified = jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize);
-        }
+        let mtime = bun_sys::PosixStat::init(&stat).mtime();
+        file.set_last_modified(jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize));
 
         if bun_sys::S::ISDIR(stat.st_mode as _) {
-            return Err(directory_error(&self.file.get()));
+            return Err(directory_error(&file.pathlike));
         }
 
         self.could_block = !bun_sys::is_regular_file(stat.st_mode as _);
+        if self.could_block {
+            self.max_length = self.max_length_of_pipe;
+        }
         let expected = match (self.could_block, stat.st_size as i64) {
             (false, size @ 1..) => (size as SizeType).min(MAX_SIZE).min(self.max_length),
             (true, 0) => self.max_length.min(4096),
@@ -225,8 +222,9 @@ impl FdOp for ReadFile {
             let _ = bun_sys::set_file_offset(fd.get(), self.offset);
         }
 
-        // procfs reports 0 for files that have content, so fstat() alone does not make it empty.
-        if expected == 0 && bun_sys::is_regular_file(self.cached_mode) {
+        // Not if `expected` is 0: procfs reports 0 for files that have content. A pipe in the place of an empty file isn't waited for.
+        if self.max_length == 0 && (!self.could_block || bun_sys::is_regular_file(self.cached_mode))
+        {
             return Ok((fd, Step::Done));
         }
         // Opening a FIFO lets its writer go on, and closing it at once would break that pipe.
@@ -265,7 +263,7 @@ impl FdOp for ReadFile {
                 Err(err) if err.get_errno() != bun_sys::E::EAGAIN => {
                     self.buffer = Vec::new();
                     let mut err = Box::<SystemError>::from(err);
-                    err.path = path_for_error(&self.file.get());
+                    err.path = path_for_error(&self.store.data.as_file().pathlike);
                     return Err(err);
                 }
                 Err(_) => {

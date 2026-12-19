@@ -52,6 +52,25 @@ pub fn from_portable_specifier(text: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+/// Whether Win32 takes a file of that name for a device, as it does `NUL.txt`.
+pub fn names_windows_device(component: &[u8]) -> bool {
+    let stem_len = strings::index_of_char_usize(component, b'.').unwrap_or(component.len());
+    let stem = strings::trim_right(&component[..stem_len], b" ");
+    let is = |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(stem, name);
+    if is(b"CON") || is(b"PRN") || is(b"AUX") || is(b"NUL") || is(b"CONIN$") || is(b"CONOUT$") {
+        return true;
+    }
+    // COM0-COM9, LPT0-LPT9 and their superscript forms (U+00B9, U+00B2, U+00B3)
+    let is_port = strings::has_prefix_case_insensitive(stem, b"COM")
+        || strings::has_prefix_case_insensitive(stem, b"LPT");
+    is_port
+        && match &stem[3..] {
+            [digit] => digit.is_ascii_digit(),
+            [0xC2, superscript] => matches!(superscript, 0xB9 | 0xB2 | 0xB3),
+            _ => false,
+        }
+}
+
 /// True for `/` and `\`.
 #[inline(always)]
 pub fn is_sep<C: PathChar>(unit: C) -> bool {

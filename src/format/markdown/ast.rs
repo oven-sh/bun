@@ -103,16 +103,22 @@ pub enum Align {
     Right,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Checkbox {
+    Unchecked,
+    Checked,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct Node {
     pub kind: Kind,
     /// A list's or item's `spread`, a list's `ordered`.
     pub spread: bool,
     pub ordered: bool,
-    /// A list's `isAligned`.
+    /// A list's `isAligned || hasIndentedCodeblock`.
     pub is_aligned: bool,
-    /// An item's `checked`: 0 is `null`, 1 `false`, 2 `true`.
-    pub checked: u8,
+    /// An item's `checked`.
+    pub checkbox: Option<Checkbox>,
     pub reference_type: ReferenceType,
     /// For oxfmt: 1 for HTML that ends at a specific text (`-->`, `</script>` ..), 1 for indented code.
     /// A heading's `depth`, an ordered list's `start`, a table's column count (the columns are at
@@ -144,7 +150,7 @@ impl Node {
             spread: false,
             ordered: false,
             is_aligned: false,
-            checked: 0,
+            checkbox: None,
             reference_type: ReferenceType::Shortcut,
             number: 0,
             first_align: 0,

@@ -1,5 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, forEachLine, isLinux, isWindows, normalizeBunSnapshot, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  forEachLine,
+  isASAN,
+  isDebug,
+  isLinux,
+  isRoot,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import fs, { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path, { join } from "node:path";
 
@@ -16,6 +28,21 @@ import path, { join } from "node:path";
       expect(await stderr.text()).toContain(
         'warn: "key" prop after a {...spread} is deprecated in JSX. Falling back to classic runtime.',
       );
+    });
+
+    test("the caret of a warning on a long line is under the excerpt", async () => {
+      const calls = Buffer.alloc(4000, "f();").toString();
+      using dir = tempDir("long-line", { "entry.js": `${calls}A = 1;${calls}` });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--define=A=0", "entry.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [excerpt, caret] = (await proc.stderr.text()).split("\n");
+      expect([excerpt.indexOf("A"), caret.indexOf("^")]).toEqual([44, 44]);
+      expect(await proc.exited).toBe(0);
     });
 
     async function testCompile(outfile: string) {
@@ -554,12 +581,379 @@ test("exits with the build error when a build fails while the IO pool is still r
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(normalizeBunSnapshot(stderr, dir)).toBe('error: ModuleNotFound resolving "./missing.ts" (entry point)');
+  expect(normalizeBunSnapshot(stderr, dir)).toBe('error: Could not find the entry point "./missing.ts"');
   expect(exitCode).toBe(1);
 });
 
+describe.concurrent("the helpers that --no-bundle inlines", () => {
+  const decorated = `const d = () => {}; class A { @d accessor a = 1; @d accessor b = 2 } console.log(new A().a);`;
+
+  async function run(cwd: string, ...args: string[]) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return { stdout, cpuTime: Number(proc.resourceUsage()!.cpuTime.user) };
+  }
+
+  test.each([[[]], [["--minify"]]])("work whatever each file declares: %j", async flags => {
+    const sources = [
+      decorated,
+      `export class Symbol {} ${decorated}`,
+      `export function undefined() {} ${decorated}`,
+      `export let $; ${decorated}`,
+      `export let $, _; ${decorated}`,
+      `export function f(resource) { using a = resource; ${Array.from({ length: 60 }, (_, i) => `var v${i} = f;`).join("")} } f(); console.log(1)`,
+    ];
+    const names = sources.map((_, i) => `${i}.js`);
+    using dir = tempDir("inlined-helpers", {
+      ...Object.fromEntries(names.map((name, i) => [name, sources[i]])),
+      "out/all.js": names.map(name => `import "./${name}";`).join(""),
+    });
+    await run(String(dir), "build", "--no-bundle", "--outdir=out", ...flags, ...names);
+    expect((await run(String(dir), "out/all.js")).stdout).toBe(sources.map(() => "1\n").join(""));
+  });
+
+  test("have short names with --minify", async () => {
+    using dir = tempDir("inlined-helpers", { "a.js": `export let a; ${decorated}` });
+    const { stdout } = await run(String(dir), "build", "--no-bundle", "--minify", "a.js");
+    expect(stdout).toMatch(/\$[0-9a-f]{8}\(\)\[0\]\(/);
+    expect(stdout).not.toMatch(/__helpers|decorators/);
+  });
+
+  test("leave the names of a banner alone", async () => {
+    using dir = tempDir("inlined-helpers", { "a.js": `export let a; ${decorated}` });
+    await run(
+      String(dir),
+      "build",
+      "--no-bundle",
+      "--minify",
+      '--banner=import { $ } from "bun";',
+      "--outdir=out",
+      "a.js",
+    );
+    expect((await run(String(dir), "out/a.js")).stdout).toBe("1\n");
+  });
+
+  // The output is the same either way, so only the time shows it.
+  test.serial("are not parsed again for each file", async () => {
+    const files = Array.from({ length: 300 }, (_, i) => [`${i}.js`, `using a = f(${i});`]);
+    using dir = tempDir("inlined-helpers", Object.fromEntries(files));
+    const build = (target: string) => run(String(dir), "build", "--no-bundle", "*.js", "--outdir=out", target);
+    const [inlined, native] = [await build("--target=node"), await build("--target=bun")];
+    const clockTicks = 50_000;
+    expect(inlined.cpuTime).toBeLessThan(native.cpuTime * 3 + clockTicks);
+  });
+});
+
 // https://github.com/oven-sh/bun/issues/9859
+describe.concurrent("output files", () => {
+  const files = {
+    "src/a.js": `console.log( "a" )`,
+    "src/[hash].js": `f( 1 );`,
+    "src/b.ts": `import "./b.css";`,
+    "src/b.css": `a{color:red}`,
+    "src/c.ts": `#!/usr/bin/env bun\nimport "../dist/c.css"; import logo from "./logo.png"; console.log(logo);`,
+    "src/logo.png": `png`,
+    "dist/c.css": `a{color:red}`,
+  };
+  const hint = `(use "--allow-overwrite" or "allowOverwrite: true" to allow this)`;
+
+  const changedFiles = (dir: string) =>
+    [...new Bun.Glob("{src,dist,out}/*").scanSync(dir)]
+      .map(file => file.replaceAll("\\", "/"))
+      .filter(file => fs.readFileSync(join(dir, file), "utf8") !== files[file as keyof typeof files])
+      .sort();
+
+  async function build(dir: string, args: string, prefix: string[] = []) {
+    const cmd = [...prefix, bunExe(), "build", ...args.split(" ")];
+    await using proc = Bun.spawn({ cmd, env: bunEnv, cwd: dir, stdout: "ignore", stderr: "pipe" });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    return { stderr: stderr.trim(), exitCode, changed: changedFiles(dir) };
+  }
+
+  test.skipIf(isWindows).each([
+    ["src/b.css", `a{color:red}`],
+    ["src/a.js --no-bundle", `console.log("a");`],
+    ["src/a.js", `console.log("a");`],
+  ])("%s has no map file next to a device", async (args, code) => {
+    using dir = tempDir("output-files", files);
+    const redirect = ["sh", "-c", `exec "$@" 3>dist/o`, "sh"];
+    expect(await build(String(dir), `${args} --minify --sourcemap --outfile=/dev/fd/3`, redirect)).toEqual({
+      stderr: "",
+      exitCode: 0,
+      changed: ["dist/o"],
+    });
+    expect(fs.readFileSync(join(String(dir), "dist/o"), "utf8").trim()).toBe(code);
+  });
+
+  test.skipIf(isWindows)("an external source map cannot go next to a device", async () => {
+    using dir = tempDir("device-external-map", { "a.js": "console.log(1);" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "a.js", "--sourcemap=external", "--outfile=/dev/fd/1"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "",
+      stderr: `error: cannot write an external source map next to "/dev/fd/1"\nnote: use --sourcemap=inline or --outdir\n`,
+      exitCode: 1,
+    });
+  });
+
+  test.each(["linked", "external", "inline"])("--outfile with --sourcemap=%s", async kind => {
+    using dir = tempDir("output-files", files);
+    expect(await build(String(dir), `src/a.js --outfile=out/a.js --sourcemap=${kind}`)).toEqual({
+      stderr: "",
+      exitCode: 0,
+      changed: kind === "inline" ? ["out/a.js"] : ["out/a.js", "out/a.js.map"],
+    });
+    const read = (file: string) => fs.readFileSync(join(String(dir), file), "utf8");
+    const map = kind === "inline" ? atob(read("out/a.js").split("base64,")[1]) : read("out/a.js.map");
+    expect(JSON.parse(map).sources).toEqual(["../src/a.js"]);
+  });
+
+  test.each([
+    ["src/a.js --sourcemap", "src/a.js"],
+    ["src/b.ts --outdir=src", "src/b.css"],
+    ["src/a.js --outfile=src/a.js", "src/a.js"],
+    ["src/a.js --outdir=src", "src/a.js"],
+    ["src/a.js --outdir=link", "src/a.js"],
+    ["src/a.js --outdir=src --no-bundle", "src/a.js"],
+    ["src/[hash].js --outfile=src/[hash].js", "src/[hash].js"],
+    ["src/[hash].js --outfile=src/[hash].js --no-bundle", "src/[hash].js"],
+    ["src/c.ts --outdir=dist", "dist/c.css"],
+  ])("%s does not overwrite %s", async (args, file) => {
+    using dir = tempDir("output-files", files);
+    fs.symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
+    expect(await build(String(dir), args)).toEqual({
+      stderr: `error: Refusing to overwrite input file "${file}" ${hint}`,
+      exitCode: 1,
+      changed: [],
+    });
+    expect(await build(String(dir), `${args} --allow-overwrite`)).toEqual({
+      stderr: "",
+      exitCode: 0,
+      changed: expect.arrayContaining([file]),
+    });
+  });
+
+  test.each([
+    ["--legal-comments=linked", `Cannot use "linked" or "external" legal comments without an output path`],
+    ["--legal-comments=external --compile", `Cannot use "linked" or "external" legal comments with --compile`],
+    [
+      "--legal-comments=x",
+      `Invalid value for --legal-comments: "x". Must be one of "none", "inline", "eof", "linked", "external"`,
+    ],
+  ])("%s is an error", async (args, message) => {
+    using dir = tempDir("output-files", files);
+    expect(await build(String(dir), `src/a.js ${args}`)).toEqual({
+      stderr: `error: ${message}`,
+      exitCode: 1,
+      changed: [],
+    });
+  });
+
+  test('a "#" in the name of the project is not the suffix of a URL', async () => {
+    using dir = tempDir("output-files", {
+      "site/index.js": "invalid syntax",
+      "site#2/index.html": `<script src="/a.js?v=1"></script>`,
+      "site#2/a.js": "f()",
+    });
+    expect(await build(join(String(dir), "site#2"), "index.html --outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a copied entry point without an extension keeps its name", async () => {
+    using dir = tempDir("output-files", { LICENSE: "MIT" });
+    expect(await build(String(dir), "./LICENSE --loader=:copy --outdir=out")).toEqual({
+      stderr: "",
+      exitCode: 0,
+      changed: ["out/LICENSE"],
+    });
+  });
+
+  test.each([
+    ["m.ts m.js --loader=.js:copy --outdir=out", `have different contents: "m.js"`],
+    ["a/x.txt b/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", `have different contents: "x.txt"`],
+    ["a/x.txt c/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", null],
+    ["a/x.txt m.ts --loader=.txt:copy --entry-naming=[name].[ext] --outdir=b", `overwrite input file "b/x.txt"`],
+    ["a/x.txt --loader=.txt:copy --outdir=a", null],
+    ["n.ts node_modules/p/i.js --outdir=.", `overwrite input file "node_modules/p/i.js"`],
+  ])("%s loses no file", async (args, error) => {
+    const inputs = {
+      "m.ts": `import x from "./b/x.txt" with { type: "text" }; f(x)`,
+      "m.js": "g()",
+      "n.ts": "",
+      "a/x.txt": "a",
+      "b/x.txt": "b",
+      "c/x.txt": "a",
+      "node_modules/p/i.js": "h( )",
+    };
+    using dir = tempDir("output-files", inputs);
+    expect(await build(String(dir), args)).toMatchObject(
+      error ? { stderr: expect.stringContaining(error), exitCode: 1, changed: [] } : { stderr: "", exitCode: 0 },
+    );
+    const read = (file: string) => fs.readFileSync(join(String(dir), file), "utf8");
+    expect(Object.keys(inputs).map(read)).toEqual(Object.values(inputs));
+  });
+
+  test("--no-bundle names the inputs of the outputs that share a path", async () => {
+    using dir = tempDir("output-files", { "a.ts": `//! a\nf();`, "a.js": `//! b\nf();` });
+    const args = "a.ts a.js --no-bundle --sourcemap --legal-comments=external --outdir=out";
+    const { stderr, exitCode } = await build(String(dir), args);
+    expect(new Set(stderr.match(/(?<=from input )\S+/g))).toEqual(new Set(["a.ts", "a.js"]));
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    ["src/a.js", ["src/[name].js"]],
+    ["src/b.css --sourcemap", ["src/[name].js", "src/[name].js.map"]],
+    ["src/a.js --no-bundle", ["src/[name].js"]],
+    ["src/a.js --no-bundle --sourcemap", ["src/[name].js", "src/[name].js.map"]],
+  ])("%s writes to an --outfile with brackets", async (args, changed) => {
+    using dir = tempDir("output-files", files);
+    expect(await build(String(dir), `${args} --outfile=src/[name].js`)).toEqual({ stderr: "", exitCode: 0, changed });
+  });
+
+  test("a second build does not bundle and replace a script that the first one wrote", async () => {
+    using dir = tempDir("output-files", { "src/x.ts": `import "./y.js";`, "src/y.ts": `f();` });
+    const args = "src/x.ts src/y.ts --outdir=src";
+    expect(await build(String(dir), args)).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await build(String(dir), args)).toMatchObject({
+      stderr: `error: Refusing to overwrite input file "src/y.js" ${hint}`,
+      exitCode: 1,
+    });
+  });
+
+  test("a second build can replace the stylesheet that a plugin made up", async () => {
+    using dir = tempDir("output-files", { "a.ts": `import "virtual";` });
+    const setup = (build: Bun.PluginBuilder) => {
+      build.onResolve({ filter: /^virtual$/ }, () => ({ path: join(String(dir), "a.css") }));
+      build.onLoad({ filter: /\.css$/ }, () => ({ contents: `a{top:0}`, loader: "css" }));
+    };
+    const options = {
+      entrypoints: [join(String(dir), "a.ts")],
+      outdir: String(dir),
+      plugins: [{ name: "css", setup }],
+    };
+    expect((await Bun.build(options)).logs).toEqual([]);
+    expect((await Bun.build(options)).logs.map(log => log.message)).toEqual([
+      expect.stringMatching(/^Overwriting input file/),
+    ]);
+  });
+
+  test("a file that a plugin loads for only one of its imports is not overwritten", async () => {
+    using dir = tempDir("output-files", {
+      "a.ts": `import text from "./a.css" with { type: "text" }; import "./a.css"; f(text);`,
+      "a.css": `a{top:0}`,
+    });
+    const setup = (build: Bun.PluginBuilder) => {
+      build.onLoad({ filter: /\.css$/ }, args => (args.with.type ? { contents: "", loader: "text" } : undefined));
+    };
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "a.ts")],
+      outdir: String(dir),
+      plugins: [{ name: "text", setup }],
+      throw: false,
+    });
+    expect(logs.filter(log => log.level === "error").map(log => log.message)).toEqual([
+      expect.stringMatching(/^Refusing to overwrite input file/),
+    ]);
+    expect(fs.readFileSync(join(String(dir), "a.css"), "utf8")).toBe(`a{top:0}`);
+  });
+
+  test("a file in memory is not overwritten", async () => {
+    using dir = tempDir("output-files", files);
+    const outdir = join(String(dir), "src");
+    const { logs } = await Bun.build({
+      entrypoints: [join(outdir, "b.ts")],
+      files: { [join(outdir, "b.css")]: `b{top:0}` },
+      outdir,
+    });
+    expect([logs, changedFiles(String(dir))]).toEqual([[], ["src/b.css", "src/b.js"]]);
+  });
+
+  test("an asset can be copied to where it is", async () => {
+    using dir = tempDir("output-files", files);
+    expect(await build(String(dir), "src/c.ts --outdir=src --asset-naming=[name].[ext]")).toEqual({
+      stderr: "",
+      exitCode: 0,
+      changed: ["src/c.css", "src/c.js"],
+    });
+  });
+
+  test("allowOverwrite", async () => {
+    using dir = tempDir("output-files", files);
+    const options = { entrypoints: [join(String(dir), "src/b.ts")], outdir: join(String(dir), "src"), throw: false };
+    const refused = await Bun.build(options);
+    expect(refused.logs.map(log => log.message)).toEqual([expect.stringContaining("Refusing to overwrite input file")]);
+    expect([refused.success, changedFiles(String(dir))]).toEqual([false, []]);
+    const allowed = await Bun.build({ ...options, allowOverwrite: true });
+    expect([allowed.logs, changedFiles(String(dir))]).toEqual([[], ["src/b.css", "src/b.js"]]);
+  });
+
+  test.skipIf(isWindows).each(["src/c.ts --outdir=out", "src/a.js --outfile=out/a.js"])(
+    "the umask decides the modes of %s",
+    async args => {
+      using dir = tempDir("output-files", files);
+      const umask = ["sh", "-c", `umask 004; exec "$@"`, "sh"];
+      const { changed, exitCode } = await build(String(dir), `${args} --sourcemap --metafile=out/meta.json`, umask);
+      expect(changed.map(file => [file, fs.statSync(join(String(dir), file)).mode & 0o777])).toEqual(
+        changed.map(file => [file, file === "out/c.js" ? 0o773 : 0o662]),
+      );
+      expect(exitCode).toBe(0);
+    },
+  );
+});
+
+test.concurrent.each([
+  ["a.js", [], `#!/bin/a\nimport(/* @vite-ignore */ a);\n`],
+  ["a.js", ["--legal-comments=inline"], `#!/bin/a\n/* @license */\nimport(/* @vite-ignore */ a);\n`],
+  ["a.js", ["--banner=// b", "--footer=// f", "--minify"], `#!/bin/a\n// b\nimport(a);\n// f\n`],
+  ["a.js", ["--banner=#!/bin/b", "--legal-comments=eof", "--minify"], `#!/bin/b\nimport(a);\n/* @license */\n`],
+  ["b.js", ["--line-limit=5", "--minify", "--sourcemap"], `f(1,2,\n3);`],
+  ["c.ts", ["--legal-comments=inline"], `export const N = 1;\n`],
+  ["a.css", ["--banner=// b", "--minify"], `a{top:0}b{left:0}`],
+  ["a.css", ["--legal-comments=inline", "--minify"], `a{top:0}/* @license */b{left:0}`],
+  ["a.css", ["--legal-comments=eof", "--minify"], `a{top:0}b{left:0}\n/* @license */\n`],
+  ["node_modules/a/a.css", ["--minify"], `a{@import "b";}`],
+])("--no-bundle %s %j", async (file, args, stdout) => {
+  using dir = tempDir("no-bundle", {
+    "node_modules/a/a.css": `a { @import "b"; }`,
+    "a.js": `#!/bin/a\n/* @license */ import(/* @vite-ignore */ a)`,
+    "b.js": `f(1, 2, 3)`,
+    "c.ts": `export namespace N { /** @preserve */ export type T = 1 } export const N = 1`,
+    "a.css": `a { top: 0 } /* @license */ b { left: 0 }`,
+  });
+  const cmd = [bunExe(), "build", "--no-bundle", file, ...args];
+  await using proc = Bun.spawn({ cmd, env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([stdout, "", 0]);
+});
+
 describe.concurrent("--no-bundle with --outdir", () => {
+  test("CSS keeps its URLs and is compiled for --css-target", async () => {
+    using dir = tempDir("no-bundle-css", {
+      "in.css": `@import "./missing.css"; .a { background: url(./missing.png); color: lab(50% 20 30); .b { top: 0 } }`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--minify", "--css-target=chrome90", "--outdir=out", "in.css"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(await Bun.file(path.join(String(dir), "out", "in.css")).text()).toBe(
+      '@import "./missing.css";.a{color:#a16945;color:lab(50% 20 30);background:url(./missing.png)}.a .b{top:0}',
+    );
+    expect(exitCode).toBe(0);
+  });
+
   test("writes a single entry point", async () => {
     using dir = tempDir("no-bundle-outdir-single", {
       "src/app.tsx": `export const App = () => <div>app</div>;\n`,
@@ -887,19 +1281,218 @@ describe.concurrent("--no-bundle with --outdir", () => {
     expect(stdout).not.toMatch(/\.css\s+0 /);
   });
 
-  test.each(["base64", "dataurl"])("the %s loader is an error", async loader => {
-    using dir = tempDir("no-bundle-" + loader, { "entry.bin": "ABC" });
+  describe("assets", () => {
+    // A byte order mark, a NUL and a byte that is not UTF-8.
+    const bytes = Buffer.from([0xef, 0xbb, 0xbf, 0x00, 0xff, 0x0d, 0x0a]);
+    const sources = ["LICENSE", "a.png", "nested/b.wasm"];
+
+    test.each([
+      [["a.png", "--outdir=dist"], ["dist/a.png"]],
+      [["LICENSE", "--outdir=dist"], ["dist/LICENSE"]],
+      [["LICENSE", "--outdir=dist", "--loader=:copy"], ["dist/LICENSE"]],
+      [["a.png", "--outfile=dist/renamed.bin"], ["dist/renamed.bin"]],
+      [["a.png", "--outdir=dist", "--entry-naming=img/[name].[ext]"], ["dist/img/a.png"]],
+      [["LICENSE", "--outdir=dist", "--entry-naming=[name].[ext].bak"], ["dist/LICENSE.bak"]],
+      [
+        ["a.png", "nested/b.wasm", "--outdir=dist"],
+        ["dist/a.png", "dist/nested/b.wasm"],
+      ],
+    ])("copies with %j", async (args, outputs) => {
+      using dir = tempDir("no-bundle-copy", Object.fromEntries(sources.map(name => [name, bytes])));
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", ...args],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toMatch(/ 7 bytes +\(asset\)/);
+
+      const files = [...new Bun.Glob("**").scanSync(String(dir))].map(name => name.replaceAll("\\", "/"));
+      expect(files.sort()).toEqual([...sources, ...outputs].sort());
+      expect(files.map(name => fs.readFileSync(join(String(dir), name)))).toEqual(files.map(() => bytes));
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      [["--outdir=."]],
+      [["--outfile=a.png"]],
+      [["--outdir=.", "--loader=.png:copy"]],
+      [["--outdir=symlink"]],
+      [["--outdir=symlink", "--entry-naming=missing/../[name].[ext]"]],
+    ])("%j does not rewrite the source", async flags => {
+      using dir = tempDir("no-bundle-copy-in-place", { "a.png": bytes });
+      const source = join(String(dir), "a.png");
+      fs.symlinkSync(String(dir), join(String(dir), "symlink"), "junction");
+      fs.utimesSync(source, 1, 1);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.png", ...flags],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({
+        stderr,
+        files: fs.readdirSync(String(dir)).filter(name => name.startsWith("a.png")),
+        bytes: fs.readFileSync(source),
+        mtimeMs: fs.statSync(source).mtimeMs,
+        exitCode,
+      }).toEqual({ stderr: "", files: ["a.png"], bytes, mtimeMs: 1000, exitCode: 0 });
+    });
+
+    test.each([[["a.png", "dist/a.png"]], [["dist/a.png", "a.png"]]])(
+      "%j copies a source before another output overwrites it",
+      async entryPoints => {
+        using dir = tempDir("no-bundle-copy-overwritten-source", { "a.png": "new", "dist/a.png": "old" });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "build", "--no-bundle", ...entryPoints, "--outdir=dist"],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        expect(stderr).toBe("");
+        expect(
+          ["a.png", "dist/a.png", "dist/dist/a.png"].map(name => fs.readFileSync(join(String(dir), name), "utf8")),
+        ).toEqual(["new", "new", "old"]);
+        expect(exitCode).toBe(0);
+      },
+    );
+
+    test("hashes the content, truncates an existing output and keeps the executable bit", async () => {
+      using dir = tempDir("no-bundle-copy-hash-truncate-mode", {
+        "a.bin": bytes,
+        "b.bin": bytes,
+        "c.bin": "other",
+        "run.sh": "echo",
+        "dist/c.bin": "longer than the source",
+      });
+      fs.chmodSync(join(String(dir), "run.sh"), 0o755);
+      const build = async (...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "build", "--no-bundle", ...args],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        return await Promise.all([proc.stderr.text(), proc.exited]);
+      };
+      expect(
+        await Promise.all([
+          build("a.bin", "b.bin", "c.bin", "--outdir=hashed", "--entry-naming=[name]-[hash].[ext]"),
+          build("c.bin", "run.sh", "--outdir=dist"),
+        ]),
+      ).toEqual([
+        ["", 0],
+        ["", 0],
+      ]);
+
+      const hashedNames = fs.readdirSync(join(String(dir), "hashed")).sort();
+      const [hashA, hashB, hashC] = hashedNames.map(name => name.slice("a-".length, -".bin".length));
+      expect(hashA).toBe(hashB);
+      expect(hashA).not.toBe(hashC);
+      expect(fs.readFileSync(join(String(dir), "hashed", hashedNames[0]))).toEqual(bytes);
+      expect(fs.readFileSync(join(String(dir), "dist/c.bin"), "utf8")).toBe("other");
+      if (!isWindows) expect(fs.statSync(join(String(dir), "dist/run.sh")).mode & 0o100).toBe(0o100);
+    });
+
+    test.skipIf(isWindows || isRoot)("reports an unreadable file", async () => {
+      using dir = tempDir("no-bundle-copy-unreadable", { "a.png": bytes });
+      fs.chmodSync(join(String(dir), "a.png"), 0);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.png", "--outdir=dist"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, files: fs.readdirSync(String(dir)), exitCode }).toEqual({
+        stdout: "",
+        stderr: `error: Could not read "a.png": Permission denied (EACCES)\n`,
+        files: ["a.png"],
+        exitCode: 1,
+      });
+    });
+
+    test.each([
+      ["a.js.map", ["--outdir=.", "--sourcemap"], "Multiple files share the same output path"],
+      ["dist/a.js.map", ["--outdir=dist", "--sourcemap"], `Refusing to overwrite input file "dist/a.js.map"`],
+      ["dist/a.js", ["--outdir=dist", "--loader=.js:copy"], `Refusing to overwrite input file "dist/a.js"`],
+    ])("%s is not replaced by a generated file", async (asset, flags, error) => {
+      using dir = tempDir("no-bundle-copy-generated", { "a.ts": "f()", [asset]: "mine" });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.ts", asset, ...flags],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(error);
+      expect(fs.readFileSync(join(String(dir), asset), "utf8")).toBe("mine");
+      expect(exitCode).toBe(1);
+    });
+
+    test("writes to stdout without --outdir or --outfile", async () => {
+      using dir = tempDir("no-bundle-copy-stdout", { "a.png": bytes });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.png"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: Buffer.from(stdout), stderr, files: fs.readdirSync(String(dir)), exitCode }).toEqual({
+        stdout: bytes,
+        stderr: "",
+        files: ["a.png"],
+        exitCode: 0,
+      });
+    });
+  });
+
+  test.each([
+    ["base64", `export default "QUJD";\n`],
+    ["dataurl", `export default "data:application/octet-stream,ABC";\n`],
+    ["binary --target=bun", `export default Uint8Array.fromBase64("QUJD");\n`],
+    ["empty", ""],
+    ["copy", "ABC"],
+  ])("the %s loader", async (loader, expected) => {
+    using dir = tempDir("no-bundle-loader", { "entry.bin": "ABC" });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "build", "--no-bundle", "--loader", ".bin:" + loader, "./entry.bin"],
+      cmd: [bunExe(), "build", "--no-bundle", "--loader", ...`.bin:${loader}`.split(" "), "./entry.bin"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(`error: loader "${loader}" is not supported with --no-bundle`);
-    expect(stdout).toBe("");
-    expect(exitCode).toBe(1);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  });
+
+  test.each(["browser", "node"])("the binary loader does not need Uint8Array.fromBase64 for %s", async target => {
+    using dir = tempDir("no-bundle-binary", { "entry.bin": Buffer.from([0, 65, 128, 255]) });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--target", target, "--loader", ".bin:binary", "./entry.bin"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+
+    const evaluate = new Function("Uint8Array", "atob", stdout.replace("export default", "return"));
+    const withoutMethod = Object.assign(class extends Uint8Array {}, { fromBase64: undefined });
+    expect([...evaluate(Uint8Array)]).toEqual([0, 65, 128, 255]);
+    expect([...evaluate(withoutMethod, atob)]).toEqual([0, 65, 128, 255]);
   });
 
   test("does not escape --outdir when an entry point is outside --root", async () => {
@@ -1062,6 +1655,23 @@ describe("CLI argument error messages", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("--css-target with an unrecognized value echoes the value back", async () => {
+    using dir = tempDir("build-css-target-err", { "in.css": "a { top: 0 }" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--css-target=chrome120", "--css-target=safari17,netscape4", "in.css"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining('Invalid --css-target "netscape4". Expected a browser and version'),
+    });
+    expect(exitCode).toBe(1);
+  });
+
   test("--loader without a ':' separator names the flag and the bad token", async () => {
     using dir = tempDir("build-loader-err", { "in.js": "console.log(1)" });
     await using proc = Bun.spawn({
@@ -1130,6 +1740,56 @@ describe("CLI argument error messages", () => {
     const inOrder = ["built", "too deep to print", "too deep to define"];
     expect(outcomes.filter(outcome => !inOrder.includes(outcome))).toEqual([]);
     expect(outcomes).toEqual(outcomes.toSorted((a, b) => inOrder.indexOf(a) - inOrder.indexOf(b)));
+  });
+});
+
+// `bun build` links on the main thread, whose stack only Linux sizes from `ulimit -s`.
+describe.concurrent.skipIf(!isLinux)("a long chain of files with little stack", () => {
+  async function build(files: Record<string, string>, entrypoint: string) {
+    using dir = tempDir("build-little-stack", files);
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `ulimit -s ${isASAN ? 1024 : 512} && exec "$0" build "$1"`, bunExe(), entrypoint],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: normalizeBunSnapshot(stderr, dir).replace(/c\d+\.css/g, "cN.css"), exitCode };
+  }
+  const chain = (length: number, name: (i: number) => string, link: (next: string) => string, last: string) =>
+    Object.fromEntries(Array.from({ length }, (_, i) => [name(i), i + 1 < length ? link(name(i + 1)) : last]));
+
+  test("CSS @imports are a build error", async () => {
+    const files = chain(
+      isDebug ? 500 : 4000,
+      i => `c${i}.css`,
+      next => `@import "./${next}";`,
+      `.a { color: red; }`,
+    );
+    expect(await build(files, "./c0.css")).toEqual({
+      stdout: "",
+      stderr: `1 | @import "./cN.css";
+    ^
+error: Maximum call stack size exceeded while following this "@import" chain
+    at <dir>/cN.css:1:1`,
+      exitCode: 1,
+    });
+  });
+
+  test("`export *` re-exports are bundled", async () => {
+    const files = chain(
+      1250,
+      i => `m${i}.js`,
+      next => `export * from "./${next}";`,
+      `module.exports = { v: "tail" };`,
+    );
+    const entry = `import { v } from "./m0.js";\nconsole.log(v);`;
+    expect(await build({ ...files, "entry.js": entry }, "./entry.js")).toEqual({
+      stdout: expect.stringContaining(`module.exports = { v: "tail" };`),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });
 

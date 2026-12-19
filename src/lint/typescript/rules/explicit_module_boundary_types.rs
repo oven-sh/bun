@@ -69,13 +69,13 @@ impl ExplicitModuleBoundaryTypes {
     fn untyped_parameters<'a>(
         &self,
         func: Func<'a>,
-        is_oxlint: bool,
+        tool: Tool,
     ) -> impl Iterator<Item = (Param<'a>, &'static Message, &'static Message)> {
         let allows_any = self.allow_arguments_explicitly_typed_as_any;
         func.params_with_this().filter_map(move |param| {
             // It has its default value's type. oxlint checks the annotation first, and ignores `this`.
-            if param.default().is_some() && !(is_oxlint && param.ty().is_some())
-                || is_oxlint && func.this_param() == Some(param)
+            if param.default().is_some() && !(tool == Tool::Oxlint && param.ty().is_some())
+                || tool == Tool::Oxlint && func.this_param() == Some(param)
             {
                 return None;
             }
@@ -91,18 +91,18 @@ impl ExplicitModuleBoundaryTypes {
 
     /// `export` is for oxlint: the export that led to `func`, which is the node oxlint's rule is called with.
     fn check_parameters<'a>(&self, func: Func<'a>, cx: &Cx<'a, Self>, export: Option<Node<'a>>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let report = |at: Span, message: &'static Message| match export {
             Some(export) => cx.report(at, message).called_with(export),
             None => cx.report(at, message),
         };
-        for (param, named, unnamed) in self.untyped_parameters(func, is_oxlint) {
+        for (param, named, unnamed) in self.untyped_parameters(func, tool) {
             // oxlint points at the parameter including its modifiers, and for a rest parameter at the whole parameter
             // list.
-            let at = match (is_oxlint, param.is_rest()) {
-                (false, _) => param.span_without_modifiers(),
-                (true, false) => param.span(),
-                (true, true) => func.params_span().unwrap_or_else(|| param.span()),
+            let at = match (tool, param.is_rest()) {
+                (Tool::Eslint, _) => param.span_without_modifiers(),
+                (Tool::Oxlint, false) => param.span(),
+                (Tool::Oxlint, true) => func.params_span().unwrap_or_else(|| param.span()),
             };
             let pattern = match (param.pat().kind(), param.is_rest()) {
                 (PatKind::Ident(name), _) => {
@@ -359,12 +359,19 @@ impl<'a> Checker<'a, '_> {
 
     /// True if there's nothing to report about it, whatever it's part of.
     fn is_fully_typed(&self, func: Func<'a>) -> bool {
-        func.return_type().is_some() && self.rule.untyped_parameters(func, false).next().is_none()
+        func.return_type().is_some() && self.rule.untyped_parameters(func, Tool::Eslint).next().is_none()
     }
 
     fn check_parameters(&self, func: Func<'a>) {
         self.rule.check_parameters(func, self.cx, None);
     }
+}
+
+/// What gives a function its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    Binding,
+    Property,
 }
 
 /// The span oxlint points at for a function without a name, and the name it matches `allowedNames` against. Both come
@@ -373,7 +380,7 @@ impl<'a> Checker<'a, '_> {
 struct Target<'a> {
     span: Span,
     name: &'a [u8],
-    is_property: bool,
+    kind: TargetKind,
 }
 
 enum Step<'a> {
@@ -594,7 +601,7 @@ impl<'a> OxlintChecker<'a, '_> {
             self.target = Some(Target {
                 span: name.span(),
                 name: name.bytes(),
-                is_property: false,
+                kind: TargetKind::Binding,
             });
         }
         name.is_some()
@@ -619,7 +626,7 @@ impl<'a> OxlintChecker<'a, '_> {
         self.target = Some(Target {
             span,
             name,
-            is_property: true,
+            kind: TargetKind::Property,
         });
         true
     }
@@ -644,7 +651,7 @@ impl<'a> OxlintChecker<'a, '_> {
             self.target = Some(Target {
                 span: pat.span(),
                 name: name.bytes(),
-                is_property: false,
+                kind: TargetKind::Binding,
             });
             self.visit(init);
             self.steps.push(Step::ForgetTarget);
@@ -752,7 +759,7 @@ impl<'a> OxlintChecker<'a, '_> {
                 self.target = Some(Target {
                     span: keyword.span(),
                     name: keyword.bytes(),
-                    is_property: true,
+                    kind: TargetKind::Property,
                 });
                 true
             }
@@ -826,7 +833,7 @@ impl<'a> OxlintChecker<'a, '_> {
         let report_span = match self.target {
             Some(Target {
                 span,
-                is_property: true,
+                kind: TargetKind::Property,
                 ..
             }) => Some(span),
             _ if self.returns_function_stack.len() == 1 => arrow.arrow_span(),
@@ -905,9 +912,9 @@ impl Rule for ExplicitModuleBoundaryTypes {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        match file.language().is_oxlint {
-            true => Self::ON,
-            false => On::new()
+        match file.language().tool() {
+            Tool::Oxlint => Self::ON,
+            Tool::Eslint => On::new()
                 .stmts(&[
                     StmtTag::Var,
                     StmtTag::Fn,
@@ -948,7 +955,7 @@ impl Rule for ExplicitModuleBoundaryTypes {
         if exports.is_empty() {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let mut checker = OxlintChecker {
                 rule: self,
                 cx,

@@ -1,0 +1,4 @@
+bitwuzla==0.9.1
+capstone==5.0.9
+pyelftools==0.33
+z3-solver==5.4.1.0

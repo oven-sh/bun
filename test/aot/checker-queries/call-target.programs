@@ -1534,7 +1534,7 @@ class C { m() { [eval] = []; } }
 export {};
 //// diagnostic-class/eval-and-arguments.queries.txt
 # `eval` and `arguments` as the name of a class and as a target that is not itself the operand of an assignment are EarlyError in strict mode code and are not reported in sloppy mode code.
-eval-and-arguments-strict.mjs:3 diagnostic TS1215 = EarlyError StopsBuild
+eval-and-arguments-strict.mjs:3 diagnostic TS1210 = EarlyError StopsBuild
 eval-and-arguments-strict.mjs:4 diagnostic TS1215 = EarlyError StopsBuild
 eval-and-arguments-strict.mjs:5 diagnostic TS1215 = EarlyError StopsBuild
 eval-and-arguments-strict.mjs:6 diagnostic TS1215 = EarlyError StopsBuild
@@ -1786,10 +1786,11 @@ main.ts:2 diagnostic TS1534 = TypeScriptGrammar StopsBuild
 main.ts:3 diagnostic TS1507 = TypeScriptGrammar StopsBuild
 main.ts:4 diagnostic TS1526 = TypeScriptGrammar StopsBuild
 main.ts:5 diagnostic TS1526 = TypeScriptGrammar StopsBuild
-main.ts:6 diagnostic TS1514 = TypeScriptGrammar StopsBuild
-main.ts:6 diagnostic TS1532 = TypeScriptGrammar StopsBuild
-main.ts:7 diagnostic TS1508 = TypeScriptGrammar StopsBuild
 main.ts:8 diagnostic TS1517 = TypeScriptGrammar StopsBuild
+# TypeScript 7.0 rejected these two, which are valid. TypeScript 7.1 accepts them.
+absent: main.ts:6 diagnostic TS1514 = TypeScriptGrammar StopsBuild
+absent: main.ts:6 diagnostic TS1532 = TypeScriptGrammar StopsBuild
+absent: main.ts:7 diagnostic TS1508 = TypeScriptGrammar StopsBuild
 absent: main.ts:2 diagnostic TS1534 = EarlyError StopsBuild
 absent: main.ts:3 diagnostic TS1507 = EarlyError StopsBuild
 absent: main.ts:5 diagnostic TS1526 = EarlyError StopsBuild
@@ -2098,10 +2099,10 @@ const f = async () => { for (async of []) {} };
 class C { async m() { for (async of []) {} } }
 function f() { for (async of []) {} }
 //// early-errors/await-and-yield.accepted.cjs
-// In sloppy mode code, outside of async functions and generators, await and yield are names.
+// In sloppy mode code, outside of async functions and generators, await and yield are names that may be declared.
 function f() { var await; var yield; }
 function f(await, yield) {}
-var yield = 1; yield;
+var yield = 1;
 //// early-errors/await-and-yield.accepted.js
 // await at the top level of a module and in async functions, yield in generators.
 await 1;
@@ -2112,6 +2113,12 @@ async function* g() { yield await 1; }
 class C { async m() { await 1; } }
 class C { static { (async () => { await 1; })(); } }
 function* g() { yield; }
+//// early-errors/await-and-yield.rejected.cjs
+// No expression of code that is compiled has await or yield as a name.
+var yield = 1; yield;
+function f(await) { return await; }
+function f() { var yield = 1; return yield + 1; }
+(await) => await;
 //// early-errors/await-and-yield.rejected.js
 // await and yield expressions outside of async and generator code or in parameters, and await and yield as names where they are reserved. The async arrow function is an argument, because bun run drops an unused one before JavaScriptCore reads it.
 function f() { await 1; }
@@ -2731,7 +2738,7 @@ class C extends (o.#a) { #a }
 var f; function f() {}
 function f() {} function f() {}
 { function f() {} function f() {} }
-// Not listed: function f(a, a) {} ECMAScript allows it in sloppy mode code and bun run's parser rejects it.
+function f(a, a) {}
 //// early-errors/redeclarations.accepted.js
 // A name declared twice where that is allowed: var, a nested scope, a getter with its setter, public class members, one binding exported under two names.
 var a; var a;
@@ -2807,10 +2814,13 @@ function f() { return; }
 () => { return; };
 throw 1;
 class C { static { (() => { return; })(); } }
-//// early-errors/return-and-throw.rejected.js
-// return outside of a function, and a line break between throw and its operand.
+// ECMAScript rejects the next two. bun run starts them: the return makes the file CommonJS.
 return;
 { return; }
+//// early-errors/return-and-throw.rejected.js
+// return outside of a function, and a line break between throw and its operand.
+return; export {};
+{ return; } export {};
 class C { static { return; } }
 throw⏎1;
 //// early-errors/strict-mode.accepted.cjs
@@ -2826,7 +2836,10 @@ var let = 1;
 var public = 1, static = 2, yield = 3;
 function f(eval, arguments) {}
 var implements, interface, package, private, protected;
-// Not listed: eval = 1; arguments = 1; var await; "\01"; ECMAScript allows them in sloppy mode code and bun run's parser rejects them.
+eval = 1;
+arguments = 1;
+"\01";
+// Not listed: var await; ECMAScript allows it in sloppy mode code and bun run's parser rejects it.
 // ECMAScript rejects the next five. bun run starts them: its transpiler prints the value of a legacy octal literal or escape and of "\8".
 function f() { "use strict"; 010; }
 "use strict"; 010;

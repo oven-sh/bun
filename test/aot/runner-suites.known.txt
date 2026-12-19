@@ -40,18 +40,22 @@ test/cli/test/isolation-one-module-fetched-twice.test.ts: --isolate: two import(
 # isolation.test.ts, by what stands behind its lines.
 # These import a macro. A macro stops the build of a compiled run with TS100053, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: --isolate: a macro runs in every file when a plugin is registered
-test/cli/test/isolation.test.ts: --isolate: collects globals pinned by leaked handles > a macro left loaded
-test/cli/test/isolation.test.ts: bun test --isolate > a test file's macros are loaded again for each file (--isolate)
-test/cli/test/isolation.test.ts: bun test --isolate > a test file's macros are loaded again for each file (--parallel worker)
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, large files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, large files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=undefined
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate, small files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=undefined
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --parallel=1, small files, BUN_RUNTIME_TRANSPILER_CACHE_PATH=undefined
 # The next one makes two child runs one behind the other, and isolation.test.ts gives a test 120 seconds with a sanitizer. There it takes 5.0 to 5.8 s alone, and 120 s and more with four copies of its part on three processors.
 ~ASAN test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, the on-disk transpiler cache keeps that namespace in the stored module record
+# These expect a file in the cache of sources that --isolate keeps, and a compiled file never gets there.
+test/cli/test/isolation.test.ts: bun test --isolate > cached module records keep the phase of a source import (--isolate)
+test/cli/test/isolation.test.ts: bun test --isolate > cached module records keep the phase of a source import (--parallel worker)
+test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, the on-disk transpiler cache keeps the phase of a source import in the stored module record
 # --aot refuses --watch and --hot, as docs/compiler/debugging.mdx says.
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --hot
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --watch
+# A compiled run admits no debugger, so inspector.url() is undefined.
+test/cli/test/isolation.test.ts: --isolate collects a global that had an inspector frontend
+test/cli/test/isolation.test.ts: --isolate collects a global whose last call under a debugger was a tail call
 # A compiled program has no ShadowRealm, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 12 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 3 files
@@ -106,8 +110,9 @@ test/js/bun/test/mock/mock-module.test.ts: a module that a factory loads while i
 test/js/bun/test/mock/mock-module.test.ts: a module that is evicted while it is still loading > and fails to load
 test/js/bun/test/mock/mock-module.test.ts: a module that is linked, but not evaluated yet, when it is mocked > a Vitest test file with no mock call of its own still runs its imports one at a time > the transpiler cache doesn't mix up a file run as a test with the same file imported
 test/js/bun/test/mock/mock-module.test.ts: a test file that has mocked modules > doesn't leak the modules that imported a mock after it ends
-test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > also when the file fails to load, or has already removed the mock itself
 test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in a cycle before its async factory runs throws, and the mock still loads
+# A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.
+test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
 test/js/bun/test/vitest-flavor.test.ts: [test] globals = "vitest" > is part of the transpiler cache key
 test/js/bun/test/import-meta-env.test.ts: import.meta.env > in other realms
 # These ask about the transpiler cache, which a compiled run doesn't use: they say nothing about compiled code.
@@ -121,12 +126,9 @@ test/js/bun/test/expect-deferred.test.ts: matchers that have to wait for a promi
 # From here on, by what stands behind them:
 #   30887.test.ts, missing-module.test.js: a compiled run writes and reads no entry of the run-time transpiler's cache: these ask for one.
 #   junit.test.js: the words of a syntax error are the checker's.
-#   plugins.test.ts: plugins of the run time: a plugin isn't asked about a test file, a name that only a plugin resolves stops the build, macros through plugins; patched Promise methods see the loading.
+#   plugins.test.ts: plugins of the run time: a plugin isn't asked about a test file, a name that only a plugin resolves stops the build; patched Promise methods see the loading.
 #   snapshot.test.ts "error snapshots" fails as it is under NO_COLOR=1, which the harness sets: nothing of --aot.
 test/cli/test/parallel.test.ts: --parallel: a worker that dies mid-file takes the processes its test spawned with it
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test ["--isolate"]
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test ["--parallel=2"]
-test/js/bun/plugin/plugins.test.ts: a macro called in a file that is not the entry point > in bun test []
 test/js/bun/plugin/plugins.test.ts: onLoad that declines > lets a builtin load under bun test, where onLoad runs for builtins
 test/js/bun/plugin/plugins.test.ts: onResolve > is asked once about a test file
 test/js/bun/plugin/plugins.test.ts: onResolve > that answers what is not there about a test file fails that file, and the next one runs

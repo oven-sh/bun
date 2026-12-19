@@ -205,6 +205,18 @@ fn quote(name: &[u8]) -> Vec<u8> {
 /// UTF-16.
 pub type Name = Vec<u16>;
 
+/// What the lines after `diff --git` say.
+#[derive(Default)]
+pub struct GitHeader {
+    pub old_mode: Option<Name>,
+    pub new_mode: Option<Name>,
+    pub is_rename: bool,
+    pub is_copy: bool,
+    pub is_create: bool,
+    pub is_delete: bool,
+    pub is_binary: bool,
+}
+
 #[derive(Default)]
 pub struct FilePatch {
     pub index: Option<Name>,
@@ -212,14 +224,7 @@ pub struct FilePatch {
     pub old_header: Option<Name>,
     pub new_file_name: Option<Name>,
     pub new_header: Option<Name>,
-    pub old_mode: Option<Name>,
-    pub new_mode: Option<Name>,
-    pub is_git: bool,
-    pub is_rename: bool,
-    pub is_copy: bool,
-    pub is_create: bool,
-    pub is_delete: bool,
-    pub is_binary: bool,
+    pub git: Option<GitHeader>,
     /// The patch was trimmed. Its last lines include a `\r` that has to be appended to it.
     pub lost_cr: bool,
     /// A line is its place in the patch.
@@ -384,7 +389,7 @@ fn unquote<T: Unit>(text: &[T]) -> Option<(Name, &[T])> {
             continue;
         }
         if !bytes.is_empty() {
-            name.extend(to_utf16_alloc_for_real(&bytes, false, false).unwrap_or_oom());
+            name.extend(to_utf16_alloc_for_real(&bytes, false).unwrap_or_oom());
             bytes.clear();
         }
         let (&unit, after) = rest.split_first()?;
@@ -435,15 +440,13 @@ fn git_header_names<T: Unit>(names: &[T]) -> Option<(Name, Name)> {
     }
 }
 
-impl FilePatch {
-    fn is_empty(&self) -> bool {
-        !self.is_git
-            && self.index.is_none()
-            && self.old_file_name.is_none()
-            && self.hunks.is_empty()
-    }
-
-    fn read_git_extended_header<T: Unit>(&mut self, line: &[T]) {
+impl GitHeader {
+    fn read_line<T: Unit>(
+        &mut self,
+        line: &[T],
+        old_file_name: &mut Option<Name>,
+        new_file_name: &mut Option<Name>,
+    ) {
         let name = |prefix: &[u8], side: u8| {
             let (name, _) = split_while(strip(line, prefix)?, |unit| !is_js_line_terminator(unit));
             let side = [u16::from(side), u16::from(b'/')];
@@ -454,13 +457,13 @@ impl FilePatch {
             (!digits.is_empty()).then(|| widen(digits))
         };
         if let Some(name) = name(b"rename from ", b'a') {
-            (self.old_file_name, self.is_rename) = (Some(name), true);
+            (*old_file_name, self.is_rename) = (Some(name), true);
         } else if let Some(name) = name(b"rename to ", b'b') {
-            (self.new_file_name, self.is_rename) = (Some(name), true);
+            (*new_file_name, self.is_rename) = (Some(name), true);
         } else if let Some(name) = name(b"copy from ", b'a') {
-            (self.old_file_name, self.is_copy) = (Some(name), true);
+            (*old_file_name, self.is_copy) = (Some(name), true);
         } else if let Some(name) = name(b"copy to ", b'b') {
-            (self.new_file_name, self.is_copy) = (Some(name), true);
+            (*new_file_name, self.is_copy) = (Some(name), true);
         } else if let Some(mode) = mode(b"new file mode ") {
             (self.new_mode, self.is_create) = (Some(mode), true);
         } else if let Some(mode) = mode(b"deleted file mode ") {
@@ -474,6 +477,19 @@ impl FilePatch {
         {
             self.is_binary = true;
         }
+    }
+}
+
+impl FilePatch {
+    fn is_empty(&self) -> bool {
+        self.git.is_none()
+            && self.index.is_none()
+            && self.old_file_name.is_none()
+            && self.hunks.is_empty()
+    }
+
+    pub fn is_binary(&self) -> bool {
+        self.git.as_ref().is_some_and(|git| git.is_binary)
     }
 
     fn read_file_header<T: Unit>(&mut self, line: &[T]) {
@@ -633,10 +649,10 @@ impl<'a, T: Unit> Parser<'a, T> {
             {
                 return Ok(file);
             }
-            if file.is_git {
-                file.read_git_extended_header(line);
+            if let Some(git) = &mut file.git {
+                git.read_line(line, &mut file.old_file_name, &mut file.new_file_name);
             } else if let Some(names) = strip(line, GIT_HEADER) {
-                file.is_git = true;
+                file.git = Some(GitHeader::default());
                 (file.old_file_name, file.new_file_name) = git_header_names(names).unzip();
             } else if let Some(name) = index_name(line) {
                 file.index = Some(widen(trim(name)));
@@ -810,11 +826,9 @@ pub fn can_lack_hunks<T: Unit>(text: &[T], file: Option<&FilePatch>) -> bool {
     let Some(file) = file else {
         return trim(text).is_empty();
     };
-    file.is_rename
-        || file.is_copy
-        || file.old_mode.is_some()
-        || file.new_mode.is_some()
-        || file.new_header.is_some()
+    file.git.as_ref().is_some_and(|git| {
+        git.is_rename || git.is_copy || git.old_mode.is_some() || git.new_mode.is_some()
+    }) || file.new_header.is_some()
 }
 
 // ───────────────────────────── apply ─────────────────────────────

@@ -1920,7 +1920,7 @@ describe.concurrent("a package whose package.json fails the install is not publi
       tarball("{ not json"),
       'error: expected "package.json" of "stream-pkg" to be a JSON file: ParserError: Expected string but found "not"',
     ],
-    ["missing", tarball(), 'error: "package.json" for "stream-pkg" failed to open: ENOENT'],
+    ["missing", tarball(), 'error: could not open the package.json of "stream-pkg": ENOENT'],
   ] as const;
   const ways = [
     ["file: tarball", "file", {}],

@@ -13,6 +13,6 @@
 # CHECK: [[is]]: {{*}} = TypeTest [[walk]] testedType=Generator
 # CHECK: [[generator]]: {{*}} = Narrowed [[walk]], [[is]]
 # CHECK: = IsUnmodifiedGenerator [[generator]]
-# CHECK: = StepGenerator [[generator]], {{*}}check=IsUnmodified
+# CHECK: = StepGenerator [[generator]], {{*}}check=None
 # RUN(NONE): walk f2 mechanisms=all
 # NONE-NOT: = NewObject

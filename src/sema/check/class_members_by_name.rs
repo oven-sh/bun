@@ -208,7 +208,7 @@ impl<'p, 's> Checker<'p, 's> {
         ty: TypeId,
     ) -> Option<Option<(Atom, TypeId)>> {
         let mut at = self.unlisted_class_of(ty)?;
-        if !self.instantiated_symbol_links.is_empty() {
+        if self.has_links_of_instantiated_symbols() {
             return None;
         }
         let before = self.non_cacheable_mark();
@@ -261,8 +261,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     pub(super) fn resolves_no_members(&self) -> bool {
-        self.unresolved_members.is_empty()
-            && self.inheriting.is_empty()
+        self.inheriting.is_empty()
+            && self.resolving_object_types.is_empty()
             && self.late_binding.is_empty()
             && self.base_types_so_far.is_empty()
             && self.resolving_at_base_types.is_empty()
@@ -419,17 +419,22 @@ impl<'p, 's> Checker<'p, 's> {
         Some((plain.declared, plain.base.map(|base| base.0)))
     }
 
+    /// Where the property named `name` stands in the list of `class`: what a class declares, in that order, then the
+    /// list of the class above. `None` if no plain class of the row declares it.
     pub(in super::super) fn place_in_list_of_plain_class(
         &mut self,
         class: Sym,
-        prop: &Prop,
-    ) -> Option<(bool, (u8, (bool, u32, u32)))> {
-        let plain = self.plain_class(class)?;
-        let is_outside = plain.declared.prop(prop.name).is_none() && {
-            let ranges = self.ranges_of_declarations(class);
-            !self.is_within_ranges_of_declarations(prop, &ranges)
-        };
-        Some((is_outside, self.order_of_property(prop)))
+        name: Atom,
+    ) -> Option<(u32, usize)> {
+        let (mut at, mut classes_below) = (class, 0);
+        loop {
+            let plain = self.plain_class(at)?;
+            if let Some(position) = plain.declared.position(name) {
+                return Some((classes_below, position));
+            }
+            at = plain.base?.0;
+            classes_below += 1;
+        }
     }
 
     pub(in super::super) fn mapper_of_reference(

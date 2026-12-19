@@ -64,6 +64,7 @@ pub(super) enum Advice {
     Fix,
     FixIfReadAgain,
     FixIfUnchanged,
+    FixIfStillSlow,
     FixIfCalledOften,
     Optional,
     LeaveToPackage,
@@ -85,7 +86,7 @@ pub(super) struct SlowOperation {
     pub record: AccessRecord,
     pub frequency: Frequency,
     pub is_in_loop: bool,
-    pub is_in_program: bool,
+    pub module_origin: ModuleOrigin,
     pub scope: Option<(ModuleId, Scope)>,
     /// It uses what another operation of the cause has read.
     pub is_consequence: bool,
@@ -109,6 +110,10 @@ pub(super) enum Visits {
 }
 
 impl SlowOperation {
+    fn is_in_program(&self) -> bool {
+        self.module_origin == ModuleOrigin::Program
+    }
+
     fn position(&self) -> Option<Position> {
         position_of(self.record.location)
     }
@@ -1292,7 +1297,7 @@ fn rank_affected(cause: &mut Cause, names: Names<'_>) {
     // A change in the program only helps the code of a package that gets its unknown values from there alone.
     let is_in_package = cause.is_in_package;
     let is_in_reach =
-        |it: &SlowOperation| it.is_in_program || !is_in_package && !it.has_other_causes();
+        |it: &SlowOperation| it.is_in_program() || !is_in_package && !it.has_other_causes();
     if (cause.affected.iter()).any(|it| is_in_reach(it) && it.adds_up()) {
         let left_out = cause.affected.extract_if(.., |it| !is_in_reach(it));
         let accesses = left_out.filter(SlowOperation::is_access_that_adds_up);
@@ -1333,7 +1338,10 @@ fn rank_affected(cause: &mut Cause, names: Names<'_>) {
     // The head of a for...of comes before its body, and a read in the body says more.
     cause.affected.shared_sort_by_cached_key(|it| {
         (
-            (Reverse((it.frequency, it.is_in_program)), it.is_consequence),
+            (
+                Reverse((it.frequency, it.is_in_program())),
+                it.is_consequence,
+            ),
             (it.is(OperationClass::Call), it.finds_method, it.may_remain),
             it.has_other_causes(),
             Reverse(needs_copy(it)),
@@ -1379,7 +1387,17 @@ fn topic_by_use(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Top
         Topic::Origin(ExposedObject) => !is_placed,
         topic => is_constructed || comes_from_outside(topic),
     };
+    let is_call_of_bind = |it: Position| {
+        let offset = it.offset.wrapping_sub(1);
+        names.is_written_at(b".bind", Position { offset, ..it })
+    };
     match cause.topic {
+        Topic::Cause(UnprovenCause::UnknownCallee)
+        | Topic::Origin(BuiltinResult | ExposedObject | OutsideCaller)
+            if !cause.is_in_package && cause.position.is_some_and(is_call_of_bind) =>
+        {
+            Topic::BoundFunction
+        }
         _ if may_be_of_runtime && only_call_methods(most_frequent(&cause.affected)) => {
             Topic::Cause(UnprovenCause::UnknownCallee)
         }
@@ -1421,7 +1439,7 @@ fn is_passed_to_package(cause: &Cause, names: Names<'_>) -> bool {
         (worst.reading(names)).is_some_and(|it| outline.sees_object_literals(it))
     };
     cause.is_in_package
-        && worst.is_in_program
+        && worst.is_in_program()
         && matches!(reason, Some(ChangedShape | ExposedObject))
         && (class_origin(cause, names) == Some(ModuleOrigin::Program)
             || names.outline_says(sees_literals, worst.position()))
@@ -1430,15 +1448,17 @@ fn is_passed_to_package(cause: &Cause, names: Names<'_>) -> bool {
 /// A warning promises that its fix leads somewhere.
 fn fix_is_a_guess(cause: &Cause, names: Names<'_>) -> bool {
     use TypeOriginReason::{
-        BuiltinResult, CallResult, CaughtException, ExposedObject, ManyShapes, OutsideCaller,
-        PropertyRead,
+        BuiltinResult, CallResult, CaughtException, ComputedName, ExposedObject, ManyShapes,
+        OutsideCaller, PropertyRead,
     };
     let worst = cause.worst();
     let place = cause.origin.and_then(|it| place_of(&it, names));
+    let is_access_by_key =
+        worst.is(OperationClass::PropertyAccess) && member_name(worst, names).is_none();
     match cause.topic {
         Topic::Cause(UnprovenCause::UnknownObject) => true,
-        // The operand tends to be an element, which a conversion has to look at too.
-        Topic::Cause(UnprovenCause::Untracked) if is_in_callback(worst, None, names) => true,
+        // A Map has to look up the key too.
+        Topic::Origin(ComputedName) if is_access_by_key => true,
         Topic::Origin(ManyShapes) => place.is_none(),
         Topic::Origin(ExposedObject) if cause.exposure == Exposure::Unknown => true,
         // An error can have a field of that name too.
@@ -1448,15 +1468,54 @@ fn fix_is_a_guess(cause: &Cause, names: Names<'_>) -> bool {
         Topic::Origin(BuiltinResult) if cause.origin.iter().any(is_result_of_method) => {
             worst.has_other_causes()
         }
-        _ => !worst.is_in_program && worst.has_other_causes(),
+        _ => !worst.is_in_program() && worst.has_other_causes(),
     }
 }
 
 /// The program calls a variable, or a method with the name of one of its own functions.
 fn may_call_own_function(cause: &Cause, names: Names<'_>) -> bool {
     let operations = most_frequent(&cause.affected).iter();
-    let mut calls = operations.filter(|it| it.is_in_program && it.is(OperationClass::Call));
+    let mut calls = operations.filter(|it| it.is_in_program() && it.is(OperationClass::Call));
     calls.any(|it| names.outline_says(Outline::may_call_own_function, it.position()))
+}
+
+/// A copy or a conversion takes time too, so it has to save the same work many times over.
+fn advice_in_loop(cause: &Cause, names: Names<'_>) -> Advice {
+    let worst = cause.worst();
+    let is_from_outside = comes_from_outside(cause.topic);
+    if cause.topic == Topic::Cause(UnprovenCause::Untracked)
+        || is_from_outside && cause.cause == UnprovenCause::Untracked
+    {
+        return Advice::FixIfStillSlow;
+    }
+    if !is_from_outside
+        || worst.is(OperationClass::Operator)
+            && cause.topic != Topic::Origin(TypeOriginReason::OutsideCaller)
+        || matches!(
+            worst.share,
+            Share::OneAmongOthers | Share::OnlyTheList { .. }
+        )
+    {
+        return Advice::Fix;
+    }
+    let depth = worst.record.loop_depth;
+    let pace = worst.reading(names).map(|it| it.paces.at_depth(depth));
+    let reads_field_of_item_again = |it: &SlowOperation| {
+        it.visits == Visits::Many
+            && (it.reading(names)).is_some_and(|it| it.paces.steps_through_again)
+            && member_name(it, names).is_some_and(|it| it != b"length")
+    };
+    let mut operations = most_frequent(&cause.affected).iter();
+    match worst.visits {
+        Visits::Many if worst.share != Share::All && pace == Some(Pace::EachPassAmongCalls) => {
+            Advice::FixIfUnchanged
+        }
+        Visits::Many if operations.any(reads_field_of_item_again) => Advice::Fix,
+        // The property can be a getter of the runtime.
+        Visits::Many if cause.topic == Topic::Origin(TypeOriginReason::PropertyRead) => Advice::Fix,
+        Visits::Many => Advice::FixIfStillSlow,
+        _ => Advice::FixIfReadAgain,
+    }
 }
 
 fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
@@ -1467,12 +1526,13 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
     let is_about_runtime_class = topic == Topic::Origin(TypeOriginReason::ExposedObject)
         && class_origin(cause, names) == Some(ModuleOrigin::Runtime);
     let can_be_copied =
-        worst.is_in_program && comes_from_outside(topic) || is_passed_to_package(cause, names);
+        worst.is_in_program() && comes_from_outside(topic) || is_passed_to_package(cause, names);
     match worst.frequency {
         // A cause that the compiler didn't record is a bug of its own, wherever the operation is.
         _ if topic == Topic::Cause(UnprovenCause::Unknown) => Advice::ReportBug,
         Frequency::Once => Advice::RunsOnce,
         Frequency::BesideWait => Advice::CostsLittle,
+        _ if topic == Topic::BoundFunction => Advice::FixIfCalledOften,
         _ if worst.visits == Visits::One => Advice::ReadsOnce,
         Frequency::EachIteration if is_about_callee && may_call_own_function(cause, names) => {
             Advice::Optional
@@ -1490,7 +1550,7 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
         }
         Frequency::EachCall => Advice::FixIfCalledOften,
         _ if fix_is_a_guess(cause, names) => Advice::FixIfCalledOften,
-        Frequency::EachIteration => Advice::Fix,
+        Frequency::EachIteration => advice_in_loop(cause, names),
     }
 }
 
@@ -1562,7 +1622,7 @@ fn cause_of(
                 false => frequency,
             },
             is_in_loop,
-            is_in_program: module_origin == ModuleOrigin::Program,
+            module_origin,
             scope: slow.scope,
             is_consequence: slow.is_consequence,
             finds_method: false,
@@ -1584,10 +1644,7 @@ fn cause_of(
     cause.topic = topic_by_use(&cause, known, names);
     cause.advice = advice_for(&cause, names);
     for access in (cause.affected.iter()).filter(|it| it.is_access_that_adds_up()) {
-        match access.is_in_program {
-            true => cause.accesses_that_add_up.program += 1,
-            false => cause.accesses_that_add_up.dependencies += 1,
-        }
+        (cause.accesses_that_add_up).add_for_origin(access.module_origin, 1);
     }
     cause
 }
@@ -1861,6 +1918,10 @@ fn fix_of(cause: &Cause, names: Names<'_>) -> Vec<u8> {
             b""
         }
         Advice::FixIfUnchanged => b"Only if it doesn't change while the loop runs. ",
+        Advice::FixIfStillSlow if cause.worst().is(OperationClass::Operator) => {
+            b"If these are 32-bit integers, it's fast already. A conversion takes time too, so measure it. "
+        }
+        Advice::FixIfStillSlow => b"This may be fast already, so measure it. ",
         Advice::FixIfCalledOften => b"Only worth it if this code runs a lot. ",
         Advice::Optional => b"Optional, and only worth it if this loop runs a lot. ",
     };
@@ -1871,7 +1932,7 @@ fn fix_of(cause: &Cause, names: Names<'_>) -> Vec<u8> {
     }
     let mut text = [condition, fix].concat();
     if is_read_by_key(cause, names) {
-        text.extend_from_slice(b". If the key is a name and not an index, use a Map");
+        text.extend_from_slice(b". If the key is a name and not an index, a Map can be faster");
     }
     if cause.is_in_package {
         write_parts(&mut text, &[b". This line is in the package '", package]);
@@ -1924,9 +1985,8 @@ fn other_slow_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Positio
         .collect();
     places.shared_sort_unstable();
     let shown = [cause.position, cause.worst().position()].into_iter();
-    let mut seen: BTreeSet<_> = (shown.flatten())
-        .map(|position| line_of(position, positions))
-        .collect();
+    let mut seen = BTreeSet::new();
+    seen.extend((shown.flatten()).map(|position| line_of(position, positions)));
     let mut named = Vec::new();
     for (_, position) in places {
         let is_new = seen.insert(line_of(position, positions));
@@ -1939,7 +1999,8 @@ fn other_slow_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Positio
 
 fn similar_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Position> {
     let shown = cause.position.map(|it| line_of(it, positions));
-    let mut seen: BTreeSet<_> = shown.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    seen.extend(shown);
     let places = cause.similar_places.iter().copied();
     places
         .filter(|&it| seen.insert(line_of(it, positions)))
@@ -1964,6 +2025,7 @@ fn list_lines(mut separator: &[u8], lines: &[Position], positions: &mut Position
 }
 
 fn text_entry(cause: &Cause, names: Names<'_>, positions: &mut Positions<'_>) -> ReportEntry {
+    let place = cause.position.map(|it| positions.locator.shown(it));
     let mut entry = ReportEntry {
         level: level_of(cause),
         ..ReportEntry::at(ExplainSet::TEXT, message_of(cause, names), cause.position)
@@ -1971,14 +2033,14 @@ fn text_entry(cause: &Cause, names: Names<'_>, positions: &mut Positions<'_>) ->
     if let Some(origin) = cause.origin
         && let Some(entry_point) = position_of(origin.entry)
         && names.module_origin(entry_point.module) != ModuleOrigin::Runtime
-        && Some(entry_point) != cause.position
+        && Some(positions.locator.shown(entry_point)) != place
     {
         let sentence = entry_point_sentence(origin.reason).as_bytes();
         entry.add_note(NoteLabel::Note, sentence.to_vec(), Some(entry_point));
     }
 
     let worst = cause.worst();
-    let elsewhere = worst.position().filter(|&it| Some(it) != cause.position);
+    let elsewhere = (worst.position()).filter(|&it| Some(positions.locator.shown(it)) != place);
     entry.add_note(NoteLabel::Slow, slowdown_of(worst, names), elsewhere);
     let other_lines = other_slow_lines(cause, positions);
     if !other_lines.is_empty() {
@@ -1987,7 +2049,8 @@ fn text_entry(cause: &Cause, names: Names<'_>, positions: &mut Positions<'_>) ->
     }
 
     let fix = fix_of(cause, names);
-    entry.add_note(NoteLabel::Fix, fix, map_of_unknown_list(cause));
+    let map = map_of_unknown_list(cause).filter(|&it| Some(positions.locator.shown(it)) != place);
+    entry.add_note(NoteLabel::Fix, fix, map);
     let similar_lines = similar_lines(cause, positions);
     if !similar_lines.is_empty() {
         let text = list_lines(b"It may take the same fix at ", &similar_lines, positions);
@@ -2062,6 +2125,11 @@ fn json_entry(
     let why = cause.origin.map_or("", |origin| origin_code(origin.reason));
     json.string("why", why.as_bytes());
     for (key, places) in [("uses", &cause.uses), ("similar", &cause.similar_places)] {
+        let own = position.map(|it| positions.locator.shown(it));
+        let mut seen = BTreeSet::new();
+        seen.extend(own);
+        let places = places.iter().map(|&it| positions.locator.shown(it));
+        let places: Vec<_> = places.filter(|&it| seen.insert(it)).collect();
         let show = |&position| text_of_position(positions.resolve(position).as_ref());
         let shown: Vec<Vec<u8>> = places.iter().take(MAX_LISTED_USES).map(show).collect();
         json.strings(key, shown.iter().map(|shown| &shown[..]));

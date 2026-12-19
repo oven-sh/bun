@@ -117,9 +117,9 @@ impl SortTypeConstituents {
     }
 
     fn check<'a>(&self, ty: TypeNode<'a>, cx: &mut Cx<'a, Self>) {
-        let (types, is_intersection) = match ty.kind() {
-            TypeKind::Union(types) => (types, false),
-            TypeKind::Intersection(types) => (types, true),
+        let (types, label, separator) = match ty.kind() {
+            TypeKind::Union(types) => (types, "Union", b" | "),
+            TypeKind::Intersection(types) => (types, "Intersection", b" & "),
             _ => return,
         };
         // A stable sort is a no-op if no constituent is greater than the next.
@@ -137,18 +137,18 @@ impl SortTypeConstituents {
             Some(alias) => cx.report(ty, NOT_SORTED_NAMED).data("name", alias.name()),
             None => cx.report(ty, NOT_SORTED),
         }
-        .data("type", if is_intersection { "Intersection" } else { "Union" });
+        .data("type", label);
         let fix = |fixer: Fixer<'a>| {
             let mut sorted: Vec<TypeNode<'a>> = types.iter().collect();
             utils::sort::sort_by(&mut sorted, |a, b| self.compare(*a, *b));
             let mut replacement = Vec::new();
             for (i, constituent) in sorted.into_iter().enumerate() {
                 if i > 0 {
-                    replacement.extend_from_slice(if is_intersection { b" & " } else { b" | " });
+                    replacement.extend_from_slice(separator);
                 }
                 let text = constituent.text();
                 let needs_parentheses = type_node_requires_parentheses(constituent, text)
-                    || is_intersection && constituent.tag() == TypeTag::Union;
+                    || ty.tag() == TypeTag::Intersection && constituent.tag() == TypeTag::Union;
                 if needs_parentheses {
                     replacement.push(b'(');
                 }

@@ -118,7 +118,9 @@ impl ReadSource {
         file: MaybeOwnedFile,
         offset: Option<u64>,
     ) -> sys::Result<ReadSource> {
-        let source = Source::open(port, file, w::guess_handle, Pipe::open_for_reading)?;
+        let source = Source::open(port, file, w::guess_handle, |port, end| {
+            Ok(Pipe::open_for_reading(port, end))
+        })?;
         if let (Source::File(file), Some(offset)) = (&source, offset) {
             file.set_offset(offset);
         }
@@ -128,7 +130,7 @@ impl ReadSource {
     /// Reads with plain blocking calls, like a child process would.
     pub(crate) fn open_as_file(port: &Rc<Port>, file: MaybeOwnedFile) -> sys::Result<ReadSource> {
         w::mark_concurrent_reader(file.fd());
-        Source::open(port, file, |_| HandleKind::File, Pipe::open_for_reading).map(ReadSource)
+        Source::open(port, file, |_| HandleKind::File, Pipe::open).map(ReadSource)
     }
 
     /// SAFETY: `owner` stays valid for `__bun_run_io` until it is replaced or `self` is dropped.
@@ -247,6 +249,12 @@ impl WriteSource {
         }
     }
 
+    pub(crate) fn shutdown_pipe(&self) {
+        if let Source::Pipe(pipe) = &self.0 {
+            pipe.shutdown();
+        }
+    }
+
     /// Like `write`, but returns `buffer` and reports no event if the write completed synchronously.
     pub(crate) fn try_write(&self, buffer: Vec<u8>) -> sys::Result<Option<Vec<u8>>> {
         match &self.0 {
@@ -259,8 +267,8 @@ impl WriteSource {
         self.0.disk_file().is_some()
     }
 
-    /// `None` unless it is a disk file.
-    pub(crate) fn write_disk(&self, bytes: &[u8]) -> Option<sys::Result<()>> {
+    /// `None` unless it is a disk file. `bytes` is left with what did not reach it.
+    pub(crate) fn write_disk(&self, bytes: &mut &[u8]) -> Option<sys::Result<()>> {
         Some(self.0.disk_file()?.write_sync(bytes))
     }
 

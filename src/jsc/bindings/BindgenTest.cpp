@@ -1,4 +1,4 @@
-// The C++ of `TestMemberFunctions` in bindgen_test.bind.ts, which only a build with assertions has.
+// The C++ of `TestMemberFunctions` and `TestNative` in bindgen_test.bind.ts, which only a build with assertions has.
 #include "root.h"
 
 #if ASSERT_ENABLED || defined(BUN_DEBUG)
@@ -55,6 +55,63 @@ JSValue JSTestMemberFunctions::promiseInCpp(JSGlobalObject* globalObject)
     return m_promise.get();
 }
 
+JSValue JSTestMemberFunctions::measureInCpp(JSGlobalObject* globalObject, JSValue text)
+{
+    MarkedArgumentBuffer results;
+    results.append(jsNumber(lengthOf(globalObject, asString(text))));
+    results.append(self(globalObject));
+    results.append(jsNumber(calls()));
+    ASSERT(!results.hasOverflowed());
+    return constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), results);
+}
+
 } // namespace Bun::Bindgen::Generated
+
+namespace Bun {
+
+using namespace JSC;
+
+static RefPtr<BindgenTestNative>& sharedNative()
+{
+    static NeverDestroyed<RefPtr<BindgenTestNative>> shared;
+    return shared;
+}
+
+BindgenTestNative& BindgenTestNative::shared() { return *sharedNative(); }
+void BindgenTestNative::releaseShared() { sharedNative() = nullptr; }
+
+JSValue BindgenTestNative::exercise(JSGlobalObject* globalObject, JSValue value, std::span<const uint8_t> bytes)
+{
+    if (!value)
+        return {};
+    MarkedArgumentBuffer results;
+    RefPtr first = create("four"_s);
+    Weak weak(*first);
+    {
+        Ref second = *first;
+        results.append(jsNumber(first->length()));
+        results.append(jsBoolean(first->isSame(second.get())));
+        results.append(jsBoolean(first->isSame(create("four"_s).get())));
+    }
+    results.append(jsBoolean(weak.get() == first.get()));
+    first = nullptr;
+    results.append(jsBoolean(!weak.get()));
+    results.append(jsBoolean(!tryCreate(""_s) && tryCreate("a"_s)));
+    sharedNative() = create("shared"_s);
+    results.append(jsNumber(shared().outliveHolder(globalObject)));
+    results.append(jsNumber(liveCount()));
+    results.append(jsBoolean(isObject(globalObject, value)));
+    results.append(jsBoolean(realm(globalObject) == globalObject));
+    unsigned calls = 0;
+    run(globalObject, [&calls, captured = create("ran"_s)](auto&) { calls += captured->length(); });
+    discard([&calls, captured = create("did not"_s)](auto&) { calls += captured->length(); });
+    results.append(jsNumber(calls));
+    results.append(jsNumber(liveCount()));
+    results.append(jsNumber(bytes.size() * bytes.back()));
+    ASSERT(!results.hasOverflowed());
+    return constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), results);
+}
+
+}
 
 #endif

@@ -164,8 +164,6 @@ pub(crate) const COPY_LENGTH_CODES: [LengthCode; 24] = length_codes(
 
 /// The command symbols before it use the last distance.
 pub(crate) const FIRST_COMMAND_WITH_DISTANCE: usize = 128;
-/// Only the copies below it have such symbols.
-pub(crate) const SHORT_COPY_END: usize = COPY_LENGTH_CODES[16].base as usize;
 
 /// Indexes into [`INSERT_LENGTH_CODES`] and [`COPY_LENGTH_CODES`].
 pub(crate) struct CommandCodes {

@@ -49,7 +49,7 @@ fn is_named_reg_exp(ty: Type) -> bool {
 impl RestrictPlusOperands {
     fn report_invalid<'a>(&self, cx: &Cx<'a, Self>, base_node: Expr<'a>, ty: Type<'a>) {
         // tsgolint's span includes the parentheses.
-        let report_span = if cx.language().is_oxlint { base_node.outer_span() } else { base_node.span() };
+        let report_span = if cx.language().is_oxlint() { base_node.outer_span() } else { base_node.span() };
         cx.report(report_span, INVALID)
             .data("type", ty.to_text())
             .data("stringLike", self.string_like.clone());
@@ -73,9 +73,9 @@ impl RestrictPlusOperands {
         }
         let mut had_individual_complaint = false;
         for sub_base_type in union_constituents(base_type) {
-            let is_reg_exp = match cx.language().is_oxlint {
-                true => is_global_reg_exp_type(sub_base_type),
-                false => is_named_reg_exp(sub_base_type),
+            let is_reg_exp = match cx.language().tool() {
+                Tool::Oxlint => is_global_reg_exp_type(sub_base_type),
+                Tool::Eslint => is_named_reg_exp(sub_base_type),
             };
             let is_invalid = match is_reg_exp {
                 true => !self.allow_reg_exp || other_type.has_flags(TypeFlags::NUMBER_LIKE),
@@ -83,7 +83,7 @@ impl RestrictPlusOperands {
             };
             if is_invalid {
                 // tsgolint reports an operand once, with its whole type.
-                if cx.language().is_oxlint {
+                if cx.language().is_oxlint() {
                     self.report_invalid(cx, base_node, base_type);
                     return true;
                 }
@@ -113,7 +113,7 @@ impl RestrictPlusOperands {
         }
 
         // oxlint reports the left side.
-        let report_span = if cx.language().is_oxlint { left.outer_span() } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { left.outer_span() } else { node.span() };
         let labels = |labels: &mut Details| {
             labels.first(format!("Type: {}", bstr::BStr::new(&left_type.to_text())));
             labels.push(right.outer_span(), format!("Type: {}", bstr::BStr::new(&right_type.to_text())));

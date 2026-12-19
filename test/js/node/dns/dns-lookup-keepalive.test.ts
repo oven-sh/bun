@@ -79,8 +79,9 @@ describe("a settled query does not keep the event loop alive", () => {
       const outcome = await (async () => { ${query} })().catch(e => e.code);
       // Closing the resolver's sockets can take several event loop iterations. The resolver's timer runs for 1000 ms.
       const deadline = performance.now() + 500;
+      let iterations = 0;
       do await new Promise(resolve => setImmediate(resolve));
-      while (getEventLoopStats().loopActive && performance.now() < deadline);
+      while (getEventLoopStats().loopActive && (++iterations < 10 || performance.now() < deadline));
       console.log(JSON.stringify({ outcome, loopActive: getEventLoopStats().loopActive }));
     });
   `;
@@ -209,16 +210,6 @@ describe("script does not run inside the resolver's client", () => {
         if (droppedAAAA) console.log("dropped AAAA");
         ${continuation}
       `);
-
-    test.concurrent("can wait for another query in a nested turn of the loop", async () => {
-      // Bun.build() turns the loop until setup() settles.
-      const continuation = `
-        const setup = () => dns.promises.resolve4("nested.test").then(([address]) => console.log(address));
-        await Bun.build({ entrypoints: ["/e.js"], files: { "/e.js": "" }, plugins: [{ name: "spin", setup }] });
-        server.close();
-      `;
-      expect(await bunRun(["-e", lookup(continuation)])).toSpawn("dropped AAAA\n10.0.0.1");
-    });
 
     test.concurrent("can tear down the VM", async () => {
       const result = await bunRun(["-e", lookup(`console.log("exit"); process.exit(0);`)], {

@@ -13,7 +13,7 @@ use crate::compile::testing::{
 use crate::ir::FunctionKey;
 use crate::ir::generated::LayoutKind;
 use crate::lower::scope::{
-    BindingRef, Initialization, ScopeSlot, WalkedFunction, WalkedFunctionId,
+    BindingRef, Initialization, Made, ScopeSlot, WalkedFunction, WalkedFunctionId,
 };
 use crate::statistics::LimitValues;
 
@@ -49,8 +49,7 @@ impl Fixture {
                 creator: None,
                 created_at: 0,
                 hoisted_to: None,
-                is_made_late: false,
-                is_only_called_directly: false,
+                made: Made::WhereDeclared,
                 is_laid_in_literal: false,
             }],
             bindings: Vec::new(),
@@ -68,8 +67,7 @@ impl Fixture {
             creator: Some(creator),
             created_at,
             hoisted_to: None,
-            is_made_late: false,
-            is_only_called_directly: false,
+            made: Made::WhereDeclared,
             is_laid_in_literal: false,
         });
         WalkedFunctionId(index)

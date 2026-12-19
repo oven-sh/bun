@@ -130,7 +130,7 @@ impl ZBox {
         ZBox(v.into_boxed_slice())
     }
     /// Copy `bytes` into a new NUL-terminated allocation.
-    #[inline]
+    #[inline(never)]
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> ZBox {
         let bytes = bytes.as_ref();
         let mut v = Vec::with_capacity(bytes.len() + 1);
@@ -632,6 +632,11 @@ type FdBacking = i32;
 #[cfg(windows)]
 type FdBacking = u64;
 
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fd(pub FdBacking);
@@ -697,31 +702,6 @@ impl Fd {
             DecodeWindows::Windows(handle) => handle,
             DecodeWindows::Crt(file_number) => fd::_get_osfhandle(file_number),
         }
-    }
-    /// Borrow this `Fd` as a [`std::os::fd::BorrowedFd`] for handing to APIs
-    /// (e.g. `rustix`) that speak the std I/O-safety types.
-    ///
-    /// The returned borrow is tied to `&self`'s lifetime. `Fd` is a plain
-    /// `Copy` integer wrapper, so this does *not* by itself prevent the
-    /// underlying descriptor from being closed elsewhere — it encodes the
-    /// same "caller keeps the fd open for the duration of the call" contract
-    /// every `bun_sys` syscall wrapper already relies on when accepting `Fd`
-    /// by value.
-    #[cfg(unix)]
-    #[inline]
-    pub fn as_borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        let raw = self.native();
-        // `BorrowedFd`'s niche is `-1`; constructing one with that value is
-        // immediate UB regardless of later use. `Fd::INVALID` (i32::MIN) and
-        // `Fd::cwd()` (AT_FDCWD, -100) are both ≠ -1, so the only way to hit
-        // this is a caller explicitly wrapping a raw `-1`.
-        assert!(raw != -1, "Fd::as_borrowed_fd on raw fd -1");
-        // SAFETY: `raw != -1` (asserted above, satisfying `BorrowedFd`'s
-        // niche). The "remains open for the borrow's lifetime" invariant is
-        // the `Fd` type's contract — every API taking `Fd` requires the
-        // caller to keep the descriptor open for the call, and the returned
-        // borrow cannot outlive `&self`.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) }
     }
     /// The inverse of `from_crt`. Panics on a Windows `HANDLE`; convert it with `make_crt_owned()` first.
     #[cfg(not(windows))]
@@ -1166,6 +1146,10 @@ pub mod S {
         m & IFMT == IFCHR
     }
     #[inline]
+    pub const fn ISBLK(m: Mode) -> bool {
+        m & IFMT == IFBLK
+    }
+    #[inline]
     pub const fn ISFIFO(m: Mode) -> bool {
         m & IFMT == IFIFO
     }
@@ -1214,7 +1198,6 @@ pub mod io {
     use core::cell::Cell;
 
     use crate::Fd;
-    use crate::output::output_sink;
 
     /// Best-effort writer. Takes `&self` because a `Display` impl can print re-entrantly.
     pub struct Writer<Buf: ?Sized = [Cell<u8>]> {
@@ -1247,14 +1230,14 @@ pub mod io {
     }
 
     impl Writer {
-        pub fn write_all(&self, bytes: &[u8]) -> crate::CrateResult<()> {
+        pub fn write_all(&self, bytes: &[u8]) {
             let mut spare = &self.buf[self.pos.get()..];
             if bytes.len() > spare.len() {
-                self.flush()?;
+                self.flush();
                 // Large writes bypass the buffer so the next small write still coalesces.
                 if bytes.len() >= self.buf.len() {
-                    let _ = output_sink().write_all_quiet(self.fd.get(), bytes);
-                    return Ok(());
+                    let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
+                    return;
                 }
                 spare = &self.buf;
             }
@@ -1262,35 +1245,33 @@ pub mod io {
                 slot.set(byte);
             }
             self.pos.set(self.pos.get() + bytes.len());
-            Ok(())
         }
-        pub fn flush(&self) -> crate::CrateResult<()> {
+        pub fn flush(&self) {
             let pos = self.pos.get();
             if pos > 0 {
-                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the sink
+                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
                 // does not print, so nothing writes to `buf` while this is live.
                 let buffered =
                     unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), pos) };
-                let _ = output_sink().write_all_quiet(self.fd.get(), buffered);
+                let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
                 self.pos.set(0);
             }
-            Ok(())
         }
         /// Alias for `print` so `write!(w, ...)` works.
         #[inline]
-        pub fn write_fmt(&self, args: core::fmt::Arguments<'_>) -> crate::CrateResult<()> {
+        pub fn write_fmt(&self, args: core::fmt::Arguments<'_>) {
             self.print(args)
         }
         #[inline]
-        pub fn print(&self, args: core::fmt::Arguments<'_>) -> crate::CrateResult<()> {
+        pub fn print(&self, args: core::fmt::Arguments<'_>) {
             let _ = fmt::Write::write_fmt(&mut &*self, args);
-            Ok(())
         }
     }
 
     impl fmt::Write for &Writer {
         fn write_str(&mut self, s: &str) -> fmt::Result {
-            Writer::write_all(self, s.as_bytes()).map_err(|_| fmt::Error)
+            Writer::write_all(self, s.as_bytes());
+            Ok(())
         }
     }
 
@@ -1455,7 +1436,7 @@ pub mod io {
         }
     }
 
-    impl<'a> Write for bun_alloc::BabyVec<'a, u8> {
+    impl<'a> Write for bun_alloc::ArenaVec<'a, u8> {
         #[inline]
         fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
             self.extend_from_slice(buf);
@@ -1471,11 +1452,13 @@ pub mod io {
     impl Write for &Writer {
         #[inline]
         fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
-            Writer::write_all(self, buf)
+            Writer::write_all(self, buf);
+            Ok(())
         }
         #[inline]
         fn flush(&mut self) -> crate::CrateResult<()> {
-            Writer::flush(self)
+            Writer::flush(self);
+            Ok(())
         }
     }
 
@@ -1773,13 +1756,6 @@ unsafe extern "C" {
     safe fn Bun__StackCheck__initialize();
     /// No preconditions; returns the cached stack-bound pointer for this thread.
     safe fn Bun__StackCheck__getMaxStack() -> *mut core::ffi::c_void;
-    /// `&mut libc::timespec` is ABI-identical to libc's `struct timespec *`
-    /// (thin non-null pointer to a `#[repr(C)]` struct); the type encodes the
-    /// only pointer-validity precondition, so `safe fn` discharges the
-    /// link-time proof and `nano_timestamp`/`Timespec::now_real` call it
-    /// directly.
-    #[cfg(unix)]
-    safe fn clock_gettime(clk_id: libc::clockid_t, tp: &mut libc::timespec) -> core::ffi::c_int;
     /// Bun C++ shim over `QueryPerformanceCounter` (c-bindings.cpp). Infallible
     /// on Windows XP+; out-params are `&mut i64` so pointer validity is typed.
     #[cfg(windows)]
@@ -1926,10 +1902,15 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is negative.
     #[inline]
-    pub const fn from_one_based(int: core::ffi::c_int) -> Self {
-        debug_assert!(int > 0);
-        Self(int - 1)
+    pub const fn try_from_zero_based(int: core::ffi::c_int) -> Option<Self> {
+        if int >= 0 { Some(Self(int)) } else { None }
+    }
+    /// `None` if `int` is zero or negative.
+    #[inline]
+    pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
+        if int > 0 { Some(Self(int - 1)) } else { None }
     }
     #[inline]
     pub const fn zero_based(self) -> core::ffi::c_int {
@@ -2174,13 +2155,14 @@ pub fn poll_once(fds: &mut [libc::pollfd], timeout_ms: core::ffi::c_int) -> core
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) }
 }
 
-/// Non-blocking poll for readability. POSIX-only.
+/// `label` names `event` in the debug log.
 #[cfg(not(windows))]
-pub fn is_readable(fd: Fd) -> Pollable {
+#[inline(always)]
+fn poll_without_blocking(fd: Fd, event: core::ffi::c_short, label: &str) -> Pollable {
     debug_assert!(fd.is_valid());
     let mut polls = [libc::pollfd {
         fd: fd.native(),
-        events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+        events: event | libc::POLLERR | libc::POLLHUP,
         revents: 0,
     }];
     let n = poll_once(&mut polls, 0);
@@ -2194,8 +2176,9 @@ pub fn is_readable(fd: Fd) -> Pollable {
     };
     crate::scoped_log!(
         SYS,
-        "poll({}, .readable): {} ({}{})",
+        "poll({}, .{}): {} ({}{})",
         fd,
+        label,
         result,
         rc.tag_name(),
         if polls[0].revents & libc::POLLERR != 0 {
@@ -2205,6 +2188,12 @@ pub fn is_readable(fd: Fd) -> Pollable {
         },
     );
     rc
+}
+
+/// Non-blocking poll for readability. POSIX-only.
+#[cfg(not(windows))]
+pub fn is_readable(fd: Fd) -> Pollable {
+    poll_without_blocking(fd, libc::POLLIN, "readable")
 }
 #[cfg(windows)]
 pub fn is_readable(_fd: Fd) -> Pollable {
@@ -2215,34 +2204,7 @@ pub fn is_readable(_fd: Fd) -> Pollable {
 /// Non-blocking `poll(fd, POLLOUT)`; reports writability.
 #[cfg(not(windows))]
 pub fn is_writable(fd: Fd) -> Pollable {
-    debug_assert!(fd.is_valid());
-    let mut polls = [libc::pollfd {
-        fd: fd.native(),
-        events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-        revents: 0,
-    }];
-    let n = poll_once(&mut polls, 0);
-    let result = n > 0;
-    let rc = if result && (polls[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-        Pollable::Hup
-    } else if result {
-        Pollable::Ready
-    } else {
-        Pollable::NotReady
-    };
-    crate::scoped_log!(
-        SYS,
-        "poll({}, .writable): {} ({}{})",
-        fd,
-        result,
-        rc.tag_name(),
-        if polls[0].revents & libc::POLLERR != 0 {
-            " ERR "
-        } else {
-            ""
-        },
-    );
-    rc
+    poll_without_blocking(fd, libc::POLLOUT, "writable")
 }
 
 // ── os_entropy ────────────────────────────────────────────────────────────
@@ -2479,6 +2441,20 @@ pub mod time {
     // s
     pub const S_PER_DAY: u32 = 86_400;
 
+    /// Howard Hinnant's `civil_from_days`: (year, month from 1, day from 1) of a number of days since 1970-01-01.
+    pub fn civil_from_days(z: i64) -> (i32, u8, u8) {
+        let z = z + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u32; // [0, 146096]
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+        let mp = (5 * doy + 2) / 153; // [0, 11]
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u8; // [1, 31]
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8; // [1, 12]
+        ((y + (m <= 2) as i64) as i32, m, d)
+    }
+
     /// Wall-clock nanoseconds since the Unix epoch.
     #[inline]
     pub fn nano_timestamp() -> i128 {
@@ -2488,7 +2464,7 @@ pub mod time {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            super::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
             (ts.tv_sec as i128) * NS_PER_S as i128 + (ts.tv_nsec as i128)
         }
         #[cfg(not(unix))]
@@ -2635,8 +2611,7 @@ macro_rules! __runtime_embed_impl {
 /// `bun.schema.api.StringPointer` — `(offset, length)` span into an external
 /// buffer. Canonical definition; re-exported by `bun_string`, `bun_http_types`,
 /// and `bun_url` (formerly each had a structurally-identical copy). Layout MUST
-/// match `extern struct { offset: u32, length: u32 }` — C++ (`WebCore::FetchHeaders`)
-/// and on-disk formats (lockfile, npm manifest cache) read it directly.
+/// match `extern struct { offset: u32, length: u32 }` — on-disk formats (lockfile, npm manifest cache) read it directly.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct StringPointer {
@@ -2689,17 +2664,17 @@ impl<H: core::hash::Hasher> Hasher for H {
 
 // ─── plain-old-data casts ─────────────────────────────────────────────────────
 pub use bun_pod::{
-    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_of, bytes_of_mut, cast_slice, cast_slice_mut,
-    impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix, slice_as_bytes,
-    slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
+    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_at, bytes_of, bytes_of_mut, cast_slice,
+    cast_slice_mut, impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix,
+    slice_as_bytes, slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
 };
 
 // ─── extern_union_accessors! ──────────────────────────────────────────────────
 // Wraps each bare-union field read in a tag-asserted `unsafe` accessor so call
 // sites stay safe.
 //
-// Emits, per arm, `pub fn $field(&self) -> &$Ty` and optionally
-// `pub fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
+// Emits, per arm, `$vis fn $field(&self) -> &$Ty` and optionally
+// `$vis fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
 // `debug_assert!(self.$tag_field == $TagTy::$Variant)`.
 //
 // Projection uses `addr_of!`/`addr_of_mut!` so no intermediate `&Union` is
@@ -2708,8 +2683,8 @@ pub use bun_pod::{
 // Syntax:
 //   extern_union_accessors! {
 //       tag: <tag_field> as <TagTy>, value: <union_field>;
-//       Variant => accessor: Ty;                          // ro, accessor==union field
-//       Variant => accessor: Ty, mut accessor_mut;        // ro+rw
+//       Variant => pub accessor: Ty;                       // ro, accessor==union field
+//       Variant => pub accessor: Ty, pub mut accessor_mut; // ro+rw
 //   }
 #[macro_export]
 macro_rules! extern_union_accessors {
@@ -2722,35 +2697,35 @@ macro_rules! extern_union_accessors {
 
     // arm: ro only
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     // arm: ro + rw
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty, mut $field_mut:ident;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty, $vis_mut:vis mut $field_mut:ident;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
-        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $field_mut, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
+        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $vis_mut $field_mut, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     (@arms [$tf:ident, $TT:ident, $vf:ident]) => {};
 
-    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $Ty:ty) => {
+    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $vis:vis $field:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field(&self) -> &$Ty {
+        $vis fn $field(&self) -> &$Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `addr_of!` projects without forming an
             // intermediate `&Union`.
             unsafe { &*::core::ptr::addr_of!(self.$vf.$field) }
         }
     };
-    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $field_mut:ident, $Ty:ty) => {
+    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $vis:vis $field_mut:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field_mut(&mut self) -> &mut $Ty {
+        $vis fn $field_mut(&mut self) -> &mut $Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `&mut self` exclusive over union storage.
             unsafe { &mut *::core::ptr::addr_of_mut!(self.$vf.$field) }
@@ -2933,6 +2908,23 @@ macro_rules! impl_integer {
 }
 impl_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
+/// The `From` conversions that hold because `usize` has 64 bits on every target.
+pub trait LosslessFrom<T> {
+    fn lossless_from(value: T) -> Self;
+}
+const _: () = assert!(usize::BITS == u64::BITS);
+macro_rules! impl_lossless_from {
+    ($($from:ty => $to:ty),*) => { $(
+        impl LosslessFrom<$from> for $to {
+            #[inline(always)]
+            fn lossless_from(value: $from) -> Self {
+                value as Self
+            }
+        }
+    )* };
+}
+impl_lossless_from!(u32 => usize, u64 => usize, usize => u64);
+
 /// Primitive integers transcodable as native-endian raw bytes.
 ///
 /// Explicit trait bound used by the MySQL protocol reader
@@ -3061,6 +3053,7 @@ pub mod hash {
 pub mod base64 {
     use crate::vec::BorrowedBuf;
     use bun_simdutf_sys::simdutf;
+    use bun_simdutf_sys::simdutf::base64::Alphabet;
 
     /// Max encoded length for `source.len()` input bytes (standard alphabet,
     /// padded). Port of `bun.base64.encodeLen`.
@@ -3073,7 +3066,7 @@ pub mod base64 {
     /// `bun.base64.encode` — standard alphabet, padded. Returns bytes written.
     pub fn encode(dest: &mut [u8], source: &[u8]) -> usize {
         let mut dest = BorrowedBuf::from(dest);
-        simdutf::base64::encode(source, dest.unfilled(), false);
+        simdutf::base64::encode(source, dest.unfilled(), Alphabet::Standard);
         dest.len()
     }
 
@@ -3246,7 +3239,7 @@ static ARGV: core::sync::atomic::AtomicPtr<&'static [&'static ZStr]> =
 /// the kernel-provided block ourselves from a clang-linked
 /// `extern "C" fn main`.
 static OS_ARGC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
+static OS_ARGV: core::sync::atomic::AtomicPtr<crate::CStrRef<'static>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Capture the raw `argc`/`argv` passed to `main` by the C runtime. Must be
@@ -3258,7 +3251,7 @@ static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
 /// the entire process (the kernel/crt argv block does). Calling this after
 /// [`argv()`] has been observed is a logic error — the `Once` slot will
 /// already have been populated from the fallback path.
-pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c_char) {
+pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const crate::CStrRef<'static>) {
     OS_ARGC.store(argc.max(0) as usize, core::sync::atomic::Ordering::Relaxed);
     OS_ARGV.store(argv.cast_mut(), core::sync::atomic::Ordering::Relaxed);
 }
@@ -3266,7 +3259,7 @@ pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c
 /// Kernel-provided argv slice if [`init_argv`] was called, else `None`.
 #[inline]
 #[cfg(not(windows))]
-fn raw_os_argv() -> Option<&'static [*const core::ffi::c_char]> {
+fn raw_os_argv() -> Option<&'static [crate::CStrRef<'static>]> {
     let p = OS_ARGV.load(core::sync::atomic::Ordering::Relaxed);
     if p.is_null() {
         return None;
@@ -3302,12 +3295,7 @@ fn argv_storage() -> &'static [ZBox] {
         let args = match raw_os_argv() {
             Some(raw) => raw
                 .iter()
-                .map(|&p| {
-                    // SAFETY: kernel argv entries are NUL-terminated and live
-                    // for the process; `init_argv` guarantees `p` is valid.
-                    let s = unsafe { core::ffi::CStr::from_ptr(p) };
-                    ZBox::from_bytes(s.to_bytes())
-                })
+                .map(|arg| ZBox::from_bytes(arg.to_cstr().to_bytes()))
                 .collect(),
             // Entry points that don't go through `extern "C" fn main` (the
             // `cargo test` harness, Rust `fn main()` via `lang_start`). On
@@ -3404,6 +3392,14 @@ impl Iterator for ArgvIter {
 #[inline]
 pub fn argv() -> Argv {
     Argv(argv_view())
+}
+
+/// Empty until the first `argv()` has returned. For the crash handler, which may have interrupted that call.
+pub fn argv_if_initialized() -> Argv {
+    match ARGV.load(core::sync::atomic::Ordering::Acquire).is_null() {
+        true => Argv(&[]),
+        false => argv(),
+    }
 }
 
 // ─── BUN_OPTIONS argv injection ──────────────────────────────────────────────
@@ -3699,8 +3695,7 @@ pub(crate) fn which<'a>(
         buf.0[n..n + bin.len()].copy_from_slice(bin);
         n += bin.len();
         let path = ZStr::nul_terminate(buf, n);
-        // SAFETY: `path` is NUL-terminated (`ZStr`).
-        (unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0).then_some(path)
+        (crate::ffi::access(path.into(), libc::X_OK) == 0).then_some(path)
     }
     // Absolute `bin` → probe it directly without joining `cwd`.
     if bin.starts_with(b"/") {
@@ -3770,7 +3765,7 @@ pub fn maybe_handle_panic_during_process_reload() {
     if is_process_reload_in_progress_on_another_thread() {
         crate::output::flush();
         #[cfg(debug_assertions)]
-        crate::output::debug_warn("panic() called during process reload, ignoring\n");
+        crate::debug_warn!("panic() called during process reload, ignoring");
         park_until_reloaded();
     }
 }
@@ -3787,16 +3782,24 @@ pub fn replace_restart_arguments(replace: impl Fn(&[u8]) -> Option<&'static [u8]
     });
 }
 
-/// Port of `bun.reloadProcess`. `may_return == true` → returns on failure; `false` → exits with 1.
+/// What `reload_process` does when its call does not replace the process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnReloadFailure {
+    Return,
+    /// Exits with 1, panics on Windows, and parks when another thread is reloading.
+    Exit,
+}
+
+/// Port of `bun.reloadProcess`.
 /// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
 /// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
-pub fn reload_process(clear_terminal: bool, may_return: bool) {
+pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
     // Exactly one thread may perform the reload: the JS thread and the watcher's grace-window
     // fallback can both reach here, and concurrent execve prep crashes on musl. The swap elects a
     // winner; a loser parks or returns. A thread that already owns the reload may re-enter.
     let owns_reload = RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.get());
     if !owns_reload && RELOAD_IN_PROGRESS.swap(true, AOrdering::SeqCst) {
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         park_until_reloaded();
@@ -3820,13 +3823,13 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         let rc = TerminateProcess(GetCurrentProcess(), WATCHER_RELOAD_EXIT);
         if rc == 0 {
             let err = GetLastError();
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process: {}", (err,));
                 return;
             }
             panic!("Error while reloading process: {}", err);
         } else {
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process", ());
                 return;
             }
@@ -3882,11 +3885,9 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         crate::err_generic!(
             "Failed to reload \"<b>{}<r>\": {} <d>(execve)<r>",
             bstr::BStr::new(exec_path.as_bytes()),
-            crate::ErrnoNames::SYS
-                .name(errno)
-                .unwrap_or("unknown error"),
+            crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         crate::Global::exit(1);
@@ -3896,7 +3897,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
     {
         // Bun only targets POSIX + Windows; any other target
         // is a build-time error, not a runtime panic.
-        let _ = (clear_terminal, may_return);
+        let _ = (clear_terminal, on_failure);
         compile_error!("unsupported platform for reload_process");
     }
 }
@@ -4501,7 +4502,7 @@ impl Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
             Timespec {
                 sec: ts.tv_sec,
                 nsec: ts.tv_nsec,
@@ -4515,6 +4516,24 @@ impl Timespec {
             clock_gettime_monotonic(&mut sec, &mut nsec);
             Timespec { sec, nsec }
         }
+    }
+
+    /// The monotonic clock as of the kernel's last timer tick on Linux, so 1 to 10 ms behind [`Timespec::now`] at a fifth of the cost.
+    pub fn now_coarse() -> Timespec {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) == 0 {
+                return Timespec {
+                    sec: ts.tv_sec,
+                    nsec: ts.tv_nsec,
+                };
+            }
+        }
+        Self::now_real()
     }
 
     #[inline]
@@ -4531,14 +4550,6 @@ impl Timespec {
 pub enum TimespecMockMode {
     AllowMockedTime,
     ForceRealTime,
-}
-
-/// `bun_core::timespec_mode::Mode` namespace shim —
-/// Rust can't do inherent associated types stably, so expose a module
-/// instead. Callers write `bun_core::timespec_mode::AllowMockedTime` or use
-/// the `Timespec::now_allow_mocked_time()` helper.
-pub mod timespec_mode {
-    pub use super::TimespecMockMode::*;
 }
 
 /// Mocked-time storage. The data lives at T0 so `Timespec::now` reads it
@@ -4656,9 +4667,10 @@ impl core::fmt::Display for f16 {
 // callsites (audited r5) are bundler/parser hot paths where Linux ftrace is
 // the profiling target. Windows/other platforms are no-ops.
 pub mod perf {
+    use crate::{AtomicTriState, TriState};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use core::sync::atomic::AtomicBool;
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::Ordering;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::sync::Once;
 
@@ -4693,10 +4705,7 @@ pub mod perf {
     // on every `trace()` call across the bundler/parser hot paths). The flag
     // is write-once-at-init so Relaxed is sufficient; a benign init race just
     // re-runs the env probe.
-    const UNSET: u8 = 0;
-    const DISABLED: u8 = 1;
-    const ENABLED: u8 = 2;
-    static IS_ENABLED: AtomicU8 = AtomicU8::new(UNSET);
+    static IS_ENABLED: AtomicTriState = AtomicTriState::unknown();
 
     #[cold]
     fn is_enabled_init() -> bool {
@@ -4712,16 +4721,19 @@ pub mod perf {
         // only need Linux ftrace. T0 therefore reports disabled on macOS.
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let on = false;
-        IS_ENABLED.store(if on { ENABLED } else { DISABLED }, Ordering::Relaxed);
+        IS_ENABLED.store(
+            if on { TriState::Yes } else { TriState::No },
+            Ordering::Relaxed,
+        );
         on
     }
 
     #[inline]
     pub(crate) fn is_enabled() -> bool {
         match IS_ENABLED.load(Ordering::Relaxed) {
-            DISABLED => false,
-            ENABLED => true,
-            _ => is_enabled_init(),
+            TriState::No => false,
+            TriState::Yes => true,
+            TriState::Unknown => is_enabled_init(),
         }
     }
 
@@ -4811,7 +4823,7 @@ pub mod perf {
 }
 
 // ── form_data ─────────────────────────────────────────────────────────────
-// `bun.FormData.{Encoding, AsyncFormData, getBoundary}`.
+// `bun.FormData.{Encoding, getBoundary}`.
 // The JSC-touching parts (`toJS`, the field map,
 // multipart parser) stay in `bun_runtime::webcore::form_data`; T0 owns only
 // the encoding-detection types so `Request`/`Response`/`Body` can name them
@@ -4903,22 +4915,6 @@ pub mod form_data {
             i += 1;
         }
         None
-    }
-
-    /// `FormData.AsyncFormData` — heap-allocated, owns its `Encoding`.
-    /// Cleanup is `Drop` on the
-    /// `Box`/`Box<[u8]>` fields — no explicit impl needed.
-    #[derive(Debug)]
-    pub struct AsyncFormData {
-        pub encoding: Encoding,
-    }
-
-    impl AsyncFormData {
-        #[inline]
-        pub fn init(encoding: Encoding) -> Box<AsyncFormData> {
-            // With `Box<[u8]>`, boundary ownership has already transferred.
-            Box::new(AsyncFormData { encoding })
-        }
     }
 }
 /// `bun.FormData` — capitalized namespace alias.

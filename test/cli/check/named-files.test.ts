@@ -24,6 +24,34 @@ test.each([
     "a script with an export in a namespace",
     { "script.ts": "namespace Kept {\n  export const one = 1;\n}\nvar declaredElsewhere: number;\n" },
   ],
+  [
+    "a script with a name that contains import",
+    { "script.ts": "var declaredElsewhere: number;\nvar important = 1;\n" },
+  ],
+  ["a script with a name that contains export", { "script.ts": "var declaredElsewhere: number;\nvar exported = 1;\n" }],
+  [
+    "a script with a string that says export",
+    { "script.ts": `var declaredElsewhere: number;\nvar said = "export";\n` },
+  ],
+  ["a script with a comment that says import", { "script.ts": "var declaredElsewhere: number;\n// import\n" }],
+  [
+    "a script that imports on demand",
+    { "script.ts": `var declaredElsewhere: number;\nvar later = import("./main");\n` },
+  ],
+  [
+    "a script with a line that starts with an import on demand",
+    { "script.ts": `var declaredElsewhere: number;\nimport("./main");\n` },
+  ],
+  [
+    "a JavaScript script with a comment that says required",
+    {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, noEmit: true, types: [], allowJs: true },
+        include: ["*.ts", "*.js"],
+      }),
+      "script.js": "var declaredElsewhere = 1;\n// required\n",
+    },
+  ],
   ["declare global", { "rest.ts": "export {};\ndeclare global { var declaredElsewhere: number; }\n" }],
   [
     "a file outside include that an unreached file imports",
@@ -179,6 +207,160 @@ test.concurrent("a named file sees what a script adds to a type, to a namespace,
     "main.ts": `[1].last().toFixed();\nvar box: Shapes.Box = { width: 1 };\nvar twice: string;\n`,
   };
   expect(await check(files, "main.ts")).toEqual({ errors: ["error TS2403"], exitCode: 1 });
+});
+
+// Errors about where source files and outputs are (TS5011, TS5056, TS6059, TS6307) are the same when only some files are named.
+describe.concurrent("a project with rootDir, outDir or composite", () => {
+  const places: Record<string, object> = {
+    "rootDir": { noEmit: true, rootDir: "." },
+    "rootDir and outDir": { rootDir: ".", outDir: "out" },
+    "composite": { composite: true, outDir: "out" },
+  };
+
+  async function run(options: object, files: Record<string, string>, ...args: string[]) {
+    using dir = tempDir("check-named-files-places", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, types: [], ...options },
+        include: ["*.ts", "*.tsx"],
+      }),
+      ...files,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "check", "--no-pretty", ...args],
+      cwd: String(dir),
+      env: { ...bunEnv, NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const folder = String(dir).replaceAll("\\", "/");
+    return { stdout: stdout.replaceAll("\\", "/").replaceAll(folder, "<folder>"), exitCode };
+  }
+
+  test.each(Object.keys(places))("%s: a file that no named file imports isn't read", async name => {
+    const files = {
+      "main.ts": `import { used } from "./used";\nexport const n: number = used;\n`,
+      "used.ts": "export const used = 1;\n",
+      "unreached.ts": `import { used } from "./used";\nexport const other = used;\n`,
+    };
+    const { stdout, exitCode } = await run(places[name], files, "--listFiles", "main.ts");
+    expect(stdout).toContain("/used.ts");
+    expect(stdout).not.toContain("unreached.ts");
+    expect(exitCode).toBe(0);
+  });
+
+  const adds = "export {};\ndeclare global { var declaredElsewhere: number; }\n";
+  const rows: Record<string, [options: object, files: Record<string, string>]> = {
+    "a file beyond rootDir that two files import": [
+      { noEmit: true, rootDir: "src" },
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, types: [], noEmit: true, rootDir: "src" },
+          include: ["src"],
+        }),
+        "src/main.ts": `import { a } from "./a";\nconsole.log(a);\n`,
+        "src/a.ts": `import "../lib/beyond";\nexport const a = 1;\n`,
+        "src/b.ts": `import "../lib/beyond";\nexport const b = 1;\n`,
+        "src/c.ts": `export * from "./b";\n`,
+        "lib/beyond.ts": adds,
+      },
+    ],
+    "two files that are compiled to one": [
+      places["rootDir and outDir"],
+      { "main.ts": "export const fine = 1;\n", "a.ts": "export const a = 1;\n", "a.tsx": "export const a = 2;\n" },
+    ],
+    "a directory in common": [
+      { outDir: "out" },
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, types: [], outDir: "out" },
+          include: ["src"],
+        }),
+        "src/main/main.ts": "export const fine = 1;\n",
+        "src/other/other.ts": "export const other = 1;\n",
+      },
+    ],
+  };
+  // An error about a file that "main.ts" doesn't import is only reported by a check of the whole project.
+  const saidByWholeCheck: Record<string, [code: string, options: object, files: Record<string, string>]> = {
+    "a file beyond rootDir that only a file that nothing reaches imports": [
+      "TS6059",
+      {},
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, types: [], noEmit: true, rootDir: "src" },
+          include: ["src"],
+        }),
+        "src/main.ts": "export const fine: number = declaredElsewhere;\n",
+        "src/b.ts": `export { b } from "../lib/between";\n`,
+        "lib/between.ts": `import "./beyond";\nexport const b = 1;\n`,
+        "lib/beyond.ts": adds,
+      },
+    ],
+    "a file that a composite project doesn't list": [
+      "TS6307",
+      places["composite"],
+      {
+        "main.ts": "export const fine = 1;\n",
+        "a.ts": `export { b } from "./lib/b";\n`,
+        "z.ts": `import { b } from "./lib/b";\nexport const z: number = b;\n`,
+        "lib/b.ts": "export const b = 1;\n",
+      },
+    ],
+  };
+  for (const [name, options] of Object.entries({ "noEmit alone": { noEmit: true }, ...places })) {
+    if (name === "composite") continue;
+    rows[`${name}: a global that a declaration file behind two imports declares`] = [
+      options,
+      {
+        "main.ts": "export const n: number = declaredElsewhere;\n",
+        "a.ts": `export * from "./outside/b";\n`,
+        "outside/b.ts": `import "./c";\nexport const b = 1;\n`,
+        "outside/c.d.ts": adds,
+      },
+    ];
+    rows[`${name}: an interface that another file adds to`] = [
+      options,
+      {
+        "main.ts": `import { type Box } from "./box";\nexport const weigh = (box: Box): number => box.weight;\n`,
+        "box.ts": "export interface Box {}\n",
+        "adds.ts": `declare module "./box" {\n  interface Box {\n    weight: number;\n  }\n}\nexport {};\n`,
+      },
+    ];
+    rows[`${name}: a global of a package that a comment names first`] = [
+      options,
+      {
+        "main.ts": "export const n: number = declaredElsewhere;\n",
+        "a.ts": `// import "made-up"\nexport const a = 1;\n`,
+        "b.ts": `/*\nimport "made-up";\n*/\nexport const b = \`\nimport "made-up";\n\`;\n`,
+        "names.ts": `import "made-up";\n`,
+        "node_modules/made-up/package.json": `{ "name": "made-up", "version": "1.0.0", "types": "./index.d.ts" }\n`,
+        "node_modules/made-up/index.d.ts": adds,
+      },
+    ];
+    rows[`${name}: a global of a package that another file names`] = [
+      options,
+      {
+        "main.ts": "export const n: number = declaredElsewhere;\n",
+        "names.ts": `export { b } from "./outside/between";\n`,
+        "outside/between.ts": `import "made-up";\nexport const b = 1;\n`,
+        "node_modules/made-up/package.json": `{ "name": "made-up", "version": "1.0.0", "types": "./index.d.ts" }\n`,
+        "node_modules/made-up/index.d.ts": adds,
+      },
+    ];
+  }
+  test.each(Object.entries(saidByWholeCheck))("%s", async (_, [code, options, files]) => {
+    const main = Object.keys(files).find(path => path.endsWith("main.ts"))!;
+    expect(await run(options, files, main)).toEqual({ stdout: "", exitCode: 0 });
+    const whole = await run(options, files);
+    expect(whole.stdout).toContain(code);
+    expect(whole.exitCode).toBe(1);
+  });
+
+  test.each(Object.entries(rows))("%s", async (_, [options, files]) => {
+    const main = Object.keys(files).find(path => path.endsWith("main.ts"))!;
+    expect(await run(options, files, main)).toEqual(await run(options, files));
+  });
 });
 
 describe.concurrent("--no-follow-imports", () => {

@@ -9,13 +9,14 @@ use crate::builtins::resolve::{ModuleObjectOwner, ModuleObjectUse};
 use crate::builtins::runtime_uses::{Mentions, RoadsToNamespaces};
 use crate::builtins::table::{ModuleFlags, module_by_specifier, module_data, runtime_function};
 use crate::builtins::{
-    AsksOfText, BuiltinId, Platforms, RuntimeFunction, RuntimeModule, RuntimeUses,
+    AsksOfText, BuiltinId, Platforms, RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect,
 };
 use crate::ir::InParallel;
 use crate::ir::parallel::map_each;
 use crate::load::contents::ProgramContents;
 use crate::load::contents::load_names::find_library_modules_that_unknown_names_may_stand_for;
-use crate::load::loaders::{HostLoaderKind, host_loader_kind};
+use crate::load::loaders::{HostLoaderKind, host_loader_kind, script_kind_of};
+use crate::load::module_paths::requested_loader;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::sources::parsed_source;
 use crate::module_keys::loader_by_name;
@@ -31,7 +32,9 @@ pub(crate) struct RuntimeRoots {
     pub asks: RuntimeUses,
     pub holds_what_unseen_code_finds: bool,
     pub holds_it_for_uses_of_files_alone: bool,
+    pub is_held_only_for_loads_by_unknown_names: bool,
     pub keeps_code_without_names: bool,
+    pub may_ask_module_loader: bool,
 }
 
 fn exists_on(function: RuntimeFunction, platform: Platforms) -> bool {
@@ -51,6 +54,7 @@ pub(crate) fn may_interpret_files(options: &AotOptions) -> bool {
 pub(crate) struct StartOfRun {
     pub keeps_code_without_names: bool,
     pub stays_in_compiled_files: bool,
+    pub may_ask_module_loader: bool,
 }
 
 pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) -> Vec<BuiltinId> {
@@ -64,8 +68,10 @@ pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) ->
     let interpreted = interprets_files.then_some(BuiltinId::InterpretedFiles);
     let interpreted_async = (interprets_files && start.keeps_code_without_names)
         .then_some(BuiltinId::InterpretedAsyncFiles);
+    let module_loader = (may_interpret_files(options) && start.may_ask_module_loader)
+        .then_some(BuiltinId::ModuleLoaderOfTestRuns);
     let further = warnings.into_iter().chain(interpreted);
-    let further = further.chain(interpreted_async);
+    let further = further.chain(interpreted_async).chain(module_loader);
     features.filter_map(read_for).chain(further).collect()
 }
 
@@ -76,7 +82,7 @@ pub(crate) fn uses_of_what_start_reads(
     let handed_to_the_start = Mentions {
         mentioned: used_at_start,
         exposed: used_at_start,
-        is_of_program: true,
+        dialect: SourceDialect::Program,
         ..Mentions::default()
     };
     RuntimeUses::of_mentions(&handed_to_the_start, platform)
@@ -102,6 +108,9 @@ struct RootsOfFiles {
     asks_module_of_host: bool,
     lets_in_what_nobody_names: bool,
     lets_it_in_beside_uses_of_files: bool,
+    may_go_to_loader_of_host: bool,
+    known_name_may_go_to_loader_of_host: bool,
+    holds_data_file: bool,
 }
 
 impl RootsOfFiles {
@@ -109,6 +118,8 @@ impl RootsOfFiles {
         self.lets_it_in_beside_uses_of_files |=
             loader_by_name(application.module(file).file_name()) == Loader::Napi;
         if let Some(compiled) = application.compiled(file) {
+            let loader = requested_loader(compiled.loader, application.module(file).file_name());
+            self.holds_data_file |= script_kind_of(loader).is_none();
             self.lets_it_in_beside_uses_of_files |=
                 host_loader_kind(compiled.loader) == Some(HostLoaderKind::Loader(Loader::Napi));
             let implied = compiled.implied_answers.iter().filter_map(implied_module);
@@ -124,7 +135,9 @@ impl RootsOfFiles {
             self.named.extend(named);
             let uses = source.builtins.uses();
             self.lets_in_what_nobody_names |= uses.lets_in_what_nobody_names;
-            self.lets_it_in_beside_uses_of_files |= source.contents.names.may_go_to_loader_of_host;
+            let names = &source.contents.names;
+            self.may_go_to_loader_of_host |= names.may_go_to_loader_of_host;
+            self.known_name_may_go_to_loader_of_host |= names.known_name_may_go_to_loader_of_host;
             self.asks_module_of_host |= uses.has_module_of_host();
             self.asks_of_texts.add(&uses.asks);
         }
@@ -168,6 +181,8 @@ pub(crate) fn collect_runtime_roots(
     let mut named: Vec<RuntimeModule> = Vec::new();
     let mut lets_in_what_nobody_names = further.has_file_that_asks_for_it;
     let mut lets_it_in_beside_uses_of_files = used_at_start.lets_in_what_nobody_names;
+    let (mut may_go_to_loader_of_host, mut known_name_may_go_to_loader_of_host) = (false, false);
+    let mut holds_data_file = false;
     let mut asks_of_texts = used_at_start.asks;
     const FILES_IN_CHUNK: usize = 256;
     let chunks: Vec<&[FileId]> = application
@@ -190,8 +205,14 @@ pub(crate) fn collect_runtime_roots(
         asks_module_of_host |= roots.asks_module_of_host;
         lets_in_what_nobody_names |= roots.lets_in_what_nobody_names;
         lets_it_in_beside_uses_of_files |= roots.lets_it_in_beside_uses_of_files;
+        may_go_to_loader_of_host |= roots.may_go_to_loader_of_host;
+        known_name_may_go_to_loader_of_host |= roots.known_name_may_go_to_loader_of_host;
+        holds_data_file |= roots.holds_data_file;
     }
     asks_of_texts.roads_to_namespaces |= find_roads_by_module_objects(application);
+    let is_needed_without_loads_by_unknown_names =
+        lets_it_in_beside_uses_of_files || known_name_may_go_to_loader_of_host;
+    lets_it_in_beside_uses_of_files |= may_go_to_loader_of_host;
     lets_in_what_nobody_names |= lets_it_in_beside_uses_of_files;
     named.extend(find_library_modules_that_unknown_names_may_stand_for(
         application,
@@ -210,7 +231,7 @@ pub(crate) fn collect_runtime_roots(
     let is_held_whatever_texts_ask = further.serves_unseen_code
         || imports_uncompiled_code
         || asks_module_of_host
-        || contents.names_worker_constructor
+        || contents.worker_constructor.is_named()
         || contents.loads_by_unknown_name
         || contents.loads_by_unknown_path
         || lets_in_what_nobody_names;
@@ -221,12 +242,27 @@ pub(crate) fn collect_runtime_roots(
     functions.extend(&answered.functions);
     host_loaded.extend(&answered.modules);
     asks_module_of_host |= answered.has_module_of_host();
-    let keeps_code_without_names = further.serves_unseen_code
+    let is_held_otherwise = further.serves_unseen_code
         || imports_uncompiled_code
         || asks_module_of_host
-        || contents.names_worker_constructor
+        || contents.worker_constructor.is_named()
+        || is_needed_without_loads_by_unknown_names;
+    let is_held_only_for_loads_by_unknown_names = !is_held_otherwise
+        && (contents.loads_by_unknown_name || contents.loads_by_unknown_path)
+        && !RuntimeUses::of_asks(&asks_of_texts, platform).has_module_of_host();
+    let loads_more_code = further.serves_unseen_code
+        || imports_uncompiled_code
+        || contents.worker_constructor.is_named()
         || contents.loads_by_unknown_name
         || contents.loads_by_unknown_path;
+    let keeps_code_without_names = loads_more_code || asks_module_of_host;
+    let may_ask_module_loader = loads_more_code
+        || holds_data_file
+        || further.leaves_compiled_files
+        || lets_it_in_beside_uses_of_files
+        || contents.mocks_any_module
+        || contents.stores_loader_functions
+        || contents.any_module_loads_again;
     if further.may_interpret_files && (further.leaves_compiled_files || imports_uncompiled_code) {
         let interpreter = uses_of_what_start_reads(&[BuiltinId::InterpretedFiles], platform);
         functions.extend(&interpreter.functions);
@@ -284,8 +320,10 @@ pub(crate) fn collect_runtime_roots(
         holds_it_for_uses_of_files_alone: holds_what_unseen_code_finds
             && !keeps_code_without_names
             && !lets_it_in_beside_uses_of_files,
+        is_held_only_for_loads_by_unknown_names,
         asks,
         keeps_code_without_names,
+        may_ask_module_loader,
     }
 }
 
@@ -344,6 +382,7 @@ impl Asks {
             modules_read_whole: self.modules_read_whole.into(),
             exports_read: self.exports_read.into(),
             functions: self.functions.into(),
+            receivers: Box::default(),
             lets_in_what_nobody_names: false,
             asks: AsksOfText::default(),
         }
@@ -631,6 +670,23 @@ mod tests {
             "export const load = (name: string) => process.getBuiltinModule(name);"
         ));
         assert!(keeps("export const worker = new Worker('./main.ts');"));
+    }
+
+    #[test]
+    fn load_by_unknown_name_is_one_of_several_reasons_to_keep_the_library() {
+        let runtime = runtime_modules();
+        let alone = |source: &str| {
+            collect_roots_of(source, &runtime).is_held_only_for_loads_by_unknown_names
+        };
+        let load = "export const load = (at: string) => require(at);";
+        assert!(alone(load));
+        assert!(!alone("export {};"));
+        for other in [
+            "export const worker = new Worker('./main.ts');",
+            "process.openStdin();",
+        ] {
+            assert!(!alone(&format!("{load}\n{other}")), "{other}");
+        }
     }
 
     #[test]

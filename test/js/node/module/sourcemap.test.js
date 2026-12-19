@@ -246,3 +246,30 @@ test("error.stack of // @bun code with a truncated VLQ in sourceMappingURL warns
   expect(stdout).toBe("");
   expect(exitCode).toBe(1);
 });
+
+test("SourceMap sorts many mappings whose generated columns run backwards", async () => {
+  const count = 80_000;
+  // In a child process, which a timeout can end.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { SourceMap } = require("module");
+const { count } = JSON.parse(process.argv[1]);
+// The first mapping is at column 2 ** 20, and each of the others one to the left of the one before.
+const mappings = "ggggCAAA" + Buffer.alloc(5 * (count - 1), ",DAAC").toString();
+const map = new SourceMap({ version: 3, sources: ["a.js"], names: [], mappings });
+const originalColumns = [0, 1, count - 1].map(i => map.findEntry(0, 2 ** 20 - i).originalColumn);
+console.log(JSON.stringify(originalColumns));`,
+      JSON.stringify({ count }),
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual([0, 1, count - 1]);
+  expect(exitCode).toBe(0);
+});

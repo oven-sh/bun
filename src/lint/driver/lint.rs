@@ -18,14 +18,14 @@ use bun_lint::js_plugin::{Host, ParseAgain, Route};
 use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId, Suggestion, apply_fixes,
-    is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ResolvedConfig, RuleId,
+    Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
 use bun_sema::atom::Intern;
 use bun_sema::bind::{BindOptions, Recycled, bind_for_lint_in};
-use bun_sema::resolve::ScriptKind;
+use bun_sema::resolve::{ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use bun_threading::Guarded;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ pub(crate) struct Context<'c, 'm> {
     /// which is the only kind that files are handed to `eslint` with. They get no result. Also the blocks that processors
     /// find in files, like `a.md/0_0.css`.
     pub(crate) needs_eslint: &'c Guarded<Vec<(Vec<u8>, Flavor)>>,
-    /// Why files were [handed back](LintResult::handed_back), and how many for each reason.
+    /// Why files were [handed back](LintStatus::HandedBack), and how many for each reason.
     pub(crate) handed_back: &'c Guarded<Vec<(Reason, usize)>>,
     /// oxlint's errors about TypeScript config files that produced no program, so no rule that needs types ran on their
     /// files: `typescript(tsconfig-error)`.
@@ -119,6 +119,16 @@ enum Which<'h> {
     WithHelp(&'h RuleFilter<'h>),
 }
 
+/// A script inside a file.
+#[derive(Copy, Clone)]
+pub(crate) struct EmbeddedScript<'h> {
+    pub(crate) kind: ScriptKind,
+    /// Which rules run.
+    pub(crate) filter: &'h RuleFilter<'h>,
+    /// [`File::is_later_script`]
+    pub(crate) is_later: bool,
+}
+
 /// Overrides for linting a text differently from a plain file.
 #[derive(Copy, Clone, Default)]
 struct How<'h> {
@@ -127,15 +137,14 @@ struct How<'h> {
     fixes: Fixes,
     /// See [`LintOptions::physical_path_len`].
     physical_path_len: Option<usize>,
-    /// Set if it's a script inside a file: its language, and which rules run.
-    script: Option<(ScriptKind, &'h RuleFilter<'h>)>,
-    /// [`File::is_later_script`]
-    is_later_script: bool,
+    script: Option<EmbeddedScript<'h>>,
     /// Set if the file isn't JavaScript: the arguments of [`File::in_language`].
     in_language: Option<(&'h [u8], &'h Parsed, LineBreaks)>,
     rules: Which<'h>,
     /// True if the text is the output of a fix pass.
     is_fixed: bool,
+    /// [`LintOptions::can_lint_with_types`]
+    can_lint_with_types: bool,
 }
 
 fn only_errors(_: &RuleId, severity: Severity) -> bool {
@@ -151,8 +160,8 @@ fn no_rule(_: &RuleId, _: Severity) -> bool {
 pub(crate) fn unused_directives_as_oxlint(result: &mut LintResult, is_script: bool) {
     for message in result.messages.iter_mut().filter(|it| it.rule_id.is_none()) {
         match is_script {
-            true => message.fix = message.suggestions.first().map(|it| it.fix.clone()),
-            false => message.suggestions.clear(),
+            true => message.fix = message.suggestions().first().map(|it| it.fix.clone()),
+            false => drop(message.take_suggestions()),
         }
     }
 }
@@ -234,10 +243,9 @@ impl Context<'_, '_> {
                 message.fix = None;
             }
             if message.fix.is_none()
-                && let Some(at) = message.suggestions.iter().position(is_allowed)
+                && let Some(at) = message.suggestions().iter().position(is_allowed)
             {
-                message.fix = Some(message.suggestions.swap_remove(at).fix);
-                message.suggestions.clear();
+                message.fix = Some(message.take_suggestions().swap_remove(at).fix);
             }
         }
     }
@@ -337,7 +345,7 @@ impl Context<'_, '_> {
         is_fixed: bool,
     ) {
         // oxlint only runs one fix pass, and it does write `const a = 1; const a = 2;` for two `var`s.
-        let is_compared = self.fixes() && !file.language().is_oxlint;
+        let is_compared = self.fixes() && !file.language().is_oxlint();
         if !is_compared || result.messages.iter().any(|it| it.is_fatal) {
             return;
         }
@@ -358,7 +366,7 @@ impl Context<'_, '_> {
         let was_made = result.had_types || Framework::of(&path).is_some();
         let has_extra_help = |it: &LintMessage| matches!(&it.rule_id, Some(RuleId::Known(meta) | RuleId::Named(meta, _)) if meta.plugin == Plugin::BunTest || meta.follows_oxlint || meta.has_hints);
         let has_help =
-            linted.config.language.is_oxlint || result.messages.iter().any(has_extra_help);
+            linted.config.language.is_oxlint() || result.messages.iter().any(has_extra_help);
         if was_made || !has_help || linted.config.dialect.is_some() {
             return Vec::new();
         }
@@ -376,7 +384,7 @@ impl Context<'_, '_> {
             rules: Which::None,
             ..How::default()
         };
-        let result = match Framework::of(path).filter(|_| config.language.is_oxlint) {
+        let result = match Framework::of(path).filter(|_| config.language.is_oxlint()) {
             Some(framework) => {
                 self.verify_scripts_filtered(framework, path, text, config, Some(&no_rule))
             }
@@ -409,7 +417,8 @@ impl Context<'_, '_> {
             physical_path_len: Some(physical_path_len),
             ..How::default()
         };
-        Some(self.verify_as(path, text, config, &how)).filter(|it| !it.needs_another_linter)
+        Some(self.verify_as(path, text, config, &how))
+            .filter(|it| it.status != LintStatus::NeedsAnotherLinter)
     }
 
     /// Like [`Self::verify`], for text in `dialect`, which isn't JavaScript. `physical_path_len` is set if the text is
@@ -429,7 +438,7 @@ impl Context<'_, '_> {
             Err(errors) => {
                 self.timing.add(&self.timing.parse, started);
                 let fatal = |it: bun_lint::languages::SyntaxError| LintMessage {
-                    message: [&b"Parsing error: "[..], &it.message].concat(),
+                    message: [&b"Parsing error: "[..], &it.message].concat().into(),
                     line: it.line,
                     column: it.column,
                     ..too_deep()
@@ -453,8 +462,7 @@ impl Context<'_, '_> {
         if mark > 0 {
             result.line_starts = None;
             for message in result.messages.iter_mut().chain(&mut result.suppressed) {
-                let suggested = message.suggestions.iter_mut().map(|it| &mut it.fix);
-                for fix in message.fix.iter_mut().chain(suggested) {
+                for fix in message.fixes_mut() {
                     fix.span.start += mark;
                     fix.span.end += mark;
                 }
@@ -463,19 +471,16 @@ impl Context<'_, '_> {
         result
     }
 
-    /// Like [`Self::verify`], for a script in the file at `path`, in the language `kind`. Only the rules that `filter`
-    /// accepts run.
+    /// Like [`Self::verify`], for a script in the file at `path`.
     pub(crate) fn verify_script(
         &self,
         path: &[u8],
         text: &[u8],
         config: &ResolvedConfig,
-        (kind, is_later_script): (ScriptKind, bool),
-        filter: &RuleFilter,
+        script: EmbeddedScript,
     ) -> LintResult {
         let how = How {
-            script: Some((kind, filter)),
-            is_later_script,
+            script: Some(script),
             ..How::default()
         };
         self.verify_as(path, text, config, &how)
@@ -483,9 +488,10 @@ impl Context<'_, '_> {
 
     /// Lints a file again. `modules` lists the files that need it once every file has been linted.
     pub(crate) fn lint_again(&self, result: &mut FileResult) -> Result<(), Fatal> {
-        let Some(config) = result.linted.as_ref().map(|it| Arc::clone(&it.config)) else {
+        let Some(before) = &mut result.linted else {
             return Ok(());
         };
+        let config = Arc::clone(&before.config);
         let path = paths::from_native(&result.path);
         let text = match result.text.take() {
             Some(text) => text,
@@ -500,7 +506,7 @@ impl Context<'_, '_> {
         let previous = LintResult {
             messages,
             suppressed: std::mem::take(&mut result.suppressed),
-            run_keys: std::mem::take(&mut result.run_keys),
+            run_keys: std::mem::take(&mut before.run_keys),
             ..LintResult::default()
         };
         let again = Again {
@@ -511,7 +517,7 @@ impl Context<'_, '_> {
             again: Some(again),
             ..How::default()
         };
-        let framework = Framework::of(&path).filter(|_| config.language.is_oxlint);
+        let framework = Framework::of(&path).filter(|_| config.language.is_oxlint());
         let mut linted = match framework {
             // Its scripts are linted one by one, so all the rules run again.
             Some(framework) => self.verify_scripts(framework, &path, &text, &config),
@@ -560,17 +566,14 @@ impl Context<'_, '_> {
         let how = config.language.parse_options(path);
         let (script_kind, text) = match as_what.in_language {
             Some(_) => (Some(ScriptKind::Js), &b""[..]),
-            None => (as_what.script.map(|it| it.0).or(how.script_kind), text),
+            None => (as_what.script.map(|it| it.kind).or(how.script_kind), text),
         };
         bun_sema_parser::with_summary(
-            how.dialect,
+            SummaryOptions { script_kind, ..how },
             (arena, session),
             path,
-            script_kind,
             text,
             self.atoms.for_current_thread(),
-            how.experimental_decorators,
-            how.every_file_is_a_module,
             |hir, atoms| {
                 let bind_options = BindOptions {
                     emit_standard_class_fields: true,
@@ -600,7 +603,7 @@ impl Context<'_, '_> {
                 if let Some(inferred) = self.inferred {
                     file.set_inferred_globals(inferred);
                 }
-                file.set_later_script(as_what.is_later_script);
+                file.set_later_script(as_what.script.is_some_and(|it| it.is_later));
                 then(Some(&file));
             },
         );
@@ -666,7 +669,7 @@ impl Context<'_, '_> {
         // This is a processor's block that may be misread. Don't lint it. The caller decides what to do with it.
         if as_what.physical_path_len.is_some() && may_be_misread(file) {
             return LintResult {
-                needs_another_linter: true,
+                status: LintStatus::NeedsAnotherLinter,
                 ..LintResult::default()
             };
         }
@@ -692,16 +695,17 @@ impl Context<'_, '_> {
             js_plugins: options.js_plugins.filter(|_| !is_for_help),
             parse_again: Some(parse_again),
             physical_path_len: as_what.physical_path_len,
+            can_lint_with_types: as_what.can_lint_with_types,
             rule_filter: match (as_what.rules, as_what.script) {
                 (Which::None, _) => Some(&no_rule),
-                (_, Some(script)) => Some(script.1),
+                (_, Some(script)) => Some(script.filter),
                 (Which::WithHelp(only), None) => Some(only),
                 (Which::All, None) => options.rule_filter,
             },
             ..options
         };
         let mut result = self.linter.lint(file, config, &options);
-        if config.language.is_oxlint {
+        if config.language.is_oxlint() {
             unused_directives_as_oxlint(&mut result, as_what.script.is_some());
         }
         self.promote_suggestions(&mut result);
@@ -735,6 +739,37 @@ impl Context<'_, '_> {
         )
     }
 
+    /// Like [`Self::verify_text`], but `None` if a JavaScript rule asks for types. The caller then lints the file with
+    /// types.
+    pub(crate) fn verify_text_without_types(
+        &self,
+        path: Vec<u8>,
+        path_to_verify: &[u8],
+        text: Vec<u8>,
+        config: &Arc<ResolvedConfig>,
+        on_circular_fixes: &dyn Fn(&[u8]),
+    ) -> Option<FileResult> {
+        let mut needs_types = false;
+        let result = self.verify_text_by(
+            path,
+            path_to_verify,
+            (text, false),
+            config,
+            on_circular_fixes,
+            &mut |text, is_fixed| {
+                let how = How {
+                    is_fixed,
+                    can_lint_with_types: true,
+                    ..How::default()
+                };
+                let result = self.verify_as(path_to_verify, text, config, &how);
+                needs_types |= result.status == LintStatus::NeedsTypes;
+                result
+            },
+        );
+        (!needs_types).then_some(result)
+    }
+
     /// Like [`Self::verify_text`], but the caller supplies `verify`, which lints a text and is told whether the fixes
     /// being tried now produced that text. `was_fixed` is true if `text` isn't the file's content but the output of
     /// earlier fixes. It then has to be written even if the fixes tried now are reverted.
@@ -749,7 +784,7 @@ impl Context<'_, '_> {
     ) -> FileResult {
         let (result, text, is_fixed, fixes) = match self.fixes_file(path_to_verify) {
             false => (verify(&text, false), text, false, 0),
-            true if config.language.is_oxlint => {
+            true if config.language.is_oxlint() => {
                 let mut result = verify(&text, false);
                 let mut messages = std::mem::take(&mut result.messages);
                 order_fixes_as_oxlint(&mut messages);
@@ -773,11 +808,10 @@ impl Context<'_, '_> {
                     &|message| self.should_fix(message),
                     verify,
                 );
-                if report.is_circular {
-                    on_circular_fixes(path_to_verify);
-                }
-                if let Some(rules) = report.broken_by {
-                    self.note_broken_fixes(path_to_verify, rules);
+                match report.ending {
+                    Ending::Finished => {}
+                    Ending::Circular => on_circular_fixes(path_to_verify),
+                    Ending::BrokenBy(rules) => self.note_broken_fixes(path_to_verify, rules),
                 }
                 (report.result, report.output, report.is_fixed, report.fixes)
             }
@@ -797,10 +831,14 @@ impl Context<'_, '_> {
     ) -> FileResult {
         let counts = Counts::of(&result.messages);
         let is_reported = !result.messages.is_empty() || !result.suppressed.is_empty();
-        if config.may_hand_back() && text.len() < bun_lint::js_plugin::HEAVY {
-            (self.js_plugins).report_realm_need(text.len() as u64, result.handed_back.is_some());
+        if config.may_hand_back()
+            && text.len() < bun_lint::js_plugin::HEAVY
+            && result.status != LintStatus::NeedsTypes
+        {
+            let is_handed_back = matches!(result.status, LintStatus::HandedBack(_));
+            (self.js_plugins).report_realm_need(text.len() as u64, is_handed_back);
         }
-        if let Some(reason) = result.handed_back {
+        if let LintStatus::HandedBack(reason) = result.status {
             let mut all = self.handed_back.lock();
             match all.iter_mut().find(|it| it.0 == reason) {
                 Some(entry) => entry.1 += 1,
@@ -820,10 +858,15 @@ impl Context<'_, '_> {
             counts,
             text: (is_fixed || (self.keeps_text && is_reported)).then_some(text),
             line_starts: result.line_starts.filter(|_| !is_fixed && is_reported),
-            run_keys: result.run_keys,
             messages: result.messages,
             suppressed: result.suppressed,
-            thrown: result.thrown,
+            thrown: match result.status {
+                LintStatus::Thrown(thrown) => Some(thrown),
+                LintStatus::Linted
+                | LintStatus::HandedBack(_)
+                | LintStatus::NeedsAnotherLinter
+                | LintStatus::NeedsTypes => None,
+            },
             had_types: false,
             is_fixed,
             fixes: 0,
@@ -831,16 +874,20 @@ impl Context<'_, '_> {
             linted: Some(Linted {
                 config: Arc::clone(config),
                 has_source: !is_fixed && counts.errors + counts.warnings > 0,
+                run_keys: result.run_keys,
             }),
             deprecated: None,
         }
     }
 
-    /// ESLint's `lintFile`. `None` if there's nothing to report about the file.
+    /// ESLint's `lintFile`. `None` if there's nothing to report about the file. With `waiting`, a file on which a
+    /// JavaScript rule asks for types isn't linted: its path is added to that list, for the caller to lint it with
+    /// types.
     pub(crate) fn lint_file(
         &self,
         target: &Target,
         on_circular_fixes: &dyn Fn(&[u8]),
+        waiting: Option<&Guarded<Vec<Vec<u8>>>>,
     ) -> Result<Option<FileResult>, Fatal> {
         let Status::Matched(config) = &target.status else {
             // oxlint silently skips such a file.
@@ -901,13 +948,26 @@ impl Context<'_, '_> {
                 on_circular_fixes,
             ));
         }
-        Ok(Some(self.verify_text(
+        let Some(waiting) = waiting else {
+            return Ok(Some(self.verify_text(
+                display_path,
+                &target.path,
+                text,
+                config,
+                on_circular_fixes,
+            )));
+        };
+        let result = self.verify_text_without_types(
             display_path,
             &target.path,
             text,
             config,
             on_circular_fixes,
-        )))
+        );
+        if result.is_none() {
+            waiting.lock().push(target.path.clone());
+        }
+        Ok(result)
     }
 }
 
@@ -915,15 +975,13 @@ fn too_deep() -> LintMessage {
     LintMessage {
         rule_id: None,
         severity: Severity::Error,
-        message: b"Parsing error: The code is nested too deeply.".to_vec(),
+        message: b"Parsing error: The code is nested too deeply."[..].into(),
         message_id: None,
         line: 1,
         column: 1,
         end: None,
         is_fatal: true,
         fix: None,
-        suggestions: Vec::new(),
-        suppressions: Vec::new(),
         ..LintMessage::default()
     }
 }

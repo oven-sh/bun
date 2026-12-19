@@ -395,9 +395,8 @@ describe.if(isPosix)("BunFrontendDevServer inspector protocol", () => {
     // Create the invalid file
     fs.writeFileSync(join(tempdir, "utils.ts"), invalidContent);
 
-    await Bun.sleep(100);
+    await bundleFailedPromise;
 
-    // Force a rebuild
     const response = await fetch(serverUrl.href);
     expect(response.status).toBe(500);
     await response.blob();
@@ -1062,11 +1061,13 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
     const pending = new Map<number, (msg: any) => void>();
     const firstDevServerEvent = Promise.withResolvers<string>();
     const firstHttpServerEvent = Promise.withResolvers<string>();
+    const clientDisconnected = Promise.withResolvers<string>();
     ws.addEventListener("message", ({ data }) => {
       const msg = JSON.parse(String(data));
       if (msg.id !== undefined) pending.get(msg.id)?.(msg);
       else if (msg.method?.startsWith("BunFrontendDevServer.")) firstDevServerEvent.resolve(msg.method);
       else if (msg.method?.startsWith("HTTPServer.")) firstHttpServerEvent.resolve(msg.method);
+      if (msg.method === "BunFrontendDevServer.clientDisconnected") clientDisconnected.resolve(msg.method);
     });
     const send = (method: string) => {
       const id = nextId++;
@@ -1098,7 +1099,9 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
       devServer: await Promise.race([firstDevServerEvent.promise, timeout]),
       httpServer: await Promise.race([firstHttpServerEvent.promise, timeout]),
     };
+    // Otherwise it can be the first event of the next session.
     hmr.close();
+    expect(await Promise.race([clientDisconnected.promise, timeout])).toBe("BunFrontendDevServer.clientDisconnected");
 
     const closed = Promise.withResolvers<void>();
     ws.addEventListener("close", () => closed.resolve());

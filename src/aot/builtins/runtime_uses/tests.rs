@@ -100,6 +100,7 @@ fn language_entries() -> impl Iterator<Item = BuiltinId> {
         entry.origin == Origin::Engine || entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
     });
     entries
+        .filter(|id| !HELPERS_THAT_CALL_LOADER.contains(id))
         .map(table::canonical_id)
         .filter(|&id| table::exists_on(id, LINUX))
 }
@@ -142,6 +143,7 @@ fn every_helper_of_the_compiler_comes_with_the_syntax_or_the_built_in_that_picks
     let built_ins: Vec<BuiltinId> = BuiltinId::ALL
         .into_iter()
         .filter(|&id| is_of_language(id) && !is_helper(id))
+        .chain(crate::builtins::resolve::HELPERS_OF_IMPORT_PHASES.map(|it| it.1))
         .collect();
     let by_built_in = uses_of(&built_ins, &[]);
     let mut count = 0;
@@ -709,27 +711,28 @@ fn class_of_the_language_that_is_only_made_leads_to_no_code_of_the_host() {
 
 #[test]
 fn program_that_lets_in_what_nobody_names_says_so() {
-    let holds_all = |mentioned: &[BuiltinId], called: &[BuiltinId], is_of_program: bool| {
+    use SourceDialect::{Program, Runtime};
+    let holds_all = |mentioned: &[BuiltinId], called: &[BuiltinId], dialect: SourceDialect| {
         let mentions = Mentions {
             mentioned,
             called,
-            is_of_program,
+            dialect,
             ..Mentions::default()
         };
         RuntimeUses::of_mentions(&mentions, LINUX).lets_in_what_nobody_names
     };
     for id in [BuiltinId::Eval, BuiltinId::SymbolFor] {
-        assert!(holds_all(&[id], &[id], true), "{}", table::text_of(id));
-        assert!(!holds_all(&[id], &[id], false), "{}", table::text_of(id));
-        assert!(!holds_all(&[id], &[], true), "{}", table::text_of(id));
+        assert!(holds_all(&[id], &[id], Program), "{}", table::text_of(id));
+        assert!(!holds_all(&[id], &[id], Runtime), "{}", table::text_of(id));
+        assert!(!holds_all(&[id], &[], Program), "{}", table::text_of(id));
     }
     for id in [BuiltinId::BunInspectCustom, BuiltinId::Buffer] {
-        assert!(holds_all(&[id], &[], true), "{}", table::text_of(id));
-        assert!(!holds_all(&[id], &[], false), "{}", table::text_of(id));
+        assert!(holds_all(&[id], &[], Program), "{}", table::text_of(id));
+        assert!(!holds_all(&[id], &[], Runtime), "{}", table::text_of(id));
     }
     assert!(!holds_all(
         &[BuiltinId::ConsoleLog],
         &[BuiltinId::ConsoleLog],
-        true
+        Program
     ));
 }

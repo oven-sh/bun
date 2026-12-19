@@ -6,7 +6,7 @@ use bun_sema::bind::{BindOptions, RuntimeBindOptions, bind};
 use bun_sema::hir::FnId;
 use bun_sema::program::FileId;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 use bun_trim::{UsedFeatures, UsedLocales};
 
 use super::{Links, ModuleOrigin, ModuleSource, Outline, ReportInput, SourceTexts};
@@ -122,7 +122,7 @@ pub(super) fn unlinked_outlines_of(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: true,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         ignores_pure_comments: false,
         accepts_legacy_octal: false,
     };
@@ -174,7 +174,11 @@ impl<'a> ReportFixture<'a> {
         ReportFixture {
             records,
             statistics: Statistics::default(),
-            options: AotOptions::default(),
+            // The thread pool has no threads in a unit test.
+            options: AotOptions {
+                thread_count: std::num::NonZero::new(1),
+                ..AotOptions::default()
+            },
             used_features: UsedFeatures {
                 features: Vec::new(),
                 causes: Vec::new(),
@@ -182,6 +186,7 @@ impl<'a> ReportFixture<'a> {
                 starts_workers_from_unseen_code: false,
                 names_bun_build: false,
                 can_reach_test_runner: false,
+                builtin_functions: Vec::new(),
             },
         }
     }

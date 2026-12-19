@@ -13,7 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::tree::Tree;
-use super::values::{EntryKind, MAX_DEFINITIONS, Source, Tracer, entries_of, sort_entries};
+use super::values::{Depth, EntryKind, MAX_DEFINITIONS, Source, Tracer, entries_of, sort_entries};
 use super::{Links, Outline, last_token};
 use crate::builtins::{BuiltinId, table};
 use crate::ir::ids::ModuleId;
@@ -431,8 +431,11 @@ impl Tracer<'_, '_, '_> {
                     subjects.extend(self.outline.name_of_class_at(at).map(Subject::TypeNamedAt));
                 }
                 let value = self.trace(part, 0);
-                if let (Source::Made(made), false) = (value.source, value.is_in_field) {
-                    sources.push((at, to, tree.range(made), value.is_outermost));
+                if let Source::Made(made) = value.source
+                    && value.depth_in_source != Depth::InField
+                {
+                    let is_whole = value.depth_in_source == Depth::Outermost;
+                    sources.push((at, to, tree.range(made), is_whole));
                 }
                 add(at, to, subjects);
             }

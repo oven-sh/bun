@@ -21,7 +21,7 @@ it("onAborted() and onWritable are not called after receiving an empty response 
   // It's inherently going to be flaky without simulating system calls or overriding libc
   //
   // So to make sure we catch it, run this test 40 times.
-  for (let i = 0; i < 40; i++) {
+  async function attempt() {
     let bunProcess;
     try {
       bunProcess = spawn({
@@ -76,4 +76,5 @@ it("onAborted() and onWritable are not called after receiving an empty response 
       bunProcess?.kill(9);
     }
   }
-}, 60_000);
+  for (let i = 0; i < 40; i += 4) await Promise.all([attempt(), attempt(), attempt(), attempt()]);
+}, 30_000);

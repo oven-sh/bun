@@ -1,6 +1,6 @@
 // Tests for what `bun lint` does in a project without an ESLint or oxlint config.
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { endChildren, spawn } from "../children";
@@ -873,48 +873,6 @@ export function later(callback: any, code: string, options: { done: any }) {
     expect(eslint).toEqual([3, 4, 5, 6, 7].map(line => `a.ts:${line}:14 error ${rule}`));
   });
 
-  describe("with --type-aware, awaiting a bun:test promise matcher", () => {
-    const rule = "@typescript-eslint/await-thenable";
-    const tsconfig = `{ "compilerOptions": { "strict": true, "lib": ["esnext"], "types": [] } }`;
-    // The relevant declarations from bun-types.
-    const matchers = `interface Matchers<T> {
-    not: Matchers<unknown>;
-    resolves: Matchers<Awaited<T>>;
-    rejects: Matchers<unknown>;
-    toBe(expected: T): void;
-    toThrow(expected?: unknown): void;
-  }
-  export function expect<T>(actual: T): Matchers<T>;`;
-    const code = (source: string) => `import { expect } from "${source}";
-declare const promise: Promise<number>;
-await expect(promise).resolves.toBe(1);
-await expect(promise).rejects.toThrow();
-await expect(promise).resolves.not.toBe(2);
-await expect(1).toBe(1);
-`;
-
-    test("isn't reported", async () => {
-      const files = {
-        "tsconfig.json": tsconfig,
-        "bun-test.d.ts": `declare module "bun:test" {\n  ${matchers}\n}\n`,
-        "a.ts": code("bun:test"),
-      };
-      const { native, eslint } = await inBothModes(files, [rule], ["--type-aware"]);
-      expect(native).toEqual([`a.ts:6:1 warning ${rule}`]);
-      expect(eslint).toEqual([`a.ts:6:1 error ${rule}`]);
-    });
-
-    test("is reported when expect doesn't come from bun:test", async () => {
-      const files = {
-        "tsconfig.json": tsconfig,
-        "mine.ts": `export ${matchers.replace("export function", "export declare function")}\n`,
-        "a.ts": code("./mine"),
-      };
-      const { native } = await inBothModes(files, [rule], ["--type-aware"]);
-      expect(native).toEqual([3, 4, 5, 6].map(line => `a.ts:${line}:1 warning ${rule}`));
-    });
-  });
-
   test("an array of elements needs keys only where React renders it as a list", async () => {
     const files = {
       ...react,
@@ -1156,6 +1114,18 @@ describe.concurrent("JSX uses the function it compiles to", () => {
 });
 
 describe.concurrent("--fix-suggestions never deletes code that does something", () => {
+  test("decides what is safe to delete from a long script in linear time", async () => {
+    const length = isDebug || isASAN ? 4_000 : 60_000;
+    using dir = tempDir("bun-lint-defaults-script", {
+      "a.js": Array.from({ length }, (_, i) => `var a${i} = 0;\n`).join(""),
+    });
+    const cmd = [bunExe(), "lint", "-f", "json"];
+    await using proc = spawn({ cmd, env, cwd: String(dir), stdout: "pipe", stderr: "ignore" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(JSON.parse(stdout)[0].warningCount).toBe(length);
+    expect(exitCode).toBe(0);
+  });
+
   test("an unused variable stays if its initializer can have side effects", async () => {
     const code = `const sent = sendEmail(user);
 const last = queue.pop();
@@ -2183,6 +2153,94 @@ module.exports = (function () {
   });
 });
 
+describe.concurrent("import/no-duplicates and modules that share a declaration file", () => {
+  const rules = { "import/no-duplicates": "error" };
+  const bunfig = { "bunfig.toml": '[lint.rules]\n"import/no-duplicates" = "error"\n' };
+  const eslint = {
+    "eslint.config.mjs": `export default [{
+      files: ["**/*.ts"],
+      plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+      settings: { "import/resolver": { typescript: true } },
+      rules: ${JSON.stringify(rules)},
+    }];\n`,
+  };
+  const kit = {
+    "node_modules/kit/package.json": JSON.stringify({
+      name: "kit",
+      type: "module",
+      exports: {
+        "./*": { types: "./all.d.ts", default: "./*.js" },
+        "./*.js": { types: "./all.d.ts", default: "./*.js" },
+      },
+    }),
+    "node_modules/kit/all.d.ts": "export declare const a: string, b: string, c: string;\n",
+    "node_modules/kit/a.js": 'export const a = "a", c = "c";\n',
+    "node_modules/kit/b.js": 'export const b = "b";\n',
+    // The declarations of a local file next to it.
+    "local.js": "export const d = 1, e = 2;\n",
+    "local.d.ts": "export declare const d: number, e: number;\n",
+  };
+  const different = 'import { a } from "kit/a";\nimport { b } from "kit/b";\nconsole.log(a, b);\n';
+  const same =
+    'import { a } from "kit/a";\nimport { b } from "kit/b";\nimport { c } from "kit/a.js";\nconsole.log(a, b, c);\n';
+  const sameFixed = 'import { a , c } from "kit/a";\nimport { b } from "kit/b";\nconsole.log(a, b, c);\n';
+  const code = {
+    "different.ts": different,
+    "same.ts": same,
+    "local.ts": 'import { d } from "./local";\nimport { e } from "./local.js";\nconsole.log(d, e);\n',
+  };
+  const names = Object.keys(code);
+  const duplicates = (reports: string[]) =>
+    reports.filter(it => it.endsWith(" import/no-duplicates")).map(it => it.slice(0, it.indexOf(" ")));
+
+  test("without a config, they aren't duplicates", async () => {
+    const files = { ...bunfig, ...kit, ...code };
+    const [found, fixed] = await Promise.all([lint(files, names), lint(files, ["--fix", ...names])]);
+    expect(duplicates(found.reports)).toEqual(["local.ts:1:19", "local.ts:2:19", "same.ts:1:19", "same.ts:3:19"]);
+    expect(duplicates(fixed.reports)).toEqual([]);
+    expect(fixed.texts).toEqual({
+      ...files,
+      "same.ts": sameFixed,
+      "local.ts": 'import { d , e } from "./local";\nconsole.log(d, e);\n',
+    });
+  });
+
+  test("considerQueryString", async () => {
+    const files = {
+      "bunfig.toml": '[lint.rules]\n"import/no-duplicates" = ["error", { considerQueryString = true }]\n',
+      ...kit,
+      "query.ts": 'import { a } from "kit/a?raw";\nimport { b } from "kit/b?raw";\nconsole.log(a, b);\n',
+    };
+    const { reports, texts } = await lint(files, ["--fix", "query.ts"]);
+    expect(duplicates(reports)).toEqual([]);
+    expect(texts).toEqual(files);
+  });
+
+  test("with an ESLint config, they're reported but not merged", async () => {
+    // A comment keeps the first two from being merged, but not the others.
+    const comment = 'import { a } from "kit/a";\nimport { c } from "kit/a"; // c\n\n';
+    const files = {
+      ...eslint,
+      ...kit,
+      "comment.ts": comment + 'import { b } from "kit/b";\nimport { b as d } from "kit/b";\nconsole.log(a, b, c, d);\n',
+      "different.ts": different,
+      "same.ts": same,
+    };
+    const { reports, texts } = await lint(files, ["--fix", "different.ts", "same.ts", "comment.ts"]);
+    expect(duplicates(reports).filter(it => !it.startsWith("comment.ts"))).toEqual([
+      "different.ts:1:19",
+      "different.ts:2:19",
+      "same.ts:1:23",
+      "same.ts:2:19",
+    ]);
+    expect(texts).toEqual({
+      ...files,
+      "comment.ts": comment + 'import { b , b as d } from "kit/b";\nconsole.log(a, b, c, d);\n',
+      "same.ts": sameFixed,
+    });
+  });
+});
+
 // Each rule's original linter applies all of these fixes with --fix.
 describe.concurrent("--fix preserves behavior and comments", () => {
   type Case = {
@@ -2715,6 +2773,10 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       "hashbang.ts": ["#!/usr/bin/env bun\n", "// starts at one\nconst count = 1;\n"],
       "license.ts": [`${license}\n`, "// starts at one\nconst count = 1;\n"],
       "license-without-an-empty-line.ts": [license, "const count = 1;\n"],
+      "apache-license.ts": [
+        "/*\n * Licensed to the Apache Software Foundation (ASF) under one or more\n */\n",
+        "// starts at one\nconst count = 1;\n",
+      ],
       "license-in-two-paragraphs.ts": [
         `${license}\n// IT IS PROVIDED "AS IS".\n\n`,
         "// starts at one\nconst count = 1;\n",

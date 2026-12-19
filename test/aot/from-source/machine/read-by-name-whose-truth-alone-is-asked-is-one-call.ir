@@ -1,6 +1,6 @@
 # `if (thing.mark)`: a read by name at the end of its block, outside of loops and of try, of which nothing but its truth is asked: one call of one stub, which reads at the place of the site and answers in the flags.
 # A name that no layout written in the file of the reader has as a field takes the stub that asks the Structure first, as the plain read of such a name does.
-# Where the value is read besides, where a handler stands round the read, and in a loop, where the truth is asked in line, the read and the question stay two.
+# Where the value is read besides, the one call leaves it in its register. Where a handler stands round the read, and in a loop, where the truth is asked in line, the read and the question stay two.
 # What such readers answer of every kind of receiver and value: answers/read-by-name-answers-for-its-truth-in-one-call.js.
 # f1 = asks, f2 = asksRank, f3 = keeps, f4 = asksInside, f5 = counts
 # -- source: marks.js
@@ -23,7 +23,8 @@
 # RANK: ReadTruthAtSite.OfAnyValue
 # RANK-NOT: ValueIsTruthy
 # RUN(KEEPS): bytes f3:Body mechanisms=all
-# KEEPS-NOT: ReadTruthAtSite
+# KEEPS: ReadTruthAtSiteAskingStructureFirst.OfAnyValue
+# KEEPS-NOT: ValueIsTruthy
 # RUN(INSIDE): bytes f4:Body mechanisms=all
 # INSIDE-NOT: ReadTruthAtSite
 # RUN(COUNTS): bytes f5:Body mechanisms=all

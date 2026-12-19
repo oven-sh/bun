@@ -145,7 +145,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let name = self.file.bound.symbol(symbol).name;
                 self.get_binding(Binding::Symbol(symbol), name)
             }
-            BindingRef::Slot(_, ScopeSlot::This) if reads_location => self.get_this(),
+            BindingRef::Slot(owner, ScopeSlot::This) if reads_location => {
+                self.get_captured_this(owner)
+            }
             BindingRef::Symbol(_) | BindingRef::Slot(..) => self.get_stored(binding),
         }
     }

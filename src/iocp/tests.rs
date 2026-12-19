@@ -171,6 +171,36 @@ fn pipe_reads_and_writes_complete() {
 }
 
 #[test]
+fn pipe_flush_completes_once_peer_has_read() {
+    let port = Port::new().unwrap();
+    for new_file in file_constructors() {
+        let (file, peer) = create_pipe(&port, new_file);
+        let result = Rc::default();
+        let write_and_flush = |bytes: &[u8]| {
+            assert!(file.try_write(bytes.to_vec(), |_| unreachable!()).is_err());
+            file.flush_pipe(store_completion(&result))
+                .unwrap_or_else(|_| panic!("failed to start"))
+        };
+
+        let flush = write_and_flush(b"abc");
+        assert!(flush.is_pending_io());
+        assert_eq!(peer.read(&mut [0; 2]).unwrap(), 2);
+        run_iteration(&port, Duration::ZERO);
+        assert!(result.borrow().is_none());
+        assert_eq!(peer.read(&mut [0; 8]).unwrap(), 1);
+        run_until(&port, || result.borrow().is_some());
+        assert_eq!(result.take().unwrap().status, NTSTATUS::SUCCESS);
+
+        drop(write_and_flush(b"def"));
+        drop(file);
+        assert_eq!(peer.read(&mut [0; 8]).unwrap(), 3);
+        assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0);
+        run_until(&port, || !port.has_abandoned_requests());
+        assert!(result.borrow().is_none());
+    }
+}
+
+#[test]
 fn sync_write_completes_in_port_order() {
     let port = Port::new().unwrap();
     let mode = PipeMode::Overlapped;
@@ -949,13 +979,13 @@ fn dropped_wait_keeps_slot_until_packet_arrives() {
 
 #[test]
 fn read_falls_back_to_event_when_bind_fails() {
-    for call in [
-        Call::CreateIoCompletionPort,
-        Call::SetFileCompletionNotificationModes,
+    for (call, result) in [
+        (Call::CreateIoCompletionPort, WIN32_FAILURE),
+        (Call::NtSetInformationFile, NO_RESOURCES),
     ] {
         let port = Port::new().unwrap();
         let (file, peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-        let _failure = fail(call, 1, WIN32_FAILURE);
+        let _failure = fail(call, 1, result);
         assert_pending_read_completes(&port, &file, &peer);
         assert_pending_read_completes(&port, &file, &peer);
     }
@@ -1076,6 +1106,24 @@ fn shutdown_times_out_when_cancel_is_ignored() {
 }
 
 #[test]
+fn hookable_notification_modes_function_is_not_called() {
+    let port = Port::new().unwrap();
+    let (_guard, call_count) = count_calls(Call::SetFileCompletionNotificationModes);
+
+    let (file, pipe_peer) = create_pipe(&port, OverlappedFile::new_exclusive);
+    assert_pending_read_completes(&port, &file, &pipe_peer);
+
+    let (socket, mut peer) = create_socket_pair();
+    let (registration, events) = register_socket(&port, &socket);
+    registration.set_interest(Readiness::RECEIVE);
+    peer.write_all(b"x").unwrap();
+    run_until(&port, || !events.borrow().is_empty());
+    assert_eq!(events.borrow()[0], Readiness::RECEIVE);
+
+    assert_eq!(call_count.get(), 0);
+}
+
+#[test]
 fn failed_registration_can_be_retried_until_shutdown() {
     let (socket, mut peer) = create_socket_pair();
     peer.write_all(b"x").unwrap();
@@ -1083,7 +1131,7 @@ fn failed_registration_can_be_retried_until_shutdown() {
         (Call::getsockopt, usize::MAX),
         (Call::WSASocketW, usize::MAX),
         (Call::CreateIoCompletionPort, WIN32_FAILURE),
-        (Call::SetFileCompletionNotificationModes, WIN32_FAILURE),
+        (Call::NtSetInformationFile, NO_RESOURCES),
     ] {
         let port = Port::new().unwrap();
         let _failure = fail(call, 1, result);

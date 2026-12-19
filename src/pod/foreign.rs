@@ -44,13 +44,7 @@ mod unix {
     #[cfg(target_os = "freebsd")]
     impl_zeroable!(libc::_umtx_time, libc::kinfo_file);
 
-    has_pointers!(
-        libc::sigaction,
-        libc::passwd,
-        libc::tm,
-        libc::Dl_info,
-        libc::addrinfo
-    );
+    has_pointers!(libc::sigaction, libc::passwd, libc::tm, libc::addrinfo);
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     has_pointers!(libc::kevent);
 }
@@ -73,6 +67,7 @@ mod windows {
         w::FILE_POSITION_INFORMATION,
         w::FILE_STANDARD_INFORMATION,
         w::FILE_STAT_BASIC_INFORMATION,
+        w::FILE_FS_ATTRIBUTE_INFORMATION,
         w::FILE_FS_DEVICE_INFORMATION,
         w::FILE_FS_SIZE_INFORMATION,
         w::FILE_FS_VOLUME_INFORMATION,

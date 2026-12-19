@@ -51,7 +51,7 @@ fn equal<'a>(file: &'a File<'a>, a: Expr<'a>, b: Expr<'a>, is_text_enough: bool)
 
 /// oxlint reports at the first test that's the same.
 fn report<'a>(case: Case<'a>, first: Span, cx: &Cx<'a, NoDuplicateCase>) {
-    let report = cx.report(if cx.language().is_oxlint { first } else { case.span() }, UNEXPECTED).hint_with(|| {
+    let report = cx.report(if cx.language().is_oxlint() { first } else { case.span() }, UNEXPECTED).hint_with(|| {
         Some(format!("Only the first one runs, on line {}.", cx.line_of(first.start)))
     });
     report.labels_with(|labels| {

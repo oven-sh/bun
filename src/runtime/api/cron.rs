@@ -102,7 +102,7 @@ pub(crate) struct CronJob {
     /// The context of the script that called `Bun.cron()`: its ticks are that script's.
     context: jsc::ContextId,
     /// The job stops with that context, as its timers do.
-    abort_handle: AbortHandle,
+    abort_handle: jsc::AbortHandleOf<Self>,
 }
 
 /// `CronTick`, declared in `cron.bind.ts`. The promise holds it, so it must not hold a stopped job.
@@ -152,7 +152,7 @@ impl CronJob {
         js::callback_set_cached(js_value, global, handler);
         let vm = global.bun_vm();
         if vm.hot_reload.get() == HotReload::Hot
-            && vm.worker.get().is_none()
+            && vm.worker_ref().is_none()
             && let Some(state) = try_runtime_state()
         {
             let entry = Strong::create(js_value, global);

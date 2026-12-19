@@ -8,7 +8,7 @@
 //!
 //! Mirrors `checkForOfStatement`, `checkForInStatement`, `checkIteratedTypeOrElementType`,
 //! `checkDestructuringAssignment` with its callees, and `checkVariableLikeDeclaration` for binding patterns, in
-//! TypeScript 7.0.2's checker.go.
+//! TypeScript 7.1's checker.go.
 
 use super::errors_access::PropertyAccess;
 use super::errors_operators::{
@@ -18,6 +18,15 @@ use super::mapped::AccessNode;
 use super::symbols::IterationUse;
 use super::*;
 use crate::bind::{Parent, PatParent};
+
+/// What `contextual_param_type_at_check` finds.
+#[derive(Clone, Copy)]
+pub(super) enum ContextualParamType {
+    None,
+    AsChecked(TypeId),
+    /// Another task checked the function, so the type is read from the instantiated signature, the only one stored.
+    Instantiated(TypeId),
+}
 
 impl Checker<'_, '_> {
     /// `checkRightHandSideOfForOf`
@@ -91,7 +100,8 @@ impl Checker<'_, '_> {
         let is_object =
             self.flags(right_type) & (tf::NON_PRIMITIVE | tf::INSTANTIABLE_NON_PRIMITIVE) != 0
                 || self.is_assignable(right_type, TypeId::OBJECT);
-        if right_type.is_never() || !is_object {
+        // `implicitNeverType`, the type of an element of `[]`, isn't `neverType`.
+        if right_type == TypeId::NEVER || !is_object {
             self.error_at(
                 self.span_of_parenthesized_expr(file, expr),
                 2407,
@@ -382,16 +392,34 @@ impl Checker<'_, '_> {
             return;
         }
         let (key, name_kind) = (property.key, property.name_kind);
+        // Outside a class the key is `PropKey::None`.
+        if is_private_name_at(hir, property.pos) {
+            let end = self.end_of_prop_name(file, p);
+            self.grammar_error_at((file, property.pos, end), 18064, &[]);
+        }
         let Some(expr_type) =
             self.literal_type_from_property_name(file, key, name_kind, property.pos)
         else {
             return;
         };
         if let Some(text) = self.property_name_of_type(expr_type)
-            && self
-                .get_property_of_type(object_literal_type, text)
-                .is_some()
+            && let Some((prop, _)) = self.get_property_of_type(object_literal_type, text)
         {
+            if prop.flags.contains(PropFlags::PRIVATE) && self.may_mark_property(prop) {
+                // `rightIsThis`
+                let from_this = match self.bound(file).parent_of_expr(node) {
+                    Parent::Expr(assignment)
+                        if matches!(hir[assignment].kind,
+                        ExprKind::Assign { op: None, target, value } if target == node
+                            && matches!(hir[value].kind, ExprKind::This)
+                            && !is_parenthesized(hir, value)) =>
+                    {
+                        Some(assignment)
+                    }
+                    _ => None,
+                };
+                self.mark_property_as_referenced(file, object_literal_type, text, None, from_this);
+            }
             let name = (file, property.pos, self.end_of_prop_name(file, p));
             let at = Parent::Expr(node);
             self.check_property_accessibility_at_location(
@@ -426,11 +454,11 @@ impl Checker<'_, '_> {
             self.has_default_value(file, property.value),
         );
         let element_type = self
-            .indexed_access_of_binding_element(
-                object_literal_type,
-                expr_type,
+            .indexed_access_of_property_in_pattern(
+                (object_literal_type, expr_type),
                 access_flags,
                 AccessNode::Name(name),
+                (file, key),
             )
             .unwrap_or(TypeId::ERROR);
         let ty = self.narrow_destructured_assignment(file, property.value, None, element_type);
@@ -589,29 +617,33 @@ impl Checker<'_, '_> {
 
     /// `getContextuallyTypedParameterType` for parameter `index` of `func`, as requested by
     /// `checkVariableLikeDeclaration`. `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` checks the parameters
-    /// while `getContextualSignature` still returns the signature that the inference context then instantiates. The
-    /// flag is false if another task checked the function. In that case only the instantiated signature is stored, and
-    /// the type is read from that one.
+    /// while `getContextualSignature` still returns the signature that the inference context then instantiates.
     pub(super) fn contextual_param_type_at_check(
         &mut self,
         file: FileId,
         func: FnId,
         index: usize,
-    ) -> (Option<TypeId>, bool) {
-        let assigned = self.contextual_param_type(file, func, index);
-        if assigned.is_none() || self.iife_param_type(file, func, index).is_some() {
-            return (assigned, true);
+    ) -> ContextualParamType {
+        let Some(assigned) = self.contextual_param_type(file, func, index) else {
+            return ContextualParamType::None;
+        };
+        if self.iife_param_type(file, func, index).is_some() {
+            return ContextualParamType::AsChecked(assigned);
         }
         let mut noted = self.contextual_signatures_at_check.iter();
         if let Some(sig) = noted.rfind(|it| it.0 == (file, func)).map(|it| it.1) {
-            return (self.contextual_param_type_in(file, func, index, sig), true);
+            let ty = self.contextual_param_type_in(file, func, index, sig);
+            return ty.map_or(ContextualParamType::None, ContextualParamType::AsChecked);
         }
         let sig = self.assigned_contextual_signature(file, func);
         let is_as_declared = sig.is_some_and(|sig| {
             matches!(*self.types().sig(sig), SigData::Decl { mapper, .. }
                 if !self.is_instantiating(mapper))
         });
-        (assigned, is_as_declared)
+        match is_as_declared {
+            true => ContextualParamType::AsChecked(assigned),
+            false => ContextualParamType::Instantiated(assigned),
+        }
     }
 
     /// `checkVariableLikeDeclaration`, "For a binding pattern, validate the initializer and exit", where
@@ -661,11 +693,11 @@ impl Checker<'_, '_> {
                 .param_type_of_full_signature(file, func, index)
                 .is_none()
             {
-                let (ty, is_known) = self.contextual_param_type_at_check(file, func, index);
-                if !is_known {
-                    return;
-                }
-                contextually_typed = ty;
+                contextually_typed = match self.contextual_param_type_at_check(file, func, index) {
+                    ContextualParamType::None => None,
+                    ContextualParamType::AsChecked(ty) => Some(ty),
+                    ContextualParamType::Instantiated(_) => return,
+                };
             }
             if hir[q].flags.contains(Flags::OPTIONAL) {
                 contextually_typed = contextually_typed.map(|ty| self.optional(ty));

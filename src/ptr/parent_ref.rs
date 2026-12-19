@@ -89,19 +89,6 @@ impl<T: ?Sized> ParentRef<T, crate::Mut> {
         }
     }
 
-    /// Convenience: `Some(from_raw_mut(p))` if `p` is non-null, else `None`.
-    ///
-    /// # Safety
-    /// If `p` is non-null, the [`from_raw_mut`](Self::from_raw_mut) contract
-    /// applies.
-    #[inline]
-    pub unsafe fn from_nullable_mut(p: *mut T) -> Option<Self> {
-        NonNull::new(p).map(|nn| Self {
-            ptr: nn,
-            _provenance: core::marker::PhantomData,
-        })
-    }
-
     /// Explicit *unsafe* exclusive borrow, for the handful of sites that
     /// genuinely need `&mut Parent` and have audited exclusivity (e.g.
     /// single-threaded event-loop callback after all peer borrows retired).
@@ -151,16 +138,6 @@ impl<T: ?Sized, P> core::ops::Deref for ParentRef<T, P> {
     }
 }
 
-impl<T: ?Sized> From<NonNull<T>> for ParentRef<T, crate::Shared> {
-    #[inline]
-    fn from(p: NonNull<T>) -> Self {
-        Self {
-            ptr: p,
-            _provenance: core::marker::PhantomData,
-        }
-    }
-}
-
 impl<T: ?Sized, P> core::fmt::Debug for ParentRef<T, P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "ParentRef({:p})", self.ptr)
@@ -177,11 +154,8 @@ impl<T: ?Sized, P> Eq for ParentRef<T, P> {}
 
 // SAFETY: `ParentRef<T>` is morally `&'parent T` (Deref/get only); `assume_mut`
 // is `unsafe` and its cross-thread caller must separately establish `T: Send`.
-// Match `&T` auto-trait rules: `&T: Send ⇔ T: Sync`, `&T: Sync ⇔ T: Sync`.
+// Match `&T` auto-trait rules: `&T: Send ⇔ T: Sync`.
 unsafe impl<T: ?Sized + Sync, P> Send for ParentRef<T, P> {}
-// SAFETY: same as the `Send` impl above — `ParentRef<T>` projects only `&T`, so
-// sharing `&ParentRef<T>` across threads is sound exactly when `T: Sync`.
-unsafe impl<T: ?Sized + Sync, P> Sync for ParentRef<T, P> {}
 
 #[cfg(all(test, not(debug_assertions)))]
 const _: () = {

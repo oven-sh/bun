@@ -22,6 +22,8 @@ use bun_io::ParentDeathWatchdog;
 use bun_io::{FilePoll, KeepAlive, OwnedFilePoll};
 #[cfg(windows)]
 use bun_iocp::{LoopRef, Request};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use bun_ptr::CellExt as _;
 use bun_ptr::{JsCell, RefPtr};
 #[cfg(windows)]
 use bun_sys::windows as w;
@@ -68,19 +70,7 @@ pub use bun_spawn_sys::{
 /// tracked process exits and stays readable until the fd is closed, so a
 /// plain level-triggered watch is sufficient: when the event fires we
 /// `wait4(WNOHANG)`, and on success we close the pidfd (which removes it
-/// from epoll).
-///
-/// `EPOLLONESHOT` is actively harmful here: the kernel disarms the fd the
-/// instant `epoll_wait` returns it — before user-space has dispatched it.
-/// If a poll callback then re-enters `us_loop_run_bun_tick` (e.g.
-/// `expect(p).resolves` → `waitForPromise` → `autoTick`, or any other
-/// `waitForPromise` path), the inner tick overwrites the shared
-/// `loop->ready_polls`/`num_ready_polls`/`current_ready_poll` and the outer
-/// dispatch silently skips its remaining events. A dropped one-shot pidfd
-/// event is unrecoverable: the fd is disarmed with no re-arm path, so the
-/// process's `'exit'` arrives only when the next unrelated timer wakes the
-/// loop. Level-triggered makes a dropped slot harmless — the next
-/// `epoll_wait` just returns it again. `rewatch_posix` still re-registers
+/// from epoll). `rewatch_posix` still re-registers
 /// defensively if `wait4` returns 0, which is a harmless `CTL_MOD`.
 ///
 /// macOS/FreeBSD watch the pid via `EVFILT_PROC` + `NOTE_EXIT`, which is
@@ -116,7 +106,7 @@ impl PendingExit {
 pub struct Process {
     pub pid: PidT,
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pidfd: JsCell<Option<bun_sys::File>>,
+    pidfd: Cell<Option<bun_sys::File>>,
     /// Empty while it runs.
     status: OnceCell<Status>,
     #[cfg(unix)]
@@ -131,11 +121,42 @@ pub struct Process {
     exit_signal: Cell<u8>,
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
     exit_handler: Cell<ProcessExitHandler>,
-    event_loop: EventLoopHandle,
-    /// How the waiter thread delivers this process's exit to a JS VM
-    /// (`None` when owned by a mini event loop, which it posts to directly).
     #[cfg(unix)]
-    pub(crate) js_poster: Option<bun_event_loop::JsPoster>,
+    event_loop: OwnerLoop,
+    #[cfg(windows)]
+    event_loop: EventLoopHandle,
+}
+
+/// An [`EventLoopHandle`] that the waiter thread can deliver an exit to.
+#[cfg(unix)]
+pub enum OwnerLoop {
+    Js {
+        owner: bun_event_loop::JsEventLoop,
+        poster: bun_event_loop::JsPoster,
+    },
+    Mini(&'static bun_event_loop::MiniEventLoop::MiniEventLoop),
+}
+
+#[cfg(unix)]
+impl OwnerLoop {
+    fn add_awaited_exits(&self, delta: i32) {
+        if let Self::Js { owner, .. } = self {
+            owner.add_awaited_exits(delta);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<EventLoopHandle> for OwnerLoop {
+    fn from(handle: EventLoopHandle) -> Self {
+        match handle {
+            EventLoopHandle::Js { owner } => Self::Js {
+                owner,
+                poster: owner.js_poster(),
+            },
+            EventLoopHandle::Mini(mini) => Self::Mini(mini),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -181,6 +202,13 @@ impl ProcessHandle {
 
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
+        // The poll that would have reaped it goes with the handle.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched()
+            && posix_spawn::wait4(self.pid, libc::WNOHANG, None).is_ok_and(|it| it.pid != self.pid)
+        {
+            let _ = self.reap_on_thread();
+        }
         self.detach();
     }
 }
@@ -211,12 +239,15 @@ impl Process {
         matches!(self.status(), Some(Status::Exited(_) | Status::Signaled(_)))
     }
 
-    /// Bridge `self.event_loop` (`EventLoopHandle`) to `bun_io::EventLoopCtx`
+    /// Bridge `self.event_loop` to `bun_io::EventLoopCtx`
     /// for FilePoll/KeepAlive calls; reconstitutes the aio-level ctx here.
     #[cfg(unix)]
     #[inline]
     fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {
-        event_loop_handle_to_ctx(self.event_loop)
+        event_loop_handle_to_ctx(match self.event_loop {
+            OwnerLoop::Js { owner, .. } => EventLoopHandle::Js { owner },
+            OwnerLoop::Mini(mini) => EventLoopHandle::Mini(mini),
+        })
     }
 }
 
@@ -248,7 +279,7 @@ impl Process {
     pub fn wait_posix(&self, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         let waitpid_result = posix_spawn::wait4(
             self.pid,
-            if sync_ { 0 } else { libc::WNOHANG as u32 },
+            if sync_ { 0 } else { libc::WNOHANG },
             Some(rusage),
         );
         self.on_wait_pid(&waitpid_result)
@@ -280,16 +311,23 @@ impl Process {
         if self.has_exited() {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        let is_unrefed = self.was_gone_when_watched()
+            && self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::KeepsEventLoopAlive))
+                == Some(false);
         let err_ = self.rewatch_posix().err()?;
         #[cfg(target_os = "macos")]
         if err_.get_errno() == bun_sys::E::ESRCH {
             // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
             // but isn't a zombie yet. That can last: see `reap_on_thread`.
             if self.reap_on_thread().is_ok() {
+                if is_unrefed {
+                    self.disable_keeping_event_loop_alive();
+                }
                 return None;
             }
             // No thread could start. Try once more, then report the error rather than block the loop.
-            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage));
+            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG, Some(rusage));
             let status = Status::from(self.pid, &retry).unwrap_or(Status::Err(err_));
             return Some(self.on_exit(status));
         }
@@ -307,7 +345,9 @@ impl Process {
             return Ok(());
         }
         self.leave_to_waiter_thread();
-        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
+        waiter_thread_posix::reap_on_thread(self.clone())
+            .inspect(|_| self.event_loop.add_awaited_exits(1))
+            .inspect_err(|_| self.detach_poller())
     }
 
     /// As [`Self::watch_or_reap`], with its error as the exit.
@@ -359,7 +399,10 @@ impl Process {
             }
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            let Some(watchfd) = self.pidfd.get().as_ref().map(|file| file.fd().native()) else {
+            let Some(watchfd) = self
+                .pidfd
+                .read(|file| file.as_ref().map(|file| file.fd().native()))
+            else {
                 debug_assert!(self.has_exited());
                 return Err(bun_sys::Error::from_code(
                     bun_sys::E::ESRCH,
@@ -386,6 +429,27 @@ impl Process {
             self.poller.set(Poller::Fd(poll));
             registered
         }
+    }
+
+    /// As [`Self::watch`], but the next poll also reports a child that is gone already, behind the polls that are ready by now.
+    pub fn watch_even_if_gone(self: &RefPtr<Self>) -> bun_sys::Result<()> {
+        let watched = self.watch();
+        #[cfg(target_os = "macos")]
+        if matches!(&watched, Err(err) if err.get_errno() == bun_sys::E::ESRCH) {
+            let registered = self.with_poll(|poll| {
+                poll.enable_keeping_process_alive();
+                poll.register(bun_io::PollKind::GoneProcess, true)
+            });
+            if let Some(Ok(())) = registered {
+                return Ok(());
+            }
+        }
+        watched
+    }
+
+    #[cfg(target_os = "macos")]
+    fn was_gone_when_watched(&self) -> bool {
+        self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::PollGoneProcess)) == Some(true)
     }
 
     #[cfg(unix)]
@@ -484,7 +548,7 @@ impl Process {
         #[cfg(target_os = "macos")]
         let Some(status) = Status::from(
             self.pid,
-            &posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage)),
+            &posix_spawn::wait4(self.pid, libc::WNOHANG, Some(rusage)),
         ) else {
             let _ = self.reap_on_thread();
             return None;
@@ -499,6 +563,11 @@ impl Process {
     }
 
     pub fn kill(&self, signal: u8) -> Maybe<()> {
+        // It takes no signal anymore, and something else may have reaped it.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched() {
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             // The pid of a child that is not watched may be another process's by now.
@@ -802,15 +871,12 @@ pub mod waiter_thread_posix {
 
     pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
-        /// Entries in `queue` plus the waiter thread's `active`. Decremented only after the entry's exit is posted.
-        pub(crate) watched: AtomicU32,
     }
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 queue: ConcurrentQueue::new(),
-                watched: AtomicU32::new(0),
             }
         }
     }
@@ -876,9 +942,7 @@ pub mod waiter_thread_posix {
         /// `jsc::Task` tag for this `T`'s `ResultTask`; callers supply it.
         const TASK_TAG: TaskTag;
         fn pid(&self) -> PidT;
-        fn event_loop(&self) -> EventLoopHandle;
-        /// The poster for a JS-owned process (see `Process::js_poster`).
-        fn js_poster(&self) -> Option<&bun_event_loop::JsPoster>;
+        fn event_loop(&self) -> &OwnerLoop;
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
@@ -893,18 +957,15 @@ pub mod waiter_thread_posix {
             self.pid
         }
         #[inline]
-        fn event_loop(&self) -> EventLoopHandle {
-            self.event_loop
-        }
-        #[inline]
-        fn js_poster(&self) -> Option<&bun_event_loop::JsPoster> {
-            self.js_poster.as_ref()
+        fn event_loop(&self) -> &OwnerLoop {
+            &self.event_loop
         }
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
             rusage: &mut Rusage,
         ) {
+            self.event_loop.add_awaited_exits(-1);
             if self.is_on_waiter_thread() {
                 self.detach_poller();
             }
@@ -917,7 +978,6 @@ pub mod waiter_thread_posix {
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) fn append(&self, process: RefPtr<T>) {
-            self.watched.fetch_add(1, Ordering::SeqCst);
             self.queue.push(Box::new(TaskQueueEntry {
                 process: SendPtr(process),
                 next: bun_threading::Link::new(),
@@ -937,14 +997,13 @@ pub mod waiter_thread_posix {
                     let _ = active.remove(i).into_raw();
                 } else {
                     let mut rusage = rusage_zeroed();
-                    let result = posix_spawn::wait4(pid, libc::WNOHANG as u32, Some(&mut rusage));
+                    let result = posix_spawn::wait4(pid, libc::WNOHANG, Some(&mut rusage));
                     if matches!(&result, Ok(r) if r.pid != pid) {
                         i += 1;
                         continue;
                     }
                     post_wait_result(active.remove(i), result, &rusage);
                 }
-                self.watched.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -956,16 +1015,16 @@ pub mod waiter_thread_posix {
         rusage: &Rusage,
     ) {
         match process.event_loop() {
-            EventLoopHandle::Js { .. } => {
+            OwnerLoop::Js { poster, .. } => {
                 // Its own: the JS thread may free the process before `post` has returned.
-                let poster = (process.js_poster().cloned()).expect("JS-owned process has a poster");
+                let poster = std::sync::Arc::clone(poster);
                 poster.post_boxed(Box::new(ResultTask {
                     result,
                     subprocess: process,
                     rusage: *rusage,
                 }));
             }
-            EventLoopHandle::Mini(mini) => {
+            &OwnerLoop::Mini(mini) => {
                 let task = Box::new(ResultTaskMini {
                     result,
                     subprocess: process,
@@ -1026,11 +1085,6 @@ pub mod waiter_thread_posix {
             bun_spawn_sys::waiter_thread_flag::get()
         }
 
-        /// True while any thread's child has an exit still to post. After `false`, the caller must still check its task queue.
-        pub fn is_watching() -> bool {
-            INSTANCE.js_process.watched.load(Ordering::SeqCst) > 0
-        }
-
         #[cfg(any(target_os = "linux", target_os = "android"))]
         fn eventfd(&self) -> Fd {
             Fd::from_native(self.eventfd.load(Ordering::Relaxed))
@@ -1070,6 +1124,7 @@ pub mod waiter_thread_posix {
 
         /// Only call this after `start()` returns `Ok`.
         pub(crate) fn append(process: RefPtr<Process>) {
+            process.event_loop.add_awaited_exits(1);
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 
@@ -1121,8 +1176,7 @@ pub mod waiter_thread_posix {
         WaiterThreadPosix::reload_handlers();
         let mut active = Vec::new();
 
-        #[allow(unused_labels)]
-        'outer: loop {
+        loop {
             INSTANCE.js_process.loop_(&mut active);
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1139,7 +1193,7 @@ pub mod waiter_thread_posix {
                 // Consume the pending eventfd
                 let mut buf = [0u8; 8];
                 if bun_sys::read(efd, &mut buf).unwrap_or(0) > 0 {
-                    continue 'outer;
+                    continue;
                 }
 
                 let _ = bun_core::poll_once(&mut polls, i32::MAX);
@@ -1178,9 +1232,10 @@ impl SpawnResultExt for SpawnResult {
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
             pid: self.pid,
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            pidfd: JsCell::new(self.pidfd),
+            pidfd: Cell::new(self.pidfd),
             #[cfg(unix)]
-            js_poster: event_loop.js_poster(),
+            event_loop: event_loop.into(),
+            #[cfg(windows)]
             event_loop,
             #[cfg(unix)]
             poller: JsCell::new(Poller::Detached),
@@ -1263,7 +1318,7 @@ mod spawn_process_body {
         use bun_sys::windows_format::{crt_descriptors, wtf16};
         use bun_sys::{E, Error, O, Tag};
         use w::{PipeDirection, PipeMode, PipePair};
-        use windows_process::{Command, Console, Descriptor, Invocation};
+        use windows_process::{Command, Console, Descriptor, Invocation, StreamDirection};
 
         bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
 
@@ -1359,7 +1414,11 @@ mod spawn_process_body {
                 (Stdio::Ignore, _) if options.pseudoconsole.is_some() => None,
                 // ipc option inside stdin, stderr or stdout is not supported.
                 (Stdio::Ignore | Stdio::Ipc, _) if is_stdio => {
-                    let null_device = match Descriptor::open_null_device(index == 0) {
+                    let direction = match index {
+                        0 => StreamDirection::Input,
+                        _ => StreamDirection::Output,
+                    };
+                    let null_device = match Descriptor::open_null_device(direction) {
                         // Opening `NUL` can fail in an AppContainer. A pipe without a writer also reads as EOF.
                         Err(_) if index == 0 => {
                             Descriptor::from_pipe(create_pipe(PipeMode::Synchronous)?.theirs)
@@ -1404,10 +1463,7 @@ mod spawn_process_body {
 
         let options = windows_process::Options {
             descriptors: &descriptors,
-            inherited_handles: match options.inherits_all_handles {
-                true => InheritedHandles::All,
-                false => InheritedHandles::Explicit(options.inherited_handle),
-            },
+            inherited_handles: options.inherited_handles,
             console: match options.pseudoconsole {
                 Some(console) => Console::Pseudo(console),
                 None if options.hide_window && !has_inherited_fd => Console::Hidden,
@@ -1534,7 +1590,9 @@ mod spawn_process_body {
             // Without pipes, the child is the foreground program on our console.
             let _child = (!has_pipes).then(crate::ctrl_c::Child::enter);
             let mut spawn_options = options.to_spawn_options(false);
-            spawn_options.inherits_all_handles = options.inherits_all_handles && !has_pipes;
+            if options.inherits_all_handles && !has_pipes {
+                spawn_options.inherited_handles = InheritedHandles::All;
+            }
             let (child, mut pipes) = create_process(&spawn_options, argv, options.envp)?;
             let process = child.handle.as_raw_handle();
             let [stdout, stderr] = bun_iocp::read_to_end([pipes[1].take(), pipes[2].take()])
@@ -1615,7 +1673,7 @@ mod spawn_process_body {
 
         #[cfg(unix)]
         unsafe extern "C" {
-            // All by-value c_int/pid_t args; the kernel validates fd/pid/signal —
+            // All by-value c_int/pid_t args; the kernel validates fd/pid —
             // no memory-safety preconditions, so `safe fn` (Rust 2024) discharges
             // the link-time proof here and callers need no unsafe block.
             safe fn tcgetpgrp(fd: c_int) -> libc::pid_t;
@@ -1624,8 +1682,6 @@ mod spawn_process_body {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             safe fn getppid() -> libc::pid_t;
             safe fn isatty(fd: c_int) -> c_int;
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-            safe fn raise(sig: c_int) -> c_int;
             /// No args; returns -1/errno on failure. macOS-only caller below.
             #[cfg(target_os = "macos")]
             safe fn kqueue() -> c_int;
@@ -1679,7 +1735,7 @@ mod spawn_process_body {
                 Self::ttou_blocked(self.prev);
                 // SIGTSTP is not in `Bun__registerSignalsForForwarding`'s set, so
                 // default disposition (stop) applies and we suspend right here.
-                let _ = raise(libc::SIGTSTP);
+                bun_core::signal::raise(libc::SIGTSTP);
                 // — resumed by the shell's SIGCONT —
                 if tcgetpgrp(0) == getpgrp() {
                     Self::ttou_blocked(self.script_pgid);
@@ -1867,7 +1923,7 @@ mod spawn_process_body {
                         // One last reap for anything we adopted as subreaper before
                         // the disarm defer above drops it (LIFO: this runs first).
                         loop {
-                            match posix_spawn::wait4(-1, libc::WNOHANG as u32, None) {
+                            match posix_spawn::wait4(-1, libc::WNOHANG, None) {
                                 Err(_) => break,
                                 Ok(w) => {
                                     if w.pid <= 0 {
@@ -2073,11 +2129,11 @@ mod spawn_process_body {
                 };
                 *len += 1;
             };
-            if ppid > 1 {
+            if let Ok(ident @ 2..) = usize::try_from(ppid) {
                 add(
                     &mut changes_buf,
                     &mut changes_len,
-                    usize::try_from(ppid).expect("int cast"),
+                    ident,
                     libc::EVFILT_PROC,
                     libc::NOTE_EXIT,
                     TAG_PPID,
@@ -2217,11 +2273,7 @@ mod spawn_process_body {
                         // SIGCHLD: probe for a stop. May also observe the exit
                         // (racing NOTE_EXIT in this batch) — stash the status so
                         // `reapChild` below doesn't block on an already-reaped pid.
-                        let r = posix_spawn::wait4(
-                            child,
-                            (libc::WNOHANG | libc::WUNTRACED) as u32,
-                            None,
-                        );
+                        let r = posix_spawn::wait4(child, libc::WNOHANG | libc::WUNTRACED, None);
                         if let Ok(ref w) = r {
                             if w.pid == child {
                                 if libc::WIFSTOPPED(w.status as i32) {
@@ -2372,8 +2424,7 @@ mod spawn_process_body {
                 -1
             };
 
-            let mut child_status: Option<Status> = None;
-            loop {
+            let child_status = loop {
                 // Reap *before* poll(). Covers (a) the SIGCHLD-before-block race —
                 // child may have exited between spawnProcessPosix and the
                 // sigprocmask above, in which case the kernel discarded SIGCHLD
@@ -2392,9 +2443,9 @@ mod spawn_process_body {
                 //
                 // WUNTRACED only on a TTY: bridges Ctrl-Z via `JobControl`.
                 // Non-TTY callers never see stops, matching plain `bun run`.
-                let wopts: u32 =
-                    (libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 }) as u32;
+                let wopts = libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 };
                 let wait_target: libc::pid_t = if drain_orphans { -1 } else { child };
+                let mut child_status: Option<Status> = None;
                 loop {
                     let r = posix_spawn::wait4(wait_target, wopts, None);
                     let w = match &r {
@@ -2413,8 +2464,8 @@ mod spawn_process_body {
                         child_status = Status::from(child, &r);
                     }
                 }
-                if child_status.is_some() {
-                    break;
+                if let Some(status) = child_status {
+                    break status;
                 }
 
                 for i in 0..2 {
@@ -2476,11 +2527,11 @@ mod spawn_process_body {
                     let mut si_bytes = [0u8; core::mem::size_of::<libc::signalfd_siginfo>()];
                     while chld_fd.read(&mut si_bytes).unwrap_or(0) == si_bytes.len() {}
                 }
-            }
+            };
             for i in 0..2 {
                 let _ = drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i]);
             }
-            Some(Ok(child_status.unwrap()))
+            Some(Ok(child_status))
         }
 
         /// Non-blocking drain of `fd` into `bytes`. Closes and invalidates both

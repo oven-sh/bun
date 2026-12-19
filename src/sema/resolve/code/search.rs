@@ -203,8 +203,7 @@ impl<'h> Resolver<'h> {
 
     pub(crate) fn module_type_where_imported(&self, path: &[u8]) -> DeclaredModuleType {
         let of_package = self.package_module_type(path);
-        let is_contradicted = self.code_options().builds_executable
-            && of_package == DeclaredModuleType::CommonJs
+        let is_contradicted = of_package == DeclaredModuleType::CommonJs
             && self.declared_module_type(path) == DeclaredModuleType::Esm;
         match is_contradicted {
             true => DeclaredModuleType::Unknown,
@@ -226,7 +225,7 @@ impl<'h> Resolver<'h> {
         }
         let real_directory = self.host.realpath(parent_directory(found));
         let expected = inside(&real_directory, basename(found));
-        match is_same_path(&real, &expected, self.host.is_case_sensitive()) {
+        match is_same_path(&real, &expected, self.host.case_sensitivity()) {
             true => found.to_vec(),
             false => real,
         }

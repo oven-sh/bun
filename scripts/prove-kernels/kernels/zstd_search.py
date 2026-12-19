@@ -80,9 +80,9 @@ class Memory(World):
             it.bits = 16
         layout = lambda name: {a: b for a, b in module.layout(name)[2].items() if b[1]}
         effort = layout("zstd_stages::Effort").items()
-        efforts = {f"{a}{it}": (b + 14 * it, c) for it in range(2) for a, (b, c) in effort}
-        self.parts["efforts"] = Struct("efforts", (28, 2, efforts))
-        self.parts["trend"] = Struct("trend", (16, 4, layout("zstd_stages::Trend")), is_writable=True)
+        efforts = {f"{a}{it}": (b + 16 * it, c) for it in range(2) for a, (b, c) in effort}
+        self.parts["efforts"] = Struct("efforts", (32, 2, efforts))
+        self.parts["trend"] = Struct("trend", (24, 4, layout("zstd_stages::Trend")), is_writable=True)
         request, sink = layout("zstd_stages::Request"), layout("zstd_stages::Sink")
         words = lambda at, size, names: {it: (at + size * index, size) for index, it in enumerate(names.split())}
         request |= words(request.pop("tables")[0], 8, "table0 log0 table1 log1")
@@ -90,7 +90,7 @@ class Memory(World):
         self.structs = {"c": (48, 8, layout(f"{namespace}::Chunk")), "r": (72, 8, request), "sink": (64, 8, sink)}
         self.structs |= {"out": self.structs["sink"], "repeats": (12, 4, words(0, 4, "recent second third"))}
         targets = {"c.origin": "input", "c.scratch": "positions", "r.bytes": "input"}
-        targets |= {it: it.rpartition(".")[2] for it in "r.table0 r.table1 r.scratch r.efforts counts tally".split()}
+        targets |= {it: it.rpartition(".")[2] for it in "r.table0 r.table1 r.scratch r.efforts counts tally trend".split()}
         targets |= {f"{a}.{b}": b for a in ("sink", "out") for b in "sequences literals counts trend".split()}
         self.targets = {name: self.parts[it] for name, it in targets.items()}
         self.fixed = {it: BitVecVal(0, 32) for it in targets if not it.endswith(("literals", "origin"))}
@@ -181,7 +181,8 @@ is_at_edge = lambda c: Or(c.base == 0, UGT(c.end + 80, c.limit))
 class Step(Stage):
     def __init__(self, world, function):
         super().__init__(world, function)
-        self.w, self.numbers = world, [int(it) for it in re.findall(r"L(?:[jmb]|NS1_5ShareE)(\d+)E", function.name)]
+        self.w, self.numbers = world, [int(it) for it in re.findall(r"L(?:[ijmb]|NS1_5ShareE)(\d+)E", function.name)]
+        self.is_arm64 = function.module.target == "arm64"
 
     def picked(self, s, c, count, lowest):
         is_in = lambda _, it: And(UGE(it - c.index, margin(c, lowest)), ULT(it - c.index, c.end))
@@ -283,14 +284,18 @@ class Pick(Step):
     options = {"dead": ["next < kRadius; next++)", "left = Min(left,"]}
 
     def pre(self, s, a):
-        return {"len": ULE(a.c.end, END_MAX)} | self.w.all_(s, "ranks", a.c.end + 71)
+        return {"len": ULE(a.c.end, END_MAX), "later": ULE(a.later + 1, 3)} | self.w.all_(s, "ranks", a.c.end + 71)
 
     def post(self, s, a, new, result):
         return self.picked(s, a.c, result, 32)
 
     def cuts(self, a):
-        w, (radius, before) = self.w, self.numbers
-        width = 4 if radius >= 3 else 2
+        w, [radius] = self.w, self.numbers
+        width = radius + 1 if self.is_arm64 else 4 if radius >= 3 else 2
+
+        def position(s):
+            at, is_rank = w.entry(s, "at", "ranks")
+            return at + (radius - a.later), is_rank
 
         pending = lambda s: put(s, [it - a.c.index for it in s.lanes("pending", 4)])
 
@@ -323,23 +328,57 @@ class Pick(Step):
             } | listed(s)
 
         def picking(s):
-            at, is_rank = w.entry(s, s["at"] + before, "ranks")
+            at, is_rank = position(s)
             return {
-                "at": And(s["edge"] == at, is_rank, UGE(at, most(a.c.start, before)), ULT(at, most(a.c.end, 4) + 32)),
+                "at": And(s["edge"] == at, is_rank, UGE(at, s["first"]), ULT(at, most(a.c.end, 4) + 32)),
                 "before": And([it == a.c.index + at - 1 for it in s.lanes("before", 4)]),
+                "ties": And([ULE(it, int(lane % width == 0)) for lane, it in enumerate(s.lanes("ties", 1))]),
             } | added(s)
 
         def add(s):
             inside = [And(UGT(s["kept_count"], at), ULT(it, a.c.end)) for at, it in enumerate(pending(s)[0])]
             return {"edge": s["edge"] + 8 * width, "inside": s["inside"] + sum(map(one_if, inside))}
 
+        late = width * (radius > 1)
+
+        def winners(s):
+            """Whether a lane has one, its number, and its position."""
+            start = position(s)[0] - late - 16 * width
+            for lane, it in enumerate(s.lanes("numbers", 1)):
+                yield s["mask"] >> lane & 1 == 1, it - width * lane, start + resized(it)
+
+        def in_lanes(s):
+            (at, is_rank), (to, is_entry), falls = position(s), w.entry(s, "to", "positions"), s.lanes("last_falls", 1)[15]
+            is_first, done = And(s["mask"] == 0, to == 0, falls == 0), at - s["first"]
+            facts = {
+                "at": And(is_rank, is_entry, UGE(at, s["first"]), ULT(at, most(a.c.end, 4) + late + 16 * width)),
+                "before": And([it == a.c.index + at - late - 16 * width for it in s.lanes("before", 4)]),
+                "to": If(done == 0, is_first, And(UGE(done, 16 * width), ULE(2 * to + 32, done))),
+                "falls": Or(falls << radius >> radius == 0, falls << radius >> radius == -1),
+                "winners": And(
+                    ULT(s["mask"], 1 << 16), *(Implies(a_, And(ULT(b, width), c >= a.c.start)) for a_, b, c in winners(s))
+                ),
+            }
+            return facts | self.picked(s, a.c, to, 32)
+
+        def will_be_inside(s):
+            inside = sum(one_if(And(it, ULT(at, a.c.end))) for it, _, at in winners(s))
+            return {"inside": w.entry(s, "to", "positions")[0] + inside}
+
+        dropping = Loop("while (to != list &&", listed, lambda s: s.offset("to", w.parts["ranks"]))
+        if self.is_arm64:
+            vectors = dict.fromkeys(["numbers", "last_falls", "last"], 1)
+            return [
+                Loop("at += kStep, before", in_lanes, self.onward, forget=vectors, defined=vectors, note=will_be_inside),
+                dropping,
+            ]
         vectors = {"waiting": 4, "waiting_numbers": 4, "pending": 4}
         return [
             Note("Kept kept(0);", note=lambda s: {"edge": s["first"], "inside": BitVecVal(0, 32)}),
             Loop("before += 32, ahead += 32)", picking, self.onward, defined=vectors),
             Note("kept.Put(to, pending);", note=add),
             Return("const auto add =", added, forget=vectors | {"to": 8, "inside": 4}, defined=vectors),
-            Loop("while (to != list &&", listed, lambda s: s.offset("to", w.parts["ranks"])),
+            dropping,
         ]
 
 
@@ -363,26 +402,31 @@ class PickAny(Step):
         return [Loop("i < count; i += 8, firsts += 8u * step", picking, up("i"))]
 
 
-class Exchange(Step):
-    def __init__(self, world, function):
-        super().__init__(world, function)
-        self.table = int(self.numbers != [8])
-        self.changes = {"distances": None, f"table{self.table}": None}
-        self.targets = world.targets | {"table.coerce0": world.parts[f"table{self.table}"]}
+class ExchangeLong(Step):
+    changes = dict.fromkeys(["distances", "table0"])
 
     def pre(self, s, a):
-        is_table = And(vars(a)["table.coerce0"] == 0, vars(a)["table.coerce1"] == self.w.logs[self.table])
-        return {"table": is_table} | self.picked(s, a.c, a.count, 0)
+        return self.picked(s, a.c, a.count, 0)
 
     def post(self, s, a, new, result):
         return self.w.all_(s, "distances", a.count)
 
     def cuts(self, a):
-        def exchanging(s):
-            at, is_entry = self.w.entry(s, "at", step=4)
-            return {"at": And(is_entry, ULE(at, a.count))} | self.w.all_(s, "distances", at)
+        def exchanging(ahead, s):
+            at, is_entry = self.w.entry(s, "at")
+            return {"at": And(is_entry, ULE(at + ahead, a.count))} | self.w.all_(s, "distances", at)
 
-        return [Loop("at != end; at = Opaque(at + 4))", exchanging, self.onward)]
+        ahead = partial(exchanging, 8 if self.is_arm64 else 6)
+        return [
+            Loop("(at = Opaque(at + kAhead)) <= last;)", ahead, self.onward, defined=["hashes"]),
+            Loop("for (; at != end; at++)", partial(exchanging, 0), self.onward),
+        ]
+
+
+class ExchangeShort(ExchangeLong):
+    changes = dict.fromkeys(["distances", "table1"])
+    cases = [{"len": it} for it in range(4, 9)]
+    options = {"dead": ["len == 4 ?", "len < 6 ?"]}
 
 
 Step.onward = lambda self, s: ~s.offset("at", self.w.parts["ranks"])
@@ -427,6 +471,10 @@ class Filter(Step):
 class Compare(Filter):
     changes = {"spans": None}
 
+    @property
+    def options(self):
+        return {"dead": ["at; at -= 16)", "rest = Blend("] * (self.numbers[0] == 8)}
+
     def pre(self, s, a):
         return {"edge": Or(bool(self.numbers[1]), Not(is_at_edge(a.c)))} | self.filtered(s, a, a.count)
 
@@ -445,7 +493,7 @@ class Compare(Filter):
 
     def cuts(self, a):
         def comparing(s):
-            at, is_entry = self.w.entry(s, "at", step=2)
+            at, is_entry = self.w.entry(s, "at", step=2 - self.is_arm64)
             return {"at": And(is_entry, ULE(at, a.count))} | self.compared(s, a, at)
 
         def one_by_one(s):
@@ -455,7 +503,7 @@ class Compare(Filter):
             return facts | self.compared(s, a, self.w.entry(s, "operator().at")[0])
 
         edge = [Loop("for (ptrdiff_t at = std::max(from, first);", one_by_one, lambda s: s["from"] - s["at"] - 1)]
-        return [Loop("at != end; at = Opaque(at + 2))", comparing, self.onward), *edge * self.numbers[1]]
+        return [Loop("for (uint32_t* end = at + count", comparing, self.onward), *edge * self.numbers[1]]
 
 
 class Span(Compare):
@@ -525,7 +573,7 @@ class Choose(Span):
 
     @property
     def options(self):
-        if self.function.module.target != "x64":
+        if self.is_arm64:
             return {}
         block = Block("src/jsc/bindings/highway_zstd_stages.cpp", self.function.name)
         return {"assembly": {self.function.source_name: block}}
@@ -543,12 +591,15 @@ class Choose(Span):
 
     def cuts(self, a):
         w = self.w
+        end_of = high if self.is_arm64 else lambda it: it
 
         def prepared(s, count):
             span = partial(w.get, s, "spans")
             is_limit = lambda at, it: Or(
                 it == 0, And(ULT(low(span(at)), it), ULT(it, 1 << 16), ULE(it + 3, high(span(at))))
             )
+            if self.is_arm64:
+                return w.all_(s, "positions", count, lambda at, it: And(low(it) == 0, is_limit(at, high(it))))
             ends = w.all_(s, "distances", count, lambda at, it: it == high(span(at)))
             return w.all_(s, "positions", count, is_limit) | ends
 
@@ -559,7 +610,7 @@ class Choose(Span):
             return And(ULT(covered, 1 << 16), is_bounded, ULE(within, to), Or(within == to, UGE(covered, a.c.end)))
 
         def choosing(s):
-            (at, is_at), (to, is_to), covered = w.entry(s, "at", step=8), w.entry(s, "to"), s["covered"]
+            (at, is_at), (to, is_to), covered = w.entry(s, "at", step=8), w.entry(s, "to"), end_of(s["covered"])
             return (
                 {
                     "at": And(is_at, ULT(at, a.count + 8), is_to, ULE(to, at)),
@@ -582,7 +633,7 @@ class Choose(Span):
         def taken(s):
             *all_, last = turns(s)
             is_long = [Implies(is_taken, UGE(high(it), most(low(it), b) + 4)) for is_taken, it, _, b, _ in all_]
-            return {"taken": And(ULT(s["taken"], 256), s["covered"] == last[3], *is_long)}
+            return {"taken": And(ULT(s["taken"], 256), end_of(s["covered"]) == last[3], *is_long)}
 
         def progress(s):
             all_, to = list(turns(s)), w.entry(s, "to")[0]
@@ -606,7 +657,7 @@ class Choose(Span):
             Cut(
                 "size_t taken = 0;",
                 lambda s: prepared(s, w.entry(s, "at")[0] + 16),
-                note=lambda s: {"earlier": s["covered"]},
+                note=lambda s: {"earlier": end_of(s["covered"])},
             ),
             Cut(
                 "const Kept kept(taken);",
@@ -615,7 +666,7 @@ class Choose(Span):
                 defined=["covered"],
                 lemmas=progress,
             ),
-            Note("to += std::popcount(taken);", lemmas=put, note=lambda s: {"within": list(turns(s))[8][4]}),
+            Note("to += CountBits(taken);", lemmas=put, note=lambda s: {"within": list(turns(s))[8][4]}),
         ]
 
 
@@ -696,7 +747,7 @@ class ListOpen(Step):
         return {"listed": new.listed == result} | self.picked(s, a.c, result, 8) | self.noted(s, a)
 
     def cuts(self, a):
-        w = self.w
+        w, stop_mark = self.w, 8 if self.is_arm64 else 64
 
         def stretches(s):
             count, end = a.count, a.c.end
@@ -713,15 +764,17 @@ class ListOpen(Step):
 
         def marks(s, next_start, is_last):
             def holds(at, mark):
-                inside, stops = lambda at: w.get(s, "inside", at) != 0, w.get(s, "spans", at + 1) & 64 != 0
+                inside, stops = lambda at: w.get(s, "inside", at) != 0, w.get(s, "spans", at + 1) & stop_mark != 0
                 return And(
+                    mark & ~(128 | stop_mark) == 0,
+                    Implies(Or(stops, inside(at + 1)), And(Or(inside(at), mark & 128 != 0), stops != inside(at + 1))),
                     Implies(inside(at), And(mark & 128 == 0, ULT(at, next_start))),
                     Implies(Or(inside(at), mark & 128 != 0), And(ULE(at, a.c.end), Or(stops, inside(at + 1)))),
-                    Implies(UGE(at, next_start), Or(mark == 0, And(mark == 64, is_last, at == next_start))),
+                    Implies(UGE(at, next_start), Or(mark == 0, And(mark == stop_mark, is_last, at == next_start))),
                     Implies(ULT(at, margin(a.c, 8)), And(mark == 0, Not(stops))),
                 )
 
-            return w.all_(s, "spans", a.c.end + 64, holds) | w.all_(s, "inside", 0)
+            return w.all_(s, "spans", a.c.end + 70, holds) | w.all_(s, "inside", 1, lambda _, it: it == 0)
 
         def marking(s):
             start = w.get(s, "offsets", resized(s["i"]))
@@ -734,7 +787,7 @@ class ListOpen(Step):
             return {"last_stop": resized(stop)}
 
         def marked(s):
-            last = {"last": And(ULE(s["last_stop"], a.c.end), w.get(s, "spans", s["last_stop"] + 1) == 64)}
+            last = {"last": And(ULE(s["last_stop"], a.c.end), w.get(s, "spans", s["last_stop"] + 1) == stop_mark)}
             return last | marks(s, a.c.end + 1, True)
 
         def masks(s, count):
@@ -759,13 +812,29 @@ class ListOpen(Step):
                 | w.all_(s, "offsets", LShR(at, 5), lambda number, it: ULE(it, 32 * number))
             )
 
+        def subtracting_more(s):
+            (at, is_entry), (ranks, is_rank) = w.entry(s, "at", "spans"), w.entry(s, "ranks", "ranks")
+            at -= 1
+            return {
+                "words": s.offset("words", w.parts["masks"]) == w.parts["masks"].start + FRONT + wide(LShR(at, 3)),
+                "at": And(is_entry, at & 63 == 0, ULE(at, a.c.end + 64), is_rank, ranks == at),
+                "early": (s["early"] < 0) == (w.get(s, "spans", at) & 128 != 0),
+                "open": And((s["open"] < 0) == (w.get(s, "inside", at) != 0), Or(at != 0, s["open"] == 0)),
+            } | masks(s, LShR(at, 3))
+
+        def adding(s):
+            at, is_entry = w.entry(s, "at", step=4)
+            facts = {"at": And(is_entry, ULE(at, 136)), "before": And([ULE(it, 32 * at) for it in s.lanes("before", 4)])}
+            return facts | w.all_(s, "offsets", at, lambda number, it: ULE(it, 32 * number))
+
         def listing(s, next_, is_due):
             """From the byte `next_` of the masks on."""
-            c, listed = a.c, s["ListOpen.listed"]
+            c, (listed, is_entry) = a.c, w.entry(s, "ListOpen.listed", "positions")
+            listed = wide(listed)
             is_last = lambda number: And(wide(number) + 1 == listed, UGT(8 * next_, wide(c.end)))
             is_in = lambda at, it: And(UGE(it - c.index, margin(c, 8)), Or(ULT(it - c.index, c.end), is_last(at)))
             return {
-                "listed": And(ULE(listed, 8 * next_), ULE(listed, wide(c.end + 1))),
+                "listed": And(is_entry, ULE(listed, 8 * next_), ULE(listed, wide(c.end + 1))),
                 "the last is listed": Or(listed != 0, is_due(wide(LShR(s["last_stop"], 3)))),
             } | w.all_(s, "positions", resized(listed), is_in)
 
@@ -775,7 +844,7 @@ class ListOpen(Step):
 
         def densely(s):
             at = s["at"]
-            lanes = And([it == a.c.index + 8 * resized(at) for it in s.lanes("positions", 4)])
+            lanes = And([it == s["index"] + 8 * resized(at) for it in s.lanes("positions", 4)])
             return {"lanes": lanes, "at": ULE(at - s["first"], 64)} | listing(s, at, lambda it: UGE(it, at))
 
         def sparsely(s):
@@ -783,18 +852,26 @@ class ListOpen(Step):
             is_due = lambda it: And(UGE(it, first), Or(UGE(it, first + 64), LShR(used, it - first) & 1 == 1))
             return listing(s, first + zeros_in_front(bits_of(used)), is_due)
 
+        words = [Loop("at <= end; at = Opaque(at + 32))", subtracting, self.onward)]
+        if self.is_arm64:
+            read = lambda s: {"mark": w.has(s, "spans", w.entry(s, "at", "spans")[0] - 1)}
+            words = [
+                Loop("at <= end; at += 64,", subtracting_more, self.onward, lemmas=read, defined=["last_ranks", "early", "open"]),
+                Cut("Lanes<uint32_t, 4> before = 0;", lambda s: masks(s, (LShR(a.c.end, 3) | 7) + 65)),
+                Loop("at + kMasks < words; at += 4)", adding, self.onward, defined=["before"]),
+            ]
         return [
             Loop("i <= count; i += 8)", stretches, up("i")),
             Loop("for (size_t i = 0; i < count; i++)", marking, up("i")),
             Note("borders[starts[i]] = 128,", note=lambda s: mark(s, resized(s["i"]))),
             Note("borders[starts[count]] |= 128,", note=lambda s: mark(s, a.count)),
             Cut("uint32_t* words = c.scratch + kMasks;", marked),
-            Loop("at <= end; at = Opaque(at + 32))", subtracting, self.onward),
+            *words,
             Cut("const uint8_t* masks =", lambda s: masks(s, (LShR(a.c.end, 3) | 63) + 5)),
             Loop("first <= c.end / 8; first += 64)", in_blocks, up("first")),
             Loop("at < first + 64; at++", densely, up("at")),
             Loop("for (; used; used &= used - 1)", sparsely, lambda s: s["used"]),
-            Note("return listed - 1;", note=lambda s: {"listed": resized(s["ListOpen.listed"]) - 1}),
+            Note("return listed -", note=lambda s: {"listed": w.entry(s, "ListOpen.listed", "positions")[0] - 1}),
         ]
 
 
@@ -832,26 +909,24 @@ class Walk(Step):
         return {
             "len": And(ULT(a.c.start, a.c.end), ULE(a.c.end, END_MAX)),
             "anchor": is_near,
-            "short": ULT(a.short_len - 4, 3),
+            "short": ULT(a.short_len - 4, 5),
         }
 
     def post(self, s, a, new, result):
         facts = {"end": And(ULT(a.c.start, new.c.end), ULE(new.c.end, a.c.end))}
         return facts | self.matches(s, a.c, FOUND, result, less(a.sink.anchor, a.c.base))
 
+    def walking(self, a, s):
+        (to, is_entry), covered, anchor = self.w.entry(s, "to"), less(a.sink.anchor, a.c.base), resized(s["anchor"])
+        end = resized(s.words("c", 5)[4] >> 32)
+        return {
+            "end": And(ULT(a.c.start, end), ULE(end, a.c.end)),
+            "at": And(ULE(s["anchor"], s["at"]), ULE(wide(a.c.start), s["at"]), ULE(s["at"], wide(limit_of(a.c)))),
+            "to": And(is_entry, ULE(4 * to, a.c.end + 4), ULE(4 * to + covered, anchor)),
+            "anchor": anchor == If(to == 0, covered, high(self.w.get(s, "spans", to - 1))),
+        } | self.matches(s, a.c, FOUND, to, covered, last=anchor)
+
     def cuts(self, a):
-        w = self.w
-
-        def walking(s):
-            (to, is_entry), covered, anchor = w.entry(s, "to"), less(a.sink.anchor, a.c.base), resized(s["anchor"])
-            end = resized(s.words("c", 5)[4] >> 32)
-            return {
-                "end": And(ULT(a.c.start, end), ULE(end, a.c.end)),
-                "at": And(ULE(s["anchor"], s["at"]), ULE(wide(a.c.start), s["at"]), ULE(s["at"], wide(limit_of(a.c)))),
-                "to": And(is_entry, ULE(4 * to, a.c.end + 4), ULE(4 * to + covered, anchor)),
-                "anchor": anchor == If(to == 0, covered, high(w.get(s, "spans", to - 1))),
-            } | self.matches(s, a.c, FOUND, to, covered, last=anchor)
-
         def best(s):
             start, end, offset, at = (s[f"Walk.{it}"] for it in ("start", "end", "offset", "at"))
             is_match = And(
@@ -866,12 +941,36 @@ class Walk(Step):
         found, left = dict(start=8, end=8, offset=4, best=4), lambda s: s["__end0"] - s["__begin0"]
         to_offer = lambda s: {"left": And(left(s) & 3 == 0, ULE(left(s), 4 * self.numbers[0]))}
         return [
-            Loop("at + 1 < c.end;)", walking, up("at")),
+            Loop("at + 1 < c.end;)", partial(self.walking, a), up("at")),
             Note("int32_t best = 0;", note=lambda s: {"least": BitVecVal(0, 32)}),
             Note("offer_all(at + 1,", note=lambda s: {"least": BitVecVal(1, 32)}),
             Return("const auto offer = ", best, forget={f"Walk.{a}": b for a, b in found.items()}),
             Loop("for (const uint32_t candidate : candidates)", lambda s: best(s) | to_offer(s), left),
             Loop("while (start > anchor &&", lambda s: best(s) | {"found": s["best"] > 0}, lambda s: s["start"]),
+        ]
+
+
+class Hurry(Walk):
+    changes = dict.fromkeys([*FOUND, "table1"])
+
+    def cuts(self, a):
+        reaches = lambda s, offset, at: ULT(wide(s[offset] - 1), wide(a.c.base) + s[at])
+        repeats = lambda s: {"repeats": And(reaches(s, "recent", "at"), reaches(s, "second", "at"))}
+        stays = lambda s: resized(s.words("c", 5)[4] >> 32) == a.c.end
+        on = lambda s: And(stays(s), ULE(s["began"], s["at"]), ULT(s["at"], wide(a.c.end - 2)))
+        looking = lambda s: {"found": s["found"] == s["at"], "at": And(on(s), ULT(s["at"], s["last"]))}
+        found = lambda s: {"found": And(on(s), ULE(s["found"] - s["at"], 2), reaches(s, "offset", "at"))}
+        sooner = lambda s: {"found": And(ULE(s["found"], s["end"] - 4), reaches(s, "offset", "found"))}
+        return [
+            Loop(
+                "while (at + 2 < c.end)",
+                lambda s: self.walking(a, s) | repeats(s) | {"end": stays(s)},
+                up("at"),
+                note=lambda s: {"began": s["at"]},
+            ),
+            Loop("if (is_same(at + 2, recent))", looking, up("at")),
+            Cut("const size_t end = Extend(c, found", found, forget={"found": 8, "offset": 4, "at": 8}),
+            Loop("while (found > anchor &&", sooner, lambda s: s["found"]),
         ]
 
 
@@ -996,6 +1095,7 @@ class Emit(Number):
         end_of = lambda s, number: wide(high(w.get(s, self.list_of(a), number)))
         precedes = lambda s, it, number: And(ULT(it, 1 << 16), ULE(it + end_of(s, BEFORE), end_of(s, number - 1)))
         len_ = lambda s, number: low(w.get(s, "positions", number))
+        symbols = lambda s, more=0: self.symbols(s, least(w.entry(s, "at")[0] + more, a.count))
         group = lambda s, number: s.part("groups").read(s, resized(8 * number, 6))
 
         def start(s, slot, block, lane):
@@ -1016,7 +1116,7 @@ class Emit(Number):
                     "at": And(is_entry, ULT(at, a.count + 8)),
                     "room": And(precedes(s, literals(s), at), precedes(s, literals(s), a.count)),
                 }
-                | self.symbols(s, at)
+                | symbols(s)
                 | written(s)
             )
 
@@ -1050,33 +1150,33 @@ class Emit(Number):
 
         def stored(s):
             end = s.offset("to", w.parts["sequences"]) + 96
-            return self.symbols(s, w.entry(s, "at")[0] + 8) | {"to": ForAll(w.parts["sequences"], lambda at: at < end)}
+            return symbols(s, 8) | {"to": ForAll(w.parts["sequences"], lambda at: at < end)}
 
-        def in_group(s):
-            at, slot, lane = w.entry(s, "at")[0], resized(s["group"]), resized(s["i"])
+        def in_group(s, lane=lambda s: s["i"]):
+            at, slot, lane = w.entry(s, "at")[0], resized(s["group"]), resized(lane(s))
             facts = {"start": start(s, slot, at, lane) == literals(s), "i": ULE(s["i"], 8)}
             facts["room"] = And(precedes(s, literals(s), at + lane), precedes(s, literals(s), a.count))
             return facts | due(s, slot + 1) | self.copied(And(byte < literals(s), s["is_due"] == 0))
 
-        def is_left(s):
+        def is_left(s, lane):
             behind = byte - literals(s)
-            return And(UGE(behind, 32), ULT(behind, wide(len_(s, w.entry(s, "at")[0] + resized(s["i"])))))
+            return And(UGE(behind, 32), ULT(behind, wide(len_(s, w.entry(s, "at")[0] + resized(lane(s))))))
 
-        def next_(s):
-            at, slot, lane = w.entry(s, "at")[0], resized(s["group"]), resized(s["i"])
+        def next_(s, lane=lambda s: s["i"]):
+            at, slot, lane = w.entry(s, "at")[0], resized(s["group"]), resized(lane(s))
             end = literals(s) + wide(len_(s, at + lane))
             is_lane = [Implies(lane == it, len_(s, at + lane) == len_(s, at + it)) for it in range(8)]
             follows = [Implies(lane == it, start(s, slot, at, lane + 1) == end) for it in range(8)]
             fits = [precedes(s, end, at + lane + 1), precedes(s, end, a.count)]
             return dict(enumerate(is_lane + follows + [Or(lane == 8, it) for it in fits]))
 
-        def leave(s):
-            entry = {"slot": resized(s["group"]), "block": w.entry(s, "at")[0], "lane": resized(s["i"])}
-            return entry | {"is_due": BitVecVal(1, 32)} if s.knows(is_left(s)) else {}
+        def leave(s, lane=lambda s: s["i"]):
+            entry = {"slot": resized(s["group"]), "block": w.entry(s, "at")[0], "lane": resized(lane(s))}
+            return entry | {"is_due": BitVecVal(1, 32)} if s.knows(is_left(s, lane)) else {}
 
         def redoing(s):
             count = LShR(w.entry(s, "at")[0] - w.entry(s, "first")[0], 3)
-            return redone(s, 0) | due(s, count) | self.symbols(s, w.entry(s, "at")[0]) | written(s)
+            return redone(s, 0) | due(s, count) | symbols(s) | written(s)
 
         def copying(s):
             behind = byte - literals(s, "copy")
@@ -1102,7 +1202,7 @@ class Emit(Number):
 
         lowest = lambda s: zeros_in_front(bits_of(s["redone"]))
         split = lambda s: {"i": And(s["i"] == Concat(resized(s["i/8"], 61), resized(s["i%8"], 3)), lowest(s) == s["i"])}
-        ways = lambda s: [is_left(s), Not(is_left(s))]
+        ways = lambda s, lane=lambda s: s["i"]: [is_left(s, lane), Not(is_left(s, lane))]
         settle = lambda s: {"is_due": If(s["i"] == wide(8 * s["slot"] + s["lane"]), 0, s["is_due"])}
 
         def count(s):
@@ -1118,6 +1218,18 @@ class Emit(Number):
             to = s.offset("first_to", w.parts["sequences"]) + 12 * s["i"]
             return {"entry": And(ULT(number, a.count), to == 12 * wide(number))}
 
+        copies = [
+            Loop("i < 8; i++)", in_group, up("i"), ways, lemmas=next_, within="Emit"),
+            Note("Store(literals, Load<U8x32>(bytes + HighHalf(", note=leave),
+        ]
+        if self.is_arm64:
+            of_pair = partial(partial, lane=lambda s: s["i"] + s["next"])
+            in_pair = lambda s: {"next": ULE(s["next"], 2)} | of_pair(in_group)(s)
+            copies = [
+                Loop("i < 8; i += 2)", lambda s: {"even": s["i"] & 1 == 0} | in_group(s), up("i")),
+                Loop("next < 2; literals =", in_pair, up("next"), of_pair(ways), lemmas=of_pair(next_)),
+                Note("Store(literals, Load<U8x32>(bytes + (spans[next]", note=of_pair(leave)),
+            ]
         nothing_due = lambda s: dict.fromkeys(["is_due", "slot", "block", "lane"], BitVecVal(0, 32))
         return [
             Note("uint64_t redone = before != 0;", lemmas=count, note=nothing_due),
@@ -1130,8 +1242,7 @@ class Emit(Number):
             Cut("groups[group] = literals;", stored),
             Loop("i < 8; literals += LowHalf(", in_group, up("i"), ways, lemmas=next_),
             Note("Store(literals, Load<U8x32>(from > tail_start", note=leave),
-            Loop("i < 8; i++)", in_group, up("i"), ways, lemmas=next_, within="Emit"),
-            Note("Store(literals, Load<U8x32>(bytes + HighHalf(", note=leave),
+            *copies,
             Loop("for (; redone; redone &= redone - 1)", redoing, lambda s: s["redone"]),
             Note("const size_t len = LowHalf(entry + kLens);", lemmas=is_real),
             Note("if (len > kCopied) {", note=lambda s: {"i/8": LShR(s["i"], 3), "i%8": s["i"] & 7}),
@@ -1374,7 +1485,7 @@ class Index(Step):
 
     def has_efforts(self, s):
         efforts = self.w.parts["efforts"]
-        return {"efforts": And(has_flags(s, efforts), *(ULT(s.field(efforts, f"short_len{it}") - 4, 3) for it in "01"))}
+        return {"efforts": And(has_flags(s, efforts), *(ULT(s.field(efforts, f"short_len{it}") - 4, 5) for it in "01"))}
 
     def pre(self, s, a):
         return self.has_efforts(s)
@@ -1389,6 +1500,20 @@ def has_flags(s, struct):
 
 def is_trend(s, trend):
     return {"trend": And(has_flags(s, trend), Or(s.field(trend, "walks") == 0, ULE(s.field(trend, "idle"), 1)))}
+
+
+class ChooseLen(Step):
+    changes = dict.fromkeys([*LISTS, "scratch", "table1", "trend"])
+
+    def pre(self, s, a):
+        return {"at": ULE(a.at, self.w.len), "is_crowded": ULE(a.is_crowded, 1)} | self.post(s, a, a, a.len)
+
+    def post(self, s, a, new, result):
+        return {"len": ULT(result - 4, 5)} | is_trend(s, self.w.parts["trend"])
+
+    def cuts(self, a):
+        indexing = lambda s: {"from": ULT(s["from"], 1 << 32), "len": ULT(s["len"] - 4, 5)}
+        return [Loop("from + 8 < at; from += kChunk)", indexing, up("from"))]
 
 
 class Search(Index):
@@ -1418,7 +1543,10 @@ class Search(Index):
         def searching(s):
             is_near = And(ULE(s["open_from"], s["from"]), ULE(wide(sink(s).anchor), s["from"] + 64))
             facts = {"from": And(small(s, "from", w.len), is_near), "sampled_at": UGE(s["sampled_at"], 256)}
-            return found(s) | facts | {"looks_random": ULE(s["looks_random"], 1)}
+            return found(s) | facts | hashing(s) | {"looks_random": ULE(s["looks_random"], 1)}
+
+        def hashing(s):
+            return {"short_len": And(ULT(s["Search.short_len"] - 4, 5), ULE(s["Search.later"] + 1, 3))}
 
         def now(s):
             c = self.struct(s, "c", s.address_of("c"))[0]
@@ -1449,6 +1577,7 @@ class Search(Index):
         is_near = lambda a, _, it: self.is_near(a, high(it))
         opened = lambda s: {"open_from": small(s, "open_from", now(s).c.base + now(s).c.end)}
         trend = lambda s: is_trend(s, w.parts["trend"])
+        chosen_with_len = {f"Search.{it}": 4 for it in ("short_len", "repeats_from", "later")}
         return [
             Loop("first < 128 && !sink.anchor;", lambda s: found(s) | {"first": s["first"] & -225 == 1}, up("first")),
             Loop(
@@ -1456,25 +1585,28 @@ class Search(Index):
             ),
             Cut("if (r->len - sink.anchor >= kSampleLen) {", found),
             Loop("at + step <= r->len; at += step)", lambda s: {"at": small(s, "at", w.len)}, up("at")),
-            Cut("const Effort& effort =", trend, forget={"*trend": [range(13, 14)]}),
+            Cut("const Effort& effort =", trend, forget={"*trend": [range(18, 19)]}),
+            Return("const auto choose_len =", lambda s: trend(s) | hashing(s), forget=chosen_with_len),
             Loop("from += 1536)", lambda s: {"from": ULT(s["from"], 1 << 26)}, up("from")),
             Loop("open_from = from; from + 8 < r->len;)", searching, up("from")),
             Cut("Chunk c(*r, from, is_thin", planned, forget={"is_thin": 1, "is_probe": 1, "step": 4}),
             Cut("trend.walks = c.end - c.start == len &&", found),
             Cut("const uint32_t open_len =", lambda s: chosen(s, self.is_chosen), note=lambda s: {"all": s["chosen"]}),
-            Cut("if (has_second) {", trend, forget={"open": 4, "*trend": [range(10, 11)]}),
+            Cut("if (has_second) {", trend, forget={"open": 4, "*trend": [range(15, 16)]}),
             Loop("while (chosen > 1 &&", lambda s: {"fewer": ULE(s["chosen"], s["all"])}, lambda s: s["chosen"]),
             Cut("size_t spans = kChosenSpans", lambda s: chosen(s, is_near) | opened(s) | trend(s)),
             Cut("if (chosen) {", final, cases=lists, forget={"spans": 8, "chosen": 8, "sooner": 8}),
-            Cut("if (effort.is_single)", lambda s: found(s) | {"sampled_at": UGE(s["sampled_at"], 256)}),
+            Cut("if (effort.is_hasty) {", lambda s: found(s) | {"sampled_at": UGE(s["sampled_at"], 256)}),
+            Cut("const bool has_words =", trend, forget={"*trend": [range(15, 20)]}),
             Cut("if (trend.idle && !is_thin", forget={"*trend": [range(4, 8, 4)]}),
         ]
 
 
 BEFORE = BitVecVal(-1, 32)
-STEPS = {Extend: 1, Rank: 1, Pick: 3, PickAny: 1, Exchange: 4, Filter: 2, Compare: 4, Span: 2, Choose: 2}
-STEPS |= {StartSooner: 1, OpenLen: 1, ListOpen: 3, Rejoin: 1, FindPeriod: 1, Walk: 2, PreferRepeats: 1, Number: 2}
-STEPS |= {Emit: 1, Count: 1, Settle: 1, BitsPerLiteral: 1, Chunk: 1, Index: 1, Search: 1}
+STEPS = {Extend: 1, Rank: 1, Pick: 3, PickAny: 1, ExchangeLong: 1, ExchangeShort: 1, Filter: 2, Compare: 4, Span: 2}
+STEPS |= {Choose: 2, StartSooner: 1, OpenLen: 1, ListOpen: 3, Rejoin: 1, FindPeriod: 1, Walk: 2, Hurry: 1}
+STEPS |= {PreferRepeats: 1, Number: 2, Emit: 1, Count: 1, Settle: 1, BitsPerLiteral: 1}
+STEPS |= {Chunk: 1, ChooseLen: 1, Index: 1, Search: 1}
 
 
 def steps(world, module, namespace):
@@ -1488,7 +1620,7 @@ def steps(world, module, namespace):
 
 def kernel(arch, namespace, kind, instance, case):
     modules = stages(f"{arch}-checks-on")
-    world = Memory(modules[1], namespace, kind.view, kind not in (Chunk, Index, Search))
+    world = Memory(modules[1], namespace, kind.view, kind not in (Chunk, ChooseLen, Index, Search))
     all_ = dict(steps(world, modules[1], namespace))
     name, step = [it for it in all_.items() if type(it[1]) is kind][instance]
     contracts = {name: it.call for name, it in takewhile(lambda it: it[1] is not step, all_.items())}
@@ -1558,8 +1690,9 @@ def replayed(seed):
     rng = Random(seed)
     words = [rng.randbytes(rng.choice([3, 5, 9, 14, 40, 70])) for _ in range(12)]
     text = b"".join(rng.choice(words) + rng.randbytes(rng.choice([0, 0, 1, 2, 45])) for _ in range(300))
-    effort = pack("<4B5H", seed % 5 == 4, seed % 2, 4 + seed % 3, seed % 3, 100, 60 * (seed % 5), 50, 20, 300)
-    trend = pack("<IIH6B", [~0 % (1 << 32), 9, 99][seed % 3], 0, 48, 0, seed % 4 == 1, seed % 5 > 2, 0, 0, seed % 6 > 3)
+    effort = pack("<6B5H", seed % 5 == 4, seed % 4 == 2, seed % 2, 4 + seed % 5, seed % 3, 20, 100, 60 * (seed % 5), 50, 20, 300)
+    flags = seed % 8 == 2, seed % 4 == 1, seed % 5 > 2, 0, seed > 9, seed % 6 > 3
+    trend = pack("<IIIH8B2x", [~0 % (1 << 32), 9, 99][seed % 3], 0, 1 << 20, 48, 0, *flags, 96)
     return bytes(4 * (768 + SCRATCH_LEN)) + 2 * effort + trend + bytes(4600) + text[:900]
 
 

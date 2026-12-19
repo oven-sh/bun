@@ -16,7 +16,7 @@ pub(crate) use bun_core::strings::{
 #[inline]
 pub(crate) fn should_skip_line(line: &[u8]) -> bool {
     let line = trim_js_whitespace(line);
-    line.is_empty() || line[0] == b';' || line[0] == b'#'
+    matches!(line.first(), None | Some(b';' | b'#'))
 }
 
 #[inline]
@@ -148,7 +148,7 @@ mod draft {
     pub struct Parser<'a> {
         pub(crate) source: &'a Source<'a>,
         pub(crate) src: &'a [u8],
-        pub out: Expr,
+        pub out: StoreRef<E::Object>,
         pub(crate) env: &'a DotEnvLoader,
     }
 
@@ -183,7 +183,7 @@ mod draft {
         pub fn init(source: &'a Source<'a>, env: &'a DotEnvLoader) -> Parser<'a> {
             Parser {
                 src: source.contents.as_ref(),
-                out: Expr::init(E::Object::default(), Loc::EMPTY),
+                out: bun_ast::expr::Store::append(E::Object::default()),
                 source,
                 env,
             }
@@ -199,19 +199,17 @@ mod draft {
             // `StoreRef` is the arena-backed handle `ExprData` already stores;
             // it is `Copy`, so keeping the root and the current-section head as
             // separate values is a split borrow, not an alias.
-            let root: StoreRef<E::Object> =
-                self.out.data.e_object().expect("Parser.out is E.Object");
-            let mut head: StoreRef<E::Object> = root;
+            let root = self.out;
+            let mut head = root;
 
             let ropealloc = bump;
 
             let mut skip_until_next_section = false;
 
             while let Some(line_) = iter.next() {
-                let line = if !line_.is_empty() && line_[line_.len() - 1] == b'\r' {
-                    &line_[..line_.len() - 1]
-                } else {
-                    line_
+                let line = match line_ {
+                    [rest @ .., b'\r'] => rest,
+                    _ => line_,
                 };
                 if should_skip_line(line) {
                     continue;
@@ -246,7 +244,7 @@ mod draft {
                             ropealloc,
                             &line[1..close_bracket_idx],
                             offset,
-                        )?
+                        )
                         .into_section();
                         let mut r = root;
                         let parent_object = match r.get_or_put_object(section, bump) {
@@ -317,7 +315,7 @@ mod draft {
                     ropealloc,
                     &line[..maybe_eq_sign_idx.unwrap_or(line.len())],
                     line_offset,
-                )?
+                )
                 .into_key();
                 let is_array: bool =
                     key_raw.len() > 2 && bun_core::strings::ends_with(key_raw, b"[]");
@@ -343,7 +341,7 @@ mod draft {
                                 ropealloc,
                                 &line[eq_sign_idx + 1..],
                                 line_offset + i32::try_from(eq_sign_idx).expect("int cast") + 1,
-                            )?
+                            )
                             .into_value();
                         }
                         break 'brk Expr::init(E::EString::init(b""), Loc::EMPTY);
@@ -370,11 +368,11 @@ mod draft {
                     if let Some(val) = E::Object::get(&head, key) {
                         if !matches!(val.data, ExprData::EArray(_)) {
                             let mut arr = E::Array::default();
-                            arr.push(bump, val)?;
-                            head.put(bump, key, Expr::init(arr, Loc::EMPTY))?;
+                            arr.push(bump, val);
+                            head.put(bump, key, Expr::init(arr, Loc::EMPTY));
                         }
                     } else {
-                        head.put(bump, key, Expr::init(E::Array::default(), Loc::EMPTY))?;
+                        head.put(bump, key, Expr::init(E::Array::default(), Loc::EMPTY));
                     }
                 }
 
@@ -382,17 +380,14 @@ mod draft {
                 // array by accidentally forgetting the brackets
                 let mut was_already_array = false;
                 if let Some(mut val) = E::Object::get(&head, key) {
-                    if matches!(val.data, ExprData::EArray(_)) {
+                    if let Some(array) = val.data.e_array_mut() {
                         was_already_array = true;
-                        val.data
-                            .e_array_mut()
-                            .expect("infallible: variant checked")
-                            .push(bump, value)?;
-                        head.put(bump, key, val)?;
+                        array.push(bump, value);
+                        head.put(bump, key, val);
                     }
                 }
                 if !was_already_array {
-                    head.put(bump, key, value)?;
+                    head.put(bump, key, value);
                 }
             }
             Ok(())
@@ -406,7 +401,7 @@ mod draft {
             ropealloc: &'a Arena,
             val_: &'a [u8],
             offset_: i32,
-        ) -> OOM<PrepareResult<'a>> {
+        ) -> PrepareResult<'a> {
             let mut offset = offset_;
             let mut val = trim_js_whitespace(val_);
 
@@ -431,20 +426,20 @@ mod draft {
                     // `bun_ast::expr`) so the rest of this body works
                     // against a single `ExprData`.
                     let src = Source::init_path_string(source_path, val);
-                    let mut log = Log::init();
+                    let log = Log::init();
                     // Try to parse it and if it fails will just treat it as a string
                     let json_val: Expr =
-                        match bun_parsers::json::parse_utf8_impl::<true>(&src, &mut log, bump) {
+                        match bun_parsers::json::parse_utf8_impl::<true>(&src, &log, bump) {
                             Ok(v) => v,
                             Err(_) => {
                                 // JSON parse failed (e.g., single-quoted string like '${VAR}')
                                 // Still need to expand env vars in the content
                                 if usage == Usage::Value {
-                                    let expanded = Self::expand_env_vars(env, bump, val)?;
-                                    return Ok(PrepareResult::Value(Expr::init(
+                                    let expanded = Self::expand_env_vars(env, bump, val);
+                                    return PrepareResult::Value(Expr::init(
                                         E::EString::init(expanded),
                                         Loc { start: offset },
-                                    )));
+                                    ));
                                 }
                                 break 'out;
                             }
@@ -452,25 +447,23 @@ mod draft {
                     drop(log);
 
                     if let ExprData::EString(s) = &json_val.data {
-                        let str_ = s.string(bump)?;
+                        let str_ = s.string(bump);
                         // Expand env vars in the JSON-parsed string
                         let expanded = if usage == Usage::Value {
-                            Self::expand_env_vars(env, bump, str_)?
+                            Self::expand_env_vars(env, bump, str_)
                         } else {
                             str_
                         };
                         if usage == Usage::Value {
-                            return Ok(PrepareResult::Value(Expr::init(
+                            return PrepareResult::Value(Expr::init(
                                 E::EString::init(expanded),
                                 Loc { start: offset },
-                            )));
+                            ));
                         }
                         if usage == Usage::Section {
-                            return Ok(PrepareResult::Section(Self::str_to_rope(
-                                ropealloc, expanded,
-                            )?));
+                            return PrepareResult::Section(Self::str_to_rope(ropealloc, expanded));
                         }
-                        return Ok(PrepareResult::Key(expanded));
+                        return PrepareResult::Key(expanded);
                     }
 
                     if usage == Usage::Value {
@@ -479,10 +472,10 @@ mod draft {
                         // `.e_object` checks (e.g. loadNpmrc
                         // `ca`/`omit`/`include`) fire. `json_val` was lifted to T4
                         // at the parse site above.
-                        return Ok(PrepareResult::Value(Expr {
+                        return PrepareResult::Value(Expr {
                             loc: Loc { start: offset },
                             data: json_val.data,
-                        }));
+                        });
                     }
 
                     // unfortunately, we need to match npm/ini behavior here,
@@ -496,12 +489,12 @@ mod draft {
                     match &json_val.data {
                         ExprData::EObject(_) => {
                             if usage == Usage::Section {
-                                return Ok(PrepareResult::Section(Self::single_str_rope(
+                                return PrepareResult::Section(Self::single_str_rope(
                                     ropealloc,
                                     b"[Object object]",
-                                )?));
+                                ));
                             }
-                            return Ok(PrepareResult::Key(b"[Object object]"));
+                            return PrepareResult::Key(b"[Object object]");
                         }
                         _ => {
                             // Cold
@@ -511,11 +504,11 @@ mod draft {
                             let s = format!("{}", ToStringFormatter { d: &json_val.data });
                             let str_ = bump.alloc_slice_copy(s.as_bytes());
                             if usage == Usage::Section {
-                                return Ok(PrepareResult::Section(Self::single_str_rope(
+                                return PrepareResult::Section(Self::single_str_rope(
                                     ropealloc, str_,
-                                )?));
+                                ));
                             }
-                            return Ok(PrepareResult::Key(str_));
+                            return PrepareResult::Key(str_);
                         }
                     }
                 }
@@ -609,7 +602,7 @@ mod draft {
                                     }
 
                                     if let Some(new_i) =
-                                        Self::parse_env_substitution(env, val, i, i, 0, &mut unesc)?
+                                        Self::parse_env_substitution(env, val, i, i, 0, &mut unesc)
                                     {
                                         // set to true so we heap alloc
                                         did_any_escape = true;
@@ -634,7 +627,7 @@ mod draft {
                             b'.' => {
                                 if usage == Usage::Section && rope_parts < MAX_SECTION_ROPE_SEGMENTS
                                 {
-                                    Self::commit_rope_part(bump, ropealloc, &mut unesc, &mut rope)?;
+                                    Self::commit_rope_part(bump, ropealloc, &mut unesc, &mut rope);
                                     rope_parts += 1;
                                 } else {
                                     unesc.push(b'.');
@@ -686,26 +679,26 @@ mod draft {
 
                 match usage {
                     Usage::Section => {
-                        Self::commit_rope_part(bump, ropealloc, &mut unesc, &mut rope)?;
-                        return Ok(PrepareResult::Section(rope.unwrap()));
+                        Self::commit_rope_part(bump, ropealloc, &mut unesc, &mut rope);
+                        return PrepareResult::Section(rope.unwrap());
                     }
                     Usage::Value => {
                         if !did_any_escape {
-                            return Ok(PrepareResult::Value(Expr::init(
+                            return PrepareResult::Value(Expr::init(
                                 E::EString::init(val),
                                 Loc { start: offset },
-                            )));
+                            ));
                         }
                         if unesc.len() <= STACK_BUF_SIZE {
-                            return Ok(PrepareResult::Value(Expr::init(
+                            return PrepareResult::Value(Expr::init(
                                 E::EString::init(bump.alloc_slice_copy(&unesc)),
                                 Loc { start: offset },
-                            )));
+                            ));
                         }
-                        return Ok(PrepareResult::Value(Expr::init(
+                        return PrepareResult::Value(Expr::init(
                             E::EString::init(unesc.into_bump_slice()),
                             Loc { start: offset },
-                        )));
+                        ));
                     }
                     Usage::Key => {
                         let thestr: &[u8] = 'thestr: {
@@ -717,23 +710,23 @@ mod draft {
                             }
                             unesc.into_bump_slice()
                         };
-                        return Ok(PrepareResult::Key(thestr));
+                        return PrepareResult::Key(thestr);
                     }
                 }
             }
             // fallthrough from `break 'out` above
             if usage == Usage::Value {
-                return Ok(PrepareResult::Value(Expr::init(
+                return PrepareResult::Value(Expr::init(
                     E::EString::init(val),
                     Loc { start: offset },
-                )));
+                ));
             }
             if usage == Usage::Key {
                 // `val` is a subslice of `val_: &'a [u8]`; return the borrow
                 // directly.
-                return Ok(PrepareResult::Key(val));
+                return PrepareResult::Key(val);
             }
-            Ok(PrepareResult::Section(Self::str_to_rope(ropealloc, val)?))
+            PrepareResult::Section(Self::str_to_rope(ropealloc, val))
         }
 
         /// Expands ${VAR} and ${VAR?} environment variable substitutions in a string.
@@ -743,11 +736,11 @@ mod draft {
         /// - ${VAR} - if VAR is undefined, leave as "${VAR}" (no expansion)
         /// - ${VAR?} - if VAR is undefined, expand to empty string
         /// - Backslash escaping is already handled by JSON parsing
-        fn expand_env_vars(env: &DotEnvLoader, bump: &'a Arena, val: &'a [u8]) -> OOM<&'a [u8]> {
+        fn expand_env_vars(env: &DotEnvLoader, bump: &'a Arena, val: &'a [u8]) -> &'a [u8] {
             // Quick check if there are any env vars to expand
             if bun_core::index_of(val, b"${").is_none() {
                 // Nothing to expand: return the borrow directly.
-                return Ok(val);
+                return val;
             }
 
             let mut result = ArenaVec::<u8>::with_capacity_in(val.len(), bump);
@@ -769,8 +762,7 @@ mod draft {
                     }
                     if depth == 0 {
                         let env_var_raw = &val[i + 2..j];
-                        let optional =
-                            !env_var_raw.is_empty() && env_var_raw[env_var_raw.len() - 1] == b'?';
+                        let optional = env_var_raw.last() == Some(&b'?');
                         let env_var = if optional {
                             &env_var_raw[..env_var_raw.len() - 1]
                         } else {
@@ -791,7 +783,7 @@ mod draft {
                 result.push(val[i]);
                 i += 1;
             }
-            Ok(result.into_bump_slice())
+            result.into_bump_slice()
         }
 
         /// Returns index to skip or null if not an env substitution
@@ -809,11 +801,11 @@ mod draft {
             i: usize,
             depth: usize,
             unesc: &mut ArenaVec<'a, u8>,
-        ) -> OOM<Option<usize>> {
+        ) -> Option<usize> {
             debug_assert!(val[i] == b'$');
             const MAX_ENV_SUBSTITUTION_DEPTH: usize = 32;
             if depth >= MAX_ENV_SUBSTITUTION_DEPTH {
-                return Ok(None);
+                return None;
             }
             let mut esc = false;
             if i + b"{}".len() < val.len() && val[i + 1] == b'{' {
@@ -836,7 +828,7 @@ mod draft {
                         }
                         b'{' => {
                             if !esc {
-                                return Ok(None);
+                                return None;
                             }
                         }
                         b'}' => {
@@ -851,7 +843,7 @@ mod draft {
                 }
 
                 if !found_closing {
-                    return Ok(None);
+                    return None;
                 }
 
                 if start != i {
@@ -860,8 +852,7 @@ mod draft {
                 }
 
                 let env_var_raw = &val[i + 2..j];
-                let optional =
-                    !env_var_raw.is_empty() && env_var_raw[env_var_raw.len() - 1] == b'?';
+                let optional = env_var_raw.last() == Some(&b'?');
                 let env_var = if optional {
                     &env_var_raw[..env_var_raw.len() - 1]
                 } else {
@@ -873,21 +864,20 @@ mod draft {
                     unesc.extend_from_slice(expanded);
                 } else if !optional {
                     // Not found and not optional: return null to leave as-is
-                    return Ok(None);
+                    return None;
                 }
                 // If optional and not found: expand to empty string (append nothing)
 
-                return Ok(Some(j));
+                return Some(j);
             }
-            Ok(None)
+            None
         }
 
-        fn single_str_rope(ropealloc: &'a Arena, str_: &[u8]) -> OOM<&'a mut Rope<'a>> {
-            let rope = ropealloc.alloc(Rope {
+        fn single_str_rope(ropealloc: &'a Arena, str_: &[u8]) -> &'a mut Rope<'a> {
+            ropealloc.alloc(Rope {
                 head: Expr::init(E::EString::init(str_), Loc::EMPTY),
                 next: None,
-            });
-            Ok(rope)
+            })
         }
 
         fn commit_rope_part(
@@ -895,7 +885,7 @@ mod draft {
             ropealloc: &'a Arena,
             unesc: &mut ArenaVec<'a, u8>,
             existing_rope: &mut Option<&'a mut Rope<'a>>,
-        ) -> OOM<()> {
+        ) {
             let slice = bump.alloc_slice_copy(&unesc[..]);
             let expr = Expr::init(E::EString::init(slice), Loc::EMPTY);
             if let Some(r) = existing_rope.as_deref_mut() {
@@ -907,16 +897,15 @@ mod draft {
                 }));
             }
             unesc.clear();
-            Ok(())
         }
 
-        fn str_to_rope(ropealloc: &'a Arena, key: &[u8]) -> OOM<&'a mut Rope<'a>> {
+        fn str_to_rope(ropealloc: &'a Arena, key: &[u8]) -> &'a mut Rope<'a> {
             let Some(mut dot_idx) = next_dot(key) else {
                 let rope = ropealloc.alloc(Rope {
                     head: Expr::init(E::EString::init(key), Loc::EMPTY),
                     next: None,
                 });
-                return Ok(rope);
+                return rope;
             };
             let rope_head: &'a mut Rope<'a> = ropealloc.alloc(Rope {
                 head: Expr::init(E::EString::init(&key[..dot_idx]), Loc::EMPTY),
@@ -939,7 +928,7 @@ mod draft {
                 dot_idx = next_dot_idx;
             }
 
-            Ok(rope_head)
+            rope_head
         }
     }
 
@@ -1090,10 +1079,7 @@ mod draft {
                 bun_ast::ToSourceOptions { convert_bom: true },
             ) {
                 Ok(source) => {
-                    if source
-                        .check_parseable_len(&mut log, "INI document")
-                        .is_err()
-                    {
+                    if source.check_parseable_len(&log, "INI document").is_err() {
                         report_log(&mut log, diagnostics);
                         continue;
                     }
@@ -1106,7 +1092,7 @@ mod draft {
             bun_core::handle_oom(parse_npmrc_into(
                 install,
                 env,
-                &mut log,
+                &log,
                 &sources[source_idx],
                 source_idx as u32,
                 &mut configs,
@@ -1114,7 +1100,7 @@ mod draft {
             report_log(&mut log, diagnostics);
         }
 
-        resolve_url_auth(install, bunfig, &configs, &sources, &mut log);
+        resolve_url_auth(install, bunfig, &configs, &sources, &log);
         report_log(&mut log, diagnostics);
     }
 
@@ -1125,15 +1111,13 @@ mod draft {
             return;
         }
         if log.has_errors() {
-            let path: &[u8] = log
-                .msgs
-                .iter()
+            let path: &[u8] = (log.msgs.get_mut().iter())
                 .find(|msg| msg.kind == bun_ast::Kind::Err)
                 .and_then(|msg| msg.data.location.as_ref())
                 .map_or(b"", |loc| &loc.file);
             bun_core::warn!(
                 "Encountered {} while reading <b>{}<r>:\n\n",
-                if log.errors == 1 {
+                if log.errors.get() == 1 {
                     "an error"
                 } else {
                     "errors"
@@ -1251,7 +1235,7 @@ mod draft {
             return value.into();
         }
         let mut decoded = vec![0u8; bun_base64::decode_lenient_len(value.len())];
-        let count = bun_base64::decode_lenient(&mut decoded[..], value, false);
+        let count = bun_base64::decode_lenient(&mut decoded[..], value, Alphabet::Standard);
         decoded.truncate(count);
         decoded.into_boxed_slice()
     }
@@ -1284,7 +1268,7 @@ mod draft {
         bunfig: &BunInstall,
         configs: &[ConfigItem],
         sources: &[Source],
-        log: &mut Log,
+        log: &Log,
     ) {
         install.url_auth.clear();
         for ConfigItem {
@@ -1354,7 +1338,7 @@ mod draft {
     pub fn load_npmrc(
         install: &mut BunInstall,
         env: &DotEnvLoader,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
     ) -> OOM<()> {
         let mut configs: Vec<ConfigItem> = Vec::new();
@@ -1368,7 +1352,7 @@ mod draft {
     fn parse_npmrc_into(
         install: &mut BunInstall,
         env: &DotEnvLoader,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
         source_idx: u32,
         configs: &mut Vec<ConfigItem>,
@@ -1381,7 +1365,7 @@ mod draft {
         // They are allocated in the Parser's arena, which of course gets
         // deinitialized at the end of the scope.
         // We need to dupe all strings
-        let out = &parser.out;
+        let out: &E::Object = &parser.out;
         // Relative paths in a `.npmrc` are resolved against the directory that contains it.
         let dir = bun_paths::dirname_or_root(source.path.text);
         let resolve_path =
@@ -1425,7 +1409,7 @@ mod draft {
             } else if let ExprData::EArray(arr) = &query.expr.data {
                 let mut list: Vec<Box<[u8]>> = Vec::with_capacity(arr.items.len_u32() as usize);
                 for item in arr.items.slice() {
-                    if let Some(s) = item.as_string_cloned(bump)? {
+                    if let Some(s) = item.as_string_cloned(bump) {
                         list.push(Box::<[u8]>::from(s));
                     }
                 }
@@ -1434,7 +1418,7 @@ mod draft {
         }
 
         if let Some(query) = cafile {
-            if let Some(cafile) = query.expr.as_string_cloned(bump)? {
+            if let Some(cafile) = query.expr.as_string_cloned(bump) {
                 install.cafile = Some(resolve_path(cafile));
             }
         }
@@ -1518,12 +1502,7 @@ mod draft {
 
         let mut registry_map = install.scoped.take().unwrap_or_default();
 
-        let out_obj = parser
-            .out
-            .data
-            .e_object()
-            .expect("ini parser always yields object");
-        for prop in out_obj.properties.slice() {
+        for prop in out.properties.slice() {
             let (Some(keyexpr), Some(value)) = (&prop.key, &prop.value) else {
                 continue;
             };
@@ -1541,7 +1520,7 @@ mod draft {
             {
                 let mut registry = NpmRegistry::from_url(value);
                 registry.declared_in_npmrc = true;
-                registry_map.scopes.put(scope, registry)?;
+                registry_map.scopes.put(scope, registry);
                 continue;
             }
 
@@ -1604,16 +1583,17 @@ mod draft {
         Ok(())
     }
 
+    use bun_base64::Alphabet;
     use bun_install_types::NodeLinker::{
         Behavior as PnpmBehavior, FromExprError, Matcher as PnpmMatcherEntry, PnpmMatcher,
-        create_matcher,
+        Polarity, create_matcher,
     };
 
     /// `PnpmMatcher.fromExpr` operating on `bun_ast::Expr`. The matcher construction is delegated
     /// to the shared `create_matcher` helper in `bun_install_types::NodeLinker`.
     fn pnpm_matcher_from_expr(
         expr: &Expr,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
         bump: &Arena,
     ) -> Result<PnpmMatcher, FromExprError> {
@@ -1626,7 +1606,7 @@ mod draft {
             _ => core::slice::from_ref(expr),
         };
         for pattern_expr in patterns {
-            let Some(pattern) = pattern_expr.as_string_cloned(bump)? else {
+            let Some(pattern) = pattern_expr.as_string_cloned(bump) else {
                 log.add_error_opts(
                     b"Expected a string or an array of strings",
                     bun_ast::AddErrorOptions {
@@ -1639,8 +1619,8 @@ mod draft {
                 return Err(FromExprError::UnexpectedExpr);
             };
             let matcher = create_matcher(pattern);
-            has_include = has_include || !matcher.is_exclude;
-            has_exclude = has_exclude || matcher.is_exclude;
+            has_include = has_include || matcher.polarity == Polarity::Include;
+            has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
             matchers.push(matcher);
         }
 

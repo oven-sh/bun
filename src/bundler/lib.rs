@@ -16,6 +16,8 @@ mod native_test_shims;
 pub mod error;
 pub use error::{Error, Result};
 
+pub enum LinkedSignatures {}
+
 pub use bun_resolver::fs as bun_fs;
 pub use bun_resolver::node_fallbacks as bun_node_fallbacks;
 
@@ -92,8 +94,6 @@ pub(crate) use bun_ast::{Part, Ref};
 pub use bun_js_printer::MangledProps;
 pub use options_impl::PathTemplate;
 
-pub use HTMLImportManifest::html_import_manifest;
-
 /// The two halves of `prefix` + `suffix`, without a doubled separator or a `./` between them.
 pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) -> [&'a [u8]; 2] {
     if prefix.is_empty() {
@@ -107,15 +107,18 @@ pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) ->
             suffix,
         ];
     }
-    if bun_paths::has_trailing_sep(prefix) && bun_paths::has_leading_sep(suffix) {
-        return [prefix, &suffix[1..]];
+    if bun_paths::has_trailing_sep(prefix)
+        && let [first, rest @ ..] = suffix
+        && bun_paths::is_sep(*first)
+    {
+        return [prefix, rest];
     }
     [prefix, bun_paths::without_leading_dot_slash(suffix)]
 }
 
 pub use bundle_v2::{
-    CompileResult, CompileResultForSourceMap, ContentHasher, EventLoop, ImportTracker, PartRange,
-    StableRef, WrapKind, generic_path_with_pretty_initialized, target_from_hashbang,
+    CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
+    generic_path_with_pretty_initialized, loader_from_hashbang, target_from_hashbang,
 };
 pub use chunk::{CrossChunkImportItem, CrossChunkImportItemList, bun_renamer};
 pub use linker_graph::{
@@ -127,7 +130,6 @@ pub use linker_graph::{
 /// `use crate::mal_prelude::*;` brings every `items_<field>()` set into scope.
 pub mod mal_prelude {
     pub use crate::Graph::InputFileColumns as _;
-    pub use crate::bundle_v2::CompileResultForSourceMapColumns as _;
     pub use crate::bundled_ast::BundledAstColumns as _;
     pub use crate::linker_graph::FileColumns as _;
     pub use crate::linker_graph::entry_point::EntryPointColumns as _;
@@ -137,7 +139,6 @@ pub mod mal_prelude {
 
 pub mod DeferredBatchTask;
 pub mod Graph;
-pub mod IndexStringMap;
 pub mod PathToSourceIndexMap;
 
 pub mod ServerComponentParseTask;
@@ -148,6 +149,8 @@ pub mod HTMLScanner;
 pub mod aot;
 pub mod cache;
 pub mod css_module_graph;
+mod css_stubs;
+mod encoded_file;
 pub mod entry_points;
 #[path = "OutputFile.rs"]
 pub mod output_file;
@@ -158,15 +161,27 @@ pub(crate) mod AstBuilder;
 pub mod analyze_transpiled_module;
 pub mod bundled_ast;
 pub mod bytecode_order;
+pub mod entry_point_globs;
+pub(crate) mod input_source_map;
+pub(crate) mod legal_comments;
+pub(crate) mod no_bundle;
+pub(crate) mod overwrite;
+pub mod plugin_data;
 pub mod prelinked_module_graph;
+mod resolve_for_plugin;
+mod resolve_import;
+mod scanned_imports;
+pub(crate) mod source_map;
 pub use bundled_ast::BundledAst;
 pub mod barrel_imports;
 #[path = "Chunk.rs"]
 pub mod chunk;
 pub mod defines;
+pub(crate) mod inline_runtime;
 pub mod linker;
 #[path = "LinkerGraph.rs"]
 pub mod linker_graph;
+mod source_phase_imports;
 // Moved down to `bun_js_parser::defines_table` so the parser reads its own
 // const without a cross-crate hook. Re-export for existing callers.
 pub use bun_js_parser::defines_table;
@@ -232,6 +247,9 @@ pub mod linker_context {
     #[path = "generateCompileResultForJSChunk.rs"]
     pub(crate) mod generate_compile_result_for_js_chunk;
 
+    #[path = "findDuplicateCSSRules.rs"]
+    pub(crate) mod find_duplicate_css_rules;
+
     #[path = "postProcessCSSChunk.rs"]
     pub(crate) mod post_process_css_chunk;
 
@@ -266,16 +284,13 @@ pub mod linker_context {
 pub use bundle_v2::BundleV2;
 /// See `chunk` module.
 pub use chunk::Chunk;
-pub use defines::{Define, DefineDataExt, DefineExt};
+pub use defines::Define;
 /// See `linker` module.
 pub use linker::Linker;
 /// See `linker_context_mod` module.
-pub(crate) use linker_context_mod::LinkerContext;
+pub(crate) use linker_context_mod::{EntryPoint, LinkerContext};
 /// See `linker_graph` module.
 pub use linker_graph::LinkerGraph;
-/// `EntryPoint::Kind` is an inherent associated type on the struct (not a
-/// sibling module — that would collide with this re-export).
-pub use linker_graph::entry_point::EntryPoint;
 /// See `options_impl`.
 pub use options_impl::BundleOptions;
 pub use output_file::OutputFile;
@@ -356,6 +371,11 @@ pub mod options {
         MetafileJson,
         #[strum(serialize = "metafile-markdown")]
         MetafileMarkdown,
+        #[strum(serialize = "declaration")]
+        Declaration,
+        /// `index.aot.ts`: `index.js` with its types, which `--aot` compiles.
+        #[strum(serialize = "aot-source")]
+        AotSource,
     }
 
     impl OutputKind {
@@ -404,45 +424,17 @@ pub use bundle_v2::dispatch;
 bun_dispatch::link_interface! {
     pub DevServerHandle[Bake] {
         fn barrel_needed_exports() -> *mut bun_collections::StringArrayHashMap<bun_collections::StringHashMap<()>>;
-        fn log_for_resolution_failures(abs_path: &[u8], graph: bake_types::Graph) -> *mut bun_ast::Log;
-        fn finalize_bundle(bv2: *mut bundle_v2::BundleV2<'_>, result: bundle_v2::DevServerOutput<'_>) -> Result<(), crate::Error>;
+        fn log_for_resolution_failures(abs_path: &[u8], graph: bake_types::Graph) -> *const bun_ast::Log;
+        fn finalize_bundle(bv2: *mut bundle_v2::BundleV2<'_>, result: bundle_v2::DevServerOutput<'_, '_>, had_sent_hmr_event: &mut bool) -> Result<(), crate::Error>;
         fn handle_parse_task_failure(err: crate::Error, graph: bake_types::Graph, abs_path: &[u8], log: *const bun_ast::Log, bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), crate::Error>;
-        fn put_or_overwrite_asset(path: *const (), contents: &[u8], content_hash: u64) -> Result<(), crate::Error>;
-        fn track_resolution_failure(import_source: &[u8], specifier: &[u8], renderer: bake_types::Graph, loader: bun_ast::Loader) -> Result<(), crate::Error>;
+        fn put_or_overwrite_asset(path: &bun_paths::fs::Path<'_>, contents: &[u8], content_hash: u64) -> Result<(), crate::Error>;
+        fn track_resolution_failure(import_source: &[u8], specifier: &[u8], kind: bun_ast::ImportKind, resolved_in: bake_types::Graph, renderer: bake_types::Graph, loader: bun_ast::Loader) -> Result<(), crate::Error>;
         fn is_file_cached(abs_path: &[u8], side: bake_types::Graph) -> Option<bake_types::CacheEntry>;
         fn asset_hash(abs_path: &[u8]) -> Option<u64>;
-        fn current_bundle_start_data() -> *mut ();
+        /// Drops the bundle, so `bv2` dangles after the call.
+        fn finish_async_bundle(bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), bun_alloc::AllocError>;
         fn register_barrel_with_deferrals(path: &[u8]) -> Result<(), crate::Error>;
         fn register_barrel_export(barrel_path: &[u8], alias: &[u8]);
-    }
-}
-// SAFETY: the handle is `{ kind, owner: *mut () }`; the raw pointer is what
-// defeats the auto-impl. `owner` is the single per-process `bake::DevServer`
-// (established at `unsafe fn new()`), which outlives every bundler worker
-// thread that carries this handle; thread-safety of each dispatched method is
-// upheld by the `link_impl_DevServerHandle!` bodies, not by the handle itself.
-unsafe impl Send for DevServerHandle {}
-// SAFETY: see `Send` above — sharing the tagged pointer is sound for the same reason.
-unsafe impl Sync for DevServerHandle {}
-
-// VirtualMachine accessors for `normalize_specifier` / `get_loader_and_virtual_source`.
-// `bun_runtime::jsc_hooks` provides the `Runtime` arm.
-bun_dispatch::link_interface! {
-    pub VmLoaderCtx[Runtime] {
-        fn origin_host() -> &'static [u8];
-        fn origin_path() -> &'static [u8];
-        fn loaders() -> *const bun_collections::StringArrayHashMap<bun_ast::Loader>;
-        fn eval_source() -> Option<*const bun_ast::Source<'static>>;
-        // The path of the entry module, `None` when there is none (`bun bake`).
-        fn main() -> Option<&'static [u8]>;
-        fn read_dir_info_package_json(dir: &[u8]) -> Option<&'static bun_resolver::PackageJSON>;
-        fn is_blob_url(specifier: &[u8]) -> bool;
-        fn resolve_blob(specifier: &[u8]) -> Option<options::OpaqueBlob>;
-        fn blob_loader(blob: options::OpaqueBlob) -> Option<bun_ast::Loader>;
-        fn blob_store_path(blob: options::OpaqueBlob) -> Option<&'static [u8]>;
-        fn blob_needs_read_file(blob: options::OpaqueBlob) -> bool;
-        fn blob_shared_view(blob: options::OpaqueBlob) -> &'static [u8];
-        fn blob_deinit(blob: options::OpaqueBlob);
     }
 }
 

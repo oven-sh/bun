@@ -75,7 +75,7 @@ describe("AbortController GC", () => {
           const controller = createAbortedController(errorMessage);
 
           // Force GC multiple times to trigger collection of signal.reason
-          // if it's not properly marked by JSAbortController::visitChildren
+          // if it's not properly marked
           for (let i = 0; i < 10; i++) {
             Bun.gc(true);
           }
@@ -99,9 +99,7 @@ describe("AbortController GC", () => {
     expect(exitCode).toBe(0);
   });
 
-  // JSAbortSignal::isReachableFromOpaqueRoots runs on JSC's parallel marker threads and
-  // must not prune the dependent signal's source set there: doing so destroys WeakPtrImpls
-  // owned by the JS thread once every source controller has been collected.
+  // JSC's parallel marker threads must not prune the dependent signal's source set.
   test("AbortSignal.any() dependent signals survive parallel GC after their sources are collected", async () => {
     await using proc = Bun.spawn({
       cmd: [
@@ -289,5 +287,118 @@ describe("AbortController GC", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect({ stdout: stdout.trim(), exitCode, stderr }).toEqual({ stdout: "PASS", exitCode: 0, stderr });
+  });
+});
+
+describe("fetch(request) rejects with the reason of the signal each time", () => {
+  function withController(makeSignal: (signal: AbortSignal) => AbortSignal) {
+    return (url: string) => {
+      const controller = new AbortController();
+      const request = new Request(url, { signal: makeSignal(controller.signal) });
+      controller.abort();
+      return request;
+    };
+  }
+  const abortError = { isDOMException: true, name: "AbortError", code: 20 };
+  const timeoutError = { isDOMException: true, name: "TimeoutError", code: 23 };
+  const requests: Record<string, [makeRequest: (url: string) => Request, error: object]> = {
+    "controller.abort()": [withController(signal => signal), abortError],
+    "controller.abort(), for a clone of the request": [
+      url => withController(signal => signal)(url).clone() as Request,
+      abortError,
+    ],
+    "AbortSignal.abort()": [url => new Request(url, { signal: AbortSignal.abort() }), abortError],
+    "AbortSignal.timeout()": [url => new Request(url, { signal: AbortSignal.timeout(1) }), timeoutError],
+    "AbortSignal.any() of a signal that aborts later": [
+      withController(signal => AbortSignal.any([signal])),
+      abortError,
+    ],
+    "AbortSignal.any() of an aborted signal": [
+      url => new Request(url, { signal: AbortSignal.any([AbortSignal.abort()]) }),
+      abortError,
+    ],
+    "AbortSignal.any() of AbortSignal.timeout()": [
+      url => new Request(url, { signal: AbortSignal.any([AbortSignal.timeout(1)]) }),
+      timeoutError,
+    ],
+  };
+
+  const rejectionOf = (request: Request) =>
+    fetch(request).then(
+      () => "it was answered",
+      error => error,
+    );
+  const describeError = (error: any) => ({
+    isDOMException: error instanceof DOMException,
+    name: error?.name,
+    code: error?.code,
+  });
+
+  // In the turn that made an object, the stack can still hold it.
+  async function collectGarbage() {
+    for (let i = 0; i < 3; i++) {
+      Bun.gc(true);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
+  async function expectRejections(request: Request, expected: object) {
+    const errors: object[] = [];
+    await collectGarbage();
+    for (let i = 0; i < 4; i++) {
+      errors.push(describeError(await rejectionOf(request)));
+      await collectGarbage();
+    }
+    expect(errors).toEqual(Array(4).fill(expected));
+
+    const first = await rejectionOf(request);
+    await collectGarbage();
+    expect(await rejectionOf(request)).toBe(first);
+    expect(request.signal.reason).toBe(first);
+    expect(await rejectionOf(request)).toBe(first);
+  }
+
+  test.each(Object.keys(requests))("%s", async name => {
+    await using server = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
+    const [makeRequest, error] = requests[name];
+    await expectRejections(makeRequest(server.url.href), error);
+  });
+
+  test("a request of Bun.serve() whose client has gone", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          let request;
+          const clientHasGone = Promise.withResolvers();
+          const server = Bun.serve({
+            port: 0,
+            fetch(received) {
+              request = received;
+              const start = controller => controller.enqueue("start");
+              return new Response(new ReadableStream({ start, cancel: () => clientHasGone.resolve() }));
+            },
+          });
+          const client = new AbortController();
+          await fetch(server.url, { signal: client.signal });
+          client.abort();
+          await clientHasGone.promise;
+          for (let i = 0; i < 4; i++) {
+            for (let j = 0; j < 3; j++) {
+              Bun.gc(true);
+              await new Promise(resolve => setImmediate(resolve));
+            }
+            console.log(await fetch(request).then(() => "it was answered", error => error?.name + " " + error?.code));
+          }
+          process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "AbortError 20\n".repeat(4), stderr: "", exitCode: 0 });
   });
 });

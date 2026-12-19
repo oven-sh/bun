@@ -2,11 +2,16 @@
 // See low-pages.test.ts. /proc/sys/vm/mmap_min_addr is not there, so the program has to look at those pages itself.
 // eopnotsupp, einval: mmap refuses the flag with that error (WSL1 does with EOPNOTSUPP). hint: it ignores the flag, as Linux before 4.17 does.
 // min4096, selinux: RHEL 7, where a hint below 64 KB is rounded up to it and vm.mmap_min_addr is 4096. MAP_FIXED maps the other pages there, or SELinux says EACCES.
+// killmincore, killmsync: a filter of system calls ends the process there (systemd's @system-service has no mincore). blindmadvise, blindmsync: it says 0 whatever is asked (gVisor, qemu).
+// /proc/self/attr/current has a context of SELinux with selinux, and is empty otherwise.
 // nomincore: mincore fails with ENOSYS (WSL1). free: everybody may map these pages (vm.mmap_min_addr is 0). taken: the third page is mapped.
 // No page is really mapped down there: an access faults whatever is said. LOW_PAGES_LOG=1: each call goes to stderr.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,7 +67,7 @@ void* mmap(void* address, size_t length, int protection, int flags, int fd, off_
     int page = (uintptr_t)address / PAGE;
     if (flags & MAP_FIXED) {
         if (has("free") || (has("min4096") && page)) return take("MAP_FIXED", address);
-        if (has("selinux") && page) return fail("MAP_FIXED", address, EACCES, "EACCES");
+        if (has("selinux")) return fail("MAP_FIXED", address, EACCES, "EACCES");
         return fail("MAP_FIXED", address, EPERM, "EPERM");
     }
     if (has("eopnotsupp")) return fail("MAP_FIXED_NOREPLACE", address, EOPNOTSUPP, "EOPNOTSUPP");
@@ -72,6 +77,7 @@ void* mmap(void* address, size_t length, int protection, int flags, int fd, off_
         say("hint", address, "elsewhere");
         return rawMap(has("free") || !address ? NULL : (void*)65536, length, protection, flags & ~MAP_FIXED_NOREPLACE, fd, offset);
     }
+    if (has("selinux")) return fail("MAP_FIXED_NOREPLACE", address, EACCES, "EACCES");
     if (isMapped[page]) return fail("MAP_FIXED_NOREPLACE", address, EEXIST, "EEXIST");
     if (has("free")) return take("MAP_FIXED_NOREPLACE", address);
     return fail("MAP_FIXED_NOREPLACE", address, EPERM, "EPERM");
@@ -82,18 +88,53 @@ void* mmap64(void* a, size_t l, int p, int f, int fd, off_t o) { return mmap(a, 
 
 int mincore(void* address, size_t length, unsigned char* vector)
 {
+    if (has("killmincore")) raise(SIGSYS);
     if (!isLow(address)) return syscall(SYS_mincore, address, length, vector);
     if (has("nomincore")) return fail("mincore", address, ENOSYS, "ENOSYS") == MAP_FAILED ? -1 : 0;
     if (!isMapped[(uintptr_t)address / PAGE]) return fail("mincore", address, ENOMEM, "ENOMEM") == MAP_FAILED ? -1 : 0;
     say("mincore", address, "0");
     return 0;
 }
+int madvise(void* address, size_t length, int advice)
+{
+    if (!isLow(address)) return syscall(SYS_madvise, address, length, advice);
+    if (!has("blindmadvise") && !isMapped[(uintptr_t)address / PAGE]) return fail("madvise", address, ENOMEM, "ENOMEM") == MAP_FAILED ? -1 : 0;
+    say("madvise", address, "0");
+    return 0;
+}
 int msync(void* address, size_t length, int flags)
 {
-    if (!isLow(address) || !isMapped[(uintptr_t)address / PAGE]) return syscall(SYS_msync, address, length, flags);
+    if (has("killmsync")) raise(SIGSYS);
+    if (!isLow(address) || (!has("blindmsync") && !isMapped[(uintptr_t)address / PAGE])) return syscall(SYS_msync, address, length, flags);
     say("msync", address, "0");
     return 0;
 }
+
+static int openOrImitate(const char* path, int flags, int mode)
+{
+    if (strcmp(path, "/proc/self/attr/current")) return syscall(SYS_openat, AT_FDCWD, path, flags, mode);
+    static const char context[] = "system_u:system_r:unconfined_service_t:s0";
+    int ends[2];
+    if (pipe(ends)) return -1;
+    if (has("selinux")) (void)!write(ends[1], context, sizeof context);
+    close(ends[1]);
+    return ends[0];
+}
+#define OPEN(name) \
+    int name(const char* path, int flags, ...) \
+    { \
+        va_list rest; \
+        va_start(rest, flags); \
+        int mode = (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE ? va_arg(rest, int) : 0; \
+        va_end(rest); \
+        return openOrImitate(path, flags, mode); \
+    }
+OPEN(open)
+#if defined(__GLIBC__)
+OPEN(open64)
+int __open_2(const char* path, int flags) { return openOrImitate(path, flags, 0); }
+int __open64_2(const char* path, int flags) { return openOrImitate(path, flags, 0); }
+#endif
 
 FILE* fopen(const char* path, const char* mode)
 {

@@ -11,6 +11,7 @@ from prover.ir.semantics import bits_of, zeros_in_front
 from prover.ir.staged import Stage, resized
 from prover.values import Value, formula
 
+from .search import follows
 from .world import CHUNK, MARGIN, PATH_END, PATHS, Step, down, least, log2, most, number, order
 from .world import by_induction, provided, up, wide
 
@@ -42,6 +43,45 @@ class Rework(Step):
     def are_few(self, a, count, at, early):
         """Each takes two bytes."""
         return And(UGE(at + MARGIN, a.chunk_start), ULE(2 * (count - 2) + a.chunk_start, 2 * early + at + MARGIN))
+
+
+class Absorb(Step):
+    writes = PATHS[:3]
+
+    def pre(self, s, a):
+        facts = self.w.frame(a) | {"some": ULT(vars(a)["from"], a.to)}
+        return facts | self.w.path(s, a, "path", vars(a)["from"], a.to, 0)
+
+    def post(self, s, a, new, result):
+        return self.w.path(s, a, "path", vars(a)["from"], result, 0)
+
+    def cuts(self, a):
+        w, from_, names = self.w, vars(a)["from"], " ".join(PATHS[:3])
+
+        def outer(s):
+            i, last = now(s, "i last")
+
+            def is_left(it):
+                match = w.get(s, "path.ends", If(it == i, last, it - 1)), *(w.get(s, part, it) for part in PATHS[:3])
+                is_fine = follows(w, *match, most(a.covered, a.mark), a.chunk_start - 256, a.top)
+                return Implies(order(i, it, a.to - 1), And(w.have(s, names, it), is_fine))
+
+            facts = {"i": order(wide(from_), s["last"], s["i"] - 1, wide(a.to) - 1)} | self.post(s, a, a, last + 1)
+            return facts | w.each(s, names, is_left, " left")
+
+        def extending(s):
+            (start, distance), first = now(s, "start distance"), w.get(s, "path.starts", resized(s["i"]))
+            return {"start": And(ULE(s["start"], wide(first)), w.is_before(distance, start), ULE(s["back"], 32))}
+
+        def dropping(s):
+            is_earlier = ULE(w.get(s, "path.ends", resized(s["last"])), w.get(s, "path.ends", resized(s["began"])))
+            return {"last": And(order(wide(from_), s["last"], s["began"]), is_earlier)}
+
+        return [
+            Loop("i < to;", outer, up("i"), note=lambda s: {"began": s["last"]}),
+            Loop("start -= back)", extending, lambda s: s["start"] + s["back"], defined=["start", "back"]),
+            Loop("while (last > from", dropping, lambda s: s["last"]),
+        ]
 
 
 class CopyMatches(Step):
@@ -89,7 +129,7 @@ class Join(Rework):
     def pre(self, s, a):
         w, facts = self.w, {"limit": And(a.limit == a.top, ULE(a.limit, a.chunk_start + CHUNK + 32))}
         facts |= {"stop": order(a.limit, a.stop, w.size - 80), "some": order(4, vars(a)["from"] + 1, a.to)}
-        facts |= {"use": And(w.seam_bits != 0, w.dictionary_end == 0), "seams": w.tables(a, a.state)["seams"]}
+        facts |= {"use": w.seam_bits != 0, "seams": w.tables(a, a.state)["seams"]}
         return super().pre(s, a) | facts
 
     def post(self, s, a, new, result):
@@ -102,6 +142,7 @@ class Join(Rework):
         span = If(a.mark == 0, 0, a.span - 1)
         far = SimpleNamespace(**vars(a) | {"top": a.stop, "span": span})
         is_long = lambda start, end: Or(a.mark == 0, ULE(most(start, a.covered) + a.span, end))
+        is_near = lambda it, at: And(w.is_before(it, at), ULE(it, w.max_backward), ULE(w.dictionary_end + it, at))
 
         def extended(s):
             def also(it, start, end, distance):
@@ -146,7 +187,7 @@ class Join(Rework):
 
         def chosen(s):
             (start, end, distance), (at, first, last) = s.lanes("chosen", 4), now(s, "at first last")
-            facts = {"small": self.small(s, "first", "last"), "distance": w.is_before(distance, start)}
+            facts = {"small": self.small(s, "first", "last"), "distance": is_near(distance, start)}
             facts |= {"range": order(start, at, at + 2, end), "replaces": replaces(s, start, first)}
             facts["first"] = If(s["first"] == s["count"], ULE(at, limit), distance != s["distance"])
             facts["last"] = order(resized(s["next"]), last, a.to)
@@ -163,7 +204,7 @@ class Join(Rework):
         after = lambda s: {"after": order(s["next"], s["after"], s["to"])}
 
         def weighed(s):
-            facts = {"start": And(ULE(s["start"], s["at"]), w.is_before(s["other"], resized(s["start"])))}
+            facts = {"start": And(ULE(s["start"], s["at"]), is_near(s["other"], resized(s["start"])))}
             facts["same"] = Or(s["other"] != s["distance"], s["before"] == s["count"])
             return ending(s) | facts | before(s)
 
@@ -171,7 +212,7 @@ class Join(Rework):
             (_, end, distance), (at, start, count) = s.lanes("chosen", 4), now(s, "at start count")
             last = out(s, "ends", count - 1)
             facts = {"small": self.small(s, "at", "start", "count")} | made(s, count)
-            facts["range"] = And(order(last, start, at, end - 2), ULE(s["met"], at), w.is_before(distance, start))
+            facts["range"] = And(order(last, start, at, end - 2), ULE(s["met"], at), is_near(distance, start))
             facts["limit"] = And(ULE(last, limit), ULE(start, limit + 8))
             facts["few"] = Or(count == 2, ULE(2 * (count - 3) + a.chunk_start, last + 256))
             return facts | {"long": Or(count != 2, is_long(start, least(at, limit) + 1))}
@@ -609,4 +650,4 @@ class AddWords(Rework):
         ]
 
 
-STEPS = [CopyMatches, Join, AddRuns, FillGap, FindPromising, Repeat, SplitAtDictionaryEnd, AddWords]
+STEPS = [Absorb, CopyMatches, Join, AddRuns, FillGap, FindPromising, Repeat, SplitAtDictionaryEnd, AddWords]

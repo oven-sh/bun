@@ -1,0 +1,2 @@
+[bun_lint]
+"wide_table:src/lint/utils/eslint_utils/builtins.rs" = 1

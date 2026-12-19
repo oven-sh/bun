@@ -8,8 +8,8 @@
 // RUN(F): lower
 // F-LABEL: function {{*}}name="f"
 // F: [[callee]] = GetModuleVariable
-// F: [[receiver]] = ModuleNamespace module=m
-// F: = Call {{*}}[[receiver]]
+// F-NOT: ModuleNamespace
+// F: = Call
 // F: Return
 
 // RUN(NOWHERE): lower

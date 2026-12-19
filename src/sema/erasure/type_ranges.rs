@@ -2,10 +2,11 @@ use crate::atom::known;
 use crate::hir::{
     BinOp, Class, ClassId, Comment, Expr, ExprId, ExprKind, File, Fixed, Flags, Func, IdList,
     Member, MemberKind, ModifierKind, Param, PatId, PatKind, Span, StmtId, StmtKind, TypeNodeId,
-    TypeParamId, end_of_expr, find_runtime_constructor, find_super_call_statement, has_body,
+    TypeParamId, UnOp, end_of_expr, find_runtime_constructor, find_super_call_statement, has_body,
     is_nested_namespace, is_parenthesized, modifier_text, parameter_properties, start_of,
 };
 use crate::session::Arena;
+use bun_sort::SortByNumber;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 
@@ -80,11 +81,11 @@ impl TypeRanges {
             }
             at = range.end;
         }
-        PackedTypeRanges {
+        PackedTypeRanges::Ranges(PackedRanges {
             bytes: bytes.into_boxed_slice(),
             removed: self.ranges.last().map_or(0, |last| last.removed_behind()),
             written_over: self.written_over.clone().into_boxed_slice(),
-        }
+        })
     }
 
     pub fn map_offset(&self, offset: u32) -> u32 {
@@ -116,19 +117,56 @@ impl TypeRanges {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PackedTypeRanges {
+    Ranges(PackedRanges),
+    /// In place of the file's text.
+    Replacement(Box<[u8]>),
+}
+
+impl Default for PackedTypeRanges {
+    fn default() -> PackedTypeRanges {
+        PackedTypeRanges::Ranges(PackedRanges::default())
+    }
+}
+
+impl PackedTypeRanges {
+    /// `text` in place of the file's text.
+    pub fn of_text(text: Vec<u8>) -> PackedTypeRanges {
+        PackedTypeRanges::Replacement(text.into_boxed_slice())
+    }
+
+    pub fn replacement_text(&self) -> Option<&[u8]> {
+        match self {
+            PackedTypeRanges::Ranges(_) => None,
+            PackedTypeRanges::Replacement(replacement) => Some(replacement),
+        }
+    }
+
+    pub fn kept_len(&self, len_of_text: usize) -> usize {
+        match self {
+            PackedTypeRanges::Ranges(ranges) => (len_of_text as i64 - ranges.removed) as usize,
+            PackedTypeRanges::Replacement(replacement) => replacement.len(),
+        }
+    }
+
+    pub fn remove_from(&self, text: &[u8], kept: &mut [u8]) {
+        match self {
+            PackedTypeRanges::Ranges(ranges) => ranges.remove_from(text, kept),
+            PackedTypeRanges::Replacement(replacement) => kept.copy_from_slice(replacement),
+        }
+    }
+}
+
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
-pub struct PackedTypeRanges {
+pub struct PackedRanges {
     bytes: Box<[u8]>,
     removed: i64,
     written_over: Box<[(u32, Box<[u8]>)]>,
 }
 
-impl PackedTypeRanges {
-    pub fn kept_len(&self, len_of_text: usize) -> usize {
-        (len_of_text as i64 - self.removed) as usize
-    }
-
-    pub fn remove_from(&self, text: &[u8], kept: &mut [u8]) {
+impl PackedRanges {
+    fn remove_from(&self, text: &[u8], kept: &mut [u8]) {
         let (mut bytes, mut at, mut written) = (&self.bytes[..], 0, 0);
         let mut keep = |part: &[u8], added_behind: usize| {
             kept[written..written + part.len()].copy_from_slice(part);
@@ -192,7 +230,7 @@ pub fn keep_only_comments_beside_types_and<'s>(
     is_read_later: impl Fn(&[u8]) -> bool,
 ) {
     let mut passed = Vec::new();
-    if !file.is_js && !file.comments.is_empty() {
+    if !file.is_js() && !file.comments.is_empty() {
         let mut finder = Finder::new(file);
         finder.run();
         passed = finder.comments_passed.into_inner();
@@ -203,7 +241,7 @@ pub fn keep_only_comments_beside_types_and<'s>(
             passed.push(index as u32);
         }
     }
-    passed.sort_unstable();
+    passed.sort_numbers();
     passed.dedup();
     let kept: Vec<Comment> = (passed.iter())
         .map(|&index| file.comments[index as usize])
@@ -221,10 +259,10 @@ pub fn find_type_ranges_beside_what_is_laid(
     lay: impl FnOnce(&[(u32, u32)], &mut Vec<ReplacedText>),
 ) -> TypeRanges {
     let mut finder = Finder::new(file);
-    if !file.is_js {
+    if !file.is_js() {
         finder.run();
     }
-    finder.found.sort_unstable();
+    finder.found.sort_numbers();
     lay(&finder.found, &mut replaced);
     finder.leave_what_stands_in(&mut replaced);
     replaced.append(&mut finder.replaced);
@@ -232,7 +270,7 @@ pub fn find_type_ranges_beside_what_is_laid(
         finder.add(part.start + part.text.len() as u32, part.end);
     }
     let mut found = finder.found;
-    found.sort_unstable();
+    found.sort_numbers();
     let mut removed: Vec<(u32, u32)> = Vec::with_capacity(found.len());
     for (start, end) in found {
         match removed.last_mut() {
@@ -241,7 +279,7 @@ pub fn find_type_ranges_beside_what_is_laid(
         }
     }
     let mut ends_of_statements = finder.ends_of_statements;
-    ends_of_statements.sort_unstable();
+    ends_of_statements.sort_numbers();
     let mut last_written = None;
     for at in ends_of_statements {
         let next = removed.partition_point(|range| range.1 <= at);
@@ -266,8 +304,15 @@ pub fn find_type_ranges_beside_what_is_laid(
         !part.text.is_empty() && removed.get(next).is_none_or(|range| end <= range.0)
     };
     let mut replaced: Vec<ReplacedText> = replaced.into_iter().filter(is_kept).collect();
-    replaced.sort_unstable_by_key(|part| (part.start, part.end));
-    replaced.dedup_by_key(|part| (part.start, part.end));
+    replaced.sort_by_number(|part| (part.start, part.end));
+    replaced.dedup_by(|later, kept| {
+        let is_same_place = (later.start, later.end) == (kept.start, kept.end);
+        // What only keeps two tokens apart does not take the place of a parenthesis.
+        if is_same_place && matches!((&*kept.text, &*later.text), (b" " | b";", b"(")) {
+            kept.text = [&*kept.text, &*later.text].concat().into();
+        }
+        is_same_place
+    });
     let added = replaced.iter().filter_map(|part| {
         let added = (part.text.len() as u32).checked_sub(part.end - part.start)?;
         (added > 0).then_some((part.end, part.end, added))
@@ -276,7 +321,7 @@ pub fn find_type_ranges_beside_what_is_laid(
         .map(|&(start, end)| (start, end, 0))
         .chain(added)
         .collect();
-    ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    ranges.sort_by_number(|&(start, end, _)| (start, end));
     let mut removed_before = 0;
     let ranges = ranges.into_iter().map(|(start, end, added)| {
         let range = TypeRange {
@@ -415,7 +460,7 @@ impl<'a, 's> Finder<'a, 's> {
         if replaced.is_empty() {
             return;
         }
-        replaced.sort_unstable_by_key(|part| {
+        replaced.sort_by_number(|part| {
             let is_written_over = part.start < part.end;
             (part.start, is_written_over, Reverse(part.end))
         });
@@ -846,15 +891,20 @@ impl<'a, 's> Finder<'a, 's> {
         {
             operand = expr;
         }
-        let ExprKind::Binary { op, .. } = self.file[operand].kind else {
-            return None;
-        };
-        let own = match op {
-            BinOp::Pow => 4,
-            BinOp::Mul | BinOp::Div | BinOp::Rem => 4,
-            BinOp::Add | BinOp::Sub => 3,
-            BinOp::Shl | BinOp::Shr | BinOp::UShr => 2,
-            _ => 1,
+        let own = match self.file[operand].kind {
+            ExprKind::Binary { op, .. } => match op {
+                BinOp::Pow => 4,
+                BinOp::Mul | BinOp::Div | BinOp::Rem => 4,
+                BinOp::Add | BinOp::Sub => 3,
+                BinOp::Shl | BinOp::Shr | BinOp::UShr => 2,
+                _ => 1,
+            },
+            ExprKind::Await(_) => 4,
+            ExprKind::Unary { op, .. } => match op {
+                UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => return None,
+                _ => 4,
+            },
+            _ => return None,
         };
         (own < behind && !is_parenthesized(self.file, operand)).then_some(operand)
     }

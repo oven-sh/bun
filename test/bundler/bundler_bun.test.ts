@@ -17,6 +17,30 @@ const nestedFunctions = /* js */ `
 `;
 
 describe("bundler", () => {
+  for (const [name, options] of [
+    ["cjs", { format: "cjs" }],
+    ["iife", { format: "iife" }],
+    ["bytecode", { format: "cjs", bytecode: true, outdir: "/out" }],
+    ["minified", { format: "cjs", minifyIdentifiers: true, minifySyntax: true, minifyWhitespace: true }],
+  ] as const) {
+    itBundled(`bun/default-import-of-bun-${name}`, {
+      ...options,
+      target: "bun",
+      files: {
+        "/entry.ts": /* js */ `
+          import plain, { Glob } from "bun";
+          import { default as aliased } from "bun";
+          import * as star from "bun";
+          import both, * as starOfBoth from "bun";
+          import reexported from "./reexport.mjs";
+          console.log(plain === Bun, Glob === Bun.Glob, aliased === Bun, star === Bun, reexported === Bun);
+          console.log(both === Bun, starOfBoth === Bun);
+        `,
+        "/reexport.mjs": `export { default } from "bun";`,
+      },
+      run: { stdout: "true true true true true\ntrue true" },
+    });
+  }
   for (const backend of ["cli", "api"] as const) {
     itBundled(`bun/bytecode-depth-${backend}`, {
       backend,
@@ -377,50 +401,48 @@ error: Hello World`,
       },
     },
   });
-  if (Bun.version.startsWith("1.4") || Bun.version.startsWith("1.3") || Bun.version.startsWith("1.2")) {
-    for (const backend of ["api", "cli"] as const) {
-      itBundled("bun/ExportsConditionsDevelopment" + backend.toUpperCase(), {
-        files: {
-          "src/entry.js": `import 'pkg1'`,
-          "node_modules/pkg1/package.json": /* json */ `
-        {
-          "exports": {
-            "development": "./custom1.js",
-            "default": "./default.js"
-          }
+  for (const backend of ["api", "cli"] as const) {
+    itBundled("bun/ExportsConditionsDevelopment" + backend.toUpperCase(), {
+      files: {
+        "src/entry.js": `import 'pkg1'`,
+        "node_modules/pkg1/package.json": /* json */ `
+      {
+        "exports": {
+          "development": "./custom1.js",
+          "default": "./default.js"
         }
-      `,
-          "node_modules/pkg1/custom1.js": `console.log('SUCCESS')`,
-          "node_modules/pkg1/default.js": `console.log('FAIL')`,
-        },
-        backend,
-        outfile: "out.js",
-        define: { "process.env.NODE_ENV": '"development"' },
-        run: {
-          stdout: "SUCCESS",
-        },
-      });
-      itBundled("bun/ExportsConditionsDevelopmentInProduction" + backend.toUpperCase(), {
-        files: {
-          "src/entry.js": `import 'pkg1'`,
-          "node_modules/pkg1/package.json": /* json */ `
-        {
-          "exports": {
-            "development": "./custom1.js",
-            "default": "./default.js"
-          }
+      }
+    `,
+        "node_modules/pkg1/custom1.js": `console.log('SUCCESS')`,
+        "node_modules/pkg1/default.js": `console.log('FAIL')`,
+      },
+      backend,
+      outfile: "out.js",
+      define: { "process.env.NODE_ENV": '"development"' },
+      run: {
+        stdout: "SUCCESS",
+      },
+    });
+    itBundled("bun/ExportsConditionsDevelopmentInProduction" + backend.toUpperCase(), {
+      files: {
+        "src/entry.js": `import 'pkg1'`,
+        "node_modules/pkg1/package.json": /* json */ `
+      {
+        "exports": {
+          "development": "./custom1.js",
+          "default": "./default.js"
         }
-      `,
-          "node_modules/pkg1/custom1.js": `console.log('FAIL')`,
-          "node_modules/pkg1/default.js": `console.log('SUCCESS')`,
-        },
-        backend,
-        outfile: "/Users/user/project/out.js",
-        define: { "process.env.NODE_ENV": '"production"' },
-        run: {
-          stdout: "SUCCESS",
-        },
-      });
-    }
+      }
+    `,
+        "node_modules/pkg1/custom1.js": `console.log('FAIL')`,
+        "node_modules/pkg1/default.js": `console.log('SUCCESS')`,
+      },
+      backend,
+      outfile: "/Users/user/project/out.js",
+      define: { "process.env.NODE_ENV": '"production"' },
+      run: {
+        stdout: "SUCCESS",
+      },
+    });
   }
 });

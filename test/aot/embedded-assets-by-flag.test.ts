@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
-import { mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bothWays, bothWaysIn, run } from "./harness/embedded-files";
 import { describe, test } from "./supported";
@@ -52,6 +52,85 @@ other 1500000000 true true one.txt
       exitCode: 0,
     });
   }, 120_000);
+
+  // As of a Dockerfile that builds in /app and copies the executable to /app.
+  test.skipIf(isWindows)(
+    "the executable may lie at the path of the folder that it was built in",
+    async () => {
+      using dir = tempDir("aot-executable-in-place-of-its-folder", {
+        "app/main.cjs": `const fs = require("node:fs");
+const { join } = require("node:path");
+const { pipeline } = require("node:stream/promises");
+const copy = join(process.argv[2], "copy.txt");
+const copied = () => { const text = fs.readFileSync(copy, "utf8"); fs.unlinkSync(copy); return text; };
+const readAll = async stream => { let text = ""; for await (const chunk of stream.setEncoding("utf8")) text += chunk; return text; };
+const ways = {
+  readFileSync: path => fs.readFileSync(path, "utf8"),
+  openSync: path => { const fd = fs.openSync(path); const size = fs.fstatSync(fd).size; fs.closeSync(fd); return size; },
+  statSync: path => fs.statSync(path).size,
+  statSyncQuiet: path => fs.statSync(path, { throwIfNoEntry: false })?.size,
+  lstatSyncQuiet: path => fs.lstatSync(path, { throwIfNoEntry: false })?.size,
+  existsSync: path => fs.existsSync(path),
+  accessSync: path => fs.accessSync(path) ?? "ok",
+  realpathSync: path => fs.realpathSync(path) === path,
+  realpathSyncNative: path => fs.realpathSync.native(path) === path,
+  copyFileSync: path => (fs.copyFileSync(path, copy), copied()),
+  cpSync: path => (fs.cpSync(path, copy), copied()),
+  readdirSync: path => fs.readdirSync(path).join(),
+  opendirSync: path => { const folder = fs.opendirSync(path); const name = folder.readSync()?.name; folder.closeSync(); return name; },
+  watch: path => fs.watch(path).close() ?? "ok",
+  bunFile: path => Bun.file(path).text(),
+  bunFileStream: path => new Response(Bun.file(path).stream()).text(),
+  readFile: path => fs.promises.readFile(path, "utf8"),
+  open: async path => { await using file = await fs.promises.open(path); return await file.readFile("utf8"); },
+  stat: async path => (await fs.promises.stat(path)).size,
+  copyFile: async path => (await fs.promises.copyFile(path, copy), copied()),
+  cp: async path => (await fs.promises.cp(path, copy), copied()),
+  readdir: async path => (await fs.promises.readdir(path)).join(),
+  createReadStream: path => readAll(fs.createReadStream(path)),
+  pipeline: async path => (await pipeline(fs.createReadStream(path), fs.createWriteStream(copy)), copied()),
+};
+(async () => {
+  for (const path of ["note.txt", "views", "views/page.html", "none.txt", "none/none.txt", "views/none.txt", "note.txt/none"]) {
+    for (const [name, way] of Object.entries(ways)) {
+      let found;
+      try { found = await way(join(__dirname, path)); } catch (error) { found = error.code; }
+      console.log(path, name, found);
+    }
+  }
+})();
+`,
+        "app/note.txt": "a note",
+        "app/views/page.html": "<p>",
+      });
+      const folder = join(String(dir), "app");
+      const executable = join(String(dir), "executable");
+      const flags = ["--compile", "--aot", "--asset", "note.txt", "--asset", "views", "--outfile", executable];
+      const spawn = async (cmd: string[], cwd: string) => {
+        await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      const built = await spawn([bunExe(), "build", ...flags, "./main.cjs"], folder);
+      expect(built.exitCode, built.stderr).toBe(0);
+      renameSync(folder, join(String(dir), "away"));
+      const gone = await spawn([executable, String(dir)], String(dir));
+      copyFileSync(executable, folder);
+      const replaced = await spawn([folder, String(dir)], String(dir));
+      for (const line of [
+        "note.txt openSync 6",
+        "note.txt createReadStream a note",
+        "views/page.html copyFile <p>",
+        "none.txt readFileSync ENOENT",
+        "note.txt readdirSync ENOTDIR",
+      ]) {
+        expect(gone.stdout).toContain(line + "\n");
+      }
+      expect(replaced).toEqual(gone);
+      expect(replaced.exitCode).toBe(0);
+    },
+    120_000,
+  );
 
   test("an asset in a folder of a folder keeps its path", async () => {
     using dir = tempDir("aot-asset-in-a-folder-of-a-folder", {
@@ -575,9 +654,19 @@ say("CommonJS", path.join(__dirname, "..", "..", "far", "a.txt"));
       others: 0,
     });
     expect(output).toContain(
-      `This reads "../../far/a.txt", which is in the executable, but this path doesn't lead there`,
+      `This reads "../../far/a.txt", which is in the executable, but this path doesn't reach it`,
     );
     expect(warned.length === 0 || warned.every(it => /main\.mjs|below\.mjs|own-dirname\.mjs/.test(it))).toBe(true);
+
+    renameSync(join(String(dir), "moved-away"), join(String(dir), "app"));
+    const obfuscated = await bothWaysIn(String(dir), "app/middle/server", "./main.mjs", ...flags, "--obfuscate");
+    const isHidden = (label: string) => isOutOfReach(label) || ["__dirname", "CommonJS"].includes(label);
+    expect(obfuscated.compiled).toEqual({
+      stdout: order.map(label => `${label} ${isHidden(label) ? "ENOENT" : text(label)}\n`).join(""),
+      stderr: "",
+      exitCode: 0,
+    });
+    expect((obfuscated.built.stdout + obfuscated.built.stderr).split("TS100087").length - 1).toBe(5);
   }, 120_000);
 
   test.skipIf(isWindows)(
@@ -1179,6 +1268,61 @@ console.log(read("..", "one", "config.json"), read("..", "two", "config.json"), 
     const flags = ["--asset", "../one/config.json", "--asset", "../two/config.json"];
     const { plain, compiled } = await bothWaysIn(String(dir), "app/server", "./main.mjs", ...flags);
     expect(plain).toEqual({ stdout: "1 2 false\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  }, 120_000);
+
+  test.each([
+    ["has other bytes", "imported", "given"],
+    ["has bytes and the imported file has none", "", "given"],
+    ["has no bytes and the imported file has some", "imported", ""],
+  ])(
+    "an asset at the path of another file, which a module imports, is refused: it %s",
+    async (_, imported, given) => {
+      using dir = tempDir("aot-asset-collides-with-import", {
+        "main.mjs": `import path from "./folder/note.txt" with { type: "file" };\nconsole.log(path);\n`,
+        "folder/note.txt": imported,
+        "note.txt": given,
+      });
+      const build = async (...flags: string[]) => {
+        const command = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--asset-naming=[name].[ext]"];
+        const refused = await run(String(dir), [...command, "--asset", "./note.txt", "--outfile", "built.exe"]);
+        const errors = refused.stderr.split("\n").filter(line => line.startsWith("error"));
+        return { errors, exitCode: refused.exitCode };
+      };
+      const refused = {
+        errors: [`error: asset "./note.txt" collides with another embedded file at "note.txt"`],
+        exitCode: 1,
+      };
+      expect({ plain: await build(), aot: await build("--aot") }).toEqual({ plain: refused, aot: refused });
+    },
+    120_000,
+  );
+
+  test("an asset may be a file that a module imports, or have the same bytes", async () => {
+    using dir = tempDir("aot-asset-is-import", {
+      "app/main.mjs": `import { readFileSync } from "node:fs";
+import note from "./note.txt" with { type: "file" };
+import empty from "./empty.txt" with { type: "file" };
+import linked from "./folder/linked.txt" with { type: "file" };
+import copied from "./folder/copied.txt" with { type: "file" };
+console.log([note, empty, linked, copied].map(path => readFileSync(path, "utf8")).join());
+`,
+      "app/note.txt": "a note",
+      "app/empty.txt": "",
+      "app/linked.txt": "behind a link",
+      "app/folder/linked.txt": "behind a link",
+      "app/copied.txt": "twice",
+      "app/folder/copied.txt": "twice",
+    });
+    const app = join(String(dir), "app");
+    if (!isWindows) {
+      rmSync(join(app, "folder/linked.txt"));
+      symlinkSync("../linked.txt", join(app, "folder/linked.txt"));
+    }
+    const assets = ["note.txt", "empty.txt", "linked.txt", "copied.txt"];
+    const flags = ["--asset-naming=[name].[ext]", ...assets.flatMap(path => ["--asset", path])];
+    const { plain, compiled } = await bothWays(String(dir), "./main.mjs", ...flags);
+    expect(plain).toEqual({ stdout: "a note,,behind a link,twice\n", stderr: "", exitCode: 0 });
     expect(compiled).toEqual(plain);
   }, 120_000);
 

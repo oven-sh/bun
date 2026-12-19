@@ -4,10 +4,16 @@ import { readFileSync } from "fs";
 import { bunEnv, bunExe, gc, isASAN, tempDir, tls } from "harness";
 import { createServer } from "net";
 import { join } from "path";
-import process from "process";
 import { RawSocket } from "./raw-peer";
-const TEST_WEBSOCKET_HOST = process.env.TEST_WEBSOCKET_HOST || "wss://ws.postman-echo.com/raw";
 const COMMON_CERT = { ...tls };
+
+const serveEcho = () =>
+  Bun.serve({
+    port: 0,
+    tls: COMMON_CERT,
+    fetch: (req, server) => void server.upgrade(req),
+    websocket: { message: (ws, message) => void ws.send(message) },
+  });
 
 describe.concurrent("WebSocket", () => {
   it("should connect", async () => {
@@ -41,7 +47,8 @@ describe.concurrent("WebSocket", () => {
   });
 
   it("should connect over https", async () => {
-    const ws = new WebSocket(TEST_WEBSOCKET_HOST.replaceAll("wss:", "https:"));
+    using server = serveEcho();
+    const ws = new WebSocket(server.url.href, { tls: { ca: COMMON_CERT.cert } });
     await new Promise((resolve, reject) => {
       ws.onopen = resolve;
       ws.onerror = reject;
@@ -422,7 +429,8 @@ describe.concurrent("WebSocket", () => {
   });
 
   it("should send and receive messages", async () => {
-    const ws = new WebSocket(TEST_WEBSOCKET_HOST);
+    using server = serveEcho();
+    const ws = new WebSocket(`wss://${server.url.host}`, { tls: { ca: COMMON_CERT.cert } });
     await new Promise((resolve, reject) => {
       ws.onopen = resolve;
       ws.onerror = reject;
@@ -482,7 +490,7 @@ describe.concurrent("WebSocket", () => {
   // If this test fails locally, check that ATT DNS error assist is disabled
   // or, make sure that your DNS server is pointed to a DNS server that does not mitm your requests
   it("should report failing websocket connection in onerror and onclose for DNS resolution error", async () => {
-    const url = `ws://aposdkpaosdkpasodk.com`;
+    const url = `ws://aposdkpaosdkpasodk.invalid`;
     const { promise, resolve, reject } = Promise.withResolvers();
     const { promise: promise2, resolve: resolve2, reject: reject2 } = Promise.withResolvers();
 
@@ -1027,9 +1035,8 @@ describe("WebSocket constructor rejects", () => {
 
 // The Zig-heap-allocated SSLConfig (holding duped cert/key/ca strings) used
 // to leak on every early-return path between parseSSLConfig and the point
-// where the Zig upgrade client takes ownership: throwing option getters
-// (JSWebSocket.cpp), invalid proxy, and any connect() validation failure
-// (WebSocket.cpp). Exercise both families of paths with a large `ca` payload
+// where the Zig upgrade client takes ownership: throwing option getters,
+// invalid proxy, and any connect() validation failure. Exercise both families of paths with a large `ca` payload
 // and assert RSS stays bounded.
 describe("WebSocket tls option does not leak SSLConfig on error paths", () => {
   const fixture = /* js */ `
@@ -1041,7 +1048,7 @@ describe("WebSocket tls option does not leak SSLConfig on error paths", () => {
 
     function hit() {
       // Path 1: getter on a later option throws after the SSLConfig has
-      // already been heap-allocated in constructJSWebSocket3.
+      // already been heap-allocated.
       try {
         new WebSocket("wss://127.0.0.1:1", {
           tls,

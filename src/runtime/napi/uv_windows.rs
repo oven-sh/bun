@@ -6,7 +6,7 @@ use bun_core::{Timespec, TimespecMockMode};
 use bun_sys::UV_E;
 use bun_sys::windows::{self, BOOL, FALSE, HANDLE, TRUE, Win32ErrorExt};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// `uv_mutex_t` on Windows.
     struct CRITICAL_SECTION;
 }

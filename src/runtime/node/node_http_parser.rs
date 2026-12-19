@@ -51,13 +51,22 @@ enum State {
     Closed,
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Progress {
+    #[default]
+    BeforeFirstMessage,
+    InHead,
+    /// Until the next message begins.
+    HeadComplete,
+}
+
 #[derive(Default)]
 pub(crate) struct HTTPParser {
     state: JsCell<State>,
     /// Counts the times that `state` was set.
     generation: Cell<u64>,
     has_flushed: Cell<bool>,
-    is_head_complete: Cell<bool>,
+    progress: Cell<Progress>,
     /// When the current message started, or 0 between messages.
     start_time: Cell<u64>,
 }
@@ -124,7 +133,7 @@ impl HTTPParser {
             max_header_size.min(JSString::MAX_LENGTH as u64),
         )));
         self.has_flushed.set(false);
-        self.is_head_complete.set(false);
+        self.progress.set(Progress::BeforeFirstMessage);
 
         if connections.is_undefined_or_null() {
             return Ok(());
@@ -268,18 +277,19 @@ impl HTTPParser {
     }
 
     pub(crate) fn headers_completed(&self) -> Option<bool> {
-        (!self.is_closed()).then(|| self.is_head_complete.get())
+        (!self.is_closed()).then(|| self.progress.get() == Progress::HeadComplete)
     }
 
     pub(crate) fn is_idle(&self) -> bool {
-        !self.is_closed() && self.start_time.get() == 0
+        !self.is_closed()
+            && (self.start_time.get() == 0 || self.progress.get() == Progress::BeforeFirstMessage)
     }
 
     pub(crate) fn is_expired(&self, headers_deadline: u64, request_deadline: u64) -> bool {
         let start_time = self.start_time.get();
         !self.is_closed()
             && (start_time < request_deadline
-                || (start_time < headers_deadline && !self.is_head_complete.get()))
+                || (start_time < headers_deadline && self.progress.get() != Progress::HeadComplete))
     }
 }
 
@@ -402,9 +412,7 @@ impl Driver<'_> {
         } else {
             input.value
         };
-        if value.materialize_array_buffer_view_buffer() {
-            *pinned = PinnedArrayBuffer::pin(global, value);
-        }
+        *pinned = PinnedArrayBuffer::pin(global, value);
         *input = **pinned
             .as_ref()
             .ok_or_else(|| global.throw_out_of_memory())?;
@@ -451,7 +459,7 @@ impl Driver<'_> {
 
     #[inline(never)]
     fn on_message_begin(&self) -> Result<(), Interrupt> {
-        self.this.is_head_complete.set(false);
+        self.this.progress.set(Progress::InHead);
         self.this.start_time.set(uv_hrtime());
         self.this.update_connections(self.this_value, self.global)?;
         if let Some(callback) = self.callback(Callback::MessageBegin)? {
@@ -478,7 +486,7 @@ impl Driver<'_> {
     /// Returns what `execute()` returns, if the callback ends the read.
     #[inline(never)]
     fn on_head_complete(&self, input: &ArrayBuffer) -> Result<Option<JSValue>, Interrupt> {
-        self.this.is_head_complete.set(true);
+        self.this.progress.set(Progress::HeadComplete);
         let Some(callback) = self.callback(Callback::HeadersComplete)? else {
             return Ok(None);
         };

@@ -5,7 +5,6 @@ import {
   bunExe,
   gc,
   getMaxFD,
-  isASAN,
   isDebug,
   isFreeBSD,
   isGlibc,
@@ -698,8 +697,7 @@ describe("writeFile with a non-truncating flag", () => {
     expect(readFileSync(path, "utf8")).toBe("ZZ23456789");
   });
 
-  // An iterable `data` takes a separate slow path in fs.promises, with its own
-  // truncate.
+  // An iterable `data` takes a separate slow path in fs.promises.
   it.each(["r+", "rs+"])("promises.writeFile of an async iterable with flag %p overwrites in place", async flag => {
     const path = join(tmpdirSync(), "in-place-async-iter.txt");
     writeFileSync(path, "0123456789");
@@ -4101,6 +4099,47 @@ describe("rm", () => {
   );
 });
 
+// https://github.com/oven-sh/bun/issues/47420
+it.concurrent.each([
+  [`fs.rmSync("")`, "ENOENT lstat"],
+  [`fs.rmSync("", { force: true })`, "ok"],
+  [`fs.rmSync("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.rmSync("", { recursive: true, force: true })`, "ok"],
+  [`util.promisify(fs.rm)("", { recursive: true })`, "ENOENT lstat"],
+  [`util.promisify(fs.rm)("", { recursive: true, force: true })`, "ok"],
+  [`fs.promises.rm("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.promises.rm("", { recursive: true, force: true })`, "ok"],
+  [`fs.rmdirSync("", { recursive: true })`, "ENOENT lstat"],
+  [`util.promisify(fs.rmdir)("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.promises.rmdir("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.readdirSync("")`, "ENOENT scandir"],
+  [`fs.readdirSync("", { withFileTypes: true })`, "ENOENT scandir"],
+  [`fs.readdirSync("", { recursive: true })`, "ENOENT scandir"],
+  [`util.promisify(fs.readdir)("")`, "ENOENT scandir"],
+  [`fs.promises.readdir("")`, "ENOENT scandir"],
+  [`fs.promises.readdir("", { recursive: true })`, expect.stringMatching(/^ENOENT /)],
+  [`fs.writeFileSync("", "")`, "ENOENT open"],
+])("an empty path is not the working directory: %s", async (call, result) => {
+  using dir = tempDir("fs-empty-path", { "a.txt": "", "sub/b.txt": "" });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `Promise.try(() => ${call}).then(() => console.log("ok"), error => console.log(error.code, error.syscall))`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({
+    entries: readdirSync(String(dir), { recursive: true }).sort(),
+    result: stdout.trim(),
+    stderr,
+    exitCode,
+  }).toEqual({ entries: ["a.txt", "sub", join("sub", "b.txt")], result, stderr: "", exitCode: 0 });
+});
+
 describe("rmdir", () => {
   it("does not remove a file", done => {
     const path = `${tmpdir()}/${Date.now()}.rm.txt`;
@@ -5199,11 +5238,22 @@ describe("fs/promises", () => {
     100000,
   );
 
+  const branches = (depth: number) =>
+    Object.fromEntries(
+      [0, 1, 2, 3].flatMap(i => [[`file-${i}.txt`, ""], ...(depth ? [[`dir-${i}`, branches(depth - 1)]] : [])]),
+    );
+  // 553 entries. Those of "wide" take more than one system call.
+  const tree = {
+    ...branches(3),
+    wide: Object.fromEntries(Array.from({ length: 128 }, (_, i) => [`${i}`.padEnd(100, "-"), ""])),
+  };
+
   for (let withFileTypes of [false, true] as const) {
     const iterCount = isDebug ? 16 : 200;
-    const full = resolve(import.meta.dir, "../");
 
     const doIt = async () => {
+      using dir = tempDir("readdir-recursive", tree);
+      const full = String(dir);
       const maxFD = getMaxFD();
 
       await Promise.all(
@@ -5219,7 +5269,7 @@ describe("fs/promises", () => {
       // Sort the results for determinism.
       if (withFileTypes) {
         for (let i = 0; i < iterCount; i++) {
-          results[i].sort((a, b) => a.path.localeCompare(b.path));
+          results[i].sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name));
         }
       } else {
         for (let i = 0; i < iterCount; i++) {
@@ -5227,13 +5277,13 @@ describe("fs/promises", () => {
         }
       }
 
-      expect(results[0].length).toBeGreaterThan(0);
+      expect(results[0]).toHaveLength(553);
       for (let i = 1; i < iterCount; i++) {
         expect(results[i]).toEqual(results[0]);
       }
 
       if (!withFileTypes) {
-        expect(results[0]).toContain(relative(full, import.meta.path));
+        expect(results[0]).toContain(join("dir-3", "dir-2", "dir-1", "file-0.txt"));
       } else {
         expect(results[0][0].path).toEqual(full);
       }
@@ -5269,23 +5319,22 @@ describe("fs/promises", () => {
 
     if (withFileTypes) {
       describe("withFileTypes", () => {
-        it("readdir(path, {recursive: true} should work x 100", doIt, 10_000);
-        it("readdir(path, {recursive: true} should fail x 100", fail, 10_000);
+        it("readdir(path, {recursive: true} should work x 100", doIt);
+        it("readdir(path, {recursive: true} should fail x 100", fail);
       });
     } else {
-      it("readdir(path, {recursive: true} should work x 100", doIt, 10_000);
-      it("readdir(path, {recursive: true} should fail x 100", fail, 10_000);
+      it("readdir(path, {recursive: true} should work x 100", doIt);
+      it("readdir(path, {recursive: true} should fail x 100", fail);
     }
   }
 
   for (let withFileTypes of [false, true] as const) {
     const warmup = 1;
     const iterCount = isDebug ? 4 : 200;
-    // Sorting the 200 lists of some 7,000 names takes 12 of 14 seconds where ASAN sees the allocations of strings.
-    const timeout = isASAN ? 30_000 : 10_000;
-    const full = resolve(import.meta.dir, "../");
 
     const doIt = async () => {
+      using dir = tempDir("readdir-recursive", tree);
+      const full = String(dir);
       for (let i = 0; i < warmup; i++) {
         readdirSync(full, { withFileTypes } as any);
       }
@@ -5300,13 +5349,13 @@ describe("fs/promises", () => {
       for (let i = 0; i < iterCount; i++) {
         results[i].sort();
       }
-      expect(results[0].length).toBeGreaterThan(0);
+      expect(results[0]).toHaveLength(553);
       for (let i = 1; i < iterCount; i++) {
         expect(results[i]).toEqual(results[0]);
       }
 
       if (!withFileTypes) {
-        expect(results[0]).toContain(relative(full, import.meta.path));
+        expect(results[0]).toContain(join("dir-3", "dir-2", "dir-1", "file-0.txt"));
       } else {
         expect(results[0][0].path).toEqual(full);
       }
@@ -5316,9 +5365,9 @@ describe("fs/promises", () => {
     };
 
     if (withFileTypes) {
-      it("readdirSync(path, {recursive: true, withFileTypes: true} should work x 100", doIt, timeout);
+      it("readdirSync(path, {recursive: true, withFileTypes: true} should work x 100", doIt);
     } else {
-      it("readdirSync(path, {recursive: true} should work x 100", doIt, timeout);
+      it("readdirSync(path, {recursive: true} should work x 100", doIt);
     }
   }
 

@@ -2,13 +2,18 @@
 
 use core::array::from_fn;
 
+use bun_highway::brotli::{
+    copy_costs, literal_costs, literal_priors, log2_totals, sum_of_counts, symbol_costs,
+};
+
 use crate::context::{DISTANCE_CONTEXTS, LITERAL_CONTEXTS};
 use crate::encoder::command::{Command, codes_of_short_lengths, combine_length_codes};
+use crate::encoder::histogram::count_bytes;
 use crate::encoder::log2::fixed_point_log2 as log2;
 use crate::encoder::matching::array_at;
 use crate::format::{
-    COMMAND_SYMBOLS, COPY_LENGTH_CODES, CommandCodes, FIRST_COMMAND_WITH_DISTANCE,
-    INSERT_LENGTH_CODES, LITERAL_SYMBOLS, LengthCode,
+    COMMAND_SYMBOLS, CommandCodes, FIRST_COMMAND_WITH_DISTANCE, INSERT_LENGTH_CODES,
+    LITERAL_SYMBOLS, LengthCode,
 };
 
 pub(super) type Cost = i32;
@@ -29,22 +34,11 @@ pub(super) const ROWS: usize = CODES + CELL;
 /// In [`Model::distances`].
 pub(super) const NO_SYMBOL: usize = DISTANCE_SYMBOLS - 1;
 
-/// Plus a constant. Straight between the powers of two.
-#[inline(always)]
-fn rough_log2(value: f32) -> Cost {
-    (value.to_bits() >> (f32::MANTISSA_DIGITS - 1 - FRACTION_BITS) << FREE_BITS) as Cost
-}
-
 /// Of a difference between results of [`log2`].
 #[inline(always)]
 fn rounded(bits: i32) -> Cost {
     const DROPPED: u32 = f32::MANTISSA_DIGITS - 1 - FRACTION_BITS;
     (bits + (1 << (DROPPED - 1))) >> DROPPED << FREE_BITS
-}
-
-#[inline(always)]
-fn symbol_cost(log2_total: i32, count: f32) -> Cost {
-    rounded(log2_total - log2(count)).clamp(BIT, 13 * BIT)
 }
 
 /// Where [`Margins`] have the kind of distance, the insert code, and the first copy code.
@@ -183,8 +177,9 @@ pub(super) struct Model {
     pub(super) commands_due: usize,
 
     literal_priors: [u16; LITERAL_SYMBOLS],
-    log2_totals: [Cost; LITERAL_CONTEXTS],
-    literal_bias: Cost,
+    log2_totals: [u32; LITERAL_CONTEXTS],
+    /// In sixteenths of a bit.
+    literal_bias: i32,
     /// With the extra bits of both lengths. For another distance, whose cost is missing, and for the last one.
     pub(super) by_code: [[Cost; CODES]; ROWS],
     pub(super) by_length: [[Cost; TABULATED + LANES]; ROWS],
@@ -289,47 +284,54 @@ impl Model {
         self.used[symbol] = -1;
     }
 
+    /// Of so many `fours` of literals, which are `tagged` one after the other. Returns their sum.
     #[inline(always)]
-    pub(super) fn literal_costs<const N: usize>(&self, tagged: &[u16; N], costs: &mut [Cost; N]) {
-        let (mut counts, mut priors) = ([0; N], [0; N]);
-        for i in 0..N {
-            let tagged = usize::from(tagged[i]) % (LITERAL_CONTEXTS * LITERAL_SYMBOLS);
-            counts[i] = self.literal_counts.as_flattened()[tagged];
-            priors[i] = self.literal_priors[tagged % LITERAL_SYMBOLS];
-            costs[i] = self.log2_totals[tagged / LITERAL_SYMBOLS];
+    pub(super) fn literal_costs<const N: usize>(
+        &self,
+        fours: usize,
+        mut tagged: impl FnMut(usize) -> u16,
+        costs: &mut [Cost; N],
+    ) -> Cost {
+        for (four, costs) in (0..fours).zip(costs.as_chunks_mut::<4>().0) {
+            for (i, cost) in costs.iter_mut().enumerate() {
+                let tagged =
+                    usize::from(tagged(4 * four + i)) % (LITERAL_CONTEXTS * LITERAL_SYMBOLS);
+                let count = (u32::from(self.literal_counts.as_flattened()[tagged]) << PRIOR_BITS)
+                    + u32::from(self.literal_priors[tagged % LITERAL_SYMBOLS]);
+                debug_assert!(count < 1 << 24);
+                *cost = (count + self.log2_totals[tagged / LITERAL_SYMBOLS]) as Cost;
+            }
         }
-        for i in 0..N {
-            costs[i] = (costs[i]
-                - rough_log2(((i32::from(counts[i]) << PRIOR_BITS) + i32::from(priors[i])) as f32))
-            .clamp(BIT, 12 * BIT);
+        let mut sums = [0; _];
+        for costs in costs.as_chunks_mut().0 {
+            literal_costs(costs, &mut sums);
         }
+        sums.iter().sum()
     }
 
     #[inline(always)]
     pub(super) fn set_totals(&mut self) {
-        for (log2, &total) in self.log2_totals.iter_mut().zip(&self.literal_totals) {
-            *log2 = rough_log2((total + PRIOR_WEIGHT) as i32 as f32) + self.literal_bias;
-        }
+        debug_assert!(self.literal_totals.iter().all(|&total| total < 1 << 14));
+        log2_totals(
+            &self.literal_totals,
+            PRIOR_WEIGHT,
+            self.literal_bias,
+            &mut self.log2_totals,
+        );
     }
 
-    /// `ahead` counts the next bytes.
     #[inline(always)]
-    pub(super) fn set_literal_costs(&mut self, ahead: &[u32; LITERAL_SYMBOLS]) {
-        let total = self
-            .any_literals
-            .iter()
-            .map(|&count| u32::from(count))
-            .sum::<u32>();
-        let bias = (5 * 480 / (480 + total)) as Cost - 3;
-        self.literal_bias = (bias << FREE_BITS) + PRIOR_BITS as Cost * BIT;
+    pub(super) fn set_literal_costs(&mut self, ahead: &[u8]) {
+        let total = sum_of_counts(&self.any_literals);
+        self.literal_bias = (5 * 480 / (480 + total)) as i32 - 3;
         let contexts = self.literal_counts.iter_mut().zip(&mut self.literal_totals);
         for (counts, total) in contexts {
             if *total > 4096 {
                 counts.iter_mut().for_each(|count| *count /= 2);
-                *total = counts.iter().map(|&count| u32::from(count)).sum();
+                *total = sum_of_counts(counts);
             }
         }
-        let bytes_ahead = ahead.iter().sum::<u32>();
+        let bytes_ahead = ahead.len() as u32;
         // In sixteenths.
         let floor = if bytes_ahead == 0 { 4 } else { 1 };
         let all = 2 * (total + bytes_ahead) + floor * LITERAL_SYMBOLS as u32;
@@ -337,14 +339,15 @@ impl Model {
         let scale =
             ((u64::from(PRIOR_WEIGHT) << (PRIOR_BITS + 32)) / u64::from(all << spare)) as u16;
         let faded = if total > 8 * 3000 { u16::MAX } else { 0 };
-        for i in 0..LITERAL_SYMBOLS {
-            self.literal_priors[i] =
-                ((2 * (u32::from(self.any_literals[i]) + ahead[i]) + floor) << spare >> 16) as u16;
-        }
-        for (prior, count) in self.literal_priors.iter_mut().zip(&mut self.any_literals) {
-            *prior = ((u32::from(*prior) * u32::from(scale)) >> 16) as u16;
-            *count -= count.saturating_add(3) >> 2 & faded;
-        }
+        literal_priors(
+            &mut self.any_literals,
+            &count_bytes(ahead),
+            floor,
+            spare,
+            scale,
+            faded,
+            &mut self.literal_priors,
+        );
         self.new_literals = 0;
         self.literals_due = (total as usize / 32).clamp(24, 512);
     }
@@ -382,29 +385,19 @@ impl Model {
             * (self.distance_totals.iter().sum::<f32>() / weight + 4.0)
             * growth;
         let first_use = ((56.0 / (1.0 + expected) + 0.5) as Cost) << FREE_BITS;
-        let priors: [_; DISTANCE_SYMBOLS] =
-            from_fn(|symbol| self.margins[DISTANCES + symbol] * scale);
-        let pairs = self
-            .distances
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(self.distance_counts.as_chunks::<2>().0);
-        for ((costs, counts), (priors, used)) in pairs
-            .zip(
-                priors
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(self.used.as_chunks::<2>().0),
-            )
-            .take(symbols.div_ceil(2))
-        {
-            for i in 0..2 * DISTANCE_CONTEXTS {
-                costs[i / 4][i % 4] =
-                    symbol_cost(log2_totals[i % 4], counts[i / 4][i % 4] + priors[i / 4])
-                        + (first_use & !used[i / 4]);
-            }
+        let costs = self.distances.as_flattened_mut().as_chunks_mut().0;
+        let counts = self.distance_counts.as_flattened().as_chunks().0;
+        let margins = self.margins[DISTANCES..].as_chunks().0;
+        for pair in 0..symbols.div_ceil(2).min(DISTANCE_SYMBOLS / 2) {
+            let extra = self.used.as_chunks().0[pair].map(|used| first_use & !used);
+            symbol_costs(
+                &counts[pair],
+                &[scale; _],
+                &margins[pair],
+                &log2_totals,
+                &extra,
+                &mut costs[pair],
+            );
         }
         for symbol in new[0].max(24)..symbols.min(new[1] + 1) {
             for i in 0..DISTANCE_CONTEXTS {
@@ -422,9 +415,7 @@ impl Model {
         growth: f32,
     ) {
         const INSERT_BITS: [Cost; CODES] = extra_bits(&INSERT_LENGTH_CODES);
-        const COPY_BITS: [Cost; CODES] = extra_bits(&COPY_LENGTH_CODES);
         const INSERT_CODES: [u8; RUNS] = codes_of_short_lengths(&INSERT_LENGTH_CODES);
-        const COPY_CODES: [u8; TABULATED + LANES] = codes_of_short_lengths(&COPY_LENGTH_CODES);
         self.set_distance_costs(distance_symbols, new, growth);
 
         let weight = 1.0 + self.interest;
@@ -445,53 +436,36 @@ impl Model {
                 shares[usize::from(insert % 64)],
                 &self.margins.as_chunks::<CELL>().0[usize::from(copy) / CELL],
             );
-            for i in 0..CELL {
-                costs[i] = symbol_cost(log2_total, counts[i] + share * copies[i]);
-            }
+            symbol_costs(
+                counts,
+                copies,
+                &[share; _],
+                &[log2_total; _],
+                &[0; _],
+                costs,
+            );
         }
 
         for (row, (by_code, by_length)) in
             self.by_code.iter_mut().zip(&mut self.by_length).enumerate()
         {
-            let mut symbols = [Cost::MAX / 2; CODES + 1];
-            for (copy, cell) in symbols[1..]
-                .as_chunks_mut::<CELL>()
-                .0
-                .iter_mut()
-                .enumerate()
-            {
-                *cell = costs[usize::from(combine_length_codes(
-                    row % CODES,
-                    copy * CELL,
-                    row >= CODES,
-                )) / CELL];
-            }
+            let cell = |copy| {
+                &costs[usize::from(combine_length_codes(row % CODES, copy, row >= CODES)) / CELL]
+            };
             let last = if row >= CODES {
                 self.distances[0][3]
             } else {
                 0
             };
-            symbols[1 + 2 * CELL..]
-                .iter_mut()
-                .for_each(|cost| *cost += last);
-            for copy in 0..CODES {
-                // What was never needed so far would otherwise never be tried.
-                let symbol = symbols[copy + 1].min(symbols[copy] + 3 * BIT);
-                by_code[copy] = symbol + INSERT_BITS[row % CODES] + COPY_BITS[copy];
-            }
-            by_length[2..10].copy_from_slice(&by_code[..8]);
-            for (length, code) in [(10, 8), (12, 9), (14, 10), (18, 11)] {
-                by_length[length..length + 4].fill(by_code[code]);
-            }
-            by_length[TABULATED..].fill(by_code[17]);
-            for (group, costs) in by_length[22..]
-                .as_chunks_mut::<LANES>()
-                .0
-                .iter_mut()
-                .enumerate()
-            {
-                *costs = [by_code[usize::from(COPY_CODES[22 + group * LANES])]; _];
-            }
+            let extra = [INSERT_BITS[row % CODES], last];
+            copy_costs(
+                cell(0),
+                cell(CELL),
+                cell(2 * CELL),
+                &extra,
+                by_code,
+                by_length,
+            );
         }
         self.after_copy = self.by_length[0];
         self.after_copy.reverse();
@@ -538,7 +512,7 @@ mod tests {
         let command = Command::new(&DistanceParams::new(0, 0, false), 3, 7, 7, 1);
         model.guess(is_text);
         for _ in 0..rounds {
-            model.set_literal_costs(&[0; _]);
+            model.set_literal_costs(&[]);
             model.set_command_costs(60, [30, 40], 1.0);
             for tagged in (0..2000).map(|i| i % 2 * 0x161) {
                 model.add_literal(tagged);
@@ -546,9 +520,9 @@ mod tests {
             }
             (model.new_literals, model.new_commands) = (2000, 2000);
         }
-        let mut literals = [0; 2];
+        let mut literals = [0; LANES];
         model.set_totals();
-        model.literal_costs(&[0x161, 0x162], &mut literals);
+        model.literal_costs(1, |i| 0x161 + i as u16, &mut literals);
         let (commands, distances) = (
             model.by_length.as_flattened(),
             model.distances.as_flattened(),
@@ -560,14 +534,14 @@ mod tests {
     fn counts_do_not_overflow() {
         let mut model = Model::EMPTY;
         (0..9000).for_each(|_| model.add_literal(0));
-        model.set_literal_costs(&[0; _]);
+        model.set_literal_costs(&[]);
         assert_eq!(model.any_literals[0], 3 << 14);
     }
 
     #[test]
     fn what_is_frequent_gets_cheap() {
         let mut model = Model::EMPTY;
-        assert_eq!(prices(&mut model, true, 500)[0], [BIT, 12 * BIT]);
+        assert_eq!(prices(&mut model, true, 500)[0][..2], [BIT, 12 * BIT]);
         assert_eq!([model.by_length[3][7], model.distances[1][3]], [BIT; 2]);
         assert_eq!(
             [model.by_length[2][7], model.distances[2][3]],

@@ -32,7 +32,7 @@ use crate::load::project::PerProject;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, Resolution, ResolveRequest, SourceFile,
-    SourceProvider, WithoutServices,
+    SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::options::{LoadOptions, Options, PathOptions};
 use crate::statistics::Stage;
@@ -68,7 +68,8 @@ impl SourceProvider for TestPlugins {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(TEXT_OF_PLUGIN_MODULE),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         })
     }
 
@@ -152,6 +153,7 @@ fn create_options<'a>(
         removable: Default::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     }
 }
 
@@ -194,6 +196,7 @@ fn with_freeze_input<R>(
         fold: &fold,
         atoms,
         libs: options.typescript_libs,
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads: NonZeroUsize::MIN,
         progress: None,
@@ -393,6 +396,7 @@ fn entry_point_uses_configured_name() {
         assert_eq!(sources.kind(main), SourceKind::Program);
         let expected = vec![(Loader::Jsx, b"/$bunfs/root/app.js?jsx".to_vec())];
         assert_eq!(public_paths_at(input.files, &sources, "app.js"), expected);
+        assert!(!sources.is_second_form(file_at(input.files, "app.js")));
     });
 }
 
@@ -489,6 +493,7 @@ fn found_entry_point_follows_the_written_ones_under_its_own_name() {
             started_at: None,
             starts: Vec::new(),
             is_guess: false,
+            only_matches_pattern: false,
         }];
         let input = FreezeInput {
             options: &options,
@@ -621,6 +626,13 @@ fn second_loader_of_path_has_suffix() {
             public_paths_at(input.files, input.sources, "dep.ts"),
             expected
         );
+        let linkable_files = files_at(input.files, "dep.ts")
+            .into_iter()
+            .filter(|&file| is_linkable(input.files, file));
+        for file in linkable_files {
+            let is_text = input.sources.loader(file) == Loader::Text;
+            assert_eq!(input.sources.is_second_form(file), is_text);
+        }
     });
 }
 

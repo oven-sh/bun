@@ -9,6 +9,7 @@ import vm from "node:vm";
 import { IMPORTS_STREAMS, LOADS_STREAMS } from "./bundle";
 import type { Unit } from "./engine";
 import { ownFile } from "./home";
+import { idleParameter, stopAsyncFunctions, stopInsideOf, stopOf, textWithoutStops, WATCH_JOBS } from "./jobs";
 import {
   casePairs,
   evaluates,
@@ -252,6 +253,12 @@ function givesStack(n: Node) {
   for (let link = n; link; link = link.object ?? link.callee) if (link.optional) return false;
   return true;
 }
+const namesEval = (n: Node): boolean =>
+  n.type === "SequenceExpression"
+    ? namesEval(n.expressions.at(-1))
+    : n.object?.name === "globalThis"
+      ? !n.object.v && n.property.name === "eval"
+      : n.name === "eval" && !n.v;
 /** The names that a direct `eval` may declare for code that outlives the build. */
 function unboundAround(at: Node) {
   while (at.parent && !isFunction(at)) at = at.parent;
@@ -279,7 +286,7 @@ function privateAccessors(n: Node) {
 }
 
 function instrument(n: Node, source: string): string {
-  const text = instrumentUses(n, source);
+  const text = idleParameter(n, n.parent) ?? instrumentUses(n, source);
   return n.parent.savedKey && n.parent.key === n ? `__build_fieldKey(${n.parent.start},(${text}))` : text;
 }
 function instrumentUses(n: Node, source: string): string {
@@ -289,6 +296,8 @@ function instrumentUses(n: Node, source: string): string {
   const { callee } = n.parent;
   if (callee?.name === "eval" && !callee.v && n.parent.arguments[0] === n && n.type !== "SpreadElement")
     text = `__build_text((${text}),${[unboundAround(n), renamedFor(n.parent)?.map(p => p.key.name) ?? []].map(names => JSON.stringify(names))})`;
+  if (callee && namesEval(callee) && n.parent.arguments[0] === n && n.type !== "SpreadElement")
+    if (n.type !== "Literal" || text.includes("async")) text = `__build_async((${text}))`;
   if (givesStack(n)) text = `__build_stack((${text}))`;
   if (n.parent.type === "CatchClause" && n.parent.body === n && n.parent.param?.name)
     return `{__build_caught(${n.parent.param.name});${text}}`;
@@ -335,7 +344,10 @@ function instrumentParts(n: Node, source: string): string {
 
   const isBody = isFunction(n.parent) && n.parent.body === n;
   const stop =
-    isBody && (n.parent.async ? "__build_never()" : (n.parent.generator || n.parent.isForEngine) && "__outside()");
+    isBody &&
+    (n.parent.async
+      ? stopOf(n.parent, p => instrumentUses(p, source))
+      : (n.parent.generator || n.parent.isForEngine) && "__outside()");
   if (n.type === "BlockStatement") {
     const marker = isBody ? `/*@${n.parent.fn.id}*/` : "";
     const { fn, params } = n.parent;
@@ -872,18 +884,26 @@ export class Snapshot {
       }
       return roots[0][0];
     };
+    const never = (bindParameters?: () => void) => {
+      try {
+        bindParameters?.();
+      } catch {}
+      return ((stopped = true), new Promise(() => {}));
+    };
+    vm.runInContext(WATCH_JOBS, context)(never);
+    const originalEval = realm.eval;
     this.#texts.clear();
     if ((this.#evaluates ??= !this.parts && evaluates(this.text)))
       vm.runInContext(
         WATCH_FUNCTION,
         context,
-      )((text: string) =>
-        /\bimport\(/.test(text)
-          ? outside()
-          : this.source.includes(makerOf(text))
-            ? this.env(makerOf(text))()
-            : void this.#texts.add(text),
-      );
+      )((text: string) => {
+        if (/\bimport\(/.test(text)) return outside();
+        if (this.source.includes(makerOf(text))) return this.env(makerOf(text))();
+        this.#texts.add(text);
+        const stopping = stopInsideOf(text);
+        return stopping && originalEval(stopping);
+      });
     this.builtins = new Set();
     const counterparts = new Map<object, object>();
     for (const name of Object.getOwnPropertyNames(realm)) {
@@ -1114,7 +1134,9 @@ export class Snapshot {
           : // lodash tries out a Promise that it takes for native, which would end the snapshot.
             f === realm.Promise && !this.open
             ? "function Promise() {}"
-            : closures.has(f) && this.sourceOf(closures.get(f).fn, f),
+            : closures.has(f)
+              ? this.sourceOf(closures.get(f).fn, f)
+              : typeof f === "function" && textWithoutStops(f),
       __isBuiltin: isBuiltin,
       __types: types,
       __casePairs: casePairs,
@@ -1148,7 +1170,8 @@ export class Snapshot {
         for (const v of resultsOf(closures.get(f).fn.node)) this.#pending.add(v);
         this.postponed.set(f, inputsOf(this, f, this.#pending));
       },
-      __build_never: () => ((stopped = true), new Promise(() => {})),
+      __build_never: never,
+      __build_async: (text: unknown) => (realm.eval === originalEval ? stopAsyncFunctions(text) : text),
       // Its message may quote the instrumented text. And in a closed program, no bound function is a constructor.
       __build_caught: (e: unknown) => {
         const message = types.isNativeError(e) ? Object.getOwnPropertyDescriptor(e, "message")?.value : "";

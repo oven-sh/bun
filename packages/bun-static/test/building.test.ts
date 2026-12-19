@@ -58,9 +58,57 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
       "main.mjs": `
         const twice = new Function("x", "return 2 * x");
         async function start(count = process.argv.length) { console.log(twice(count)); }
+        start.constructor("f", "await 0; f()")(() => [].map(() => 0));
         start().catch(error => [].map(() => error));`,
     });
     await build(cwd);
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test.each([
+    "async function main(argv = process.argv.slice(2)) { step(); } main().catch(() => process.exit(1));",
+    "const main = async ({ env = process.env } = {}, ...rest) => step(); main();",
+    "async function open({ path }) {} open().catch(step);",
+    "async function* items() {} items().return().then(step);",
+    "async function* items() {} items().throw(1).catch(step);",
+    "{ const stack = new AsyncDisposableStack(); stack.defer(step); stack.defer(step); stack.disposeAsync(); }",
+    'eval("(async () => { await 0; step(); })()");',
+    '(0, eval)("async f => f(await 0)")(step);',
+    'Function("return async f => { await 0; f(process.argv); }")()(step);',
+    '(async () => {}).constructor("return process.argv")().then(step);',
+  ])("a promise job is left to run time: %s", async code => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `let count = 0; function step() { count++; }\n${code}\nsetImmediate(() => console.log(count));`,
+    });
+    const { stdout } = await build(cwd);
+    if (!code.includes('"')) expect(stdout).not.toContain("dynamic");
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test.each([
+    'String(eval("async (a, { b }) => a + b"))',
+    'String(Function("return async () => anonymous"))',
+    "String(AsyncDisposableStack.prototype.disposeAsync)",
+    'Function("return typeof anonymous + typeof (async () => {})")()',
+    '(() => { try { (0, eval)("async ({ a }) => { let a; }"); } catch (error) { return error.name; } })()',
+    '(() => { try { (0, eval)("null").a; } catch ({ message }) { return message; } })()',
+  ])("what stops at a promise job does not show: %s", async code => {
+    using cwd = tempDir("bun-static-building", { "main.mjs": `const seen = ${code};\nconsole.log(seen);` });
+    const { stdout } = await build(cwd);
+    if (code.includes("eval")) expect(stdout).not.toContain("dynamic");
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test("async functions that are only looked at, or are postponed, do not stop the snapshot", async () => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `import { ready } from "./ready.mjs"; console.log(await ready, facts.join());`,
+      "ready.mjs": `
+        async function load(env = process.env) { return typeof env; }
+        export const ready = load().catch(() => "failed");
+        const all = [async (a, { b }, [c] = [], d) => {}, async (...rest) => {}, (0, eval)("async ({ a }, b = 1) => await a")];
+        globalThis.facts = all.map(f => f.length);`,
+    });
+    expect((await build(cwd)).stdout).not.toContain("dynamic");
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
   });
 
@@ -80,8 +128,8 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
       "main.mjs": `
         import { type } from "node:os";
         const names = ["first", "second"];
-        async function open({ path }) {}
-        open().catch(() => { names[0] = "late"; names.push("later"); });
+        // The snapshot does not see this job coming.
+        (async () => {}).constructor("f", "await 0; f()")(() => { names[0] = "late"; names.push("later"); });
         console.log(type(), names[process.argv.length - 2], names.length);`,
     });
     expect((await build(cwd, ...flags)).stderr).toMatch(/starts on the engine[^]*inferred ownership/);

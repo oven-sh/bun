@@ -511,6 +511,8 @@ PathResolveModule getParent(VM& vm, JSGlobalObject* global, JSValue maybe_parent
     if (filename.isString()) {
         value.filename = filename.toString(global);
     }
+    if (auto* module = dynamicDowncast<JSCommonJSModule>(parent))
+        value.dirname = module->m_dirname.get();
     RELEASE_AND_RETURN(scope, value);
 }
 
@@ -556,6 +558,18 @@ static JSValue withGlobalPaths(JSGlobalObject* globalObject, JSArray* paths)
     return paths;
 }
 
+// Whether `filename` is a file in `dirname` with a query like `?a/b` behind it.
+static bool hasQueryWithSeparator(StringView filename, StringView dirname)
+{
+    const auto isSeparator = [](char16_t c) { return c == '/' || c == PLATFORM_SEP; };
+    unsigned name = dirname.length() + 1;
+    size_t query = filename.find('?', name);
+    if (query == notFound || dirname.isEmpty() || !filename.startsWith(dirname) || !isSeparator(filename[name - 1]))
+        return false;
+    size_t separator = filename.find(isSeparator, name);
+    return separator != notFound && separator > query;
+}
+
 JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String request, PathResolveModule parent)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -598,6 +612,14 @@ JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String reques
     if (parent.filename) {
         dirname = Bun::pathDirname(globalObject, parent.filename);
         RETURN_IF_EXCEPTION(scope, {});
+        if (parent.dirname && parent.dirname->length() < asString(dirname)->length()) [[unlikely]] {
+            String filename = parent.filename->value(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            String folder = parent.dirname->value(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (hasQueryWithSeparator(filename, folder))
+                dirname = parent.dirname;
+        }
     } else {
         dirname = jsString(vm, String("."_s));
     }

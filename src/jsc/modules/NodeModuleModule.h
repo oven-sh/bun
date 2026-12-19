@@ -29,6 +29,7 @@ struct PathResolveModule {
   JSString* filename = nullptr;
   /// Derive `paths` from `filename` if needed
   bool pathsArrayLazy = false;
+  JSC::JSString* dirname = nullptr;
 };
 JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String request, PathResolveModule parent);
 

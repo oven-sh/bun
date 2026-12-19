@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { realpathSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join } from "path";
+import { createRequire } from "module";
+import { dirname, join } from "path";
 import { pathToFileURL } from "url";
 
 const files = {
@@ -70,6 +71,7 @@ describe.concurrent("a file that is loaded with a query with a slash finds files
         path: module.path,
         paths: module.paths[0],
         lookup: require.resolve.paths("package")[0],
+        relativeLookups: [require.resolve.paths("./y.cjs"), require("module")._resolveLookupPaths("./y.cjs", module)],
         resolved: require.resolve("./y.cjs"),
         required: [require("./y.cjs"), module.require("./y.cjs"), createRequire(__filename)("./y.cjs")],
       };
@@ -90,6 +92,7 @@ describe.concurrent("a file that is loaded with a query with a slash finds files
     path: folder,
     paths: join(folder, "node_modules"),
     lookup: join(folder, "node_modules"),
+    relativeLookups: [[folder], [folder]],
     resolved: join(folder, "y.cjs"),
     required: ["y", "y", "y"],
   });
@@ -151,6 +154,12 @@ describe.concurrent("a file that is loaded with a query with a slash finds files
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.each(["?x.js", "?x/y.js", "file?x.js", "file?x/y.js"])("createRequire() takes %s for a path", name => {
+    using dir = tempDir("query-with-a-slash-path", { file: "" });
+    const path = join(String(dir), name);
+    expect(createRequire(path).resolve.paths("./y")).toEqual([dirname(path)]);
   });
 
   test("what a plugin and an error call the importer", async () => {

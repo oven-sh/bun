@@ -290,7 +290,7 @@ You can't:
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
 - Change `process.versions`, `process.release` or `process.isBun`
 
-The build has to see a replacement like `Date.now = fake` in your code. The same assignment inside an `eval` string throws.
+The build has to see a replacement like `Date.now = fake` in your code. The same assignment inside an `eval` string throws. So does one in a package that the executable loads from disk, unless [your own code assigns the same built-in](/compiler/libraries#packages-that-dont-work).
 
 If you replace `Promise` with one whose `all()` gives other results, assign it directly: `globalThis.Promise = Other`. If the build doesn't see the replacement, it takes `Promise.all([import("./a.js")])` to give the exports of `a.js`.
 

@@ -33,7 +33,28 @@ Adding to a built-in object is allowed. `core-js` 3, `reflect-metadata`, `regene
 
 That holds for packages that are compiled in, which is the default. If you leave `core-js` 3 or `graceful-fs` on disk with `--external`, it replaces a built-in method when it's loaded, and that throws. Packages that bring `graceful-fs` with them, such as `fs-extra` and `playwright-core`, do the same.
 
-Compile the package in instead. If `graceful-fs` has to stay on disk, add `process.cwd = process.cwd` to your own code. The build sees that line and lets `graceful-fs` replace the method.
+Compile the package in instead. If it has to stay on disk, assign each built-in that it replaces once in your own code. The build sees those lines and lets the package replace them. For `graceful-fs`, that's one line: `process.cwd = process.cwd`. For `next` 16, it's ten:
+
+```js builtins.js icon="/icons/javascript.svg"
+console.debug = console.debug;
+console.error = console.error;
+console.group = console.group;
+console.info = console.info;
+console.log = console.log;
+console.table = console.table;
+console.warn = console.warn;
+setImmediate = setImmediate;
+clearImmediate = clearImmediate;
+process.nextTick = process.nextTick;
+```
+
+Import the file from your own server, `import "./builtins.js"`, and build it with `next` left on disk:
+
+```bash terminal icon="terminal"
+bun compile ./server.ts --external next --aot-allow-code-from-disk
+```
+
+If a line is missing, the program throws `Cannot assign to console.error ...`. The error names only the built-in that was assigned, and a package may replace more than one. With `next` compiled in, you don't need any of these lines.
 
 These packages [hook the module loader](/compiler/compatibility#loader-hooks-and-the-module-cache). The build resolves your imports ahead of time, with or without `--no-aot`, so the hooks don't see them.
 

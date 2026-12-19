@@ -7904,6 +7904,14 @@ impl<'p, 's> Checker<'p, 's> {
             )
     }
 
+    /// True when both types are non-template, non-string-mapping primitives whose relation is O(1)
+    /// and cannot trigger recursive instantiation.
+    #[inline]
+    fn is_cheap_primitive_pair(&self, s: TypeId, t: TypeId) -> bool {
+        const CHEAP: u32 = tf::PRIMITIVE & !(tf::TEMPLATE_LITERAL | tf::STRING_MAPPING);
+        self.flags(s) & CHEAP != 0 && self.flags(t) & CHEAP != 0
+    }
+
     /// `typeArgumentsRelatedTo`
     pub(super) fn type_arguments_related_to<const REPORT: bool>(
         &mut self,
@@ -7917,54 +7925,66 @@ impl<'p, 's> Checker<'p, 's> {
             self.failed_type_argument = 0;
             return Ternary::FALSE;
         }
+        let len = sources.len().min(targets.len());
+        // Check cheap primitive arguments first when not reporting errors so mismatched
+        // discriminants (e.g. status codes) short-circuit before expanding deep conditional/mapped types.
+        let check_cheap_first = !REPORT && !self.in_variance_computation && len > 1;
         let mut result = Ternary::TRUE;
-        for i in 0..sources.len().min(targets.len()) {
-            // Covariant when the variance is unknown, which is while the variance of a recursive
-            // type is being computed.
-            let flags = variances.get(i).copied().unwrap_or(COVARIANT);
-            let variance = flags & VARIANCE_MASK;
-            // The type argument of an independent type parameter is never observed.
-            if variance == INDEPENDENT {
+        for cheap_only in [true, false] {
+            if !check_cheap_first && cheap_only {
                 continue;
             }
-            let (s, t) = (sources[i], targets[i]);
-            let related = if flags & UNMEASURABLE != 0 {
-                // Stricter than invariant: with `-?` in a mapped type, the outputs may be unrelated
-                // no matter how the inputs relate.
-                if r.relation == Relation::Identity {
-                    self.is_related_to(r, s, t, REC_BOTH)
+            for i in 0..len {
+                let (s, t) = (sources[i], targets[i]);
+                if check_cheap_first && self.is_cheap_primitive_pair(s, t) != cheap_only {
+                    continue;
+                }
+                // Covariant when the variance is unknown, which is while the variance of a recursive
+                // type is being computed.
+                let flags = variances.get(i).copied().unwrap_or(COVARIANT);
+                let variance = flags & VARIANCE_MASK;
+                // The type argument of an independent type parameter is never observed.
+                if variance == INDEPENDENT {
+                    continue;
+                }
+                let related = if flags & UNMEASURABLE != 0 {
+                    // Stricter than invariant: with `-?` in a mapped type, the outputs may be unrelated
+                    // no matter how the inputs relate.
+                    if r.relation == Relation::Identity {
+                        self.is_related_to(r, s, t, REC_BOTH)
+                    } else {
+                        Ternary::of(self.is_identical(s, t))
+                    }
                 } else {
-                    Ternary::of(self.is_identical(s, t))
-                }
-            } else {
-                if self.in_variance_computation && flags & UNRELIABLE != 0 {
-                    self.report_unreliable(s);
-                }
-                match variance {
-                    COVARIANT => self.is_related_to_ex::<REPORT>(r, s, t, REC_BOTH, state),
-                    CONTRAVARIANT => self.is_related_to_ex::<REPORT>(r, t, s, REC_BOTH, state),
-                    BIVARIANT => {
-                        let related = self.is_related_to(r, t, s, REC_BOTH);
-                        if related.holds() {
+                    if self.in_variance_computation && flags & UNRELIABLE != 0 {
+                        self.report_unreliable(s);
+                    }
+                    match variance {
+                        COVARIANT => self.is_related_to_ex::<REPORT>(r, s, t, REC_BOTH, state),
+                        CONTRAVARIANT => self.is_related_to_ex::<REPORT>(r, t, s, REC_BOTH, state),
+                        BIVARIANT => {
+                            let related = self.is_related_to(r, t, s, REC_BOTH);
+                            if related.holds() {
+                                related
+                            } else {
+                                self.is_related_to_ex::<REPORT>(r, s, t, REC_BOTH, state)
+                            }
+                        }
+                        _ => {
+                            let mut related = self.is_related_to_ex::<REPORT>(r, s, t, REC_BOTH, state);
+                            if related.holds() {
+                                related &= self.is_related_to_ex::<REPORT>(r, t, s, REC_BOTH, state);
+                            }
                             related
-                        } else {
-                            self.is_related_to_ex::<REPORT>(r, s, t, REC_BOTH, state)
                         }
                     }
-                    _ => {
-                        let mut related = self.is_related_to_ex::<REPORT>(r, s, t, REC_BOTH, state);
-                        if related.holds() {
-                            related &= self.is_related_to_ex::<REPORT>(r, t, s, REC_BOTH, state);
-                        }
-                        related
-                    }
+                };
+                if !related.holds() {
+                    self.failed_type_argument = i as u32;
+                    return Ternary::FALSE;
                 }
-            };
-            if !related.holds() {
-                self.failed_type_argument = i as u32;
-                return Ternary::FALSE;
+                result &= related;
             }
-            result &= related;
         }
         result
     }
@@ -8523,40 +8543,53 @@ impl<'p, 's> Checker<'p, 's> {
         // `getWidenedProperty` creates a symbol if the widened type is another one. Only a subtype relation tells them apart:
         // of the members of a union with `{}` that leaves `{}`, to which no object literal is a subtype.
         let distinguishes_widened = !r.relation.is_lenient();
-        for tp in &tm.shape().props {
-            if !excluded.is_empty() && excluded.contains(&tp.name)
-                || optionals_only && !tp.flags.contains(PropFlags::OPTIONAL)
-                || target_is_class && tp.name == known::prototype
-            {
-                cold_path();
+        let check_cheap_first = !REPORT && tm.shape().props.len() > 1;
+        for cheap_only in [true, false] {
+            if !check_cheap_first && cheap_only {
                 continue;
             }
-            let Some((sp, source_mapper)) =
-                self.property_of_source(source_lookup, &mut inherited, tp.name)
-            else {
-                continue;
-            };
-            let is_widened_copy =
-                distinguishes_widened && (sp.flags ^ tp.flags).contains(PropFlags::WIDEN);
-            if !is_widened_copy
-                && self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper))
-            {
-                continue;
+            for tp in &tm.shape().props {
+                if !excluded.is_empty() && excluded.contains(&tp.name)
+                    || optionals_only && !tp.flags.contains(PropFlags::OPTIONAL)
+                    || target_is_class && tp.name == known::prototype
+                {
+                    cold_path();
+                    continue;
+                }
+                let Some((sp, source_mapper)) =
+                    self.property_of_source(source_lookup, &mut inherited, tp.name)
+                else {
+                    continue;
+                };
+                let is_widened_copy =
+                    distinguishes_widened && (sp.flags ^ tp.flags).contains(PropFlags::WIDEN);
+                if !is_widened_copy
+                    && self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper))
+                {
+                    continue;
+                }
+                if check_cheap_first {
+                    let st = self.type_of_prop_as_read(sp, source_mapper);
+                    let tt = self.type_of_prop_as_read(tp, tm.mapper);
+                    if self.is_cheap_primitive_pair(st, tt) != cheap_only {
+                        continue;
+                    }
+                }
+                let related = self.property_related_to::<REPORT>(
+                    r,
+                    (printed, target),
+                    sp,
+                    |c| c.type_of_prop_as_read(sp, source_mapper),
+                    tp,
+                    tm.mapper,
+                    state,
+                    r.relation == Relation::Comparable,
+                );
+                if !related.holds() {
+                    return Ternary::FALSE;
+                }
+                result &= related;
             }
-            let related = self.property_related_to::<REPORT>(
-                r,
-                (printed, target),
-                sp,
-                |c| c.type_of_prop_as_read(sp, source_mapper),
-                tp,
-                tm.mapper,
-                state,
-                r.relation == Relation::Comparable,
-            );
-            if !related.holds() {
-                return Ternary::FALSE;
-            }
-            result &= related;
         }
         if REPORT {
             r.lacks_brought_members = lacks_brought_members;

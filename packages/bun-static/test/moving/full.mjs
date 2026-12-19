@@ -52,6 +52,16 @@ const cases = {
     for (let n = 0; n < 300000; n++) kept.push(n % 2 ? name + "." + n : `${n}:${name}`);
     assert(kept.at(-1) === [name, 299999].join(".") && kept.at(-2) === [299998, name].join(":"));
   },
+  "several appends to one long operand"() {
+    leave(512);
+    const [name, kept] = [textOf(1, 3008), []];
+    for (let n = 0; n < 300000; n++) {
+      let text = name;
+      for (let k = 0; k < 6; k++) text += "." + (n + k);
+      kept.push(text);
+    }
+    for (let n = 0; n < 300000; n += 9999) assert(kept[n] === [name, n, n + 1, n + 2, n + 3, n + 4, n + 5].join("."));
+  },
   doubling() {
     leave(256);
     for (let text of ["abc", "字".repeat(15)])

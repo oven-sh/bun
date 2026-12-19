@@ -142,6 +142,7 @@ OUTLINE B has_many_copies(P s, u64 length) {
   return copying_credit < 0 ? (long_sums.taken -= length - sizeof(Rope), true) : (copying_credit -= length, false);
 }
 INLINE B may_share_operands(void) { return marked_bytes > 128 << 20 || (STRESSING && stress.seed > 1); }
+INLINE B are_sums_kept(void) { return long_sums.seem_kept && may_share_operands(); }
 INLINE B is_shared_operand(P s, u64 length) { return UNLIKELY(may_share_operands()) && LEN(s) > 2 * MAX_COPIED && has_many_copies(s, length); }
 static P as_piece(P s) {
   if (suits_piece(s)) return unowned(s);
@@ -153,6 +154,10 @@ static P as_piece(P s) {
 static B is_ripe(P rope) {
   static u64 random;
   if (is_draft(rope)) return is_compressed(rope) && (!suits_rope(LEN(rope)) || is_at_hand(rope));
+  // A short one shares an operand with many others, which a few more sums should not undo. See "has_many_copies".
+  if (P piece = rope; UNLIKELY(LEN(rope) <= MAX_SMALL))
+    for (u32 sums = std::min<u32>(LEN(rope) / 64, 24); sums; sums--)
+      if (!is_sum(piece = R_P(is_sum(R_P(ROPE(piece)->left)) ? ROPE(piece)->left : ROPE(piece)->right))) return false;
   // "kind" counts those sums. Without a second one, a buffer is worth more, since nothing else would take its room.
   P earlier = R_P(is_sum(R_P(ROPE(rope)->left)) ? ROPE(rope)->left : ROPE(rope)->right);
   ROPE(rope)->kind += ROPE(rope)->kind < 2;

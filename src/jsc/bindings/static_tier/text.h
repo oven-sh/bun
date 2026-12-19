@@ -123,6 +123,7 @@ INLINE void str_copy(P to, u64 at, P from) {
   else copy_range(DATA(to) + (at << IS_WIDE(to)), IS_WIDE(to), from, 0, LEN(from));
 }
 constexpr u32 MAX_OUTGROWN = 3;
+INLINE B are_sums_kept(void);
 // Where a sum goes. Its main operand is flat, and gives it "middle" characters.
 struct Growth {
   P main;
@@ -143,6 +144,8 @@ struct Growth {
   ALWAYS_INLINE void move(auto make) {
     // Text that is wrapped twice seldom goes on growing. A huge one that grows by a sixth has paid for its copy.
     u64 room = !growing || (length > 32 * HUGE_TEXT && 6 * (before + after) >= middle) ? 0 : length >= MAX_LENGTH / 2 ? i64_max(MAX_LENGTH - 1 - length, 0) : before && !front && LEN(buffer) == EXTRA(buffer) >> 3 ? length / 8 : length;
+    // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
+    if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
     ((Sequence*)buffer)->data += front << wide, EXTRA(buffer) |= (length + room - front) << 3 | BUFFER, LEN(buffer) = length, data = DATA(buffer);
   }

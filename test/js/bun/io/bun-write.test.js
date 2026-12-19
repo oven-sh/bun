@@ -2783,6 +2783,97 @@ describe.skipIf(!isLinux).concurrent("Bun.write() to a pipe that is full", () =>
   });
 });
 
+// Bun writes less than 256 KB on the JS thread, and leaves the rest to another one when the pipe is full.
+describe.skipIf(isWindows).concurrent("Bun.write() of more than a pipe holds", () => {
+  const script = `Array.from({ length: 9000 }, (_, i) => i + " \u00e9 \u6f22\u5b57 \u{1f600}\\n").join("")`;
+  const text = Array.from({ length: 9000 }, (_, i) => i + " \u00e9 \u6f22\u5b57 \u{1f600}\n").join("");
+  const expected = Buffer.from(text);
+
+  /** What arrives until `write` is settled, and how much had arrived when the pipe first had no writer. */
+  async function arrivesDuring(write, reader) {
+    const chunks = [];
+    const page = Buffer.alloc(5000);
+    let arrived = 0;
+    let end;
+    for (let isLast = false; ; await Bun.sleep(1)) {
+      try {
+        for (let n; (n = fs.readSync(reader, page)); arrived += n) chunks.push(Buffer.from(page.subarray(0, n)));
+        end ??= arrived;
+      } catch (error) {
+        if (error.code !== "EAGAIN") throw error;
+      }
+      if (isLast) return { bytes: Buffer.concat(chunks), end: end ?? arrived };
+      isLast = Bun.peek.status(write) !== "pending";
+    }
+  }
+
+  it("has more than fits, and little enough", () => {
+    using dir = tempDir("bun-write-pipe", {});
+    using fifo = openFifo(String(dir));
+    expect(expected.length).toBeGreaterThan(2 * fill(fifo.writer));
+    expect(expected.length).toBeLessThan(256 * 1024);
+  });
+
+  describe.each([
+    ["a string", text],
+    ["bytes", new Uint8Array(expected)],
+  ])("%s", (_, data) => {
+    it.each([
+      ["a path", fifo => Bun.write(fifo.path, data)],
+      ["Bun.file(path)", fifo => Bun.write(Bun.file(fifo.path), data)],
+      ["Bun.file(path).write()", fifo => Bun.file(fifo.path).write(data)],
+    ])("to %s", async (_, start) => {
+      using dir = tempDir("bun-write-pipe", {});
+      using fifo = openFifo(String(dir));
+      fifo.close(fifo.writer);
+      const write = start(fifo);
+      const { bytes, end } = await arrivesDuring(write, fifo.reader);
+      expect(await write).toBe(expected.length);
+      expect(bytes.equals(expected)).toBe(true);
+      expect(end).toBe(expected.length);
+    });
+
+    it("to a descriptor", async () => {
+      using dir = tempDir("bun-write-pipe", {});
+      using fifo = openFifo(String(dir));
+      const write = Bun.write(Bun.file(fifo.writer), data);
+      const { bytes } = await arrivesDuring(write, fifo.reader);
+      expect(await write).toBe(expected.length);
+      expect(bytes.equals(expected)).toBe(true);
+    });
+  });
+
+  it("to a path, of bytes that change after the call", async () => {
+    using dir = tempDir("bun-write-pipe", {});
+    using fifo = openFifo(String(dir));
+    const data = new Uint8Array(expected);
+    const write = Bun.write(fifo.path, data);
+    data.fill(0);
+    const { bytes } = await arrivesDuring(write, fifo.reader);
+    expect(await write).toBe(expected.length);
+    expect(bytes.equals(expected)).toBe(true);
+  });
+
+  // Bun makes an ordinary pipe non-blocking when the program uses `process.stdout`, and opens a path that way itself.
+  it.each([
+    ["Bun.stdout, after process.stdout.isTTY", `process.stdout.isTTY; const to = Bun.stdout;`],
+    ["Bun.stdout, after Bun.stdout.writer()", `Bun.stdout.writer(); const to = Bun.stdout;`],
+    ["/dev/stdout", `const to = "/dev/stdout";`],
+  ])("to %s, an ordinary pipe", async (_, to) => {
+    const write = `${to} const data = ${script}; process.stderr.write(String(await Bun.write(to, data)));`;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `"$BUN" -e "$WRITE" | { sleep 0.5; cat; }`],
+      env: { ...bunEnv, BUN: bunExe(), WRITE: write },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [bytes, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe(String(expected.length));
+    expect(expected.equals(bytes)).toBe(true);
+    expect(exitCode).toBe(0);
+  });
+});
+
 // Windows does not allow a colon in the name of a directory.
 it
   .skipIf(isWindows)

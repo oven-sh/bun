@@ -23,6 +23,8 @@ use bun_core::{
     strings,
 };
 use bun_http_types::MimeType::MimeType;
+#[cfg(not(windows))]
+use bun_io::fd_wait::JobFd;
 use bun_jsc::{EncodedSliceJsc as _, StringJsc as _, bun_string_jsc};
 use bun_ptr::RefPtr;
 use bun_sys::{self, Fd};
@@ -3404,6 +3406,8 @@ pub(crate) fn write_file_internal(
 
     // If you're doing Bun.write(), try to go fast by writing short input on the main thread.
     // This is a heuristic, but it's a good one.
+    #[cfg(not(windows))]
+    let mut unfinished = None;
     {
         let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(ref p) if !is_s3_path(p))
             || (matches!(*path_or_blob, PathOrBlob::Blob(ref b)
@@ -3412,38 +3416,24 @@ pub(crate) fn write_file_internal(
                         && matches!(b.store().expect("infallible: store present").data, store::Data::File(ref f)
                             if bun_core::kind_from_mode(f.mode()) == bun_core::FileKind::File))));
         if fast_path_ok && let Some(pathlike) = destination {
+            let mut short_write = ShortWrite::NotStarted;
             if data.is_string() {
                 let len = data.get_length(cx.global())?;
                 if len < 256 * 1024 {
                     let str = data.to_bun_string(cx.global())?;
-                    let result = if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-                        write_string_to_file_fast::<true>(cx.global(), pathlike, &str)
-                    } else {
-                        write_string_to_file_fast::<false>(cx.global(), pathlike, &str)
-                    };
-                    if let Some(result) = result {
-                        return Ok(result);
-                    }
+                    short_write = write_bytes_to_file_fast(cx.global(), pathlike, &str.to_utf8());
                 }
             } else if let Some(buffer_view) = data.as_array_buffer(cx.global()) {
                 if buffer_view.byte_len < 256 * 1024 {
-                    let result = if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-                        write_bytes_to_file_fast::<true>(
-                            cx.global(),
-                            pathlike,
-                            buffer_view.byte_slice(),
-                        )
-                    } else {
-                        write_bytes_to_file_fast::<false>(
-                            cx.global(),
-                            pathlike,
-                            buffer_view.byte_slice(),
-                        )
-                    };
-                    if let Some(result) = result {
-                        return Ok(result);
-                    }
+                    short_write =
+                        write_bytes_to_file_fast(cx.global(), pathlike, buffer_view.byte_slice());
                 }
+            }
+            match short_write {
+                ShortWrite::Settled(promise) => return Ok(promise),
+                ShortWrite::NotStarted => {}
+                #[cfg(not(windows))]
+                ShortWrite::Unfinished(write) => unfinished = Some(write),
             }
         }
     }
@@ -3473,6 +3463,13 @@ pub(crate) fn write_file_internal(
             b.dupe()
         }
     };
+
+    #[cfg(not(windows))]
+    if let Some(unfinished) = unfinished
+        && let Some(destination) = destination_blob.store.get().clone()
+    {
+        return Ok(write_file::WriteFile::finish(destination, unfinished, cx));
+    }
 
     // TODO: implement a writev() fast path
     let mut source_blob: Blob = 'brk: {
@@ -3866,185 +3863,92 @@ fn forget_size_of_file(blob: &Blob) {
 
 const WRITE_PERMISSIONS: bun_sys::Mode = 0o664;
 
-// The `*_to_file_fast` functions return the promise, or `None` for a write that has to be asynchronous.
-
-#[cfg(windows)]
-fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
-    global_this: &JSGlobalObject,
-    pathlike: &PathOrFileDescriptor,
-    str: &BunString,
-) -> Option<JSValue> {
-    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8())
+/// What became of a short write on the JS thread.
+enum ShortWrite {
+    /// The promise.
+    Settled(JSValue),
+    /// Nothing is written.
+    NotStarted,
+    /// The file has no room for the rest at the moment.
+    #[cfg(not(windows))]
+    Unfinished(write_file::Unfinished),
 }
 
 #[cfg(windows)]
-fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
+fn write_bytes_to_file_fast(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
-) -> Option<JSValue> {
+) -> ShortWrite {
     // `write_file_with_empty_source_to_destination` is synchronous too.
     (!bytes.is_empty())
         .then(|| write_file::WriteFile::start_small(pathlike, bytes, global_this))
         .flatten()
+        .map_or(ShortWrite::NotStarted, ShortWrite::Settled)
 }
 
 #[cfg(not(windows))]
-fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
-    global_this: &JSGlobalObject,
-    pathlike: &PathOrFileDescriptor,
-    str: &BunString,
-) -> Option<JSValue> {
-    let (lent, opened);
-    let file: &bun_sys::File = if !NEEDS_OPEN {
-        lent = pathlike.fd();
-        bun_sys::File::borrow(&lent)
-    } else {
-        let mut file_path = bun_paths::Path::new();
-        match bun_sys::open(
-            pathlike.path().slice_z(&mut file_path),
-            // we deliberately don't use O_TRUNC here
-            // it's a perf optimization
-            bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
-            WRITE_PERMISSIONS,
-        ) {
-            bun_sys::Result::Ok(result) => {
-                opened = bun_sys::CloseOnDrop::new(result);
-                node::fs::note_opened_for_write(pathlike.path().slice(), true);
-                &opened
-            }
-            bun_sys::Result::Err(err) => {
-                if err.get_errno() == bun_sys::E::ENOENT {
-                    return None;
-                }
-                return Some(
-                    JSPromise::rejected_promise(
-                        global_this,
-                        err.with_path(pathlike.path().slice()).to_js(global_this),
-                    )
-                    .to_js(),
-                );
-            }
-        }
-    };
-
-    // scopeguard's closure captures borrows at construction, conflicting
-    // with later `written += ...` / `truncate = false`. Route through `Cell`
-    // so the guard and the loop body share `&Cell<_>` (no mutable-borrow conflict).
-    let truncate = core::cell::Cell::new(NEEDS_OPEN);
-    let written = core::cell::Cell::new(0usize);
-
-    // we only truncate if it's a path
-    // if it's a file descriptor, we assume they want manual control over that behavior
-    scopeguard::defer! {
-        if truncate.get() {
-            let _ = bun_sys::ftruncate(file.fd(), i64::try_from(written.get()).expect("int cast"));
-        }
-    }
-
-    if !str.is_empty() {
-        let decoded = str.to_utf8();
-        let mut remain = decoded.slice();
-        while !remain.is_empty() {
-            match bun_sys::write(file.fd(), remain) {
-                bun_sys::Result::Ok(res) => {
-                    written.set(written.get() + res);
-                    remain = &remain[res..];
-                    if res == 0 {
-                        break;
-                    }
-                }
-                bun_sys::Result::Err(err) => {
-                    truncate.set(false);
-                    if err.get_errno() == bun_sys::E::EAGAIN {
-                        return None;
-                    }
-                    let err_js = if !NEEDS_OPEN {
-                        err.to_js(global_this)
-                    } else {
-                        err.with_path(pathlike.path().slice()).to_js(global_this)
-                    };
-                    return Some(JSPromise::rejected_promise(global_this, err_js).to_js());
-                }
-            }
-        }
-    }
-
-    Some(JSPromise::resolved_promise_value(
-        global_this,
-        JSValue::js_number(written.get() as f64),
-    ))
-}
-
-#[cfg(not(windows))]
-fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
+fn write_bytes_to_file_fast(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
-) -> Option<JSValue> {
-    let (lent, opened);
-    let file: &bun_sys::File = if !NEEDS_OPEN {
-        lent = pathlike.fd();
-        bun_sys::File::borrow(&lent)
-    } else {
-        let mut file_path = bun_paths::Path::new();
-        match bun_sys::open(
-            pathlike.path().slice_z(&mut file_path),
-            bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
-            WRITE_PERMISSIONS,
-        ) {
-            bun_sys::Result::Ok(result) => {
-                opened = bun_sys::CloseOnDrop::new(result);
-                node::fs::note_opened_for_write(pathlike.path().slice(), true);
-                &opened
-            }
-            bun_sys::Result::Err(err) => {
-                if err.get_errno() == bun_sys::E::ENOENT {
-                    return None;
+) -> ShortWrite {
+    let rejected = |err: bun_sys::Error| {
+        let err_js = match pathlike {
+            PathOrFileDescriptor::Fd(_) => err.to_js(global_this),
+            PathOrFileDescriptor::Path(path) => err.with_path(path.slice()).to_js(global_this),
+        };
+        ShortWrite::Settled(JSPromise::rejected_promise(global_this, err_js).to_js())
+    };
+    let file = match pathlike {
+        PathOrFileDescriptor::Fd(fd) => JobFd::Borrowed(*fd),
+        PathOrFileDescriptor::Path(path) => {
+            let mut file_path = bun_paths::Path::new();
+            match bun_sys::File::open(
+                path.slice_z(&mut file_path),
+                // we deliberately don't use O_TRUNC here
+                // it's a perf optimization
+                bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
+                WRITE_PERMISSIONS,
+            ) {
+                Ok(file) => {
+                    node::fs::note_opened_for_write(path.slice(), true);
+                    JobFd::opened(file)
                 }
-                return Some(
-                    JSPromise::rejected_promise(
-                        global_this,
-                        err.with_path(pathlike.path().slice()).to_js(global_this),
-                    )
-                    .to_js(),
-                );
+                Err(err) if err.get_errno() == bun_sys::E::ENOENT => return ShortWrite::NotStarted,
+                Err(err) => return rejected(err),
             }
         }
     };
 
-    let truncate = NEEDS_OPEN;
     let mut written: usize = 0;
-
-    let mut remain = bytes;
-    while !remain.is_empty() {
-        match bun_sys::write(file.fd(), remain) {
-            bun_sys::Result::Ok(res) => {
-                written += res;
-                remain = &remain[res..];
-                if res == 0 {
-                    break;
-                }
+    let mut is_full = false;
+    while written < bytes.len() {
+        match bun_sys::write(file.get(), &bytes[written..]) {
+            Ok(0) => break,
+            Ok(wrote) => written += wrote,
+            Err(err) if err.get_errno() == bun_sys::E::EAGAIN => {
+                is_full = true;
+                break;
             }
-            bun_sys::Result::Err(err) => {
-                if err.get_errno() == bun_sys::E::EAGAIN {
-                    return None;
-                }
-                let err_js = if !NEEDS_OPEN {
-                    err.to_js(global_this)
-                } else {
-                    err.with_path(pathlike.path().slice()).to_js(global_this)
-                };
-                return Some(JSPromise::rejected_promise(global_this, err_js).to_js());
-            }
+            Err(err) => return rejected(err),
         }
     }
 
-    if truncate {
-        let _ = bun_sys::ftruncate(file.fd(), i64::try_from(written).expect("int cast"));
+    // we only truncate if it's a path
+    // if it's a file descriptor, we assume they want manual control over that behavior
+    if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
+        let _ = bun_sys::ftruncate(file.get(), i64::try_from(written).expect("int cast"));
     }
 
-    Some(JSPromise::resolved_promise_value(
+    if is_full {
+        return ShortWrite::Unfinished(write_file::Unfinished {
+            file,
+            written,
+            rest: bytes[written..].to_vec(),
+        });
+    }
+    ShortWrite::Settled(JSPromise::resolved_promise_value(
         global_this,
         JSValue::js_number(written as f64),
     ))

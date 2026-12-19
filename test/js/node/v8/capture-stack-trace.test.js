@@ -2549,6 +2549,19 @@ const captureInContextRows = {
      [here({}), here([]), here(1), here("here"), here(null)]`,
     ["    at here", "    at here", "    at here", "    at here", "    at here"],
   ],
+  // V8 looks for a plain function only. A call through each of these has the frame of the function below it.
+  "a bound function or a Proxy of a function as the second argument": [
+    `function through(wrap, readsName) {
+       let caller;
+       function inner() { const e = new Error("m"); Error.captureStackTrace(e, caller); return e; }
+       caller = wrap(inner);
+       if (readsName) caller.name;
+       function outer() { return caller(); }
+       return outer()${firstTwoLines}[1];
+     }
+     [through(fn => fn.bind(null)), through(fn => fn.bind(null), true), through(fn => new Proxy(fn, {}))]`,
+    ["    at inner", "    at inner", "    at inner"],
+  ],
   "two captures": [
     `const e = new Error("m"); Error.captureStackTrace(e); Error.captureStackTrace(e); e.stack.split("\\n")[0]`,
     "Error: m",
@@ -2723,9 +2736,9 @@ test("the Error.captureStackTrace of a node:vm context formats a target of anoth
   ).toEqual(["hook function", "hook function"]);
 });
 
-// V8 looks for the second argument on the stack only when it is a function. kafka-node passes `this` from the
-// constructor of an error.
-test("Error.captureStackTrace keeps every frame for a second argument that is no function", () => {
+// V8 looks for the second argument on the stack only when it is a function that is not bound. kafka-node passes
+// `this` from the constructor of an error.
+test("Error.captureStackTrace keeps every frame for a second argument that V8 does not look for", () => {
   const secondLine = stack => stack.split("\n")[1]?.replace(/ \(.*\)$/, "");
   function here(target, caller) {
     Error.captureStackTrace(target, caller);
@@ -2751,6 +2764,29 @@ test("Error.captureStackTrace keeps every frame for a second argument that is no
     }
   }
   expect(secondLine(new ErrorThatPassesItself().stack)).toBe("    at new ErrorThatPassesItself");
+
+  // A call through a bound function, a Proxy or a function of a ShadowRealm has the frame of the function below it.
+  const wrapInShadowRealm = new ShadowRealm().evaluate("fn => () => fn()");
+  function through(wrap, makeTarget, readsName) {
+    let caller;
+    function inner() {
+      const target = makeTarget();
+      Error.captureStackTrace(target, caller);
+      return target.stack;
+    }
+    caller = wrap(inner);
+    if (readsName) caller.name;
+    return secondLine(caller());
+  }
+  for (const makeTarget of [() => ({}), () => new Error("m"), errorThatWasRead]) {
+    expect([
+      through(fn => fn.bind(null), makeTarget),
+      through(fn => fn.bind(null), makeTarget, true),
+      through(fn => fn.bind(null).bind(null), makeTarget),
+      through(fn => new Proxy(fn, {}), makeTarget),
+      through(wrapInShadowRealm, makeTarget),
+    ]).toEqual(["    at inner", "    at inner", "    at inner", "    at inner", "    at inner"]);
+  }
 
   // A function that is not on the stack still selects no frame.
   expect(here({}, function notOnTheStack() {})).toBeUndefined();

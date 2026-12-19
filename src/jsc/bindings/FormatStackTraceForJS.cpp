@@ -14,9 +14,11 @@
 #include "JavaScriptCore/ExceptionScope.h"
 #include "JavaScriptCore/Identifier.h"
 #include "JavaScriptCore/JSArray.h"
+#include "JavaScriptCore/JSBoundFunction.h"
 #include "JavaScriptCore/JSCast.h"
 #include "JavaScriptCore/JSCJSValue.h"
 #include "JavaScriptCore/JSObject.h"
+#include "JavaScriptCore/JSRemoteFunction.h"
 #include "JavaScriptCore/JSString.h"
 #include "JavaScriptCore/StackFrame.h"
 #include "JavaScriptCore/VM.h"
@@ -865,9 +867,9 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     }
 
     JSC::JSObject* errorObject = objectArg.asCell()->getObject();
-    // Like V8 and JavaScriptCore, a second argument that is not callable selects no frame: https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/builtins/builtins-error.cc#L41
+    // Like V8, only a function selects a frame, and a bound function, a function of a ShadowRealm or a Proxy is none: https://github.com/nodejs/node/blob/b7e6a5d37e7a14ef0f2cc95214b95d66c4081415/deps/v8/src/builtins/builtins-error.cc#L41
     JSC::JSValue caller = callFrame->argument(1);
-    if (!caller.isCallable())
+    if (!caller.isCallable() || caller.inherits<JSC::JSBoundFunction>() || caller.inherits<JSC::JSRemoteFunction>() || asObject(caller)->type() == JSC::ProxyObjectType)
         caller = JSC::jsUndefined();
 
     size_t stackTraceLimit = lexicalGlobalObject->stackTraceLimit().value_or(DEFAULT_ERROR_STACK_TRACE_LIMIT);

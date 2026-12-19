@@ -585,6 +585,20 @@ describe("fork() IPC", () => {
 });
 
 describe("spawn()", () => {
+  it.each(["no-such-program", "./no-such-program"])("has Node's message for the missing %s", async file => {
+    const [error] = await once(spawn(file), "error");
+    expect(error.message).toBe(`spawn ${file} ENOENT`);
+    expect(error.stack.split("\n")[0]).toBe(`Error: spawn ${file} ENOENT`);
+  });
+
+  it.skipIf(isWindows)("has Node's messages for a file that can't be run", async () => {
+    using dir = tempDir("spawn-message", { file: "" });
+    const file = path.join(String(dir), "file");
+    const [error] = await once(spawn(file), "error");
+    expect(error.message).toBe(`spawn ${file} EACCES`);
+    expect(() => spawn(path.join(file, "below"))).toThrow(/^spawn ENOTDIR$/);
+  });
+
   it("should spawn a process", () => {
     const child = spawn("bun", ["-v"]);
     expect(!!child).toBe(true);

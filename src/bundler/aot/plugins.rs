@@ -555,6 +555,7 @@ unsafe fn create_record(
         range: Range::NONE,
         original_target: Target::Bun,
         loader: None,
+        key_loader: None,
     }
 }
 

@@ -122,7 +122,7 @@ impl HotReloadEvent {
             .client
             .invalidate(changed_file_paths, entry_points);
 
-        if entry_points.set.count() == 0 {
+        if entry_points.is_empty() {
             bun_core::debug_warn!("nothing to bundle");
             if !changed_file_paths.is_empty() {
                 bun_core::debug_warn!(
@@ -225,7 +225,7 @@ impl PendingReloadEvent {
         let mut entry_points = EntryPointList::default();
         let timer = dev.process_reload_events(&mut entry_points);
 
-        if entry_points.set.count() == 0 {
+        if entry_points.is_empty() {
             return;
         }
 

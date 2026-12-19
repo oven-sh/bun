@@ -512,12 +512,21 @@ pub mod bv2_impl {
         #[derive(Default)]
         pub struct EntryPointList {
             pub set: bun_collections::StringArrayHashMap<EntryPointFlags>,
+            /// The modules with a key loader (see `ModuleMap`). `set` has the others.
+            pub keyed: Vec<KeyedEntryPoint>,
+        }
+        pub struct KeyedEntryPoint {
+            pub path: Box<[u8]>,
+            pub loader: bun_ast::Loader,
+            pub flags: EntryPointFlags,
         }
         impl EntryPointList {
             pub fn empty() -> Self {
-                Self {
-                    set: bun_collections::StringArrayHashMap::new(),
-                }
+                Self::default()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.set.is_empty() && self.keyed.is_empty()
             }
         }
 
@@ -1102,6 +1111,8 @@ pub mod bv2_impl {
                 pub original_target: Target,
                 /// Set for the html file of a dev server route, see `BundleV2::requested_file_loader`.
                 pub(crate) loader: Option<Loader>,
+                /// The key loader of a dev server entry point. An import's key loader is in its import record.
+                pub(crate) key_loader: Option<Loader>,
             }
 
             /// Mirrors `JSBundler.Resolve.Value.success` payload.
@@ -3118,6 +3129,7 @@ pub mod bv2_impl {
                     entry_point,
                     self.transpiler.options.target,
                     None,
+                    None,
                     Some(self.graph.entry_points.len()),
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
@@ -3148,6 +3160,7 @@ pub mod bv2_impl {
                     if !self.enqueue_entry_point_on_resolve_plugin_if_needed(
                         file,
                         self.transpiler.options.target,
+                        None,
                         None,
                         Some(slot as usize),
                     ) {
@@ -3299,8 +3312,10 @@ pub mod bv2_impl {
             } else {
                 record.original_target
             };
-            // A file that a plugin resolved the record to instead keeps its own loader.
-            let loader = record.loader.filter(|_| path.text == record.specifier);
+            // A file that a plugin resolved the record to instead keeps its own loader and has no key.
+            let same_file = path.text == record.specifier;
+            let loader = record.loader.filter(|_| same_file);
+            let key_loader = record.key_loader.filter(|_| same_file);
             let mut made_by_import = false;
             let source_index = match self.enqueue_entry_item_impl(
                 answer,
@@ -3308,7 +3323,7 @@ pub mod bv2_impl {
                 target,
                 loader,
                 EntryPathSource::OnResolvePlugin,
-                None,
+                key_loader,
             ) {
                 Ok(Some(source_index)) => {
                     // It takes the place held for it, not the end of the list.
@@ -3316,7 +3331,10 @@ pub mod bv2_impl {
                     source_index
                 }
                 // An import made the module first. It is an entry point too.
-                Ok(None) => match self.path_to_source_index_map(target).get_path(&path) {
+                Ok(None) => match self
+                    .path_to_source_index_map(target)
+                    .get_keyed(&path, key_loader)
+                {
                     Some(source_index) => {
                         made_by_import = true;
                         source_index
@@ -3352,16 +3370,22 @@ pub mod bv2_impl {
         ) -> Result<(), Error> {
             self.enqueue_entry_points_common()?;
 
-            let num_entry_points = files.set.count();
+            let num_entry_points = files.set.count() + files.keyed.len();
             self.graph.entry_points.reserve(num_entry_points);
             self.graph
                 .input_files
                 .ensure_unused_capacity(num_entry_points)?;
 
             debug_assert_eq!(files.set.keys().len(), files.set.values().len());
-            for (abs_path, flags) in files.set.keys().iter().zip(files.set.values().iter()) {
+            let bare = (files.set.keys().iter())
+                .zip(files.set.values())
+                .map(|(abs_path, flags)| (&**abs_path, None::<Loader>, *flags));
+            let keyed =
+                (files.keyed.iter()).map(|entry| (&*entry.path, Some(entry.loader), entry.flags));
+            for (abs_path, key_loader, flags) in bare.chain(keyed) {
                 let server_target = self.transpiler.options.target;
-                let client_loader = flags.html().then_some(Loader::Html);
+                // A module with a key loader is built by that loader in each graph.
+                let client_loader = key_loader.or(flags.html().then_some(Loader::Html));
 
                 struct TargetCheck {
                     should_dispatch: bool,
@@ -3377,12 +3401,12 @@ pub mod bv2_impl {
                     TargetCheck {
                         should_dispatch: flags.server(),
                         target: server_target,
-                        loader: None,
+                        loader: key_loader,
                     },
                     TargetCheck {
                         should_dispatch: flags.ssr(),
                         target: Target::ServerComponentsSsr,
-                        loader: None,
+                        loader: key_loader,
                     },
                 ];
 
@@ -3393,6 +3417,7 @@ pub mod bv2_impl {
                             abs_path,
                             target_info.target,
                             target_info.loader,
+                            key_loader,
                             None,
                         ) {
                             any_plugin_matched = true;
@@ -3425,7 +3450,7 @@ pub mod bv2_impl {
                                     bake::Graph::Server
                                 },
                                 abs_path,
-                                None,
+                                key_loader,
                                 log,
                                 std::ptr::from_mut(self),
                             )
@@ -3437,11 +3462,13 @@ pub mod bv2_impl {
 
                 if flags.client() {
                     'brk: {
-                        let Some(source_index) = self.enqueue_entry_item(
+                        let Some(source_index) = self.enqueue_entry_item_impl(
                             &resolved,
                             true,
                             Target::Browser,
                             client_loader,
+                            EntryPathSource::Resolver,
+                            key_loader,
                         )?
                         else {
                             break 'brk;
@@ -3457,19 +3484,23 @@ pub mod bv2_impl {
                     }
                 }
                 if flags.server() {
-                    let _ = self.enqueue_entry_item(
+                    let _ = self.enqueue_entry_item_impl(
                         &resolved,
                         true,
                         self.transpiler.options.target,
-                        None,
+                        key_loader,
+                        EntryPathSource::Resolver,
+                        key_loader,
                     )?;
                 }
                 if flags.ssr() {
-                    let _ = self.enqueue_entry_item(
+                    let _ = self.enqueue_entry_item_impl(
                         &resolved,
                         true,
                         Target::ServerComponentsSsr,
-                        None,
+                        key_loader,
+                        EntryPathSource::Resolver,
+                        key_loader,
                     )?;
                 }
             }
@@ -3496,9 +3527,9 @@ pub mod bv2_impl {
                     bake::Side::Server => self.transpiler.options.target,
                 };
 
-                if self
-                    .enqueue_entry_point_on_resolve_plugin_if_needed(abs_path, target, None, None)
-                {
+                if self.enqueue_entry_point_on_resolve_plugin_if_needed(
+                    abs_path, target, None, None, None,
+                ) {
                     continue;
                 }
 
@@ -4929,11 +4960,13 @@ pub mod bv2_impl {
                         else {
                             return;
                         };
-                        let Ok(source_index) = this.enqueue_entry_item(
+                        let Ok(source_index) = this.enqueue_entry_item_impl(
                             &resolved,
                             true,
                             target,
                             resolve.import_record.loader,
+                            EntryPathSource::Resolver,
+                            resolve.import_record.key_loader,
                         ) else {
                             return;
                         };
@@ -5686,6 +5719,7 @@ pub mod bv2_impl {
                         range: import_record.range,
                         original_target,
                         loader: None,
+                        key_loader: None,
                     });
                     return true;
                 }
@@ -5695,12 +5729,14 @@ pub mod bv2_impl {
         }
 
         /// `loader`: see `requested_file_loader`.
+        /// `key_loader`: the key loader of a dev server module that has one (see `ModuleMap`).
         /// `slot`: the place in `graph.entry_points` held for the module of the answer. `None`: the end.
         pub(crate) fn enqueue_entry_point_on_resolve_plugin_if_needed(
             &mut self,
             entry_point: &[u8],
             target: options::Target,
             loader: Option<Loader>,
+            key_loader: Option<Loader>,
             slot: Option<usize>,
         ) -> bool {
             if let Some(plugins) = self.plugins() {
@@ -5727,6 +5763,7 @@ pub mod bv2_impl {
                         range: bun_ast::Range::NONE,
                         original_target: target,
                         loader,
+                        key_loader,
                     });
                     return true;
                 }

@@ -243,6 +243,7 @@ pub(crate) fn memory_cost_detailed(dev: &DevServer) -> MemoryCost {
         TestingBatchEvents::Disabled => {}
         TestingBatchEvents::Enabled(batch) | TestingBatchEvents::ReleaseAfterBundle(batch) => {
             other_bytes += memory_cost_array_hash_map(&batch.entry_points.set);
+            other_bytes += memory_cost_array_list(&batch.entry_points.keyed);
         }
         TestingBatchEvents::EnableAfterBundle => {}
     }

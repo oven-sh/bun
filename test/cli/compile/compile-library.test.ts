@@ -3188,6 +3188,24 @@ export{first,second};
     expect(json(join(dist, "package.json")).files).toContain(typedName(chunk!));
   });
 
+  // A program that installs the package reads the chunk as a module, and so does the build: `process` is the chunk's own.
+  test("--splitting: a chunk that only runs, and names a variable like a global of Bun", async () => {
+    using dir = tempDir(
+      "library-typed-files-chunk-that-only-runs",
+      library({
+        "src/shared.ts": `const process = { pid: 1 };\nglobalThis.String(process.pid);\n`,
+        "src/index.ts": `import "./shared";\nexport const one: number = 1;\n`,
+        "src/two.ts": `import "./shared";\nexport const two: number = 2;\n`,
+      }),
+    );
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/two.ts", "--splitting");
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    const typed = filesIn(join(String(dir), "dist")).filter(path => path.endsWith(".aot.ts"));
+    expect(typed).toHaveLength(3);
+    const chunk = typed.find(path => !["index.aot.ts", "two.aot.ts"].includes(path))!;
+    expect(text(join(String(dir), "dist", chunk))).not.toMatch(/^(import|export)\b/m);
+  });
+
   // index.aot.ts imports make.aot.ts, so the two are type checked together before they are written.
   // TODO: on Windows the build says nothing.
   test.todoIf(isWindows)(

@@ -7,10 +7,12 @@ if (isDockerEnabled()) {
   const docker = dockerExe()!;
   const cwd = resolve(import.meta.dir, "..", "..", "..", "..", "..", "dockerhub", "debian");
   const tag = `bun-docker-build-debian-${randomUUID()}`;
+  // CI's Bun (ci-image-pins.test.ts), as release.yml passes it. The newest release is published before its signature.
+  const buildArg = "BUN_VERSION=bun-v1.4.4";
 
   try {
     const build = Bun.spawn({
-      cmd: [docker, "build", "--progress=plain", "--no-cache", "--rm", "-t", tag, "."],
+      cmd: [docker, "build", "--progress=plain", "--no-cache", "--rm", "--build-arg", buildArg, "-t", tag, "."],
       stdio: ["ignore", "inherit", "inherit"],
       cwd,
       env: bunEnv,

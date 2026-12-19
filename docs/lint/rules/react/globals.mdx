@@ -86,6 +86,28 @@ function Page({ id }) {
 }
 ```
 
+A handler doesn't run during render, even when the code that creates it does, like the callback of `map` here:
+
+{/* good */}
+```jsx
+let lastClicked = null;
+
+function Pages({ ids }) {
+  const remember = id => {
+    lastClicked = id;
+  };
+  return (
+    <ul>
+      {ids.map(id => (
+        <li key={id} onClick={() => remember(id)}>{id}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+With an ESLint config, the assignment in `remember` is reported, like it is in `eslint-plugin-react-hooks`.
+
 Changing a property of an outside object is a job for `react-hooks/immutability`, not this rule:
 
 {/* good */}

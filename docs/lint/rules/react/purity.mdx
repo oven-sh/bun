@@ -71,3 +71,21 @@ function Field({ label }) {
   return <input id={id} aria-label={label} />;
 }
 ```
+
+A handler doesn't run during render, even when the code that creates it does, like the callback of `map` here:
+
+{/* good */}
+```jsx
+function Picker({ days, onPick }) {
+  const pick = day => onPick(day, Date.now());
+  return (
+    <ul>
+      {days.map(day => (
+        <li key={day} onClick={() => pick(day)}>{day}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+With an ESLint config, `Date.now()` in `pick` is reported, like it is in `eslint-plugin-react-hooks`.

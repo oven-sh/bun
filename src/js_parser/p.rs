@@ -469,6 +469,8 @@ pub struct P<'a, 'log> {
     pub(crate) did_apply_test_feature: bool,
     /// Also computed outside `bun test`, for `uses_test_api()`.
     pub(crate) has_hoisted_mock_stmt: bool,
+    /// Names in the file that a generated one could be. Only filled where imports become `await import()`.
+    pub(crate) numbered_names: HashMap<&'a [u8], ()>,
 
     pub(crate) import_meta_glob_use: crate::lower::import_meta_glob::ImportMetaGlobUse,
     pub(crate) import_meta_glob_imports: List<'a, Stmt>,
@@ -8749,6 +8751,7 @@ impl<'a, 'log> P<'a, 'log> {
             chai_imports: Default::default(),
             did_apply_test_feature: false,
             has_hoisted_mock_stmt: false,
+            numbered_names: Default::default(),
             import_meta_glob_use: Default::default(),
             import_meta_glob_imports: BumpVec::new_in(arena),
             import_meta_glob_eager_calls: BumpVec::new_in(arena),

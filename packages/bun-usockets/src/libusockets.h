@@ -774,6 +774,10 @@ int us_socket_stalled_write_means_peer_gone(us_socket_r s);
 int us_socket_delivered_bytes(us_socket_r s, uint64_t *bytes);
 /* Returns 1 and moves *mark forward if at least min_bytes were delivered since us_socket_delivered_bytes() read *mark. */
 int us_socket_delivered_since(us_socket_r s, uint64_t *mark, uint64_t min_bytes);
+#ifdef _WIN32
+/* Whether the peer has not acknowledged all that send() has taken. There send() takes any number of bytes at once, and a write counts as done then. */
+int us_socket_has_undelivered_output(us_socket_r s);
+#endif
 
 void us_socket_nodelay(us_socket_r s, int enabled);
 int us_socket_keepalive(us_socket_r s, int enabled, unsigned int delay);

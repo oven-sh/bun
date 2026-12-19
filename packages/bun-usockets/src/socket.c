@@ -475,7 +475,10 @@ struct us_socket_t *us_internal_socket_close_after_rejected_send(struct us_socke
 static ssize_t us_internal_reject_excess_send(struct us_socket_t *s, ssize_t written, size_t length) {
     if (written < 0 || (size_t) written <= length) {
 #ifdef _WIN32
-        if (written > 0) s->sent_since_input = 1;
+        if (written > 0) {
+            s->sent_since_input = 1;
+            s->bytes_sent += written;
+        }
 #endif
         return written;
     }
@@ -524,6 +527,12 @@ int us_socket_delivered_bytes(struct us_socket_t *s, uint64_t *bytes) {
     }
     return bsd_socket_delivered_bytes(us_poll_fd(&s->p), bytes);
 }
+
+#ifdef _WIN32
+int us_socket_has_undelivered_output(struct us_socket_t *s) {
+    return !us_socket_is_closed(s) && !bsd_has_delivered(us_poll_fd(&s->p), s->bytes_sent);
+}
+#endif
 
 int us_socket_delivered_since(struct us_socket_t *s, uint64_t *mark, uint64_t min_bytes) {
     uint64_t now;

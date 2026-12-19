@@ -1093,6 +1093,19 @@ int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
     return bytes > 0;
 }
 
+#ifdef _WIN32
+int bsd_has_delivered(LIBUS_SOCKET_DESCRIPTOR fd, uint64_t sent) {
+    DWORD version = 0;
+    DWORD length = 0;
+    struct us_windows_tcp_info info;
+    if (WSAIoctl(fd, LIBUS_SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &length, NULL, NULL) != 0) {
+        return 0;
+    }
+    /* What waits behind a closed window is not in flight, and has not been sent out either. */
+    return info.bytes_out >= sent + info.bytes_in_flight + info.bytes_retransmitted;
+}
+#endif
+
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {
 #if defined(__linux__)
     struct tcp_info info;

@@ -509,6 +509,10 @@ struct us_socket_t {
    * 0 for none or a position that does not fit. Fits in the same gap. */
   unsigned char address_number;
 
+#ifdef _WIN32
+  /* All that send() has taken, TLS records as they are. See us_socket_has_undelivered_output. */
+  uint64_t bytes_sent;
+#endif
   struct us_socket_group_t *group;
   /* NULL for plain TCP. Direct BoringSSL `SSL*`; set by us_internal_ssl_attach
    * in adopt_tls / connect-with-ssl_ctx / accept-with-ssl_ctx. */

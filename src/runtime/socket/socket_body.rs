@@ -3927,6 +3927,20 @@ pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn has_undelivered_output(socket: SocketHandle<'_>) -> bool {
+    match socket {
+        SocketHandle::Tcp(this) => this.socket.get().has_undelivered_output(),
+        SocketHandle::Tls(this) => this.socket.get().has_undelivered_output(),
+        SocketHandle::Ignored(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn has_undelivered_output(_: SocketHandle<'_>) -> bool {
+    false
+}
+
 pub(crate) fn create_socket_pair(cx: &mut JsScope<'_>) -> JsResult<[c_int; 2]> {
     jsc::mark_binding!();
     let global = cx.global();

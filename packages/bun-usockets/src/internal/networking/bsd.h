@@ -222,6 +222,10 @@ ssize_t bsd_recv(LIBUS_SOCKET_DESCRIPTOR fd, void *buf, int length, int flags);
 int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd);
 /* Whether the peer has not acknowledged all that was sent. Windows also says yes for a peer that has no room to receive more. */
 int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd);
+#ifdef _WIN32
+/* Whether the peer has acknowledged the `sent` bytes that send() has taken since the connection was made. No if the kernel does not tell. */
+int bsd_has_delivered(LIBUS_SOCKET_DESCRIPTOR fd, uint64_t sent);
+#endif
 /* How many connections wait for accept(), or -1 where that is unknown. */
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd);
 /* Whether the peer's FIN has arrived, also behind input that is still unread. */

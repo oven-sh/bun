@@ -1,9 +1,9 @@
 ---
 title: "DOM testing"
-description: "Learn how to test DOM elements and components using Bun with happy-dom and React Testing Library"
+description: "Learn how to test DOM elements and components using Bun with happy-dom, jsdom and React Testing Library"
 ---
 
-Bun's test runner plays well with existing component and DOM testing libraries, including React Testing Library and happy-dom.
+Bun's test runner plays well with existing component and DOM testing libraries, including React Testing Library, happy-dom and jsdom. To give your test files a DOM, set a [test environment](#test-environments).
 
 ## Test environments
 
@@ -92,7 +92,7 @@ With jsdom and happy-dom, `reportError()` dispatches an `error` event at `window
 
 ## Registering happy-dom in a preload
 
-Instead of setting `environment`, you can register the globals yourself in a preload script.
+Instead of setting `environment`, you can register the globals yourself in a preload script. Use one of the two. When a preload script registers a DOM, test files get that script's `window` and `document`, and not the environment's.
 
 Install the `@happy-dom/global-registrator` package as a dev dependency.
 
@@ -185,6 +185,8 @@ test('renders button', () => {
   expect(screen.getByRole('button')).toHaveTextContent('Click me');
 });
 ```
+
+React Testing Library registers its own `cleanup` once, when a test file first imports it. By default, test files share one module registry, so only the first test file gets that cleanup. In the files that run after it, the elements that earlier tests rendered stay in `document.body`. Call `cleanup` in an `afterEach` in a [preload script](/test/configuration#preload-scripts), or run the tests with [`--isolate`](/test/parallel#--isolate). The [Testing Library guide](/guides/test/testing-library) has the preload script.
 
 ## Advanced DOM Testing
 

@@ -4,12 +4,12 @@ sidebarTitle: Test Svelte
 mode: center
 ---
 
-Use Bun's [Plugin API](/runtime/plugins) to add a custom loader for `.svelte` files, and the `test.preload` option in `bunfig.toml` to load it before your tests run.
+Use Bun's [Plugin API](/runtime/plugins) to add a custom loader for `.svelte` files, and the `test.preload` option in `bunfig.toml` to load it before your tests run. The `test.environment` option gives the tests a DOM.
 
-First, install `@testing-library/svelte`, `svelte`, and `@happy-dom/global-registrator`.
+First, install `@testing-library/svelte`, `svelte`, and `happy-dom`.
 
 ```bash terminal icon="terminal"
-bun add @testing-library/svelte svelte@4 @happy-dom/global-registrator
+bun add @testing-library/svelte svelte@4 happy-dom
 ```
 
 Then, save this plugin in your project.
@@ -18,16 +18,6 @@ Then, save this plugin in your project.
 import { plugin } from "bun";
 import { compile } from "svelte/compiler";
 import { readFileSync } from "fs";
-import { beforeEach, afterEach } from "bun:test";
-import { GlobalRegistrator } from "@happy-dom/global-registrator";
-
-beforeEach(async () => {
-  await GlobalRegistrator.register();
-});
-
-afterEach(async () => {
-  await GlobalRegistrator.unregister();
-});
 
 plugin({
   name: "svelte loader",
@@ -56,10 +46,13 @@ plugin({
 
 ---
 
-Add this to `bunfig.toml` so Bun preloads the plugin before your tests run.
+Add this to `bunfig.toml` so Bun sets up happy-dom and preloads the plugin before your tests run.
 
 ```toml bunfig.toml icon="settings"
 [test]
+# Tell Bun to set up happy-dom for your test files
+environment = "happy-dom"
+
 # Tell Bun to load this plugin before your tests run
 preload = ["./svelte-loader.ts"]
 

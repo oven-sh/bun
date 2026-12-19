@@ -8,10 +8,10 @@ You can use [Testing Library](https://testing-library.com/) with Bun's test runn
 
 ---
 
-First, install [Happy DOM](https://github.com/capricorn86/happy-dom) (see [Bun's Happy DOM guide](/guides/test/happy-dom)).
+Testing Library needs a DOM. `bun test` can set up [happy-dom](https://github.com/capricorn86/happy-dom) or [jsdom](https://github.com/jsdom/jsdom) as the [test environment](/test/dom#test-environments). Install one of them. If you're moving a test suite from Jest or Vitest, install the one it already runs with.
 
 ```sh terminal icon="terminal"
-bun add -D @happy-dom/global-registrator
+bun add -D happy-dom
 ```
 
 ---
@@ -24,17 +24,7 @@ bun add -D @testing-library/react @testing-library/dom @testing-library/jest-dom
 
 ---
 
-Next, create preload scripts for Happy DOM and for Testing Library.
-
-```ts happydom.ts icon="/icons/typescript.svg"
-import { GlobalRegistrator } from "@happy-dom/global-registrator";
-
-GlobalRegistrator.register();
-```
-
----
-
-For Testing Library, extend Bun's `expect` function with Testing Library's matchers. Optionally, run cleanup after each test to better match the behavior of test runners like Jest.
+Next, create a preload script for Testing Library. The script extends Bun's `expect` function with Testing Library's matchers, and runs `cleanup` after each test.
 
 ```ts testing-library.ts icon="/icons/typescript.svg"
 import { afterEach, expect } from "bun:test";
@@ -43,20 +33,27 @@ import * as matchers from "@testing-library/jest-dom/matchers";
 
 expect.extend(matchers);
 
-// Optional: cleans up `render` after each test
+// Unmounts what `render` mounted during the test
 afterEach(() => {
   cleanup();
 });
 ```
 
+Testing Library registers its own cleanup once, when a test file first imports it. By default, test files share one module registry, so only the first test file gets that cleanup. The `afterEach` in the preload script runs in every test file. With [`--isolate`](/test/parallel#--isolate), each test file imports its own copy of Testing Library and gets the cleanup without the preload script.
+
 ---
 
-Next, add these preload scripts to your `bunfig.toml`. If you combine them into a single preload script, load the `@testing-library/*` packages with `await import()` after `GlobalRegistrator.register()`. Bun evaluates a static `import` before `register()` runs, and `screen` queries then throw.
+Next, set the environment and the preload script in your `bunfig.toml`.
 
 ```toml bunfig.toml icon="settings"
 [test]
-preload = ["./happydom.ts", "./testing-library.ts"]
+environment = "happy-dom" # or "jsdom"
+preload = ["./testing-library.ts"]
 ```
+
+Bun sets up the environment before it runs the preload script and the test files, so both can load `@testing-library/*` with a static `import`.
+
+If your project has a preload script that calls `GlobalRegistrator.register()` from `@happy-dom/global-registrator`, remove it from `preload`. When a preload script registers a DOM, test files get that script's `window` and `document`, and not the environment's.
 
 ---
 
@@ -90,4 +87,4 @@ test("Can use Testing Library", () => {
 
 ---
 
-See the [Testing Library docs](https://testing-library.com/), the [Happy DOM repo](https://github.com/capricorn86/happy-dom), and [DOM testing](/test/dom).
+See the [Testing Library docs](https://testing-library.com/) and [DOM testing](/test/dom).

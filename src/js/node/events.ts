@@ -38,8 +38,13 @@ const types = require("node:util/types");
 let inspect: ((value: unknown, opts?: object) => string) | undefined;
 
 const SymbolFor = Symbol.for;
+const ObjectHasOwn = Object.hasOwn;
+const ArrayPrototypeToSpliced = Array.prototype.toSpliced;
 const ArrayPrototypeUnshift = Array.prototype.unshift;
 const ReflectOwnKeys = Reflect.ownKeys;
+
+// A shorter listener list is copied by a loop in less time than the engine takes to grow or to splice it.
+const kLongListLength = 16;
 
 const kCapture = Symbol("kCapture");
 // Set when `_events` was preallocated (streams do this): removeListener then
@@ -144,10 +149,10 @@ EventEmitterPrototype.getMaxListeners = function getMaxListeners() {
 };
 Object.defineProperty(EventEmitterPrototype.getMaxListeners, "name", { __proto__: null, value: "getMaxListeners" });
 
-function emitError(emitter, args) {
+function emitError(emitter, args, isUnhandled?: boolean) {
   var { _events: events } = emitter;
 
-  if (events !== undefined) {
+  if (events !== undefined && !isUnhandled) {
     const errorMonitor = events[kErrorMonitor];
     if (errorMonitor !== undefined) {
       applyHandlers(errorMonitor, emitter, args);
@@ -183,8 +188,8 @@ function emitError(emitter, args) {
 }
 
 // A listener list is a bare function for a single listener, else an array
-// (like node). Arrays are never mutated in place - mutators install a copy -
-// so a stored list can be iterated with no defensive clone.
+// (like node). Arrays are only appended to in place - other mutators install a
+// copy - so a loop that reads the length first needs no defensive clone.
 function applyHandlers(handlers, emitter, args) {
   if (typeof handlers === "function") {
     handlers.$apply(emitter, args);
@@ -233,7 +238,12 @@ const emitWithoutRejectionCapture = function emit(type, ...args) {
   $debug(`${this.constructor?.name || "EventEmitter"}.emit`, type);
 
   if (type === "error") {
-    return emitError(this, args);
+    // If `args` itself left this function, the JIT would allocate it for every event.
+    const errorArgs = $newArrayWithSize(args.length);
+    // An array of only numbers would turn its integers into doubles.
+    if (args.length !== 0) $putByValDirect(errorArgs, 0, undefined);
+    for (let i = 0; i < args.length; i++) $putByValDirect(errorArgs, i, args[i]);
+    return emitError(this, errorArgs);
   }
   var { _events: events } = this;
   if (events === undefined) return false;
@@ -260,9 +270,8 @@ const emitWithoutRejectionCapture = function emit(type, ...args) {
     }
     return true;
   }
-  // No defensive clone: stored arrays are never mutated in place (mutators
-  // install a copy), so this list stays stable for the whole loop even if a
-  // listener adds/removes listeners.
+  // No defensive clone: stored arrays are only appended to in place, so the
+  // first `length` entries stay stable even if a listener adds/removes listeners.
   for (let i = 0, { length } = handler; i < length; i++) {
     const listener = handler[i];
     switch (args.length) {
@@ -291,7 +300,10 @@ const emitAndCaptureRejections = function emit(type, ...args) {
   var { _events: events } = this;
   if (type === "error") {
     if (events?.error === undefined) return emitError(this, args);
-    if (events[kErrorMonitor] !== undefined) this.emit(kErrorMonitor, ...args);
+    if (events[kErrorMonitor] !== undefined) {
+      this.emit(kErrorMonitor, ...args);
+      if (events.error === undefined) return emitError(this, args, true);
+    }
   }
   if (events === undefined) return false;
   var handler = events[type];
@@ -321,9 +333,8 @@ const emitAndCaptureRejections = function emit(type, ...args) {
     }
     return true;
   }
-  // No defensive clone: stored arrays are never mutated in place (mutators
-  // install a copy), so this list stays stable for the whole loop even if a
-  // listener adds/removes listeners.
+  // No defensive clone: stored arrays are only appended to in place, so the
+  // first `length` entries stay stable even if a listener adds/removes listeners.
   for (let i = 0, { length } = handler; i < length; i++) {
     const listener = handler[i];
     let result;
@@ -384,8 +395,11 @@ function _addListener(target, type, fn, prepend) {
   var handlers;
   if (typeof existing === "function") {
     handlers = events[type] = prepend ? [fn, existing] : [existing, fn];
-  } else {
+  } else if (prepend || existing.length < kLongListLength) {
     handlers = events[type] = copyWithInserted(existing, fn, prepend);
+  } else {
+    handlers = existing;
+    $arrayPush(handlers, fn);
   }
   var m = _getMaxListeners(target);
   if (m > 0 && handlers.length > m && !handlers.warned) {
@@ -509,12 +523,17 @@ EventEmitterPrototype.removeListener = function removeListener(type, listener) {
   }
   if (position < 0) return this;
 
-  // Copy-remove (arrays are never mutated in place), and store a lone
+  // Copy-remove (emit may be iterating the array), and store a lone
   // survivor bare like node does, so `_events[type]` shape matches theirs.
   const n = list.length;
-  const copy: ListenerList = $newArrayWithSize(n - 1);
-  for (let i = 0, j = 0; i < n; i++) {
-    if (i !== position) copy[j++] = list[i];
+  let copy: ListenerList;
+  if (n > kLongListLength) {
+    copy = ArrayPrototypeToSpliced.$call(list, position, 1);
+  } else {
+    copy = $newArrayWithSize(n - 1);
+    for (let i = 0, j = 0; i < n; i++) {
+      if (i !== position) copy[j++] = list[i];
+    }
   }
   if (list.warned) copy.warned = true;
   events[type] = copy.length === 1 ? copy[0] : copy;
@@ -653,7 +672,11 @@ async function once(emitter, type, options = kEmptyObject) {
   };
   const opts = resistStopPropagation({ __proto__: null, once: true });
   eventTargetAgnosticAddListener(emitter, type, resolver, opts);
-  if (type !== "error" && typeof emitter.once === "function") {
+  if (
+    type !== "error" &&
+    typeof emitter.once === "function" &&
+    !(isWebMessagePort(emitter) && emitter.addEventListener && !ObjectHasOwn(emitter, "on"))
+  ) {
     // EventTarget does not have `error` event semantics like Node
     // EventEmitters, we listen to `error` events only on EventEmitters.
     emitter.once("error", errorListener);
@@ -772,7 +795,11 @@ function on(emitter, event, options = kEmptyObject) {
           return eventHandler(args);
         },
   );
-  if (event !== "error" && typeof emitter.on === "function") {
+  if (
+    event !== "error" &&
+    typeof emitter.on === "function" &&
+    !(isWebMessagePort(emitter) && emitter.addEventListener && !ObjectHasOwn(emitter, "on"))
+  ) {
     addEventListener(emitter, "error", errorHandler);
   }
   const closeEvents = options?.close;
@@ -842,6 +869,8 @@ function listenersController() {
 
 const getEventListenersForEventTarget = $bindgen("EventTarget.bind.ts", "getEventListeners");
 
+// Programs written for Bun expect the event from once() and on(), where port.on() gives its data.
+const isWebMessagePort = $bindgen("EventTarget.bind.ts", "isWebMessagePort");
 const getEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
 const setEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
@@ -900,7 +929,10 @@ function eventTargetAgnosticRemoveListener(emitter, name, listener, flags?) {
 }
 
 function eventTargetAgnosticAddListener(emitter, name, listener, flags) {
-  if (typeof emitter.on === "function") {
+  if (
+    typeof emitter.on === "function" &&
+    !(isWebMessagePort(emitter) && emitter.addEventListener && !ObjectHasOwn(emitter, "on"))
+  ) {
     if (flags?.once) {
       emitter.once(name, listener);
     } else {

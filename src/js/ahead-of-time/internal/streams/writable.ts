@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 db2329bd0e3c2ab1696b2eef8ec1957e74eb7e3aa4c87a591e473270842feedb.
+// Written against that file with the SHA-256 26a76af282a6b2a07e2f9d0e3e41b9cf27e5fdffeb9ba0210307ba3df0f72c08.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -13,6 +13,7 @@ const { Stream } = require("internal/streams/legacy");
 const destroyImpl = require("internal/streams/destroy");
 const eos = require("internal/streams/end-of-stream");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
+const { loaded } = require("internal/shared");
 const streamState = require("internal/streams/state");
 const { WritableState, resetBuffer, isReadableState, isWritableState, flagsOf, addFlags, removeFlags, internals, nop } =
   streamState;
@@ -579,7 +580,7 @@ function clearBuffer(stream: $Node.Writable, state: WritableState): void {
   let i = bufferedIndex;
 
   state[kState] |= Flag.BufferProcessing;
-  if (bufferedLength > 1 && stream._writev) {
+  if (bufferedLength > 1 && stream._writev && !loaded.refusesBatch?.(stream)) {
     state.pendingcb! -= bufferedLength - 1;
 
     const callback =

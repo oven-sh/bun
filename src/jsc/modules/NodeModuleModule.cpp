@@ -538,6 +538,24 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveLookupPaths,
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(resolveLookupPaths(globalObject, request, parent)));
 }
 
+extern "C" JSC::EncodedJSValue NodeModuleModule__globalPaths(JSGlobalObject*);
+
+static JSValue withGlobalPaths(JSGlobalObject* globalObject, JSArray* paths)
+{
+    if (!Bun__pretendsToBeNode)
+        return paths;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue globalPaths = JSValue::decode(NodeModuleModule__globalPaths(globalObject));
+    RETURN_IF_EXCEPTION(scope, {});
+    for (unsigned i = 0; i < asArray(globalPaths)->length(); i++) {
+        JSValue path = asArray(globalPaths)->getIndex(globalObject, i);
+        RETURN_IF_EXCEPTION(scope, {});
+        paths->putDirectIndex(globalObject, paths->length(), path);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return paths;
+}
+
 JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String request, PathResolveModule parent)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -561,17 +579,18 @@ JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String reques
                 array->push(globalObject, path);
                 RETURN_IF_EXCEPTION(scope, {});
             }
-            RELEASE_AND_RETURN(scope, array);
+            RELEASE_AND_RETURN(scope, withGlobalPaths(globalObject, array));
         } else if (parent.pathsArrayLazy && parent.filename) {
             auto filenameValue = parent.filename->value(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
             auto filename = Bun::toString(filenameValue);
             auto paths = JSValue::decode(Resolver__nodeModulePathsJSValue(&filename, globalObject, true));
-            RELEASE_AND_RETURN(scope, paths);
+            RETURN_IF_EXCEPTION(scope, {});
+            RELEASE_AND_RETURN(scope, withGlobalPaths(globalObject, asArray(paths)));
         } else {
             auto array = JSC::constructEmptyArray(globalObject, nullptr, 0);
             RETURN_IF_EXCEPTION(scope, {});
-            RELEASE_AND_RETURN(scope, array);
+            RELEASE_AND_RETURN(scope, withGlobalPaths(globalObject, array));
         }
     }
 
@@ -738,9 +757,7 @@ static JSValue getGlobalPathsObject(VM& vm, JSObject* moduleObject)
 {
     // See getBuiltinModulesObject for why this needs a top exception scope.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    auto* globalPaths = JSC::constructEmptyArray(
-        moduleObject->globalObject(),
-        static_cast<ArrayAllocationProfile*>(nullptr), 0);
+    JSValue globalPaths = JSValue::decode(NodeModuleModule__globalPaths(moduleObject->globalObject()));
     RETURN_IF_EXCEPTION(scope, {});
     return globalPaths;
 }
@@ -1163,7 +1180,7 @@ JSC_DEFINE_CUSTOM_SETTER(setNodeModuleStat, (JSGlobalObject * lexicalGlobalObjec
     return true;
 }
 
-extern "C" int32_t Bun__NodeCompileCache__enable(const BunString* dir, int32_t portable, int32_t readOnly, Bun::OwnedString* outDirectory, Bun::OwnedString* outMessage);
+extern "C" int32_t Bun__NodeCompileCache__enable(JSGlobalObject*, const BunString* dir, int32_t portable, int32_t readOnly, Bun::OwnedString* outDirectory, Bun::OwnedString* outMessage);
 extern "C" BunString Bun__NodeCompileCache__getDir();
 extern "C" void Bun__NodeCompileCache__flush();
 
@@ -1209,7 +1226,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEnableCompileCache, __attribu
     Bun::OwnedString outDirectory;
     Bun::OwnedString outMessage;
     int32_t status = Bun__NodeCompileCache__enable(
-        directory.isNull() ? nullptr : &directoryStr, portable, readOnly, &outDirectory, &outMessage);
+        globalObject, directory.isNull() ? nullptr : &directoryStr, portable, readOnly, &outDirectory, &outMessage);
+    RETURN_IF_EXCEPTION(scope, {});
 
     auto* result = JSC::constructEmptyObject(globalObject);
     Bun::putDirectNamed(vm, result, "status"_s, JSC::jsNumber(status));

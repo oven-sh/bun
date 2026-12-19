@@ -3542,6 +3542,8 @@ export interface BuiltinField {
 /** An integer that every instance shares, like a WebIDL `const`: a read-only data property. */
 export interface ConstantField {
   constant: number;
+  /** With `configurable: true`: it is only the first value of an ordinary property. */
+  writable?: boolean;
   /** Defaults to the class's. */
   configurable?: boolean;
   /** Defaults to the class's. */
@@ -3992,7 +3994,10 @@ export class Constant {
   readonly value: number;
   readonly configurable: boolean | undefined;
   readonly enumerable: boolean | undefined;
+  readonly writable: boolean;
   constructor(name: string, options: ConstantField) {
+    assert(!options.writable || options.configurable, `${name}: a writable constant has configurable: true`);
+    this.writable = options.writable ?? false;
     assert(Number.isSafeInteger(options.constant), `${name}: a constant is an integer`);
     this.name = name;
     this.value = options.constant;
@@ -4177,9 +4182,10 @@ export class ClassType extends NamedType {
       assert(this.webIDL === this.base.webIDL, "extends: both are webIDL, or neither");
     }
     if (this.base && this.hasOwnStruct) {
-      assert(this.base.structSize !== undefined, "extends with a rustPath: the base has a structSize");
-      assert(!this.base.base, "extends with a rustPath: the base extends nothing");
-      assert(!this.base.estimatedSize, "extends with a rustPath: the base has no estimatedSize");
+      const { structSize, base, estimatedSize } = this.base.structOwner;
+      assert(structSize !== undefined, "extends with a rustPath: the base has a structSize");
+      assert(!base, "extends with a rustPath: the base extends nothing");
+      assert(!estimatedSize, "extends with a rustPath: the base has no estimatedSize");
       for (const key of ["refCounted", "forBind", "prototypeBase", "call", "callInstance", "jsType", "own"] as const)
         assert(options[key] === undefined, `${key}: a class with extends does not have it`);
       assert(!options.construct || this.base.construct, "extends: the base has a constructor too");
@@ -4198,13 +4204,16 @@ export class ClassType extends NamedType {
         "estimatedSize",
         "call",
         ...(this.base.refCounted ? [] : (["internalFields"] as const)),
-        "static",
+        ...(this.webIDL ? [] : (["static"] as const)),
         "calledFromCpp",
         "calledFromRust",
       ] as const)
         assert(options[key] === undefined, `${key}: a class with extends has what its base has`);
+      const sharesConstructor = this.webIDL && this.base.passStructure;
       assert(
-        options.construct === undefined || (options.construct === "illegal" && this.base.construct),
+        options.construct === undefined ||
+          sharesConstructor ||
+          (options.construct === "illegal" && this.base.construct),
         'extends: construct is "illegal", and the base has a constructor too',
       );
     }

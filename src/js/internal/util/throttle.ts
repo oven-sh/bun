@@ -8,6 +8,7 @@ const {
 } = require("internal/validators");
 const { addAbortListener } = require("internal/abort_listener");
 const { kEmptyObject } = require("internal/shared");
+const timerClock = require("internal/timer_clock");
 const { TIMEOUT_MAX } = require("internal/timers");
 const { clearTimeout, setTimeout } = require("node:timers");
 
@@ -20,8 +21,6 @@ interface ThrottleOptions {
 }
 
 type Call = PromiseWithResolvers<unknown> & { args?: unknown[] };
-
-const timerClockMs: () => number = $bindgen("Timer.bind.ts", "timerClockMs");
 
 function throttle(fn, limit, interval, options: ThrottleOptions = kEmptyObject) {
   validateFunction(fn, "fn");
@@ -131,7 +130,7 @@ function throttle(fn, limit, interval, options: ThrottleOptions = kEmptyObject) 
       return false;
     }
 
-    const now = timerClockMs();
+    const now = timerClock.getLibuvNow();
     if (strict) {
       let index = strictIndex;
       while (index < strictTicks.length && now - strictTicks[index] >= interval) {
@@ -206,7 +205,7 @@ function throttle(fn, limit, interval, options: ThrottleOptions = kEmptyObject) 
       return;
     }
 
-    const now = timerClockMs();
+    const now = timerClock.getLibuvNow();
     if (hasCapacity(now)) {
       drain();
       return;
@@ -224,7 +223,7 @@ function throttle(fn, limit, interval, options: ThrottleOptions = kEmptyObject) 
     }
 
     while (pendingCount() !== 0 && activeCount < concurrency) {
-      const now = timerClockMs();
+      const now = timerClock.getLibuvNow();
       if (!hasCapacity(now)) break;
       const call = dequeue();
       reserve(now);
@@ -243,7 +242,7 @@ function throttle(fn, limit, interval, options: ThrottleOptions = kEmptyObject) 
     if (signal?.aborted) abort();
     if (abortError !== undefined) return Promise.$reject(abortError);
 
-    const now = timerClockMs();
+    const now = timerClock.getLibuvNow();
     const canInvoke = pendingCount() === 0 && activeCount < concurrency && hasCapacity(now);
     if (!canInvoke && (overflow === "drop" || pendingCount() >= maxPending)) {
       return drop();

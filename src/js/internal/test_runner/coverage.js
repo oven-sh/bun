@@ -828,4 +828,4 @@ function doesRangeContainOtherRange(range, otherRange) {
   return range.startOffset <= otherRange.startOffset && range.endOffset >= otherRange.endOffset;
 }
 
-export default { setupCoverage };
+export default { setupCoverage, TestCoverage };

@@ -1622,6 +1622,8 @@ static JSValue fetchESMSourceCode(
     }
 
     const auto sourceCodeForValue = [&](JSC::JSValue value) {
+        if (Bun__pretendsToBeNode && !pluginContents && (specifier->toWTFString(BunString::ZeroCopy).startsWithIgnoringASCIICase("data:application/json,"_s) || specifier->toWTFString(BunString::ZeroCopy).startsWithIgnoringASCIICase("data:application/json;"_s))) [[unlikely]]
+            return createJSValueExportDefaultOnlySourceCode(globalObject, value, specifier->toWTFString());
         // What the hooks of node:module load as JSON has no named exports.
         if (globalObject->moduleHooks() && (pluginContents ? pluginContents->isFromModuleHooks && pluginContents->loader == BunLoaderTypeJSON : !value.isObject())) [[unlikely]]
             return createJSValueExportDefaultOnlySourceCode(globalObject, value, specifier->toWTFString());

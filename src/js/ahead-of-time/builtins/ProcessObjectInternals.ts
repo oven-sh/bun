@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 48e7347a2a2de3dbe3b4114576baae4352a1b1bbed6ef109cefc8b5e707b75bc.
+// Written against that file with the SHA-256 195c2ac4f368c141d77be0d582f07b581167b5675aec9e0b6344620d0ed62a96.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -260,6 +260,28 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
     cb(err);
   };
+
+  // A terminal is open in both directions.
+  if (isTTY) {
+    let writer: any;
+    const getWriter = () => {
+      writer ??= new (require("node:tty").WriteStream)(fd)
+        .on("error", (error: Error) => stream.destroy(error))
+        .on("drain", () => stream.emit("drain"))
+        .on("finish", () => {
+          (stream as any).writableFinished = true;
+          stream.emit("finish");
+        });
+      if (stream.destroyed) writer.destroy();
+      return writer;
+    };
+    (stream as any).write = (chunk: unknown, encoding: unknown, cb: unknown) => getWriter().write(chunk, encoding, cb);
+    (stream as any).end = (chunk: unknown, encoding: unknown, cb: unknown) => {
+      getWriter().end(chunk, encoding, cb);
+      (stream as any).writableEnded = true;
+      return stream;
+    };
+  }
 
   // tty.ReadStream is supposed to extend from net.Socket.
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
@@ -525,6 +547,7 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
     const count = args.length | 0;
     const frame: TickFrame = $getInternalField(asyncContext, 0);
     if (count > 3 || hooked) {
+      // The other text copies `args`, which only helps the JIT.
       const tock = { callback: cb, args: count !== 0 ? args : undefined, frame };
       if (hooked) {
         // node fires one TickObject init per process.nextTick() call, at
@@ -859,7 +882,8 @@ export function createOnWarning(
           program = require("node:path").basename(argv0);
         } catch {}
       }
-      msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;
+      const flag = isDeprecation ? "--trace-deprecation" : "--trace-warnings";
+      msg += `\n(Use \`${program} ${flag} ...\` to show where the warning was created)`;
     }
     writeOut(msg);
   };

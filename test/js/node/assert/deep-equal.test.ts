@@ -1155,6 +1155,34 @@ function describeMatrix(
 describeMatrix("assert.deepStrictEqual", "strict", assert.deepStrictEqual, assert.notDeepStrictEqual);
 describeMatrix("assert.deepEqual", "loose", assert.deepEqual, assert.notDeepEqual);
 
+describe("arrays that start with identical elements", () => {
+  test.each<[string, unknown[], unknown[], boolean]>([
+    ["integers", [1, 2, 3], [1, 2, 4], false],
+    ["zeros", [0.5, 0], [0.5, -0], false],
+    ["a hole and undefined", ["a", , 1], ["a", undefined, 1], false],
+    ["a hole and NaN", [0.5, , 1], [0.5, NaN, 1], false],
+    ["a hole and a zero with its bits", [, ,].fill(1, 1), [0, 0.5].fill(1, 1), false],
+    ["equal objects after a hole", [1, , {}], [1, , {}], true],
+    ["different objects after a hole", [1, , { a: 1 }], [1, , { a: 2 }], false],
+    ["a property", [1, , 2], Object.assign([1, , 2], { a: 1 }), false],
+    ["a property behind a proxy", [1], new Proxy(Object.assign([1], { a: 1 }), {}), false],
+    ["integers stored as doubles", [1, 1], [0.5, 0.5].fill(1), true],
+  ])("%s", (_, actual, expected, isEqual) => {
+    expect([util.isDeepStrictEqual(actual, expected), util.isDeepStrictEqual(expected, actual)]).toEqual([
+      isEqual,
+      isEqual,
+    ]);
+    const comparePartially = () => assert.partialDeepStrictEqual(actual, expected);
+    if (isEqual) comparePartially();
+    else expect(comparePartially).toThrow(assert.AssertionError);
+  });
+
+  test("holes that inherit different values", () => {
+    const [actual, expected] = [7, 8].map(inherited => Object.setPrototypeOf([1, , 2], [0, inherited]));
+    expect(() => assert.partialDeepStrictEqual(actual, expected)).toThrow(assert.AssertionError);
+  });
+});
+
 describe("util.isDeepStrictEqual", () => {
   for (const testCase of cases) {
     const label = `${testCase.name} is ${testCase.strict ? "" : "not "}deep-strict-equal`;
@@ -1242,6 +1270,21 @@ test("a Symbol.toStringTag getter that replaces the one of typed arrays runs", (
   }
   expect(() => assert.deepEqual(new Tagged(1), new Tagged(1))).toThrow("from the getter");
   expect(() => assert.deepStrictEqual(new Tagged(1), new Tagged(1))).toThrow("from the getter");
+});
+
+test("views are compared by their type, not by a custom Symbol.toStringTag", () => {
+  const tagged = (view: object) => Object.defineProperty(view, Symbol.toStringTag, { value: "Tagged" });
+  for (const compare of [assert.deepEqual, assert.deepStrictEqual] as ((a: object, b: object) => void)[]) {
+    compare(tagged(Uint8Array.of(1)), Uint8Array.of(1));
+    compare(new DataView(new ArrayBuffer(1)), tagged(new DataView(new ArrayBuffer(1))));
+    expect(() => compare(tagged(Uint8Array.of(1)), Uint8Array.of(2))).toThrow(assert.AssertionError);
+    expect(() => compare(tagged(Uint8Array.of(1)), tagged(Int8Array.of(1)))).toThrow(assert.AssertionError);
+    for (const prototype of [null, tagged({})]) {
+      expect(() => compare(Uint8Array.of(1), Object.setPrototypeOf(Uint8Array.of(1), prototype))).toThrow(
+        assert.AssertionError,
+      );
+    }
+  }
 });
 
 describe("detached ArrayBuffer", () => {
@@ -1459,4 +1502,42 @@ test("partialDeepStrictEqual gives an entry the first one that contains it", () 
   const expected = () => [{ c: 1 }, { a: 1 }, { a: 1, b: 2 }];
   assert.partialDeepStrictEqual(new Set(actual()), new Set(expected()));
   assert.partialDeepStrictEqual(new Map(actual().map(key => [key, 0])), new Map(expected().map(key => [key, 0])));
+});
+
+test("deepEqual stops at a Map key that nothing can match", () => {
+  let reads = 0;
+  const map = (key: string) =>
+    new Map<string, unknown>([
+      [key, 1],
+      [
+        "last",
+        {
+          get x() {
+            return ++reads;
+          },
+        },
+      ],
+    ]);
+  assert.notDeepEqual(map("a"), map("b"));
+  expect(reads).toBe(0);
+});
+
+test("deepEqual matches a string key with a number or a function", () => {
+  for (const [text, other] of [
+    ["0x1", 1],
+    ["", false],
+    ["a", Object.assign(() => {}, { toString: () => "a" })],
+  ]) {
+    assert.deepEqual(
+      new Map([
+        [text, 1],
+        ["z", 1],
+      ]),
+      new Map([
+        ["z", 1],
+        [other, 1],
+      ]),
+    );
+    assert.deepEqual(new Set([text, "z"]), new Set(["z", other]));
+  }
 });

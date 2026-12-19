@@ -22,6 +22,18 @@ for (const fn of [setTimeout, setInterval]) {
   });
 }
 
+it.each([
+  ["setTimeout", (callback, args) => setTimeout(callback, 1, ...args)],
+  ["setInterval", (callback, args) => setInterval(callback, 1, ...args)],
+  ["setImmediate", (callback, args) => setImmediate(callback, ...args)],
+])("%s passes undefined arguments on", async (_, schedule) => {
+  for (const args of [[], [undefined], [undefined, undefined]]) {
+    const { promise, resolve } = Promise.withResolvers<unknown[]>();
+    using timer = schedule((...received) => resolve(received), args);
+    expect(await promise).toStrictEqual(args);
+  }
+});
+
 it("node.js util.promisify(setTimeout) works", async () => {
   const setTimeout = promisify(globalThis.setTimeout);
   await setTimeout(1);
@@ -556,4 +568,26 @@ it("timers/promises clears its timers with the globals that were there when it s
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1,0,1,0,1,0\n", stderr: "", exitCode: 0 });
+});
+
+it.each([
+  ["setTimeout", (callback, args) => setTimeout(callback, 1, ...args)],
+  ["setImmediate", (callback, args) => setImmediate(callback, ...args)],
+])("%s passes the timer and its arguments to a callback that has run before", async (_, schedule) => {
+  let report: (seen: unknown[]) => void;
+  function noParameter(this: unknown) {
+    report([this, arguments[0], [...arguments]]);
+  }
+  function oneParameter(this: unknown, first: unknown) {
+    report([this, first, [...arguments]]);
+  }
+  for (const callback of [noParameter, oneParameter]) {
+    for (const args of [[], [], ["a"], ["a", "b"], []]) {
+      const seen = new Promise<unknown[]>(resolve => (report = resolve));
+      const timer = schedule(callback, args);
+      const [receiver, ...rest] = await seen;
+      expect(receiver).toBe(timer);
+      expect(rest).toEqual([args[0], args]);
+    }
+  }
 });

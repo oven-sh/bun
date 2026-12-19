@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isRoot, tempDir } from "harness";
 import { spawn as cpSpawn, spawnSync as cpSpawnSync, execFile, fork } from "node:child_process";
+import { once } from "node:events";
 import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -244,6 +245,14 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
     expect(error?.path).toBe(String(dir));
     expect(error?.syscall).not.toBe("posix_spawn");
     expect(readFileSync(join(String(dir), "tasks"), "utf8")).toBe("not a cgroup");
+  });
+
+  test("the error of node:child_process's spawn() names a bad cgroup", async () => {
+    using dir = tempDir("spawn-cgroup", { "file": "" });
+    const [missing, file] = [join(String(dir), "missing"), join(String(dir), "file")];
+    const [error] = await once(cpSpawn("true", { cgroup: missing } as any), "error");
+    expect(error.message).toBe(`ENOENT: no such file or directory, open '${missing}'`);
+    expect(() => cpSpawn("true", { cgroup: file } as any)).toThrow(`ENOTDIR: not a directory, open '${file}'`);
   });
 
   test("a frozen cgroup is refused up front instead of hanging the parent", () => {

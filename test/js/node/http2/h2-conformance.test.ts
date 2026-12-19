@@ -7311,6 +7311,21 @@ describe("RST_STREAM from close(code) and destroy() (RFC 9113 §6.4)", () => {
     ]);
   });
 
+  test("respondWithFD() describes a BigInt that it refuses", async () => {
+    let message: string | undefined;
+    await serverFrames("GET", stream => {
+      try {
+        stream.respondWithFD(1n as any);
+      } catch (e: any) {
+        message = e.message;
+      }
+      stream.close(ErrorCode.REFUSED_STREAM);
+    });
+    expect(message).toBe(
+      'The "fd" argument must be of type number or an instance of FileHandle. Received type bigint (1n)',
+    );
+  });
+
   test("respond(), respondWithFile() and respondWithFD() throw on a closed stream", async () => {
     const codes: Record<string, string | undefined> = {};
     const frames = await serverFrames("GET", stream => {

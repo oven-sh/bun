@@ -44,7 +44,8 @@ static ALWAYS_INLINE JSValue callbackArguments(JSGlobalObject* globalObject, Thr
     size_t argumentCount = callFrame->argumentCount();
     if (argumentCount <= first)
         return jsUndefined();
-    if (argumentCount == first + 1)
+    // undefined stands for no arguments, so it goes in a list.
+    if (argumentCount == first + 1 && !callFrame->uncheckedArgument(first).isUndefined())
         return callFrame->uncheckedArgument(first);
 
     auto* args = JSC::JSCellButterfly::tryCreateFromArgList(globalObject->vm(), ArgList(callFrame, first));

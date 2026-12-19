@@ -19,6 +19,8 @@ namespace JSC {
 class TopExceptionScope;
 }
 namespace Bun {
+class JSCommonJSModule;
+struct RepeatedRequests;
 // A TerminationException that has unwound past the outermost script frame (!vm.isEntered()) is the VM's stop arriving
 // at native code that keeps running: take it off the VM, reset JSC's request flag as an entry-scope exit would, forbid
 // execution (WebCore's forbidExecution() at the same point). Beneath script it stays pending for JSC to unwind. True if
@@ -83,6 +85,7 @@ class DOMWrapperWorld;
 #include "NodeVMOptionNames.h"
 #include "NodeVMSourceOriginCache.h"
 #include <JavaScriptCore/HeapObserver.h>
+#include <JavaScriptCore/WeakGCSet.h>
 namespace Zig {
 class GlobalObject;
 }
@@ -241,6 +244,10 @@ public:
     // NODE_V8_COVERAGE reports the modules whose code has been collected too.
     bool keepsModulesForCoverage { false };
     Vector<Ref<JSC::SourceProvider>> modulesKeptForCoverage;
+    unsigned preciseCoverageSessions { 0 };
+    bool isCollectingCoverage() const { return keepsModulesForCoverage || preciseCoverageSessions; }
+    // Copies, by the ID of the original. An original has Weak handles, which must not outlive the heap.
+    HashMap<JSC::SourceID, Ref<JSC::SourceProvider>> vmScriptsKeptForCoverage;
 
     JSC::ConsoleClient& consoleClient() { return m_consoleClient; }
 
@@ -257,6 +264,9 @@ public:
 
     // Live size of the heap as measured by the most recent collection, eden or full.
     size_t heapSizeAfterLastCollection() const { return m_heapSizeAfterLastCollection.get(); }
+
+    void didCreateGlobalObject(JSC::JSGlobalObject*);
+    size_t globalObjectCount() const;
 
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.
@@ -276,8 +286,8 @@ public:
 
     // Null until this VM has an observer of node:perf_hooks' 'gc' entries.
     RefPtr<Bun::GCPerformanceEntries> gcPerformanceEntries;
-    // Bun.gc(true) or gc() is on the stack.
-    bool isForcingCollection { false };
+    // Bun.gc(true) or gc() is on the stack, and asks for this.
+    std::optional<JSC::CollectionScope> forcedCollection;
 
     void* bunVM;
     // A count on the Rust VmHandle for this VM: what any *other* thread uses to post work / ref the loop (never bunVM).
@@ -301,6 +311,11 @@ public:
     // "process", "stdout" and "stderr", atomized by the first jsFunctionIsStandardOutputStream.
     std::array<JSC::Identifier, 3> standardOutputStreamNames;
 
+    // Counts `delete require.cache[key]`, also of a key that is not there.
+    uint32_t requireCacheDeletions { 0 };
+    // Boxed, because a sweep can remove one module's record while another's is in use.
+    WTF::HashMap<const Bun::JSCommonJSModule*, std::unique_ptr<Bun::RepeatedRequests>> repeatedRequests;
+
     // Linked list of StrongRootBlock cells backing bun_jsc::Strong handles
     // (see StrongRootBlock.h). Raw pointers into the GC heap: they are rooted
     // by a SimpleMarkingConstraint registered in JSVMClientData::create(), so
@@ -308,9 +323,8 @@ public:
     // node:vm / `bun test --isolate` globals share one list).
     Bun::StrongRootBlock* m_strongRootBlockHead { nullptr };
     Bun::StrongRootBlock* m_strongRootBlockFree { nullptr };
-    // Last block acquire() found room in; always on the active list (cleared by
-    // release() if unlinked), so it is already rooted via m_strongRootBlockHead.
-    Bun::StrongRootBlock* m_strongRootBlockCursor { nullptr };
+    // First of the active blocks that are not full. They are already rooted via m_strongRootBlockHead.
+    Bun::StrongRootBlock* m_strongRootBlockWithRoom { nullptr };
     JSC::Structure* m_strongRootBlockStructure { nullptr };
 
     // Backing storage for Bun::IsolatedModuleCache (see IsolatedModuleCache.h).
@@ -390,6 +404,7 @@ private:
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 
     Bun::HeapSizeAfterLastCollection m_heapSizeAfterLastCollection;
+    JSC::WeakGCSet<JSC::JSGlobalObject> m_globalObjects;
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;

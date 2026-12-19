@@ -46,16 +46,17 @@ function readPackage(directory) {
   } catch {
     return;
   }
+  if (text[0] === "\uFEFF") text = text.slice(1);
   try {
-    const { name, main, type } = JSON.parse(text);
-    return { path, text, name, main: typeof main === "string" ? main : undefined, type };
+    const { name, main, type, exports } = JSON.parse(text);
+    return { path, text, name, main: typeof main === "string" ? main : undefined, type, exports };
   } catch {
     throw $ERR_INVALID_PACKAGE_CONFIG(`Invalid package config ${path}.`);
   }
 }
 
 function nearestPackage(file) {
-  const root = findVFSOrRoot === undefined ? undefined : getResolutionRoot(file);
+  const root = getResolutionRoot(file);
   for (let directory = dirname(file); basename(directory) !== "node_modules"; directory = dirname(directory)) {
     const found = readPackage(directory);
     if (found || directory === dirname(directory) || directory.length <= root?.length) return found;
@@ -76,8 +77,8 @@ function ownsURL(url) {
 }
 
 function getResolutionRoot(path) {
-  const found = findVFSOrRoot(path);
-  if (found === null) return undefined;
+  const found = findVFSOrRoot?.(path);
+  if (found == null) return undefined;
   const boundary = found.vfs === null ? getNormalizedVfsRoot() : found.vfs.mountPoint;
   return path.startsWith(boundary) ? boundary : undefined;
 }
@@ -248,6 +249,17 @@ function packageScope(file) {
   return found && [found.path, found.type === "module" || found.type === "commonjs" ? found.type : undefined];
 }
 
+function packageJSONPath(specifier, parentPath) {
+  const name = specifier.split("/", specifier[0] === "@" ? 2 : 1).join("/");
+  if ((name[0] === "@" && !name.includes("/")) || name.includes("%") || name.includes("\\")) return;
+  const own = nearestPackage(parentPath);
+  if (own?.name === name && own.exports != null) return own.path;
+  for (const directory of Module._nodeModulePaths(dirname(parentPath))) {
+    if (stat(resolve(directory, name)) === 1) return resolve(directory, name, "package.json");
+  }
+  throw $ERR_MODULE_NOT_FOUND(`Cannot find package '${name}' imported from ${parentPath}`);
+}
+
 const virtualFiles = {
   __proto__: null,
   handlesImport,
@@ -257,6 +269,7 @@ const virtualFiles = {
   },
   ownsPath,
   ownsURL,
+  packageJSONPath,
   packageScope,
   readSource,
   resolveImport,
@@ -288,4 +301,4 @@ function purgeCaches(mountPoint) {
   }
 }
 
-export default { install, uninstall, purgeCaches, replaceStat };
+export default { install, uninstall, purgeCaches, replaceStat, nearestPackage, packageScope, readPackage };

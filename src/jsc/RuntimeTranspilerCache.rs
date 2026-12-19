@@ -111,7 +111,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
 /// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
 /// Version 72: An entry has the place of the URL of the source's `sourceMappingURL` comment. As `node`, "ffi" is printed as it is written.
-const EXPECTED_VERSION: u32 = 72;
+/// Version 73: As `node`, a file with `const require` or the like is an ES module.
+const EXPECTED_VERSION: u32 = 73;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -934,11 +935,18 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         // The hash names the file. `bun lint` and `bun run` would take turns to overwrite it.
         let features = &parser_options.features;
         let defers_more = features.defers_requires && has_react_compiler(source.path.text);
-        let variant = u64::from(features.lists_loads) + u64::from(defers_more);
+        let mut variant = u64::from(features.lists_loads) + u64::from(defers_more);
+        // So would `node`, and its workers, which minify syntax where its main thread does not.
+        if bun_core::node_module_flags::pretends_to_be_node() {
+            variant += if features.minify_syntax { 8 } else { 4 };
+        }
         let input_hash = hash(&source.contents).wrapping_add(variant);
 
         let mut features_hasher = Wyhash::init(SEED);
         parser_options.hash_for_runtime_transpiler(&mut features_hasher, used_jsx);
+        if parser_options.is_always_esm(source.path.text) {
+            features_hasher.update(b"mjs");
+        }
         let features_hash = features_hasher.final_();
         parser_options.hash_test_features_for_runtime_transpiler(&mut features_hasher);
         let test_features_hash = features_hasher.final_();

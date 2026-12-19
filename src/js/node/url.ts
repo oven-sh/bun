@@ -27,7 +27,7 @@
 
 const { domainToASCII, domainToUnicode, idnaToASCII, isURL, urlToHttpOptions } = require("internal/url");
 const { validateString, validateObject } = require("internal/validators");
-const ObjectSetPrototypeOf = Object.setPrototypeOf;
+const StringPrototypeIndexOf = String.prototype.indexOf;
 
 declare global {
   namespace $Node {
@@ -245,7 +245,7 @@ Url.prototype.parse = function parse(
       if (simplePath[2]) {
         this.search = simplePath[2];
         if (parseQueryString) {
-          this.query = ObjectSetPrototypeOf(new URLSearchParams(this.search.slice(1)).toJSON(), null);
+          this.query = require("node:querystring").parse(this.search.slice(1));
         } else {
           this.query = this.search.slice(1);
         }
@@ -440,11 +440,7 @@ Url.prototype.parse = function parse(
       if (rest.indexOf(ae) === -1) {
         continue;
       }
-      var esc = encodeURIComponent(ae);
-      if (esc === ae) {
-        esc = escape(ae);
-      }
-      rest = rest.split(ae).join(esc);
+      rest = rest.replaceAll(ae, getHexTable()[ae.$charCodeAt(0)]);
     }
   }
 
@@ -460,8 +456,7 @@ Url.prototype.parse = function parse(
     this.search = rest.substring(qm);
     this.query = rest.substring(qm + 1);
     if (parseQueryString) {
-      const query = this.query;
-      this.query = ObjectSetPrototypeOf(new URLSearchParams(query).toJSON(), null);
+      this.query = require("node:querystring").parse(this.query);
     }
     rest = rest.slice(0, qm);
   } else if (parseQueryString) {
@@ -686,17 +681,20 @@ function formatWhatwgURL(url: URL, fragment: boolean, unicode: boolean, search: 
 Url.prototype.format = function format(this: $Node.Url) {
   var auth: string = this.auth || "";
   if (auth) {
+    // An array or a Buffer.
+    if (typeof auth !== "string" && (auth as ArrayLike<unknown>).length) auth = "" + auth;
     auth = encodeStr(auth, noEscapeAuth, getHexTable());
     auth += "@";
   }
 
+  // These can be of any type. An object counts as present even if its string is empty.
   var protocol: string = this.protocol || "",
     pathname: string = this.pathname || "",
     hash: string = this.hash || "",
     host = "",
     query = "";
 
-  if (protocol && protocol.substr(-1) !== ":") {
+  if (protocol && (protocol = "" + protocol).substr(-1) !== ":") {
     protocol += ":";
   }
 
@@ -705,6 +703,7 @@ Url.prototype.format = function format(this: $Node.Url) {
   if (thisHost) {
     host = auth + thisHost;
   } else if ((thisHostname = this.hostname)) {
+    thisHostname = "" + thisHostname;
     host =
       auth + (thisHostname.includes(":") && !isIpv6Hostname(thisHostname) ? "[" + thisHostname + "]" : thisHostname);
     const thisPort = this.port;
@@ -714,8 +713,8 @@ Url.prototype.format = function format(this: $Node.Url) {
   }
 
   const thisQuery = this.query;
-  if (thisQuery && typeof thisQuery === "object" && Object.keys(thisQuery).length) {
-    query = new URLSearchParams(thisQuery).toString();
+  if (thisQuery && typeof thisQuery === "object") {
+    query = require("node:querystring").stringify(thisQuery);
   }
 
   var search = this.search || (query && "?" + query) || "";
@@ -727,7 +726,7 @@ Url.prototype.format = function format(this: $Node.Url) {
   const { slashes } = this;
   if (slashes || slashedProtocol[protocol]) {
     if (slashes || host) {
-      if (pathname && pathname.charAt(0) !== "/") {
+      if (pathname && (pathname = "" + pathname).charAt(0) !== "/") {
         pathname = "/" + pathname;
       }
       host = "//" + host;
@@ -737,17 +736,17 @@ Url.prototype.format = function format(this: $Node.Url) {
     }
   }
 
-  if (hash && hash.charAt(0) !== "#") {
+  if (hash && (hash = "" + hash).charAt(0) !== "#") {
     hash = "#" + hash;
   }
-  if (search && search.charAt(0) !== "?") {
+  if (search && (search = "" + search).charAt(0) !== "?") {
     search = "?" + search;
   }
 
-  pathname = pathname.replace(/[?#]/g, function (match) {
-    return encodeURIComponent(match);
-  });
-  search = search.replace(/#/g, "%23");
+  pathname = "" + pathname;
+  if (StringPrototypeIndexOf.$call(pathname, "?") !== -1) pathname = pathname.replaceAll("?", "%3F");
+  if (StringPrototypeIndexOf.$call(pathname, "#") !== -1) pathname = pathname.replaceAll("#", "%23");
+  if (StringPrototypeIndexOf.$call(search, "#") !== -1) search = search.replaceAll("#", "%23");
 
   return protocol + host + pathname + search + hash;
 };
@@ -1167,20 +1166,18 @@ function encodePathChar(ch: string) {
 function createFileURL(filepath: string, windows: boolean, hostname?: string) {
   let outURL: URL;
   try {
-    const pathname = windows ? filepath.replace(/\\/g, "/") : filepath;
+    const pathname = windows ? filepath.replaceAll("\\", "/") : filepath;
     outURL = new URL("file://" + pathname.replace(encodePathCharsRe, encodePathChar));
   } catch {
     throw $ERR_INVALID_URL(filepath);
   }
   if (hostname !== undefined) {
     // The WHATWG hostname setter is silent on failure; node throws when ada's
-    // set_hostname() fails. Probe with the parser, which does throw.
-    try {
-      new URL("file://" + hostname + "/");
-    } catch {
-      throw $ERR_INVALID_URL(filepath, hostname);
-    }
+    // set_hostname() fails. Two URLs end up with the same host only if it succeeds.
+    const probe = new URL("file://a/");
+    probe.hostname = hostname;
     outURL.hostname = hostname;
+    if (probe.hostname !== outURL.hostname) throw $ERR_INVALID_URL(filepath, hostname);
   }
   return outURL;
 }

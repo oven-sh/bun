@@ -370,7 +370,10 @@ impl<'a> Scanner<'a> {
             && let EntriesOption::Entries(entries) = listing
         {
             // The order of the map is not stable, and regression/issue/26851 relies on the order of names.
-            let mut entries: Vec<&fs::Entry> = entries.data.values().copied().collect();
+            let mut entries: Vec<&fs::Entry> = {
+                let _entries_lock = self.fs().fs.entries.lock();
+                entries.data.values().copied().collect()
+            };
             index_sort::sort_slice_by(&mut entries, |a, b| {
                 a.base_lowercase().cmp(b.base_lowercase())
             });

@@ -4,6 +4,7 @@ const { Readable, Writable, finished } = require("node:stream");
 const fs = require("node:fs");
 const { read, write, fsync, writev } = fs;
 const fileHandles = require("internal/fs/file_handles");
+const { loaded } = require("internal/shared");
 type FileHandle = import("node:fs/promises").FileHandle & {
   on(event: any, listener: any): FileHandle;
 };
@@ -106,7 +107,12 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: (err?: any) => void) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
-  this.close().then(() => cb(), cb);
+  try {
+    this.close().then(() => cb(), cb);
+  } catch (err) {
+    // From a 'close' listener of the handle.
+    cb(err as Error);
+  }
 }
 
 function copyObject(source) {
@@ -483,7 +489,8 @@ function WriteStream(this: FSStream, path: string | Uint8Array | null | undefine
     if (!write) this._write = null;
     if (!writev) this._writev = null;
   } else {
-    this._writev = undefined;
+    // A replaced _writev(), even one wrapped later, may not know of every replaced _write().
+    if (!this[kFs].writev || this._writev !== _writev || loaded.refusesBatch!(this)) this._writev = undefined;
     $assert(this[kFs].write, "assuming user does not delete fs.write!");
   }
 
@@ -552,6 +559,23 @@ const writeStreamPrototype = WriteStream.prototype;
 writeStreamPrototype.open = streamNoop;
 writeStreamPrototype._construct = streamConstruct;
 
+// A full non-blocking pipe says EAGAIN until its reader runs. Node does not wait, so its retries are over before that.
+function retryWrite(stream: FSStream, retries: number, cb: (err: Error) => void, retry: () => void) {
+  if (retries < 2) return retry();
+  setTimeout(() => (stream.destroyed ? cb($ERR_STREAM_DESTROYED("write")) : retry()), 8 ** (retries - 2));
+}
+
+const kMaxJoinedSize = 256 * 1024 * 1024;
+
+function unwrittenChunks(chunks: Buffer[], bytesWritten: number, size: number): Buffer[] {
+  let first = 0;
+  while (first < chunks.length - 1 && bytesWritten >= chunks[first].length) bytesWritten -= chunks[first++].length;
+  const rest = chunks.slice(first);
+  rest[0] = rest[0].slice(bytesWritten);
+  // Joined once, so that the next short writes do not each go through the whole list.
+  return rest.length > 1 && size <= kMaxJoinedSize ? [Buffer.concat(rest)] : rest;
+}
+
 function writeAll(data, size, pos, cb, retries = 0) {
   this[kFs].write(this.fd, data, 0, size, pos, (er, bytesWritten, buffer) => {
     // No data currently available and operation should be retried later.
@@ -575,7 +599,7 @@ function writeAll(data, size, pos, cb, retries = 0) {
       // cb($ERR_SYSTEM_ERROR('write failed'));
       cb(new Error("write failed"));
     } else if (size) {
-      writeAll.$call(this, buffer.slice(bytesWritten), size, pos, cb, retries);
+      retryWrite(this, retries, cb, () => writeAll.$call(this, buffer.slice(bytesWritten), size, pos, cb, retries));
     } else {
       cb();
     }
@@ -583,7 +607,7 @@ function writeAll(data, size, pos, cb, retries = 0) {
 }
 
 function writevAll(chunks, size, pos, cb, retries = 0) {
-  this[kFs].writev(this.fd, chunks, this.pos, (er, bytesWritten, buffers) => {
+  this[kFs].writev(this.fd, chunks, pos, (er, bytesWritten) => {
     // No data currently available and operation should be retried later.
     if (er?.code === "EAGAIN") {
       er = null;
@@ -598,14 +622,15 @@ function writevAll(chunks, size, pos, cb, retries = 0) {
 
     retries = bytesWritten ? 0 : retries + 1;
     size -= bytesWritten;
-    pos += bytesWritten;
+    if (pos !== undefined) pos += bytesWritten;
 
     // Try writing non-zero number of bytes up to 5 times.
     if (retries > 5) {
       // cb($ERR_SYSTEM_ERROR('writev failed'));
       cb(new Error("writev failed"));
     } else if (size) {
-      writevAll.$call(this, [Buffer.concat(buffers).slice(bytesWritten)], size, pos, cb, retries);
+      const rest = unwrittenChunks(chunks, bytesWritten, size);
+      retryWrite(this, retries, cb, () => writevAll.$call(this, rest, size, pos, cb, retries));
     } else {
       cb();
     }
@@ -758,6 +783,10 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
   }
 
   if (fileSink && fileSink !== true) {
+    if (typeof data === "string") {
+      const name = encoding || state?.defaultEncoding;
+      if (name !== "utf8" && name !== "utf-8" && Buffer.isEncoding(name)) data = Buffer.from(data, name);
+    }
     const maybePromise = fileSink.write(data);
     if ($isPromise(maybePromise)) {
       // Two-arg then(): a throw from the fulfillment handler must not be
@@ -832,6 +861,14 @@ writeStreamPrototype._writev = function (data, cb) {
     if (this.pos !== undefined) this.pos += size;
     // Don't return anything for legacy path - matches Node.js behavior
   }
+};
+
+const _writev = writeStreamPrototype._writev;
+
+// A batch goes around _write() and fs.write(). Unlike in Node, a replacement of either gets every chunk: it may encrypt.
+loaded.refusesBatch = function (stream: FSStream) {
+  if (stream._writev !== _writev || stream[kFs] !== fs || !stream._write) return false;
+  return stream._write !== _write || fs.write !== loaded.fsWrite;
 };
 
 writeStreamPrototype._destroy = function (err, cb) {

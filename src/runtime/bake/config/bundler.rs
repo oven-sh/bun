@@ -57,6 +57,11 @@ impl SplitBundlerOptions {
         let empty_object = JSValue::create_empty_object(global, 0);
 
         let mut iter = plugin_array.array_iterator(global)?;
+        if iter.len == 0 && plugin_array.is_object() && !plugin_array.is_array_or_array_proxy() {
+            return Err(
+                global.throw_invalid_arguments(format_args!("Expected plugins to be an array"))
+            );
+        }
         while let Some(plugin_config) = iter.next()? {
             if !plugin_config.is_object() {
                 return Err(

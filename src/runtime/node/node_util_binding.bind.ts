@@ -35,6 +35,13 @@ export const extractedSplitNewLinesFastPathStringsOnly = b.fn({
   returns: b.array(b.string).optional,
 });
 
+export const stripEscapeSequences = b.fn({
+  args: { text: b.string.local },
+  returns: b.string.local,
+  capability: "heap",
+  throws: true,
+});
+
 /** Of two `Uint32Array`s. For each replacement, where it starts and ends in `actual`, then in `expected`. */
 export const diffNumbers = b.fn({
   args: { actual: b.bytes({ from: ["buffer"] }), expected: b.bytes({ from: ["buffer"] }) },

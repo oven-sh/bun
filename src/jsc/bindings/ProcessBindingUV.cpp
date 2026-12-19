@@ -90,13 +90,13 @@ JSObject* create(VM& vm, JSGlobalObject* globalObject)
 {
     // Non-zero inline capacity: a zero-capacity object trips the
     // hasInlineStorage() assertion in JSObject::inlineStorage when JS
-    // spreads it ({...process.binding("uv")} in internal/test/binding.ts).
+    // spreads it ({...process.binding("uv")}).
     auto bindingObject = JSC::constructEmptyObject(globalObject);
     EnsureStillAliveScope ensureStillAlive(bindingObject);
     Bun::putDirectNamed(vm, bindingObject, "errname"_s, JSC::JSFunction::create(vm, globalObject, 1, "errname"_s, jsErrname, ImplementationVisibility::Public));
 
     for (auto& entry : uvErrnoEntries)
-        bindingObject->putDirect(vm, JSC::Identifier::fromString(vm, makeString("UV_"_s, entry.name)), JSC::jsNumber(entry.value));
+        bindingObject->putDirect(vm, JSC::Identifier::fromString(vm, makeString("UV_"_s, entry.name)), JSC::jsNumber(entry.value), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete);
 
     Bun::putDirectNamed(vm, bindingObject, "getErrorMap"_s, JSC::JSFunction::create(vm, globalObject, 0, "getErrorMap"_s, jsGetErrorMap, ImplementationVisibility::Public));
 

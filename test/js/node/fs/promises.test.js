@@ -706,6 +706,34 @@ describe("a call that takes a FileHandle", () => {
   });
 });
 
+describe("FileHandle's close() is not an async function", () => {
+  const error = new Error("from a listener");
+  const fail = () => {
+    throw error;
+  };
+
+  it("returns one promise while an operation is in flight", async () => {
+    await using handle = await fsPromises.open(import.meta.path);
+    const stat = handle.stat();
+    expect(handle.close()).toBe(handle.close());
+    await stat;
+  });
+
+  it("throws what a 'close' listener throws", async () => {
+    await using handle = await fsPromises.open(import.meta.path);
+    assert.throws(handle.on("close", fail).close, error);
+    expect(handle.fd).toBe(-1);
+  });
+
+  it.each([false, true])("a stream emits what a 'close' listener throws (flush: %p)", async flush => {
+    using dir = tempDir("handle-close-listener", {});
+    await using handle = await fsPromises.open(join(String(dir), "file"), "w");
+    const stream = handle.on("close", fail).createWriteStream({ flush }).end("data");
+    expect(await new Promise(resolve => stream.on("error", resolve).on("close", resolve))).toBe(error);
+    expect([stream.fd, handle.fd]).toEqual([null, -1]);
+  });
+});
+
 it.each([
   ["URL", Bun.pathToFileURL],
   ["Buffer", path => Buffer.from(path)],
@@ -714,4 +742,15 @@ it.each([
   const path = join(String(dir), "file.txt");
   await fs.promises.appendFile(convert(path), ["a", "b"]);
   expect(fs.readFileSync(path, "utf8")).toBe("0123ab");
+});
+
+it("FileHandle's close() is bound to its handle", async () => {
+  await using first = await fsPromises.open(import.meta.path);
+  await using second = await fsPromises.open(import.meta.path);
+
+  await first.close.call(second);
+  expect([first.fd === -1, second.fd === -1]).toEqual([true, false]);
+
+  await second.stat().finally(second.close);
+  expect(second.fd).toBe(-1);
 });

@@ -325,30 +325,29 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onWSSinkCloseRejected, (JSGlobalObj
     return JSValue::encode(jsUndefined());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onWSSinkWriteFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
+void webStreamsJob_onWSSinkWriteFulfilled(JSGlobalObject* globalObject, JSValue, JSValue context)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* controller = dynamicDowncast<JSWritableStreamDefaultController>(callFrame->argument(1));
+    auto* controller = dynamicDowncast<JSWritableStreamDefaultController>(context);
     if (!controller) [[unlikely]]
-        return JSValue::encode(jsUndefined());
+        return;
     auto* stream = controller->m_stream.get();
     writableStreamFinishInFlightWrite(globalObject, stream);
-    RETURN_IF_EXCEPTION(scope, {});
+    RETURN_IF_EXCEPTION(scope, );
     WritableStreamState state = stream->m_state;
     ASSERT(state == WritableStreamState::Writable || state == WritableStreamState::Erroring);
     {
-        WTF::Locker locker { controller->cellLock() };
+        LockerDuringMarking locker { vm, controller };
         controller->m_queue.dequeueValue(locker);
     }
     if (!writableStreamCloseQueuedOrInFlight(stream) && state == WritableStreamState::Writable) {
         bool backpressure = writableStreamDefaultControllerGetBackpressure(controller);
         writableStreamUpdateBackpressure(globalObject, stream, backpressure);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, );
     }
     writableStreamDefaultControllerAdvanceQueueIfNeeded(globalObject, controller);
-    RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(jsUndefined());
+    RETURN_IF_EXCEPTION(scope, );
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onWSSinkWriteRejected, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -511,7 +510,7 @@ void writableStreamDefaultControllerProcessClose(JSGlobalObject* globalObject, J
     auto* stream = controller->m_stream.get();
     writableStreamMarkCloseRequestInFlight(vm, stream);
     {
-        WTF::Locker locker { controller->cellLock() };
+        LockerDuringMarking locker { vm, controller };
         controller->m_queue.dequeueValue(locker);
     }
     ASSERT(controller->m_queue.isEmpty());
@@ -535,7 +534,7 @@ void writableStreamDefaultControllerProcessWrite(JSGlobalObject* globalObject, J
     auto* runtime = JSStreamsRuntime::from(globalObject);
     // See readableStreamDefaultControllerCallPullIfNeeded.
     if (!sinkWritePromise || sinkWritePromise->status() == JSPromise::Status::Fulfilled)
-        return queueStreamsMicrotask(globalObject, runtime->onWSSinkWriteFulfilled(), jsUndefined(), controller);
+        return runtime->queueJob(globalObject, JSStreamsRuntime::Job::onWSSinkWriteFulfilled, jsUndefined(), controller);
     sinkWritePromise->performPromiseThenWithContext(vm, globalObject, runtime->onWSSinkWriteFulfilled(), runtime->onWSSinkWriteRejected(), jsUndefined(), controller);
 }
 

@@ -50,10 +50,17 @@ const generateHeapSnapshotWithNumericValues = $newCppFunction(
   0,
 );
 /** Under --max-old-space-size or resourceLimits, `old` and `young` are what counts toward the limit. Else `limit` and `young` are 0. */
-const getHeapSizes: () => Record<
-  "limit" | "old" | "oldCapacity" | "young" | "capacity" | "external" | "contexts",
-  number
-> = $newCppFunction("NodeV8.cpp", "jsFunctionGetHeapSizes", 0);
+const enum HeapSize {
+  limit,
+  old,
+  oldCapacity,
+  young,
+  capacity,
+  external,
+  contexts,
+  peakRSS,
+}
+const getHeapSizes: () => Record<HeapSize, number> = $newCppFunction("NodeV8.cpp", "jsFunctionGetHeapSizes", 0);
 
 const DateNow = Date.now;
 const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -224,8 +231,7 @@ function totalmem() {
 
 function getHeapStatistics() {
   const sizes = getHeapSizes();
-  const memory = require("bun:jsc").memoryUsage();
-  const used = sizes.old + sizes.young;
+  const used = sizes[HeapSize.old] + sizes[HeapSize.young];
 
   // These numbers need to be plausible, even if incorrect
   // From npm's codebase:
@@ -235,23 +241,23 @@ function getHeapStatistics() {
   return {
     total_heap_size: used,
     total_heap_size_executable: used >> 1,
-    total_physical_size: memory.peak,
-    total_available_size: Math.max((sizes.limit || totalmem()) - used, 0),
+    total_physical_size: sizes[HeapSize.peakRSS],
+    total_available_size: Math.max((sizes[HeapSize.limit] || totalmem()) - used, 0),
     used_heap_size: used,
-    total_allocated_bytes: sizes.capacity,
-    heap_size_limit: sizes.limit || Math.min(memory.peak * 10, totalmem()),
+    total_allocated_bytes: sizes[HeapSize.capacity],
+    heap_size_limit: sizes[HeapSize.limit] || Math.min(sizes[HeapSize.peakRSS] * 10, totalmem()),
     malloced_memory: used,
-    peak_malloced_memory: memory.peak,
+    peak_malloced_memory: sizes[HeapSize.peakRSS],
 
     // -- Copied from Node:
     does_zap_garbage: 0,
-    number_of_native_contexts: sizes.contexts,
+    number_of_native_contexts: sizes[HeapSize.contexts],
     number_of_detached_contexts: 0,
     total_global_handles_size: 8192,
     used_global_handles_size: 2208,
     // ---- End of copied from Node
 
-    external_memory: sizes.external,
+    external_memory: sizes[HeapSize.external],
   };
 }
 // V8 divides its heap into fixed spaces; JSC manages one undivided heap, so
@@ -278,9 +284,9 @@ function getHeapSpaceStatistics() {
   for (let i = 0; i < kHeapSpaces.length; i++) {
     const space_name = kHeapSpaces[i];
     const isHeap = space_name === "old_space";
-    const young = space_name === "new_space" ? sizes.young : 0;
-    const used = isHeap ? sizes.old : young;
-    const size = isHeap ? sizes.oldCapacity : young;
+    const young = space_name === "new_space" ? sizes[HeapSize.young] : 0;
+    const used = isHeap ? sizes[HeapSize.old] : young;
+    const size = isHeap ? sizes[HeapSize.oldCapacity] : young;
     $arrayPush(spaces, {
       space_name,
       space_size: size,

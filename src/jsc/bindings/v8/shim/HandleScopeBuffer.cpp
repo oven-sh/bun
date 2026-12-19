@@ -12,7 +12,11 @@ HandleScopeBuffer::HandleScopeBuffer(Bun::HandleScopeImpl* owner, Isolate* isola
     : m_owner(owner)
     , m_isolate(isolate)
 {
-    auto* data = getHandleScopeData(isolate);
+}
+
+void HandleScopeBuffer::open()
+{
+    auto* data = getHandleScopeData(m_isolate);
     m_savedNext = data->next;
     m_savedLimit = data->limit;
 }
@@ -24,46 +28,38 @@ JSC::VM& HandleScopeBuffer::vm() const
     return m_isolate->vm();
 }
 
-Handle& HandleScopeBuffer::createEmptyHandle()
+template<typename... Args>
+Handle& HandleScopeBuffer::appendHandle(Args&&... args)
 {
-    WTF::Locker locker { m_owner->cellLock() };
-    m_storage.append(Handle {});
-    return m_storage.last();
+    auto locker = m_owner->lockDuringMarking();
+    return m_storage.alloc(std::forward<Args>(args)...);
 }
 
 TaggedPointer* HandleScopeBuffer::createHandle(JSCell* ptr, const Map* map, JSC::VM& vm)
 {
-    auto& handle = createEmptyHandle();
-    handle = Handle(map, ptr, vm, m_owner);
-    return handle.slot();
+    return appendHandle(map, ptr, vm, m_owner).slot();
 }
 
 TaggedPointer* HandleScopeBuffer::createSmiHandle(int32_t smi)
 {
-    auto& handle = createEmptyHandle();
-    handle = Handle(smi);
-    return handle.slot();
+    return appendHandle(smi).slot();
 }
 
 TaggedPointer* HandleScopeBuffer::createDoubleHandle(double value)
 {
-    auto& handle = createEmptyHandle();
-    handle = Handle(value);
-    return handle.slot();
+    return appendHandle(value).slot();
 }
 
 TaggedPointer* HandleScopeBuffer::createRawHandleSlot()
 {
-    WTF::Locker locker { m_owner->cellLock() };
-    m_storage.append(Handle {});
-    TaggedPointer* slot = m_storage.last().slot();
+    TaggedPointer* slot = appendHandle().slot();
     m_rawGrants.append({ slot, m_storage.size() - 1 });
     return slot;
 }
 
 Handle* HandleScopeBuffer::reserveEscapeHandle()
 {
-    return &createEmptyHandle();
+    return &appendHandle();
 }
 
 void HandleScopeBuffer::deleteGrantsBack(const uintptr_t* limit)
@@ -72,7 +68,7 @@ void HandleScopeBuffer::deleteGrantsBack(const uintptr_t* limit)
     // handle a live return-value slot references.
     WTF::Vector<std::pair<TaggedPointer*, ObjectLayout>, 2> rescues;
     {
-        WTF::Locker locker { m_owner->cellLock() };
+        auto locker = m_owner->lockDuringMarking();
         // Pop grants (and every handle created after each, which V8 semantics also
         // scope to the closing inline HandleScope) until the newest remaining grant
         // is the one the restored limit points one past — i.e. the last grant made
@@ -127,16 +123,13 @@ const ObjectLayout* HandleScopeBuffer::findLayoutInRangeLocked(TaggedPointer val
 
 TaggedPointer HandleScopeBuffer::appendRescuedLayout(const ObjectLayout& layout)
 {
-    auto& handle = createEmptyHandle();
     if (layout.map() == &Map::heap_number_map()) {
-        handle = Handle(layout.asDouble());
-    } else {
-        // Besides heap numbers, scope buffers only ever own string_map/object_map
-        // cells (oddballs live in the isolate's roots and globals in their own
-        // buffer), so everything else is a cell.
-        handle = Handle(layout.map(), layout.asCell(), vm(), m_owner);
+        return *createDoubleHandle(layout.asDouble());
     }
-    return *handle.slot();
+    // Besides heap numbers, scope buffers only ever own string_map/object_map
+    // cells (oddballs live in the isolate's roots and globals in their own
+    // buffer), so everything else is a cell.
+    return *createHandle(layout.asCell(), layout.map(), vm());
 }
 
 void HandleScopeBuffer::evacuateActiveReturnValues(Bun::HandleScopeImpl* parent)
@@ -144,7 +137,7 @@ void HandleScopeBuffer::evacuateActiveReturnValues(Bun::HandleScopeImpl* parent)
     for (TaggedPointer* returnSlot : m_isolate->globalInternals()->activeReturnValueSlots()) {
         ObjectLayout rescued;
         {
-            WTF::Locker locker { m_owner->cellLock() };
+            auto locker = m_owner->lockDuringMarking();
             const ObjectLayout* layout = findLayoutInRangeLocked(*returnSlot, 0);
             if (!layout) {
                 continue;
@@ -162,6 +155,7 @@ TaggedPointer* HandleScopeBuffer::createHandleFromExistingObject(TaggedPointer a
     int32_t smi;
     if (address.getSmi(smi)) {
         if (reuseHandle) {
+            auto locker = m_owner->lockDuringMarking();
             *reuseHandle = Handle(smi);
             return reuseHandle->slot();
         } else {
@@ -187,6 +181,7 @@ TaggedPointer* HandleScopeBuffer::createHandleFromExistingObject(TaggedPointer a
             }
         }
         if (reuseHandle) {
+            auto locker = m_owner->lockDuringMarking();
             *reuseHandle = Handle(v8_object->map(), v8_object->asCell(), vm(), m_owner);
             return reuseHandle->slot();
         } else {
@@ -211,7 +206,9 @@ void HandleScopeBuffer::close(Bun::HandleScopeImpl* parent)
     if (parent && !internals->activeReturnValueSlots().isEmpty()) {
         evacuateActiveReturnValues(parent);
     }
-    // The owner detaches this buffer and then frees it, along with every handle.
+    m_rawGrants.clear();
+    auto locker = m_owner->lockDuringMarking();
+    m_storage.clear();
 }
 
 } // namespace shim

@@ -58,6 +58,8 @@ declare const PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES: boolean;
 declare const WARNINGS_LOAD_NODE_EVENTS: boolean;
 /** False in what was compiled ahead of time from a program that cannot load `node:path`, `node:path/posix` or `node:path/win32`, by a written name or by one computed at run time. Such a program cannot have replaced a function of `node:path`. */
 declare const CAN_LOAD_NODE_PATH: boolean;
+/** False in what was compiled ahead of time from a program that cannot load `node:tls` or `node:_tls_wrap` itself, by a written name or by one computed at run time. */
+declare const CAN_LOAD_NODE_TLS: boolean;
 /** True in an executable that was compiled ahead of time, false in `bun run`. Only for a choice between two ways that a program cannot tell apart. */
 declare const IS_COMPILED_AHEAD_OF_TIME: boolean;
 /** Calls `callee`. A compiled executable never inlines the call. Only a compiled executable has it: use it behind `IS_COMPILED_AHEAD_OF_TIME`. */
@@ -484,6 +486,7 @@ declare function $overridableRequire(this: JSCommonJSModule, id: string): any;
 // The following I cannot find any definitions of, but they are functional.
 declare function $toLength(length: number): number;
 declare function $isTypedArrayView(obj: unknown): obj is ArrayBufferView | DataView | Uint8Array;
+declare function $typedArrayLength(view: ArrayBufferView): number;
 declare function $setStateToMax(target: any, state: number): void;
 /** @deprecated, use new TypeError instead */
 declare function $makeTypeError(message: string): TypeError;

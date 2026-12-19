@@ -716,9 +716,10 @@ describe("@types/bun integration test", () => {
       ),
       ...notPublished(
         "EventTarget.bind.ts: ",
-        "abortWithReason addNodeStyleListener callAbortListener countEventListeners emitEvent eventNames getEventListeners getMaxListeners removeListenersOfType reportRejection reportRejectionOnNextTick setMaxListeners weakHandlerSymbol",
+        "abortWithReason callAbortListener countEventListeners eventNames getEventListeners getMaxListeners isWebMessagePort reportRejection reportRejectionOnNextTick setMaxListeners weakHandlerSymbol",
       ),
       `EventTarget.bind.ts: new AbortController().signal${takesEvent}`,
+      "EventTarget.bind.ts: NodeEventTarget is not published",
       // Only bun:internal-for-testing hands it out.
       "FakeTimers.bind.ts: fakeLibraryTimers is not published",
       "FetchHeaders.bind.ts: lowercaseHeaderNameSIMD is not published",

@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use bun_alloc::AllocError;
 use bun_bundler::options::bundle_options_defaults::MODULE_EXTENSION_ORDER;
-use bun_core::strings::EncodingNonAscii;
-use bun_core::{String as BunString, StringView, strings};
+use bun_collections::smallvec::SmallVec;
+use bun_core::strings::{CodeUnits, EncodingNonAscii};
+use bun_core::{EncodedSlice, String as BunString, StringView, WTFString, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{DOMExceptionCode, JSValue, bun_string_jsc};
+use bun_jsc::{DOMExceptionCode, JSString, JSValue, bun_string_jsc};
 use bun_paths::Path;
 use bun_removable_features::{Feature, is_removed};
 use bun_resolver::StandaloneModuleGraph as _;
@@ -230,6 +232,98 @@ pub(crate) fn extracted_split_new_lines_fast_path_strings_only(
         EncodingNonAscii::Utf8 => strings::is_all_ascii(value.byte_slice())
             .then(|| split(value.byte_slice(), BunString::clone_utf8)),
     }
+}
+
+const ESC: u8 = 0x1B;
+const CSI: u8 = 0x9B;
+
+/// 0, which is part of no escape sequence, for what is past the end or not Latin-1.
+fn latin1_at<T: Copy + Into<u16>>(text: &[T], index: usize) -> u8 {
+    (text.get(index)).map_or(0, |&unit| u8::try_from(unit.into()).unwrap_or(0))
+}
+
+/// Where `/\x1B\][\s\S]*?(?:\x07|\x1B\\|\x9C)/` ends. `text` starts with `ESC ]`.
+fn end_of_osc<T: Copy + Into<u16>>(text: &[T]) -> Option<usize> {
+    (2..text.len()).find_map(|i| match latin1_at(text, i) {
+        0x07 | 0x9C => Some(i + 1),
+        ESC if latin1_at(text, i + 1) == b'\\' => Some(i + 2),
+        _ => None,
+    })
+}
+
+/// Where `/[\x1B\x9B][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/` ends. `text` starts with `ESC` or `CSI`.
+fn end_of_csi<T: Copy + Into<u16>>(text: &[T]) -> Option<usize> {
+    let mut i = 1;
+    while matches!(
+        latin1_at(text, i),
+        b'[' | b']' | b'(' | b')' | b'#' | b';' | b'?'
+    ) {
+        i += 1;
+    }
+    // A digit is a final character too, so the pattern backtracks to the last one.
+    let (mut after_last_digit, mut digits) = (None, 0);
+    loop {
+        match latin1_at(text, i) {
+            b'0'..=b'9' if digits < 4 => (after_last_digit, digits) = (Some(i + 1), digits + 1),
+            b';' | b':' if after_last_digit.is_some() => digits = 0,
+            b'0'..=b'9'
+            | b'A'..=b'P'
+            | b'R'..=b'T'
+            | b'Z'
+            | b'c'
+            | b'f'..=b'n'
+            | b'q'..=b'u'
+            | b'y'
+            | b'<'..=b'>'
+            | b'~' => return Some(i + 1),
+            _ => return after_last_digit,
+        }
+        i += 1;
+    }
+}
+
+fn without_escape_sequences<T: Copy + From<u8> + Into<u16>>(
+    mut rest: &[T],
+    index_of_any: impl Fn(&[T], &[T]) -> Option<usize>,
+    encode: impl Fn(&[T]) -> EncodedSlice<'_>,
+) -> Result<WTFString, AllocError> {
+    let mut kept = SmallVec::<[T; 256]>::new();
+    kept.try_reserve_exact(rest.len()).map_err(|_| AllocError)?;
+    // Keeps this linear: after an OSC without a terminator, no other has one.
+    let mut may_have_terminator = true;
+    while let Some(start) = index_of_any(rest, &[ESC.into(), CSI.into()]) {
+        let sequence = &rest[start..];
+        let mut end = None;
+        if may_have_terminator && latin1_at(sequence, 0) == ESC && latin1_at(sequence, 1) == b']' {
+            end = end_of_osc(sequence);
+            may_have_terminator = end.is_some();
+        }
+        let (before, after) = match end.or_else(|| end_of_csi(sequence)) {
+            Some(end) => (&rest[..start], &sequence[end..]),
+            None => rest.split_at(start + 1),
+        };
+        kept.extend_from_slice(before);
+        rest = after;
+    }
+    kept.extend_from_slice(rest);
+    WTFString::try_copy(encode(&kept))
+}
+
+/// Removes what `ansi` matches in <https://github.com/nodejs/node/blob/v26.12.1/lib/internal/util/inspect.js>.
+/// `Bun.stripANSI` also removes incomplete sequences.
+pub(crate) fn strip_escape_sequences<'a>(
+    heap: &JsHeap<'a>,
+    text: JsLocal<'a, JSString>,
+) -> bindgen::Result<'a, JsLocal<'a, JSString>> {
+    let stripped = match text.view(heap)?.to_encoded_slice().code_units() {
+        CodeUnits::U8(latin1) => {
+            without_escape_sequences(latin1, strings::index_of_any, |it| EncodedSlice::latin1(it))
+        }
+        CodeUnits::U16(utf16) => {
+            without_escape_sequences(utf16, strings::index_of_any16, |it| EncodedSlice::utf16(it))
+        }
+    };
+    Ok(heap.adopt_string(stripped?))
 }
 
 /// The numbers count from 0 without gaps.

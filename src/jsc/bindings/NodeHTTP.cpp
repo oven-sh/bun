@@ -34,10 +34,13 @@ static JSString* jsStringFromUTF8(VM& vm, std::string_view text)
     return jsString(vm, String::fromUTF8ReplacingInvalidSequences({ reinterpret_cast<const Latin1Character*>(text.data()), text.length() }));
 }
 
+extern "C" void Bun__NodeHTTPSocket__runHeldCheckpoint();
+
 static constexpr uWS::NodeHttpSocketHooks nodeHttpSocketHooks = {
     .onClosed = [](void* socketData, int readError, bool peerEnded) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onClose(readError, peerEnded); },
     .onDrain = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onDrain(); },
-    .onRawRead = [](void* socketData, const char* data, int length) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onRawRead(data, length); },
+    .onRawRead = [](void* socketData, const char* data, int length, bool holdsCheckpoint) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onRawRead(data, length, holdsCheckpoint); },
+    .runHeldCheckpoint = Bun__NodeHTTPSocket__runHeldCheckpoint,
     .onReadParsed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onReadParsed(); },
     .onParseFailed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->detachParserIfDue(); },
     .onUnheardRead = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUnheardRead(); },

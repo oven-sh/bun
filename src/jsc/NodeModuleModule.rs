@@ -31,6 +31,26 @@ impl ApiLoader {
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn NodeModuleModule__globalPaths(global: &JSGlobalObject) -> JSValue {
+    // `env_var` reads each variable once.
+    static PATHS: std::sync::LazyLock<Vec<Vec<u8>>> = std::sync::LazyLock::new(|| {
+        let node_path = bun_core::env_var::NODE_PATH.get().unwrap_or_default();
+        let delimiter = if cfg!(windows) { b";" } else { b":" };
+        (strings::tokenize(node_path, delimiter).map(<[u8]>::to_vec))
+            .chain(bun_resolver::resolver::global_folders())
+            .collect()
+    });
+    let is_searched = bun_core::node_module_flags::GLOBAL_SEARCH_PATHS
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let paths = if is_searched { PATHS.as_slice() } else { &[] };
+    jsc::host_fn::to_js_host_call(global, || {
+        JSValue::create_array_from_iter(global, paths.iter(), |path| {
+            crate::bun_string_jsc::create_utf8_for_js(global, path)
+        })
+    })
+}
+
 // The C++ caller (NodeModuleModule.cpp
 // `jsFunctionFindPath`) does the CallFrame → (BunString, JSArray*) extraction itself and
 // invokes this with the coerced args directly — there is no CallFrame here.
@@ -92,7 +112,7 @@ fn find_path_inner(
         request,
         cur_path,
         None,
-        crate::virtual_machine::ResolveMode::RequireResolve,
+        crate::virtual_machine::ResolveMode::FindPath,
     )?
     .ok())
 }

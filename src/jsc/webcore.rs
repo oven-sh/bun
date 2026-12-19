@@ -85,6 +85,9 @@ mod performance_observer;
 pub use performance_observer::{
     PerformanceObserver, PerformanceObserverEntryList, PerformanceObserverRef,
 };
+#[path = "webcore/reported_size.rs"]
+mod reported_size;
+pub use reported_size::ReportedSize;
 #[path = "webcore/structured_clone.rs"]
 pub mod structured_clone;
 #[path = "webcore/transfer_list.rs"]

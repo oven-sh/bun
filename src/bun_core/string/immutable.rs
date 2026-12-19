@@ -83,9 +83,9 @@ pub use unicode_draft::{
     BOM, DecodedUtf8, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
     copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
     copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
-    element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
-    u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
-    wtf8_sequence,
+    element_length_utf8_into_utf16, is_cp1252_same_as_latin1, push_codepoint_wtf8,
+    to_utf8_list_with_type_bun, u16_is_lead, u16_is_trail, utf8_codepoint_with_fffd,
+    utf16_codepoint, utf16_codepoint_with_fffd, wtf8_sequence,
 };
 
 /// `bun.strings.visible` — terminal-visible-width helpers. The implementation
@@ -303,7 +303,7 @@ pub fn without_utf8_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
-pub use crate::string::code_units::{cmp_short, copy_replacing_until};
+pub use crate::string::code_units::{cmp_short, copy_replacing_until, index_of_any_in_word};
 
 // Transcoding suite re-exported from bun_core (T0).
 /// Compile-time UTF-8→UTF-16 literal. This **must** be a
@@ -2104,8 +2104,8 @@ unsafe extern "C" {
 // through `bun_core::strings`.
 pub use crate::strings_impl::{
     allocate_latin1_into_utf8_with_list, convert_utf16_to_utf8_append, encode_wtf8_rune,
-    is_all_ascii, latin1_to_codepoint_bytes_assume_not_ascii, narrow_ascii_u16, to_utf8_alloc,
-    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1, try_concat_to_utf8,
+    is_all_ascii, narrow_ascii_u16, to_utf8_alloc, to_utf8_alloc_from_le_bytes,
+    to_utf8_append_to_list, to_utf8_from_latin1, try_concat_to_utf8,
 };
 
 #[inline]

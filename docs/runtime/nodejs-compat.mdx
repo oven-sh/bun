@@ -367,7 +367,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`MessagePort`](https://developer.mozilla.org/en-US/docs/Web/API/MessagePort)
 
-🟢 Fully implemented. The EventEmitter-style methods Node.js adds (`on()`, `once()`, `off()`, ...) are only installed once `node:worker_threads` has been loaded.
+🟢 Fully implemented, with the EventEmitter-style methods Node.js adds (`on()`, `once()`, `off()`, ...). `once()` and `on()` of `node:events` give the `MessageEvent`. Once `node:worker_threads` is loaded, or when Bun [runs as `node`](#running-as-node), they give its data, as in Node.js.
 
 ### [`module`](https://nodejs.org/api/globals.html#module)
 
@@ -543,10 +543,12 @@ Bun accepts the [command-line options of Node.js](https://nodejs.org/api/cli.htm
 
 - `--max-old-space-size`, `--max-old-space-size-percentage` and `--max-heap-size` limit JavaScriptCore's heap. Without them, the heap has no limit.
 - Most other V8 options are accepted and have no effect. So are `--build-snapshot`, `--snapshot-blob`, `--experimental-sea-config`, `--openssl-config`, `--icu-data-dir` and `--use-strict`. `--secure-heap` has no effect and prints a warning.
+- When Bun is started as `node` without a script, `--build-sea`, `--experimental-sea-config`, `--build-snapshot`, `--build-snapshot-config` and `--prof-process` end the process with an error.
 - `--enable-fips`, `--force-fips`, `--experimental-permission`, `--experimental-policy` and `--policy-integrity` end the process with an error. In `NODE_OPTIONS`, they do so when Bun is started as `node`.
 - `--tls-min-v1.3`, `--tls-max-v1.2` and `--tls-cipher-list` also apply to `fetch()`, `WebSocket`, `Bun.connect()` and `Bun.serve()`.
 - Where Bun has an option of the same name, such as `--check`, `-c` or `-i`, `bun` keeps its own meaning.
 - `bun` ignores `--watch` and `--watch-path` in `NODE_OPTIONS`. So does the `node` that `--bun` or a Docker image of Bun puts on the `PATH`. Pass them on the command line.
+- On the command line, both also ignore some options that turned on a feature in earlier versions of Node.js, such as `--experimental-transform-types` and `--experimental-default-type=module` (written with `=`). This does not cover adding one to the `execArgv` of a `Worker`, and an `enum` in `node -e` is still an error.
 
 ## Permission model
 
@@ -584,6 +586,7 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - `process.execPath` is the link, so child processes run as `node` too. `spawn(process.execPath, ["install"])` still runs Bun's command. In the text of a shell command, only the link that `--bun` makes does.
 - Uncaught errors are printed in Node's format. A top-level `await` that never settles exits with code `13`.
 - `process.stdin.destroy()` is final. Under `bun`, a later `resume()` reads again.
+- In a `node:http` request listener, `destroy()` right after `res.write(chunk, callback)` can discard the chunk and pass the callback an error. Under `bun`, the chunk is sent.
 - `console` formats values like Node's. Stack frames are named like V8's, there are no proper tail calls, and the common error messages of the engine have V8's text. The others keep JavaScriptCore's.
 - Importing a `.wasm` file instantiates it.
 - Workers are stopped and joined at exit.
@@ -591,6 +594,8 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - `fetch()` sends Node's default headers and follows the dispatchers of `undici`. It reads `HTTP_PROXY` and `HTTPS_PROXY` as it does in `bun`.
 - `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.
 - `node:quic` needs `--experimental-quic`.
+- Except on Windows, the default locale of `Intl` and `toLocaleString()` comes from `LC_ALL`, `LC_MESSAGES` or `LANG`. Under `bun`, and for Turkish and Azerbaijani, it is `en-US`.
+- Except on macOS, `Intl` replaces a language code that is an alias, such as `cmn` for `zh` or `tl` for `fil`. Unlike in Node.js, this also applies to the default locale from the environment.
 - `console` is Node's: it formats with `util.inspect()` and writes through `process.stdout` and `process.stderr`.
 - Errors of the engine have V8's messages, and stack frames are named like V8's. The parts of Bun that are native code have no `node:internal` frames.
 - There are no proper tail calls.

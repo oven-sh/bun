@@ -121,7 +121,7 @@ JSCStackTrace JSCStackTrace::fromExisting(JSC::VM& vm, const WTF::Vector<JSC::St
 
     newFrames.reserveInitialCapacity(frameCount);
     for (size_t i = 0; i < frameCount; i++) {
-        if (JSC::Options::useV8StackTraces() && isFrameOmittedByV8(vm, existingFrames, i)) [[unlikely]]
+        if (JSC::Options::useV8StackTraces() && (isTimerDispatchFrame(existingFrames[i]) || isFrameOmittedByV8(vm, existingFrames, i))) [[unlikely]]
             continue;
         if (!isImplementationVisibilityPrivate(existingFrames.at(i))) {
             newFrames.constructAndAppend(vm, existingFrames.at(i));
@@ -981,6 +981,34 @@ NEVER_INLINE bool isFrameOmittedByV8(JSC::VM& vm, const WTF::Vector<JSC::StackFr
         return functionName(vm, frame, nullptr) == "eval"_s;
     bool isNodeVMBinding = frame.callee()->inherits<Bun::NodeVMScriptConstructor>() || functionName(vm, frame, nullptr).startsWith("runIn"_s);
     return isNodeVMBinding && sourceURL(vm, frames[index + 1]) == "node:vm"_s;
+}
+
+// JSC calls this only while the stack is below its limit.
+void appendTimerDispatchFrame(JSC::VM& vm, JSC::JSCell* owner, WTF::Vector<JSC::StackFrame>& frames, size_t)
+{
+    // The inspector lists every frame of a JSC::Exception, which is no object.
+    if (frames.isEmpty() || !owner || !owner->isObject())
+        return;
+    JSValue receiver = frames.last().thisValue();
+    auto* codeBlock = frames.last().codeBlock();
+    if (!codeBlock || !receiver || !receiver.isObject())
+        return;
+    auto className = asObject(receiver)->classInfo()->className;
+    bool isTimeout = className == "Timeout"_s;
+    if (!isTimeout && className != "Immediate"_s)
+        return;
+    // What follows an `await` is called by the microtask queue.
+    if (isGeneratorOrAsyncFunctionBodyParseMode(codeBlock->unlinkedCodeBlock()->parseMode()))
+        return;
+    frames.append(JSC::StackFrame());
+    frames.last().setThisValue(vm, owner, jsBoolean(isTimeout));
+}
+
+// The positions are those of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/timers.js
+ASCIILiteral timerDispatchLine(const JSC::StackFrame& frame)
+{
+    bool isTimeout = frame.thisValue().asBoolean();
+    return isTimeout ? "\n    at listOnTimeout (node:internal/timers:685:17)"_s : "\n    at process.processImmediate (node:internal/timers:574:21)"_s;
 }
 
 static bool endsWithWord(StringView name, StringView word)

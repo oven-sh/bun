@@ -421,20 +421,19 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSByteControllerStartRejected, (J
     return JSValue::encode(jsUndefined());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSByteControllerPullFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
+void webStreamsJob_onRSByteControllerPullFulfilled(JSGlobalObject* globalObject, JSValue, JSValue context)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* controller = dynamicDowncast<JSReadableByteStreamController>(callFrame->argument(1));
+    auto* controller = dynamicDowncast<JSReadableByteStreamController>(context);
     if (!controller) [[unlikely]]
-        return JSValue::encode(jsUndefined());
+        return;
     controller->m_pulling = false;
     if (controller->m_pullAgain) {
         controller->m_pullAgain = false;
         readableByteStreamControllerCallPullIfNeeded(globalObject, controller, MayDefer::No);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, );
     }
-    return JSValue::encode(jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSByteControllerPullRejected, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -548,7 +547,7 @@ void readableByteStreamControllerCallPullIfNeeded(JSGlobalObject* globalObject, 
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!readableByteStreamControllerShouldCallPull(controller))
+    if (controller->m_algorithms.isJavaScriptWithoutPull() || !readableByteStreamControllerShouldCallPull(controller))
         return;
     if (controller->m_pulling) {
         controller->m_pullAgain = true;
@@ -559,13 +558,13 @@ void readableByteStreamControllerCallPullIfNeeded(JSGlobalObject* globalObject, 
     auto* runtime = JSStreamsRuntime::from(globalObject);
     if (mayDefer == MayDefer::Yes && controller->m_algorithms.linksAnotherStream() && streamLinkMustDefer(vm)) [[unlikely]] {
         controller->m_pullAgain = true;
-        return queueStreamsMicrotask(globalObject, runtime->onRSByteControllerPullFulfilled(), jsUndefined(), controller);
+        return runtime->queueJob(globalObject, JSStreamsRuntime::Job::onRSByteControllerPullFulfilled, jsUndefined(), controller);
     }
     JSPromise* pullPromise = performByteControllerPullAlgorithm(vm, globalObject, controller);
     RETURN_IF_EXCEPTION(scope, void());
     // See readableStreamDefaultControllerCallPullIfNeeded.
     if (!pullPromise || pullPromise->status() == JSPromise::Status::Fulfilled)
-        return queueStreamsMicrotask(globalObject, runtime->onRSByteControllerPullFulfilled(), jsUndefined(), controller);
+        return runtime->queueJob(globalObject, JSStreamsRuntime::Job::onRSByteControllerPullFulfilled, jsUndefined(), controller);
     pullPromise->performPromiseThenWithContext(vm, globalObject, runtime->onRSByteControllerPullFulfilled(), runtime->onRSByteControllerPullRejected(), jsUndefined(), controller);
 }
 

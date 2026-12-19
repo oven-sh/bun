@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "JSCommonJSModule.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -25,6 +26,7 @@
 #include <JavaScriptCore/DeferredWorkTimer.h>
 #include "ConsoleObject.h"
 #include "StrongRootBlock.h"
+#include <JavaScriptCore/WeakGCSetInlines.h>
 #include "IsolatedModuleCache.h"
 #include "GCPerformanceEntries.h"
 #include "DOMExceptionBinding.h"
@@ -57,6 +59,7 @@ JSVMClientData::JSVMClientData(VM& vm, RefPtr<JSC::SourceProvider> sourceProvide
     , CLIENT_ISO_SUBSPACE_INIT(m_domNamespaceObjectSpace)
     , m_clientSubspaces(makeUnique<ExtendedDOMClientIsoSubspaces>())
     , m_heapSizeAfterLastCollection(vm.heap)
+    , m_globalObjects(vm)
 {
 }
 
@@ -191,6 +194,16 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(true));
     clientData->builtinFunctions().exportNames();
+}
+
+void JSVMClientData::didCreateGlobalObject(JSC::JSGlobalObject* globalObject)
+{
+    m_globalObjects.add(globalObject);
+}
+
+size_t JSVMClientData::globalObjectCount() const
+{
+    return std::distance(m_globalObjects.begin(), m_globalObjects.end());
 }
 
 JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForInit& init, SubspaceSlots slots, const JSC::HeapCellType& (*getCustomHeapCellType)())

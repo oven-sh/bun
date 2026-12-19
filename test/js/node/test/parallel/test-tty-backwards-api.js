@@ -4,16 +4,14 @@ const common = require('../common');
 const assert = require('assert');
 const readline = require('readline');
 
-if(typeof Bun === "undefined") {
-  const noop = () => {};
-  const { internalBinding } = require('internal/test/binding');
-  const TTY = internalBinding('tty_wrap').TTY = function() {};
+const noop = () => {};
+const { internalBinding } = require('internal/test/binding');
+const TTY = internalBinding('tty_wrap').TTY = function() {};
 
-  TTY.prototype = {
-    setBlocking: noop,
-    getWindowSize: noop
-  };
-}
+TTY.prototype = {
+  setBlocking: noop,
+  getWindowSize: noop
+};
 
 const { WriteStream } = require('tty');
 

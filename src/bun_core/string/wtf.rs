@@ -31,6 +31,7 @@ unsafe extern "C" {
     /// SAFETY: as above.
     fn WTFStringImpl__tryCreateUninitialized16(length: usize) -> Option<WTFString>;
     safe fn WTFStringImpl__costDuringGC(this: &WTFStringImplStruct) -> usize;
+    safe fn WTFStringImpl__cost(this: &WTFStringImplStruct) -> usize;
     safe fn WTFStringImpl__toWellFormed(this: WTFString) -> WTFString;
 }
 
@@ -301,12 +302,19 @@ pub trait WTFStringImplExt {
     fn utf8_slice(&self) -> &[u8];
     /// The share of its characters that one ref stands for.
     fn cost_during_gc(&self) -> usize;
+    /// The size of its characters the first time, then 0. It is what a new JS string reports to the GC.
+    fn take_cost(&self) -> usize;
 }
 
 impl WTFStringImplExt for WTFStringImplStruct {
     #[inline]
     fn cost_during_gc(&self) -> usize {
         WTFStringImpl__costDuringGC(self)
+    }
+
+    #[inline]
+    fn take_cost(&self) -> usize {
+        WTFStringImpl__cost(self)
     }
 
     #[inline]

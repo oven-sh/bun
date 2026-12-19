@@ -1,5 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 globalThis.importQueryFixtureOrder = [];
 const resolvedPath = require.resolve("./import-query-fixture.ts");
 const resolvedURL = Bun.pathToFileURL(resolvedPath).href;
@@ -248,4 +250,28 @@ test.each([
   for (const url of [`data:text/javascript,${text}`, `data:text/javascript,${encodeURIComponent(text)}`]) {
     expect({ ...(await import(url)) }).toEqual({ value });
   }
+});
+
+test.each(["?from=/a/b", "?from=/../../a", "#/a/b"])("a module imported with %s finds its imports", async suffix => {
+  using dir = tempDir("import-query-slash", {
+    "lib/a.mjs": `import b from "./b.cjs"; import p from "p"; export default b + p;`,
+    "lib/a.cjs": `module.exports = require("./b.cjs") + require("p");`,
+    "lib/b.cjs": `module.exports = "b";`,
+    "lib/node_modules/p/index.js": `module.exports = "p";`,
+    "node_modules/p/index.js": `module.exports = "outer";`,
+  });
+  for (const file of ["lib/a.mjs", "lib/a.cjs"]) {
+    expect((await import(Bun.pathToFileURL(join(String(dir), file)).href + suffix)).default).toBe("bp");
+  }
+});
+
+// Windows allows no "?" in a name.
+test.skipIf(isWindows)("a question mark in the name of the importer's folder starts no query", () => {
+  using dir = tempDir("import-query-folder", { "a": "", "c.js": "", "a?b/c.js": "" });
+  expect(createRequire(join(String(dir), "a?b/main.js")).resolve("./c.js")).toBe(join(String(dir), "a?b/c.js"));
+});
+
+test.skipIf(isWindows)("a question mark in the name of a missing folder starts no query", () => {
+  using dir = tempDir("import-query-missing", { "c.js": "", "lib/c.js": "" });
+  expect(createRequire(join(String(dir), "lib/a?b/main.js")).resolve("../c.js")).toBe(join(String(dir), "lib/c.js"));
 });

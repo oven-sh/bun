@@ -1211,6 +1211,9 @@ impl<'a> Build<'a> {
                     can_load_node_path: can_load_code_at_run_time
                         || contents.loads_by_unknown_name
                         || roots.loads_path,
+                    can_load_node_tls: can_load_code_at_run_time
+                        || contents.loads_by_unknown_name
+                        || roots.loads_tls,
                     takes_first_texts: options.aot.takes_first_texts,
                 },
             ),

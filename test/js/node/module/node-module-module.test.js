@@ -1,7 +1,7 @@
 import "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
+import { autoInstallTempDir, bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
 import Module, { _nodeModulePaths, builtinModules, createRequire, isBuiltin, wrap } from "module";
 import path from "path";
 import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
@@ -380,6 +380,42 @@ console.log("survived", require("./late.js"));`,
   delete compileCacheEnv.NODE_COMPILE_CACHE;
   delete compileCacheEnv.NODE_COMPILE_CACHE_PORTABLE;
   delete compileCacheEnv.NODE_DISABLE_COMPILE_CACHE;
+
+  test.each([
+    [`env.NODE_COMPILE_CACHE = "set"`, {}, "ENABLED set"],
+    [`env.NODE_COMPILE_CACHE = "set\\0cut"`, {}, "ENABLED set"],
+    [`env.NODE_COMPILE_CACHE = ""`, {}, "ENABLED tmp/node-compile-cache"],
+    // Windows keeps the folder that the process started with, whose owner it checks.
+    [`env.TMPDIR = env.TEMP = "set"`, {}, `ENABLED ${isWindows ? "tmp" : "set"}/node-compile-cache`],
+    [`env.NODE_DISABLE_COMPILE_CACHE = "1"`, {}, "DISABLED"],
+    [`env.NODE_COMPILE_CACHE_READONLY = "1"`, {}, "FAILED"],
+    [`Object.prototype.NODE_COMPILE_CACHE = "inherited"`, {}, "ENABLED tmp/node-compile-cache"],
+    [`assert(env.NODE_COMPILE_CACHE)`, { ".env": "NODE_COMPILE_CACHE=dotenv" }, "ENABLED tmp/node-compile-cache"],
+  ])("enableCompileCache after %s with %j", async (change, files, expected) => {
+    using dir = tempDir("compile-cache-env", { "tmp/.keep": "", ...files });
+    const code = `const { env } = process, assert = require("assert"), { enableCompileCache, constants } = require("module");
+      ${change};
+      const { status, directory = "." } = enableCompileCache();
+      const [name] = Object.entries(constants.compileCacheStatus).find(it => it[1] === status);
+      console.log(name, require("path").relative(".", directory));`;
+    const tmp = path.join(String(dir), "tmp");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", code],
+      cwd: String(dir),
+      env: { ...compileCacheEnv, TMPDIR: tmp, TEMP: tmp },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect([stdout.trim().replaceAll("\\", "/"), stderr, exitCode]).toEqual([expected, "", 0]);
+  });
+
+  test("the env of a Worker does not lift NODE_DISABLE_COMPILE_CACHE", async () => {
+    const source = `console.log(require("module").enableCompileCache().message)`;
+    const code = `new (require("worker_threads").Worker)(${JSON.stringify(source)}, { eval: true, env: {} })`;
+    expect(await bunRun(["-e", code], { NODE_DISABLE_COMPILE_CACHE: "1" })).toSpawn(
+      "Disabled by NODE_DISABLE_COMPILE_CACHE",
+    );
+  });
 
   let compileCacheTagPromise;
   function compileCacheTag() {
@@ -1288,6 +1324,17 @@ console.log("survived", require("./late.js"));`,
     expect(module.exports).toBe("/a");
   });
 
+  test.each([
+    ["#!/usr/bin/env node\nmodule.exports = /b\\.js:(\\d+)/.exec(new Error().stack)[1];", "2"],
+    ["#!/usr/bin/env nöde ☃\r\n'use strict'; module.exports = (function () { return typeof this; })();", "undefined"],
+    ["#!", {}],
+  ])("Module.prototype._compile passes over the hashbang of %j", (source, expected) => {
+    const module = new Module("id");
+    module._compile(source, "/a/b.js");
+    expect(module.exports).toEqual(expected);
+    expect(() => module._compile(" " + source, "/a/b.js")).toThrow(SyntaxError);
+  });
+
   test("Module._extensions", () => {
     expect(".js" in Module._extensions).toBeTrue();
     expect(".json" in Module._extensions).toBeTrue();
@@ -1855,6 +1902,106 @@ describe.concurrent("errors and flags of Node's loader", () => {
     expect(result).toEqual({ stdout: "ERR_MODULE_NOT_FOUND", stderr: "", exitCode: 0 });
   });
 
+  function runInVFS(files, code, flags = []) {
+    const script = `const { posix, join, relative } = require("path");
+      const vfs = require("node:vfs").create();
+      for (const [name, text] of Object.entries(${JSON.stringify(files)})) {
+        vfs.mkdirSync(posix.dirname(name), { recursive: true });
+        vfs.writeFileSync(name, text);
+      }
+      const mount = vfs.mount();
+      ${code}`;
+    return bunRun(["--no-warnings", "--no-install", "--experimental-vfs", ...flags, "-e", script]);
+  }
+
+  test("a package.json in a virtual file system can start with a BOM", async () => {
+    const files = {
+      "/node_modules/a/package.json": '\uFEFF{ "main": "a.js" }',
+      "/node_modules/a/a.js": "module.exports = 'main'",
+      "/node_modules/b/package.json": '\uFEFF{ "exports": "./b.js" }',
+      "/node_modules/b/b.js": "module.exports = 'exports'",
+      "/app/index.js": "console.log(require('a'), require('b'))",
+    };
+    expect(await runInVFS(files, `require(join(mount, "app"))`)).toSpawn("main exports");
+  });
+
+  test("findPackageJSON() finds a package of a virtual file system by its name", async () => {
+    const files = {
+      "/app/package.json": '{ "name": "app", "exports": "./index.js" }',
+      "/app/node_modules/@scope/a/package.json": "{}",
+      "/node_modules/b/package.json": "{}",
+    };
+    const code = `for (const name of ["app", "@scope/a/sub", "b", "missing", "@scope"]) {
+        try {
+          console.log(relative(mount, require("module").findPackageJSON(name, join(mount, "app/index.js"))));
+        } catch (error) {
+          console.log(error.code);
+        }
+      }`;
+    const found = Object.keys(files).map(name => ospath(name.slice(1)));
+    expect(await runInVFS(files, code)).toSpawn(
+      [...found, "ERR_MODULE_NOT_FOUND", "ERR_INVALID_MODULE_SPECIFIER"].join("\n"),
+    );
+  });
+
+  // Mount points are below /dev/null.
+  const makePackage = 'mount -t tmpfs none /dev && mkdir -p /dev/node_modules/outside && exec "$@"';
+  const withPrivateDev = ["unshare", "-rm", "sh", "-c", makePackage, "sh"];
+  const hasPrivateDev = !isWindows && Bun.which("unshare") && Bun.spawnSync([...withPrivateDev, "true"]).success;
+  test.skipIf(!hasPrivateDev)("findPackageJSON() stays inside a virtual file system", async () => {
+    const code = `for (const folder of ["/dev", require("node:vfs").create().mount()]) {
+        try {
+          console.log(require("module").findPackageJSON("outside", folder + "/index.js"));
+        } catch (error) {
+          console.log(error.code);
+        }
+      }`;
+    await using proc = Bun.spawn({
+      cmd: [...withPrivateDev, bunExe(), "--no-warnings", "--experimental-vfs", "-e", code],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("/dev/node_modules/outside/package.json\nERR_MODULE_NOT_FOUND\n");
+    expect(exitCode).toBe(0);
+  });
+
+  const permission = ["--permission", "--allow-fs-vfs", "--allow-fs-read=*", "--allow-fs-write=*"];
+  test.each([
+    ["--no-addons", ["--no-addons"], "ERR_DLOPEN_DISABLED"],
+    ["no permission", permission, "ERR_DLOPEN_DISABLED"],
+    ["a dropped permission", [...permission, "--allow-addons"], "ERR_ACCESS_DENIED"],
+  ])("an addon is not copied out of a virtual file system with %s", async (_, flags, expected) => {
+    const code = `require("fs").mkdtempSync = () => { throw { code: "COPIED" }; };
+      process.permission?.drop("addon");
+      try {
+        process.dlopen({ exports: {} }, join(mount, "app/addon.node"));
+      } catch (error) {
+        console.log(error.code);
+      }`;
+    expect(await runInVFS({ "/app/addon.node": "x" }, code, flags)).toSpawn(expected);
+  });
+
+  test.each([
+    ["--permission-audit", "ERR_DLOPEN_FAILED"],
+    ["--permission", "ERR_ACCESS_DENIED"],
+  ])("an addon in a virtual file system publishes one event under %s", async (flag, expected) => {
+    const code = `process.permission.drop("addon");
+      let events = 0;
+      require("diagnostics_channel").subscribe("node:permission-model:addon", () => events++);
+      try {
+        process.dlopen({ exports: {} }, join(mount, "app/addon.node"));
+      } catch (error) {
+        console.log(error.code, String(events));
+      }`;
+    const flags = [flag, ...permission.slice(1), "--allow-addons"];
+    expect(await runInVFS({ "/app/addon.node": "x" }, code, flags)).toSpawn(`${expected} 1`);
+  });
+
+  test("require() of the mount point of a virtual file system loads its index", async () => {
+    expect(await runInVFS({ "/index.js": "module.exports = 'ran'" }, "console.log(require(mount))")).toSpawn("ran");
+  });
+
   test("what findPackageJSON() finds can be loaded", async () => {
     const result = await run(
       {
@@ -2273,4 +2420,460 @@ describe.concurrent("errors and flags of Node's loader", () => {
     expect(await run(files, "dependency.cjs")).toEqual({ stdout: "function", stderr: "", exitCode: 0 });
     expect(await run(files, "--no-warnings", "own.cjs")).toEqual({ stdout: "DEP0040", stderr: "", exitCode: 0 });
   });
+});
+
+test.concurrent("as node, --require-module finds export names in code, and not in comments or literals", async () => {
+  using dir = tempDir("static-exports", {
+    "a.cjs": [
+      "// exports.line = 1",
+      "/* exports.block = 1 */ 'exports.string = 1'; /[/`] exports.regexp = 1/;",
+      "() => { `exports.template = ${exports.a = 1} exports.tail = 1`; other.exports.member = 1; exports.compared == 1; };",
+      "() => { module.exports['b c'] = 4 / 2; module.exports = require('./b.cjs'); };",
+    ].join("\n"),
+    "b.cjs": "exports.d = 1; module.exports = require('./a.cjs'); // exports['",
+    "main.mjs": `import * as a from "./a.cjs"; console.log(Object.keys(a).join());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--require-module", "main.mjs"],
+    argv0: "node",
+    cwd: String(dir),
+    env: bunEnv,
+  });
+  expect(await proc.stdout.text()).toBe("a,b c,d,default,module.exports\n");
+  expect(await proc.exited).toBe(0);
+});
+
+describe.concurrent("a repeated require()", () => {
+  const files = {
+    "node_modules/pkg/package.json": `{"exports":{"custom":"./custom.js","default":"./default.js"}}`,
+    "node_modules/pkg/custom.js": `module.exports = "custom"`,
+    "node_modules/pkg/default.js": `module.exports = "default"`,
+    "a.js": `module.exports = "a" + (globalThis.loads = (globalThis.loads ?? 0) + 1)`,
+    "b.js": `module.exports = "b"`,
+    "sub/a.js": `module.exports = "sub"`,
+    "c/index.js": `module.exports = "folder"`,
+  };
+  const prelude = `const Module = require("module"), fs = require("fs"), path = require("path");
+    const a = path.resolve("a.js"), b = path.resolve("b.js");
+    const attempt = f => { try { return f() } catch (e) { return e.code ?? e.name } };
+    const repeat = (id = "./a", load = require) => [...new Set([1, 2, 3].map(() => attempt(() => load(id))))].join();
+    const rereadFolder = () => repeat("./missing");`;
+
+  test.each(
+    [
+      ["a deleted entry", `delete require.cache[a]; return repeat()`, "a2"],
+      ["a collected entry", `delete require.cache[a]; module.children = []; Bun.gc(true); return repeat()`, "a2"],
+      ["an entry replaced by an object", `require.cache[a] = { exports: "fake" }; return repeat()`, "fake"],
+      ["an entry replaced by a module", `require(b); require.cache[a] = require.cache[b]; return repeat()`, "b"],
+      ["replaced exports", `require.cache[a].exports = "new"; return repeat()`, "new"],
+      ["emptied children", `module.children.length = 0; repeat(); return module.children.length`, "1"],
+      ["a loaded module whose file is gone", `fs.rmSync(a); rereadFolder(); return repeat()`, "a1"],
+      [
+        "a new file after the entry is deleted and loaded again",
+        `repeat("./c");
+      fs.writeFileSync("c.js", "module.exports = 'file'");
+      rereadFolder();
+      delete require.cache[path.resolve("c/index.js")];
+      require("./c/index.js");
+      return repeat("./c")`,
+        "file",
+      ],
+      [
+        "a new file after what require.resolve() answers is deleted",
+        `repeat("./c");
+      fs.writeFileSync("c.js", "module.exports = 'file'");
+      rereadFolder();
+      delete require.cache[require.resolve("./c")];
+      return repeat("./c")`,
+        "file",
+      ],
+      ["module.filename", `module.filename = path.resolve("sub/x.js"); return repeat()`, "sub"],
+      ["chdir without a filename", `module.filename = "x"; repeat(); process.chdir("sub"); return repeat()`, "sub"],
+      ["another requirer", `return repeat("./a", Module.createRequire(path.resolve("sub/x.js")))`, "sub"],
+      ["paths", `return repeat("./a", id => module.require(id, { paths: [path.resolve("sub")] }))`, "sub"],
+      ["a query", `return repeat("./a?x") + repeat()`, "a2a1"],
+      [
+        "Module._resolveFilename",
+        `const original = Module._resolveFilename;
+      Module._resolveFilename = () => b;
+      const patched = repeat();
+      Module._resolveFilename = original;
+      return patched + repeat()`,
+        "ba1",
+      ],
+      [
+        "Module.prototype.require that calls a patched Module._load",
+        `const original = Module._load;
+      Module._load = (id, parent) => original(id, parent) + original("./b", parent);
+      Module.prototype.require = function (id) { return Module._load(id, this) };
+      return repeat()`,
+        "a1b",
+      ],
+      [
+        "a resolve hook",
+        `const hooks = Module.registerHooks({ resolve: (id, context, next) => next("./b", context) });
+      const hooked = repeat();
+      hooks.deregister();
+      return hooked + repeat()`,
+        "ba1",
+      ],
+      [
+        "the conditions of a resolve hook",
+        `repeat("pkg");
+      Module.registerHooks({ resolve: (id, context, next) => next(id, { ...context, conditions: ["custom"] }) });
+      return repeat("pkg")`,
+        "custom",
+      ],
+      [
+        "an onResolve plugin",
+        `Bun.plugin({ setup: build => void build.onResolve({ filter: /a$/ }, () => ({ path: b })) });
+      const redirected = repeat();
+      Bun.plugin.clearAll();
+      return redirected + repeat()`,
+        "ba1",
+      ],
+      [
+        "a virtual module",
+        `repeat("pkg");
+      Bun.plugin({ setup: build => void build.module("pkg", () => ({ loader: "object", exports: { x: "virtual" } })) });
+      return repeat("pkg", id => require(id).x)`,
+        "virtual",
+      ],
+      [
+        "mock.module of bun:test",
+        `require("bun:test").mock.module(a, () => ({ x: "mock" })); return repeat("./a", id => require(id).x)`,
+        "mock",
+      ],
+      [
+        "mock.module of node:test",
+        `const mock = require("node:test").mock.module("./a.js", { exports: { default: "mock" } });
+      const mocked = repeat();
+      mock.restore();
+      return mocked + repeat()`,
+        "mocka1",
+        ["--experimental-test-module-mocks"],
+      ],
+      [
+        "a revoked blob: URL",
+        `const url = URL.createObjectURL(new Blob(["module.exports = 1"]));
+      const before = repeat(url);
+      URL.revokeObjectURL(url);
+      return before + repeat(url)`,
+        "1MODULE_NOT_FOUND",
+      ],
+      [
+        "a dropped permission",
+        `process.permission.drop("fs.read"); const loaded = repeat(); delete require.cache[a]; return loaded + repeat()`,
+        "a1ERR_ACCESS_DENIED",
+        ["--permission", "--allow-fs-read=*"],
+      ],
+    ].map(([name, body, expected, flags = []]) => [name, body, expected, flags]),
+  )("respects %s", async (_, body, expected, flags) => {
+    using dir = tempDir("repeated-require", {
+      ...files,
+      "main.cjs": `${prelude} console.log(repeat(), String((() => { ${body} })()));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", ...flags, "main.cjs"],
+      argv0: body.includes("registerHooks") ? "node" : "bun",
+      cwd: String(dir),
+      env: bunEnv,
+    });
+    expect(await proc.stdout.text()).toBe(`a1 ${expected}\n`);
+    expect(await proc.exited).toBe(0);
+  });
+
+  test("respects --hot, also in a function that outlives the reload", async () => {
+    using dir = tempDir("repeated-require-hot", {
+      ...files,
+      "main.cjs": `${prelude}
+        console.log((globalThis.firstRepeat ??= repeat)(), repeat());
+        if (repeat !== firstRepeat) process.exit(0);
+        setInterval(() => fs.appendFileSync(a, ";"), 20);`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "--hot", "main.cjs"], cwd: String(dir), env: bunEnv });
+    expect(await proc.stdout.text()).toBe("a1 a1\na2 a2\n");
+    expect(await proc.exited).toBe(0);
+  });
+});
+
+describe.concurrent("CommonJS as node", () => {
+  const strict = ["--require-module"];
+  const late = "globalThis.f = () => { exports.late = 1 };";
+  const names = (id = "./a.cjs") =>
+    `import("${id}").then(m => Object.keys(m).filter(k => k !== "module.exports").join())`;
+  const large = `(globalThis.seen ??= []).push(typeof this); //${Buffer.alloc(60_000, "x")}`;
+  const home = { ".node_modules/foo.js": "module.exports = 'home'", "node_modules/.keep": "" };
+
+  async function runWithRegistry(argv0, files) {
+    const requests = [];
+    using registry = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return new Response(null, { status: 404 });
+      },
+    });
+    using dir = autoInstallTempDir("find-path-registry", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      argv0,
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        BUN_CONFIG_REGISTRY: registry.url.href,
+        BUN_INSTALL_CACHE_DIR: path.join(String(dir), "cache"),
+      },
+    });
+    return { stdout: await proc.stdout.text(), requests: [...new Set(requests)], exitCode: await proc.exited };
+  }
+
+  describe.each(["node", "bun"])("started as %s", argv0 => {
+    test.each([
+      ["module.paths", { "node_modules/.keep": "" }],
+      ["module.paths", {}],
+      ["[__dirname]", {}],
+    ])("_findPath asks no registry: %s %j", async (paths, files) => {
+      const main = `console.log(require("module")._findPath("foo", ${paths}))`;
+      expect(await runWithRegistry(argv0, { ...files, "main.cjs": main })).toEqual({
+        stdout: "false\n",
+        requests: [],
+        exitCode: 0,
+      });
+    });
+  });
+
+  test.each([
+    ["bun", ""],
+    ["bun", `Module._findPath("foo", module.paths); Module._findPath("foo", [__dirname]);`],
+    ["bun", `const original = Module._resolveFilename; Module._resolveFilename = (...args) => original(...args);`],
+    ["node", `Module.registerHooks({ resolve: (specifier, context, next) => next(specifier, context) });`],
+    ["bun", `Module.register("data:text/javascript,export const resolve = (s, c, next) => next(s, c)");`],
+  ])("require() as %s still auto-installs after %j", async (argv0, setup) => {
+    const main = `const Module = require("module"); ${setup} try { require("foo") } catch (e) { console.log(e.code) }`;
+    expect(await runWithRegistry(argv0, { "main.cjs": main })).toEqual({
+      stdout: "MODULE_NOT_FOUND\n",
+      requests: ["/foo"],
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["node", [], "found true"],
+    ["node", ["--no-global-search-paths"], "MODULE_NOT_FOUND false"],
+    ["bun", [], "found true"],
+  ])("NODE_PATH of %s %j", async (argv0, flags, expected) => {
+    using dir = tempDir("node-path-flag", {
+      "node_modules/.keep": "",
+      "modules/foo.js": `module.exports = "found"`,
+      "main.cjs": `let foo; try { foo = require("foo") } catch (e) { foo = e.code }
+        console.log(foo, !!require("module")._findPath("foo", require.resolve.paths("foo")));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "main.cjs"],
+      argv0,
+      cwd: String(dir),
+      env: { ...bunEnv, NODE_PATH: "modules" },
+    });
+    expect(await proc.stdout.text()).toBe(expected + "\n");
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.each(["modules", "made/later", ".node_modules"])(
+    "a package installed in %s after a failed lookup",
+    async folder => {
+      using dir = tempDir("installed-later", {
+        "node_modules/.keep": "",
+        "modules/.keep": "",
+        ".node_modules/.keep": "",
+        "store/index.js": "",
+        "main.cjs": `const fs = require("fs"), path = require("path");
+        const at = file => path.join(__dirname, ${JSON.stringify(folder)}, file);
+        const find = name => { try { return require.resolve(name) } catch (e) { return e.code } };
+        for (const [name, file] of [["a", "a/index.js"], ["begun", "begun/index.js"], ["c/d/e", "c/d/e.js"], ["@f/g", "@f/g/index.js"]]) {
+          if (name === "begun") fs.mkdirSync(at(name));
+          const before = [find(name), find(name)];
+          fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+          fs.writeFileSync(at(file), "");
+          console.log(name, ...before, find(name) === at(file));
+        }
+        const before = [find("link"), find("link")];
+        fs.symlinkSync(path.join(__dirname, "store"), at("link"), "junction");
+        console.log("link", ...before, find("link") === path.join(__dirname, "store", "index.js"));`,
+      });
+      const NODE_PATH = ["modules", "made/later"].join(path.delimiter);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.cjs"],
+        // The global folders are only searched as node.
+        argv0: folder === ".node_modules" ? "node" : "bun",
+        cwd: String(dir),
+        env: { ...bunEnv, HOME: String(dir), USERPROFILE: String(dir), NODE_PATH },
+      });
+      expect((await proc.stdout.text()).trim().split("\n")).toEqual(
+        ["a", "begun", "c/d/e", "@f/g", "link"].map(name => `${name} MODULE_NOT_FOUND MODULE_NOT_FOUND true`),
+      );
+      expect(await proc.exited).toBe(0);
+    },
+  );
+
+  test.each([
+    ["node", [], true],
+    ["node", ["--no-global-search-paths"], false],
+    ["bun", [], false],
+  ])("globalPaths of %s %j", async (argv0, flags, isListed) => {
+    using dir = tempDir("global-paths", {
+      "main.cjs": `const Module = require("module");
+        console.log(JSON.stringify([
+          process.execPath,
+          Module.globalPaths,
+          require.resolve.paths("foo").slice(module.paths.length),
+          Module._resolveLookupPaths("foo", { paths: ["own"] }).slice(1),
+        ]));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "main.cjs"],
+      argv0,
+      cwd: String(dir),
+      env: { ...bunEnv, HOME: String(dir), USERPROFILE: String(dir), NODE_PATH: ["a", "", "b"].join(path.delimiter) },
+    });
+    const [execPath, ...lists] = await proc.stdout.json();
+    const folders = [
+      path.join(String(dir), ".node_modules"),
+      path.join(String(dir), ".node_libraries"),
+      path.resolve(execPath, isWindows ? ".." : "../..", "lib/node"),
+    ];
+    const expected = isListed ? ["a", "b", ...folders] : [];
+    expect(lists).toEqual([expected, expected, expected]);
+    expect(await proc.exited).toBe(0);
+  });
+
+  for (const [name, flags, files, expression, expected] of [
+    [
+      "this in .mjs",
+      strict,
+      { "a.mjs": "globalThis.seen = String(this)" },
+      `import("./a.mjs").then(() => seen)`,
+      "undefined",
+    ],
+    [
+      "cache of .mjs and .js",
+      strict,
+      {
+        "node_modules/p/package.json": `{"type":"module"}`,
+        "node_modules/p/x.mjs": large,
+        "node_modules/p/x.js": large,
+      },
+      `import("p/x.js").then(() => import("p/x.mjs")).then(() => seen[1])`,
+      "undefined",
+    ],
+    ["global folders", [], home, `require("foo")`, "home"],
+    ["--no-global-search-paths", ["--no-global-search-paths"], home, `require("foo")`, "MODULE_NOT_FOUND"],
+    ["_findPath", [], home, `require("module")._findPath("foo", module.paths)`, "false"],
+    [
+      "import statement",
+      ["--no-require-module"],
+      { "a.js": "import fs from 'fs'; fs.x;" },
+      `require("./a.js")`,
+      "Cannot use import statement outside a module",
+    ],
+    [
+      "hashbang",
+      strict,
+      { "a.cjs": "#!/bin/node\nthrow new Error('own')" },
+      `import("./a.cjs").catch(() => require("./a.cjs"))`,
+      "own",
+    ],
+    [
+      "load hook",
+      strict,
+      { "a.cjs": "exports.old = 1" },
+      `require("module").registerHooks({ load: () => ({ format: "commonjs", shortCircuit: true, source: "${late}" }) }), ${names()}`,
+      "default,late",
+    ],
+    [
+      ".cjs with an export",
+      ["--no-require-module"],
+      { "a.cjs": "export const a = 1" },
+      `require("./a.cjs")`,
+      "Unexpected token 'export'",
+    ],
+    [
+      "unreadable .cjs",
+      strict,
+      { "a.cjs": "export const a = 1" },
+      `await import("./a.cjs"), require("fs").rmSync("a.cjs"), require("fs").mkdirSync("a.cjs"), require("./a.cjs")`,
+      "EISDIR",
+    ],
+    [".ts", strict, { "a.ts": `let n: number; ${late}` }, names("./a.ts"), "default,late"],
+    [
+      ".cts after require()",
+      strict,
+      { "a.cts": `let n: number = 1; n! / 2; // exports.old = 1\n() => { return!/[/*]/.test("") }; ${late}` },
+      `require("./a.cts"), ${names("./a.cts")}`,
+      "default,late",
+    ],
+    [".jsx", strict, { "a.jsx": late }, names("./a.jsx"), "default,late"],
+    ["query", strict, { "a.cjs": late }, names("./a.cjs?v=1"), "default,late"],
+    ["--permission", [...strict, "--permission", "--allow-fs-read=*"], { "a.cjs": late }, names(), "default,late"],
+    [
+      "accessor",
+      strict,
+      {
+        "a.cjs": "let v; Object.defineProperty(exports, 'n', { get() { return v }, set(x) { v = x } }); exports.n = 3",
+      },
+      `import("./a.cjs").then(m => m.n)`,
+      "3",
+    ],
+    [
+      "division or regexp",
+      strict,
+      {
+        "a.cjs": `let i = 0; i++ / 2; // exports.old = 1\ni.in / 2; // exports.old = 1\nif (i) /[/*]/.test(''); void /[/*]/; ${late}`,
+      },
+      names(),
+      "default,late",
+    ],
+    [
+      "computed require",
+      strict,
+      { "a.cjs": "module.exports = require('./d/' + 'x')", "d/x.js": "", "d/index.js": late },
+      names(),
+      "default",
+    ],
+  ]) {
+    test(name, async () => {
+      using dir = tempDir("commonjs-as-node", {
+        ...files,
+        "main.cjs": `(async () => (${expression}))().catch(e => e.code ?? e.message).then(console.log)`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--no-warnings", ...flags, "main.cjs"],
+        argv0: "node",
+        cwd: String(dir),
+        env: {
+          ...bunEnv,
+          HOME: String(dir),
+          USERPROFILE: String(dir),
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(String(dir), "cache"),
+        },
+      });
+      expect(await proc.stdout.text()).toBe(expected + "\n");
+      expect(await proc.exited).toBe(0);
+    });
+  }
+});
+
+test.concurrent.each([
+  ["", ["--no-require-module", "--require-module"], "loaded"],
+  ["", ["--no-experimental-require-module", "--experimental-require-module"], "loaded"],
+  ["", ["--require-module", "--no-experimental-require-module"], "ERR_REQUIRE_ESM"],
+  ["--no-require-module", ["--require-module"], "loaded"],
+  ["--require-module", ["--no-require-module"], "ERR_REQUIRE_ESM"],
+])("the last flag wins with NODE_OPTIONS=%j and %j", async (NODE_OPTIONS, flags, stdout) => {
+  using dir = tempDir("require-module-order", {
+    "main.cjs": `try { console.log(require("./a.mjs").default); } catch (e) { console.log(e.code); }`,
+    "a.mjs": `export default "loaded";`,
+  });
+  const result = await bunRun([...flags, path.join(String(dir), "main.cjs")], { NODE_OPTIONS });
+  expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
 });

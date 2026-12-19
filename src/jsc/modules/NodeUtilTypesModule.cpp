@@ -1,4 +1,5 @@
 #include "BunClientData.h"
+#include "DenseArrayElements.h"
 #include "GeneratedResolveMessage.h"
 #include "GeneratedDOMURL.h"
 #include "JSDOMWrapper.h"
@@ -348,9 +349,14 @@ static bool nonIndexObjectSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedA
     // getOwnNonIndexPropertyNames skips integer indexes at the source (no per-element Identifier
     // for typed arrays). Array/typed-array `length` is non-enumerable/prototype so neither appears.
     JSC::PropertyNameArrayBuilder names(vm, JSC::PropertyNameMode::StringsAndSymbols, JSC::PrivateSymbolMode::Exclude);
-    expectedObject->getOwnNonIndexPropertyNames(globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
+    if (expectedObject->isProxy()) [[unlikely]]
+        expectedObject->methodTable()->getOwnPropertyNames(expectedObject, globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
+    else
+        expectedObject->getOwnNonIndexPropertyNames(globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
     RETURN_IF_EXCEPTION(scope, false);
     for (size_t i = 0; i < names.size(); i++) {
+        if (JSC::parseIndex(names[i]))
+            continue;
         bool equal = ownEnumerableThenCompare(globalObject, gcBuffer, cycles, scope, actualObject, expectedObject, names[i]);
         RETURN_IF_EXCEPTION(scope, false);
         if (!equal)
@@ -362,7 +368,7 @@ static bool nonIndexObjectSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedA
 // Empty for a hole.
 static ALWAYS_INLINE JSValue getElementOrEmpty(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t index)
 {
-    if (JSValue element = array->tryGetIndexQuickly(index)) [[likely]]
+    if (JSValue element = Bun::tryGetElementQuickly(array, index)) [[likely]]
         return element;
     JSValue element = array->getIndex(globalObject, index);
     RETURN_IF_EXCEPTION(scope, {});
@@ -423,6 +429,8 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
     RETURN_IF_EXCEPTION(scope, false);
     if (expectedLength > actualLength)
         return false;
+    if (Bun::identicalPrefixLength(actualObject, expectedObject) == expectedLength)
+        return nonIndexObjectSubset(globalObject, gcBuffer, cycles, scope, actual, expected);
 
     uint64_t actualPos = 0;
     for (uint64_t i = 0; i < expectedLength; i++) {

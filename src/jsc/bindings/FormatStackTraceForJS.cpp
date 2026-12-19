@@ -435,6 +435,10 @@ WTF::String formatStackTrace(
     WTF::String sharedURL;
     for (size_t i = 0; i < framesCount; i++) {
         StackFrame& frame = stackTrace.at(i);
+        if (Zig::isTimerDispatchFrame(frame)) [[unlikely]] {
+            sb.append(Zig::timerDispatchLine(frame));
+            continue;
+        }
         ZigStackFrame& remappedFrame = remappedFrames[i];
         unsigned int flags = static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword);
 

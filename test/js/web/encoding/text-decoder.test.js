@@ -1248,3 +1248,31 @@ describe("UTF-8 without a code point above U+00FF becomes an 8-bit string", () =
     }
   });
 });
+
+describe("input that is decoded in several blocks", () => {
+  it.each(["utf-16le", "utf-16be"])("%s with surrogates at the end of a block", encoding => {
+    for (const length of [510, 511, 512]) {
+      for (const middle of ["😀", "\ud800", "\udc00", "\ud800😀"]) {
+        const filler = Buffer.alloc(length, "a").toString();
+        const text = filler + middle + filler + filler;
+        const bytes = Buffer.from(text, "utf16le");
+        if (encoding === "utf-16be") bytes.swap16();
+        expect(new TextDecoder(encoding).decode(bytes)).toBe(text.toWellFormed());
+      }
+    }
+  });
+
+  it.each([
+    [0x7f, "\x7f"],
+    [0x80, "€"],
+    [0x9f, "Ÿ"],
+    [0xa0, "\xa0"],
+  ])("windows-1252 with one byte %d", (byte, character) => {
+    for (const index of [0, 127, 128, 1024, 1099]) {
+      const bytes = Buffer.alloc(1100, 0xe9);
+      bytes[index] = byte;
+      const expected = bytes.toString("latin1", 0, index) + character + bytes.toString("latin1", index + 1);
+      expect(new TextDecoder("windows-1252").decode(bytes)).toBe(expected);
+    }
+  });
+});

@@ -135,6 +135,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// Node retries a file of no declared type as an ES module if it does not compile in the CommonJS wrapper.
+    pub(crate) fn conflicts_with_commonjs_wrapper(&self) -> bool {
+        const PARAMETERS: [&[u8]; 5] = [
+            b"exports",
+            b"require",
+            b"module",
+            b"__filename",
+            b"__dirname",
+        ];
+        !TYPESCRIPT
+            && bun_core::node_module_flags::detects_module()
+            && self.options.features.commonjs_at_runtime
+            && self.options.module_type == crate::parser::options::ModuleType::Unknown
+            && (PARAMETERS.iter())
+                .filter_map(|&name| self.module_scope().members.get(name))
+                .map(|member| self.symbols[member.ref_.inner_index() as usize].kind)
+                .any(|kind| matches!(kind, Kind::Constant | Kind::Other | Kind::Class))
+    }
+
     /// Removing a dead clause must not turn a CommonJS file into an ES module.
     #[cold]
     pub(crate) fn count_commonjs_use_in_dead_clause(&mut self, ref_: Ref, change: i32) {

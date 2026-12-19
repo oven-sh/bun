@@ -1,7 +1,7 @@
 //! [`Locale`], a parsed locale ID, and the default locale. ICU4C: locid.cpp
 
 use crate::common::arrayvec::ArrayVec;
-use crate::common::charstr::{CharStrings, SmallChars, Span};
+use crate::common::charstr::{ByteSink, CharStrings, SmallChars, Span};
 use crate::common::cstring::{find_byte, split_once};
 use crate::common::loclikely::ulocimp_add_likely_subtags;
 use crate::common::maps::Map;
@@ -13,7 +13,8 @@ use crate::common::slice_ext::{SliceExt, SoftUnwrap};
 use crate::common::udata::U_ICUDATA_NAME;
 use crate::common::uloc::{
     EN, Language, Region, Script, US, check_not_default, ulocimp_canonicalize,
-    ulocimp_get_keyword_value, ulocimp_get_name, ulocimp_get_name_to, ulocimp_set_keyword_value,
+    ulocimp_canonicalize_to, ulocimp_get_keyword_value, ulocimp_get_name, ulocimp_get_name_to,
+    ulocimp_set_keyword_value,
 };
 use crate::common::uloc_data::KNOWN_LANGUAGES;
 use crate::common::uloc_tag::{ultag_is_language_subtag, ultag_is_script_subtag};
@@ -141,7 +142,7 @@ impl Locale {
         if KNOWN_LANGUAGES.binary_search(&language).is_ok() {
             return locale;
         }
-        match replace_aliases(locale.get_language()) {
+        match replace_aliases(locale.get_language(), b"", b"") {
             Ok(Some(replaced)) => Self::create_from_name(&replaced),
             Ok(None) => locale,
             Err(_) => Self::bogus(),
@@ -464,13 +465,17 @@ impl<'a> AliasReplacer<'a> {
 }
 
 /// Returns `None` if no alias applies. ICU4C: locid.cpp, AliasReplacer::replace
-fn replace_aliases(language: &[u8]) -> Result<Option<SmallChars>, UErrorCode> {
+fn replace_aliases(
+    language: &[u8],
+    script: &[u8],
+    region: &[u8],
+) -> Result<Option<SmallChars>, UErrorCode> {
     const MAX_CHANGES: u32 = 0x2000;
     let data = AliasData::singleton()?;
     let mut replacer = AliasReplacer {
         language: Some(language).filter(|it| !it.is_empty()),
-        script: None,
-        region: None,
+        script: Some(script).filter(|it| !it.is_empty()),
+        region: Some(region).filter(|it| !it.is_empty()),
     };
     for changes in 0..MAX_CHANGES {
         if !replacer.replace_one(data)? {
@@ -479,6 +484,42 @@ fn replace_aliases(language: &[u8]) -> Result<Option<SmallChars>, UErrorCode> {
         }
     }
     Err(U_INVALID_FORMAT_ERROR)
+}
+
+/// Also replaces a language that is an alias in CLDR, such as `cmn`, as `Locale::canonicalize` does for V8.
+pub(crate) fn canonicalize_with_language_alias_to(
+    locale_id: &[u8],
+    sink: &mut ByteSink,
+) -> Result<(), UErrorCode> {
+    let language = up_to(up_to(locale_id, b'@'), b'_');
+    // V8 keeps a bare two-letter code unless its `IsDeprecatedOrLegacyLanguage` lists it, which leaves these aliases.
+    let is_kept = matches!(locale_id, b"bh" | b"tw");
+    if is_kept || language.is_empty() || KNOWN_LANGUAGES.binary_search(&language).is_ok() {
+        return ulocimp_canonicalize_to(locale_id, sink);
+    }
+    let name = ulocimp_canonicalize(locale_id)?;
+    let locale = Locale::from_name(&name);
+    let replaced = replace_aliases(
+        locale.get_language(),
+        locale.get_script(),
+        locale.get_country(),
+    )?;
+    let Some(replaced) = replaced else {
+        sink.add_all(&name);
+        return Ok(());
+    };
+    let replaced = Locale::create_from_name(&replaced);
+    let whole = Locale::from_parts(
+        &join_subtags(
+            Some(replaced.check_not_bogus()?.get_language()),
+            [Some(replaced.get_script()), None],
+        ),
+        replaced.get_country(),
+        locale.get_variant(),
+        split_once(&name, b'@').1.unwrap_or_default(),
+    );
+    sink.add_all(whole.check_not_bogus()?.get_name());
+    Ok(())
 }
 
 static DEFAULT_LOCALE: OnceBox<AtomicRef<Locale>> = OnceBox::new();

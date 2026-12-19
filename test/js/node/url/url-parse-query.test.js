@@ -104,3 +104,26 @@ describe("url.parse", () => {
     }
   });
 });
+
+describe("the query goes through node:querystring", () => {
+  test("url.format", () => {
+    for (const [query, expected] of [
+      [{ a: [1, 2] }, "?a=1&a=2"],
+      [{ a: [] }, ""],
+      [{ a: "b c", d: "~!'()" }, "?a=b%20c&d=~!'()"],
+      [{ a: null, b: undefined, c: {}, d: NaN }, "?a=&b=&c=&d="],
+    ]) {
+      assert.strictEqual(url.format({ query }), expected);
+    }
+    assert.throws(() => url.format({ query: { a: "\ud800" } }), { code: "ERR_INVALID_URI" });
+  });
+
+  for (const start of ["/?", "http://example.com/?"]) {
+    test(`url.parse of ${start}`, () => {
+      const parse = text => url.parse(start + text, true).query;
+      assert.deepStrictEqual(Reflect.ownKeys(parse("?a=1")), ["?a"]);
+      assert.deepStrictEqual(Object.entries(parse("__proto__=1&__proto__=2")), [["__proto__", ["1", "2"]]]);
+      assert.strictEqual(parse(Buffer.alloc(2 * 1001, "a&").toString()).a.length, 1000);
+    });
+  }
+});

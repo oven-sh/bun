@@ -33,7 +33,7 @@ function nodeErrorToString() {
   return `${this.name} [${this.code}]: ${this.message}`;
 }
 
-const kInternalFrame = new RegExp("^\\s+at (?:.* \\()?(?:node|internal|native):");
+const kInternalFrame = new RegExp("^\\s+at (?:.* \\()?(?:node:internal/|internal:|native:)");
 
 function ERR_TEST_FAILURE(cause, failureType) {
   let message = cause?.message ?? cause;

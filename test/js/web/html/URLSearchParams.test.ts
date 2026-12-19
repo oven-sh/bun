@@ -2,8 +2,24 @@ import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing"
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { inspect } from "node:util";
+import { extraMemoryOf } from "../../bun/util/extra-memory";
 
 describe("URLSearchParams", () => {
+  it("inspects its pairs with a copy of the enumerable options", () => {
+    const show = (options: object) => new URLSearchParams("a=bc")[inspect.custom](2, options);
+    const cut = "URLSearchParams { 'a' => 'b'... 1 more character }";
+    const options = { depth: 2, maxStringLength: 1 };
+    expect([show(options), show(Object.freeze({ ...options })), show(Object.create(options))]).toEqual([cut, cut, cut]);
+    expect(options).toEqual({ depth: 2, maxStringLength: 1 });
+    expect(show(Object.defineProperty({}, "maxStringLength", { value: 1 }))).toBe("URLSearchParams { 'a' => 'bc' }");
+    try {
+      Object.assign(Object.prototype, { maxStringLength: 1 });
+      expect(show({ depth: 2 })).toBe(cut);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "maxStringLength");
+    }
+  });
+
   it("does not crash when calling .toJSON() on a URLSearchParams object with a large number of properties", () => {
     const props = {
       "id": "1296269",
@@ -538,6 +554,23 @@ it.each([
   expect([Bun.deepEquals(first, second), Bun.deepEquals(second, first)]).toEqual([expected, expected]);
 });
 
+it.each([
+  ["", ""],
+  ["+", " "],
+  ["%26", "&"],
+  ["%", "%"],
+  ["%C3%A9", "é"],
+  ["\0", "\0"],
+  ["\xa6", "\xa6"],
+])("a name or a value of any length can end in %j", (written, meant) => {
+  const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  for (let length = 1; length <= letters.length; length++) {
+    const [part, text] = [written, meant].map(end => letters.slice(0, length) + end);
+    const query = Buffer.from(`${part}&&${part}=${part}=&=${part}`, "latin1").toString("latin1");
+    expect([...new URLSearchParams(query)].flat()).toEqual([text, "", text, text + "=", "", text]);
+  }
+});
+
 it("decodes at any distance between escapes", () => {
   const [actual, expected]: unknown[][] = [[], []];
   for (let length = 0; length < 70; length++) {
@@ -569,4 +602,130 @@ it("encodes at any distance between escapes", () => {
     }
   }
   expect(actual).toEqual(expected);
+});
+
+it.each(["a", "#", "\xff", "\u6771", "\u{1f600}"])("serializes about 256 code units of %j", async character => {
+  for (let length = 250; length <= 260; length++) {
+    const value = Array(Math.floor(length / character.length))
+      .fill(character)
+      .join("");
+    for (const pairs of [[["", value]], [[value, ""]], [...value].map(part => [part, part])]) {
+      const params = new URLSearchParams(pairs);
+      const expected = pairs.map(pair => pair.map(encodeURIComponent).join("=")).join("&");
+      expect([params.toString(), await new Response(params).text()]).toEqual([expected, expected]);
+    }
+  }
+});
+
+describe("new URLSearchParams(searchParams)", () => {
+  it("makes a copy that is linked to neither the original nor its URL", () => {
+    const url = new URL("http://example.com/?old=1");
+    const original = url.searchParams;
+    url.search = "a=1&a=2";
+    const copy = new URLSearchParams(original);
+    copy.append("b", "3");
+    original.set("a", "4");
+    expect([String(copy), url.search]).toEqual(["a=1&a=2&b=3", "?a=4"]);
+  });
+
+  it("uses the iterator of a subclass", () => {
+    class Custom extends URLSearchParams {
+      [Symbol.iterator]() {
+        return new URLSearchParams("custom=1").entries();
+      }
+    }
+    expect(String(new URLSearchParams(new Custom("a=1")))).toBe("custom=1");
+  });
+});
+
+it.each<[string, (url: URL) => unknown, string]>([
+  ["append()", url => url.searchParams.append("c", "3"), "b=1&a=2&c=3"],
+  ["set() of a new name", url => url.searchParams.set("c", "3"), "b=1&a=2&c=3"],
+  ["set() of an old name", url => url.searchParams.set("b", "3"), "b=3&a=2"],
+  ["delete()", url => url.searchParams.delete("b"), "a=2"],
+  ["sort()", url => url.searchParams.sort(), "a=2&b=1"],
+  ["a new search", url => (url.search = "c=3"), "c=3"],
+  ["a new href", url => (url.href = "http://example.com/"), ""],
+])("a second toString() sees %s", (_, change, expected) => {
+  const url = new URL("http://example.com/?b=1&a=2");
+  const params = url.searchParams;
+  expect(params.toString()).toBe("b=1&a=2");
+  change(url);
+  expect([params.toString(), params.toString()]).toEqual([expected, expected]);
+});
+
+describe("the garbage collector counts the pairs", () => {
+  const count = 2_000;
+  const query = Buffer.alloc(count * 2, "a&").toString();
+  const original = new URLSearchParams(query);
+  const size = 256 * 1024;
+  const long = Buffer.alloc(size, "a").fill("a=", 0, 2).toString();
+  const separators = Buffer.alloc(size, "&").toString();
+
+  it.each(
+    Object.entries({
+      parsed: () => new URLSearchParams(query),
+      copied: () => new URLSearchParams(original),
+      appended() {
+        const params = new URLSearchParams();
+        for (let i = 0; i < count; i++) params.append("a", "");
+        return params;
+      },
+      "replaced by a URL"() {
+        const url = new URL("http://example.com/");
+        const params = url.searchParams;
+        url.search = query;
+        return params;
+      },
+    }),
+  )("that are %s", (_, create) => {
+    const { allocated, kept } = extraMemoryOf(create);
+    // A pair takes at least 16 bytes.
+    expect(allocated).toBeGreaterThan(count * 12);
+    expect(kept).toBeGreaterThan(count * 12);
+  });
+
+  it.each(
+    Object.entries({
+      "that is read": (params: URLSearchParams) => (params.get("a"), params),
+      "that copies share": (params: URLSearchParams) => Array.from({ length: 8 }, () => new URLSearchParams(params)),
+    }),
+  )("and once, parsed text %s", (_, use) => {
+    const { kept } = extraMemoryOf(() => use(new URLSearchParams(long)));
+    expect(kept).toBeWithin(size * 0.75, size * 1.75);
+  });
+
+  it.each(["delete", "set"] as const)("but not the text that %s() removed", method => {
+    const { kept } = extraMemoryOf(() => {
+      const params = new URLSearchParams(long);
+      params[method]("a", undefined!);
+      return params;
+    });
+    expect(kept).toBeLessThan(size / 4);
+  });
+
+  it("but not the separators", () => {
+    expect(extraMemoryOf(() => new URLSearchParams(separators)).kept).toBeLessThan(size / 4);
+  });
+
+  it("but no long result of toString()", () => {
+    const { kept } = extraMemoryOf(() => {
+      const params = new URLSearchParams({ long });
+      params.toString();
+      return params;
+    });
+    expect(kept).toBeLessThan(size / 4);
+  });
+
+  it("but not again when the list grows back", () => {
+    const url = new URL("http://example.com/?" + query);
+    const params = url.searchParams;
+    const { allocated } = extraMemoryOf(() => {
+      url.search = "";
+      url.search = query;
+      url.search = "";
+      for (let i = 0; i < count; i++) params.append("a", "");
+    });
+    expect(allocated).toBeLessThan(count * 12);
+  });
 });

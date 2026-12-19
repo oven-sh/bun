@@ -1645,3 +1645,31 @@ test.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer out
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false 16 true\n", stderr: "", exitCode: 0 });
 });
+
+// The write fails too, as in any TransformStream. Node fulfills a small write, and only fails the read.
+describe.each([
+  ["deflate", zlib.deflateSync],
+  ["deflate-raw", zlib.deflateRawSync],
+  ["gzip", zlib.gzipSync],
+  ["brotli", zlib.brotliCompressSync],
+  ["zstd", zlib.zstdCompressSync],
+] as const)("junk in the last chunk of %s", (format, compress) => {
+  const error = { name: "TypeError", code: "ERR_TRAILING_JUNK_AFTER_STREAM_END" };
+  // A chunk of more than 128 KiB is decoded on another thread.
+  describe.each([1, 200_000])("%d bytes", length => {
+    const chunk = () => Buffer.concat([compress("hello"), Buffer.alloc(length)]);
+
+    test("a pending read gets the output, and the next one the error", async () => {
+      const { readable, writable } = new DecompressionStream(format);
+      const reader = readable.getReader();
+      const [read, written] = await Promise.allSettled([reader.read(), writable.getWriter().write(chunk())]);
+      expect(read).toEqual({ status: "fulfilled", value: { done: false, value: new TextEncoder().encode("hello") } });
+      expect(written).toMatchObject({ status: "rejected", reason: error });
+      await expect(reader.read()).rejects.toMatchObject(error);
+    });
+
+    test("the write is rejected without a reader", async () => {
+      await expect(new DecompressionStream(format).writable.getWriter().write(chunk())).rejects.toMatchObject(error);
+    });
+  });
+});

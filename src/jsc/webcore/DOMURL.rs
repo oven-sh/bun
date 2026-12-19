@@ -4,9 +4,8 @@ use core::cell::{Ref, RefCell};
 
 use bun_alloc::AllocError;
 use bun_core::fmt::{ItoaBuf, itoa};
-use bun_core::idna::{has_punycode_prefix, has_valid_punycode};
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
-use bun_url::whatwg::{Parsed, URL};
+use bun_url::whatwg::{Parsed, URL, is_tab_or_newline, split_host, without_tabs_and_newlines};
 
 use super::{URLSearchParams, inspect};
 use crate::bindgen::{
@@ -56,46 +55,13 @@ fn is_ascii_and(test: fn(&u8) -> bool) -> impl Fn(u16) -> bool {
     move |unit| u8::try_from(unit).is_ok_and(|it| test(&it))
 }
 
-/// As Node, it refuses an invalid `xn--` label.
-#[inline]
-fn is_acceptable(url: &URL, input: &WTFStringImplStruct) -> bool {
-    url.is_valid() && (!has_punycode_prefix(url.host()) || has_valid_labels(url, input))
-}
-
-/// One that the parser made of Unicode is valid.
-fn has_valid_labels(url: &URL, input: &WTFStringImplStruct) -> bool {
-    !url.has_special_scheme()
-        || !may_spell_punycode_label(input.to_encoded_slice())
-        || has_valid_punycode(url.host())
-}
-
-fn may_spell_punycode_label(input: EncodedSlice<'_>) -> bool {
-    if !input.all(|it| !matches!(it, 0x09 | 0x0a | 0x0d)) {
-        return true;
-    }
-    let mut rest = input.trim_start_matches(|it| it <= u16::from(b' '));
-    if rest
-        .get(0)
-        .is_some_and(is_ascii_and(u8::is_ascii_alphabetic))
-    {
-        let is_alphanumeric = is_ascii_and(u8::is_ascii_alphanumeric);
-        let after = rest.trim_start_matches(|it| is_alphanumeric(it) || is_one_of(b"+-.")(it));
-        if after.starts_with_ascii(b":") {
-            rest = after.substring(1);
-        }
-    }
-    let rest = rest.trim_start_matches(is_one_of(b"/\\"));
-    let authority = rest.trunc(rest.count_while(|it| !is_one_of(b"/\\?#")(it)));
-    authority.contains_ascii(b'%') || has_punycode_prefix(authority)
-}
-
 #[inline]
 fn parse_alone(input: &WTFStringImplStruct) -> Option<Parsed> {
     let url = Parsed::from_wtf(input, None);
-    is_acceptable(&url, input).then_some(url)
+    url.is_valid().then_some(url)
 }
 
-/// It is not valid if `base` is not acceptable.
+/// It is not valid if `base` is not.
 fn parse_against(
     heap: &JsHeap<'_>,
     input: &WTFStringImplStruct,
@@ -110,9 +76,6 @@ fn parse_against(
     let parsed = Parsed::from_wtf(base, None);
     if !parsed.is_valid() {
         return Ok(parsed);
-    }
-    if !is_acceptable(&parsed, base) {
-        return Ok(Parsed::from_wtf(&WTFString::empty(), None));
     }
     let result = Parsed::from_wtf(input, Some(&parsed));
     heap.release(last.replace(Some((base.into(), parsed))))?;
@@ -131,7 +94,7 @@ fn parse<'a, R>(
         None => Parsed::from_wtf(&input, None),
         Some(base) => parse_against(heap, &input, &*base.resolve(heap)?)?,
     };
-    Ok(is_acceptable(&url, &input).then(|| then(url)))
+    Ok(url.is_valid().then(|| then(url)))
 }
 
 /// `ERR_INVALID_URL` of Node, which is a plain `TypeError`.
@@ -172,14 +135,12 @@ fn has_encoded_separator(url: &URL) -> bool {
 type Component = core::result::Result<WTFString, AllocError>;
 
 fn origin(url: &URL) -> Component {
-    let has_origin =
-        |url: &URL| url.is_http_or_https() || protocol_is(url, &[b"wss", b"ws", b"ftp", b"ftps"]);
-    if has_origin(url) {
+    if url.is_http_or_https() || protocol_is(url, &[b"wss", b"ws", b"ftp"]) {
         return WTFString::try_from_string(url.protocol_host_and_port());
     }
     if protocol_is(url, &[b"blob"]) {
         let inner = Parsed::from_wtf(&*WTFString::try_copy(url.pathname())?, None);
-        if has_origin(&inner) || is_file(&inner) {
+        if inner.is_http_or_https() || is_file(&inner) {
             return WTFString::try_from_string(inner.protocol_host_and_port());
         }
     }
@@ -228,44 +189,45 @@ fn parse_port(text: EncodedSlice<'_>, url: &URL) -> Option<Option<u16>> {
             _ => return None,
         }
     }
+    if !has_digit {
+        return (text.len == 0).then_some(None);
+    }
     let port = u16::try_from(port).ok()?;
-    Some((has_digit && !url.is_default_port(port)).then_some(port))
+    Some((!url.is_default_port(port)).then_some(port))
 }
 
-fn needs_host(url: &URL) -> bool {
-    !is_file(url) && url.has_special_scheme()
-}
-
-fn has_acceptable_host(url: &URL) -> bool {
-    url.is_valid()
-        && (!has_punycode_prefix(url.host())
-            || !url.has_special_scheme()
-            || has_valid_punycode(url.host()))
-}
-
+/// <https://url.spec.whatwg.org/#dom-url-host>
 fn set_host_and_port(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
-    let colon = value.last_index_of_ascii(b':');
-    if (value.len == 0 && needs_host(url)) || colon == Some(0) || url.has_opaque_path() {
+    let (host, port) = split_host(value, url.has_special_scheme());
+    if port.is_some() && (is_file(url) || host.all(is_tab_or_newline)) {
         return false;
     }
-    let bracket = value.last_index_of_ascii(b']');
-    let Some(colon) = colon.filter(|&colon| bracket.is_none_or(|it| it < colon)) else {
-        url.set_host(value);
-        return has_acceptable_host(url);
+    if !url.set_host(host) {
+        return false;
+    }
+    if let Some(port) = (port.filter(|it| it.len > 0)).and_then(|it| parse_port(it, url))
+        && port != port_of(url)
+    {
+        url.set_port(port);
+    }
+    true
+}
+
+/// <https://url.spec.whatwg.org/#dom-url-pathname>
+fn set_pathname(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if url.has_opaque_path() {
+        return false;
+    }
+    let Ok(stripped) = without_tabs_and_newlines(value) else {
+        return false;
     };
-    if bracket.is_none() && value.index_of_ascii(b':') != Some(colon) {
-        return false;
-    }
-    let after = value.substring(colon + 1);
-    let digits = after.trunc(after.count_while(is_ascii_and(u8::is_ascii_digit)));
-    if digits.len == 0 {
-        url.set_host(value.trunc(colon));
-    } else if parse_port(digits, url) == Some(None) {
-        url.set_host_and_port(value.trunc(colon));
-    } else {
-        url.set_host_and_port(value.trunc(colon + 1 + digits.len));
-    }
-    has_acceptable_host(url)
+    let path = stripped.as_ref().map_or(value, |it| it.to_encoded_slice());
+    // https://url.spec.whatwg.org/#url-serializing
+    url.set_pathname(match path.eq_ascii(b"//") {
+        true => EncodedSlice::latin1(b"/.//"),
+        false => path,
+    });
+    true
 }
 
 type Params<'a> = JsWrapper<'a, URLSearchParams>;
@@ -328,10 +290,13 @@ impl DOMURL {
     ) -> JsResult<core::result::Result<(), AllocError>> {
         let params = js_URL::search_params(this, heap);
         let (pairs, result) = params
-            .map(|it| it.payload_guard().set_search(search(&url)))
+            .map(|it| it.payload_guard().set_search(it, search(&url)))
             .unzip();
         js_URL::clear_href(this);
         heap.release((self.url.replace(url), pairs))?;
+        if let Some(params) = params {
+            (params.payload_guard().reported_size).report_growth(heap, params.as_value());
+        }
         Ok(result.unwrap_or(Ok(())))
     }
 
@@ -568,13 +533,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if (value.len == 0 && needs_host(url)) || url.has_opaque_path() {
-                return false;
-            }
-            url.set_host(value);
-            has_acceptable_host(url)
-        })
+        self.change(this, heap, value, Parsed::set_host)
     }
 
     pub(crate) fn get_port<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -609,13 +568,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if url.has_opaque_path() {
-                return false;
-            }
-            url.set_pathname(value);
-            true
-        })
+        self.change(this, heap, value, set_pathname)
     }
 
     pub(crate) fn get_hash<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {

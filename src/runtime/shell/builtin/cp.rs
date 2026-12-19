@@ -375,7 +375,7 @@ impl ShellCpTask {
             args::CpFlags {
                 recursive: self.opts.recursive,
                 force: !self.opts.no_clobber,
-                error_on_exist: false,
+                ..Default::default()
             },
         ))
     }

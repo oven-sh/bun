@@ -448,6 +448,7 @@ public:
     /* created. You must not pass any napi_values back to a NAPI function without putting them in the */     \
     /* handle scope, as the NAPI function may move them off the stack, and they would then be collected. */  \
     V(public, JSC::WriteBarrier<Bun::HandleScopeImpl>, m_currentHandleScopeImpl)                             \
+    V(public, JSC::WriteBarrier<Bun::HandleScopeImpl>, m_outermostHandleScopeImpl)                           \
                                                                                                              \
     /* src/jsc/webcore/GlobalScope.rs creates it. */                                                         \
     V(public, WriteBarrier<JSObject>, m_globalScope)                                                         \

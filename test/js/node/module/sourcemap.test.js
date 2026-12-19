@@ -276,3 +276,24 @@ console.log(JSON.stringify(originalColumns));`,
   expect(JSON.parse(stdout)).toEqual([0, 1, count - 1]);
   expect(exitCode).toBe(0);
 });
+
+test("SourceMap does not walk a list that is not an array without end", () => {
+  const stoppingRunaway = object =>
+    Object.defineProperty(object, 1000, {
+      get() {
+        throw new Error("read index 1000");
+      },
+    });
+  const lookUp = lists => {
+    const entry = new SourceMap({ sources: ["a.js"], names: ["x"], mappings: "AAAAA", ...lists }).findEntry(0, 0);
+    return [entry.originalSource, entry.name];
+  };
+  for (const list of [{}, { length: 2 ** 32 - 1 }, { length: "many" }, { length: -1 }].map(stoppingRunaway)) {
+    expect(lookUp({ sources: list })).toEqual([undefined, "x"]);
+    expect(lookUp({ names: list })).toEqual(["a.js", undefined]);
+  }
+  expect(lookUp({ sections: {} })).toEqual([undefined, undefined]);
+  expect(lookUp({ sources: 1n })).toEqual([undefined, "x"]);
+  expect(lookUp({ sources: { 0: "b.js", length: 1 } })).toEqual(["b.js", "x"]);
+  expect(lookUp({ sources: [undefined, "b.js"], mappings: "ACAAA" })).toEqual(["b.js", "x"]);
+});

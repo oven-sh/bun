@@ -532,7 +532,8 @@ function emitExperimentalWarning(feature: string) {
 }
 
 /** What node:child_process looks up on each call, as Node does in `internal/child_process`. */
-const childProcessInternals: { releaseHTTPParser?: (socket: object) => void } = {};
+const childProcessInternals: { releaseHTTPParser?: (socket: object) => void; spawnSync?: (options: object) => any } =
+  {};
 
 // Filled by internal/v8/coverage, which only a run that collects coverage loads.
 const v8Coverage: { take?(): void; stop?(): void } = { __proto__: null } as {};
@@ -544,6 +545,10 @@ const loaded = { __proto__: null } as unknown as {
   onScript?: (Script: { prototype: object }) => void;
   /** As it was when node:util loaded. */
   NODE_DEBUG?: string;
+  /** The original. Set by the first read of `fs.WriteStream`, so that other compiled programs leave it out. */
+  fsWrite?: unknown;
+  /** Set by the file streams. Not a property of the stream, which can be a Proxy. */
+  refusesBatch?(stream: object): boolean;
 };
 
 /** A thread has one CPU profiler. */

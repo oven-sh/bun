@@ -82,6 +82,7 @@ public:
     LazyProperty<JSObject, JSString> urlProperty;
     LazyProperty<JSObject, JSString> fileProperty;
     LazyProperty<JSObject, JSString> pathProperty;
+    WriteBarrier<JSFunction> resolveFunction;
 
     // The Bun.ModuleGraph the module belongs to: import.meta.main is whether it is the
     // graph's first import, and import.meta.require requires into the graph. Null otherwise.

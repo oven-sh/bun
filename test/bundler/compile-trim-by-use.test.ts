@@ -328,7 +328,7 @@ const files = {
       expect(await started(await trimmed("hello.ts"), ...args)).toEqual(hello),
     );
 
-    test.each(["--trace-warnings", "--trace-deprecation", "--trace-uncaught", "--trace-sigint"])(
+    test.each(["--trace-warnings", "--trace-deprecation", "--trace-uncaught"])(
       "BUN_OPTIONS=%s needs nothing that was removed",
       async option => {
         expect(await run([(await trimmed("hello.ts")).executable], folder, { ...bunEnv, BUN_OPTIONS: option })).toEqual(

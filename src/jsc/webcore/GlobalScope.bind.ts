@@ -18,6 +18,7 @@ export const GlobalScope = b.class({
     stdioPorts: b.object,
     parentPort: b.instance(() => MessagePort),
     requestParamsPrototype: b.object,
+    supportedEntryTypes: b.jsArray,
   },
   proto: {},
   calledFromCpp: {

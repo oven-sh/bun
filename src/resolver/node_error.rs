@@ -39,6 +39,26 @@ pub struct Findings {
     pub folder_with_unreadable_package_json: Option<&'static [u8]>,
     /// `require()` got the index file of this package.
     pub package_with_invalid_main: Option<&'static PackageJSON>,
+    /// The entry point of this package came from its "main" or its index file.
+    pub package_with_legacy_main: Option<&'static PackageJSON>,
+    /// The text of DEP0166, up to the importer.
+    pub double_slash_warning: Option<String>,
+}
+
+#[cold]
+#[optimize(size)]
+pub(crate) fn double_slash_warning(package: &PackageJSON, request: &[u8], target: &[u8]) -> String {
+    let (field, map) = match request.starts_with(b"#") {
+        true => ("imports", &package.imports),
+        false => ("exports", &package.exports),
+    };
+    format!(
+        "Use of deprecated double slash resolving \".{}\" for module request \"{}\" matched to \"{}\" in the \"{field}\" field module resolution of the package at {}",
+        BStr::new(Path::from(target).into_portable().as_bytes()),
+        BStr::new(request),
+        BStr::new((map.as_ref().and_then(|map| map.key_for(request))).unwrap_or(request)),
+        BStr::new(package.source.path.text),
+    )
 }
 
 /// "exports" or "imports" led to no file.
@@ -133,6 +153,12 @@ impl NodeError {
 
 pub fn has_encoded_separator(path: &[u8]) -> bool {
     (crate::package_json::INVALID_PERCENT_CHARS.iter()).any(|it| strings::contains(path, it))
+}
+
+/// As `node`, the module loader refuses this `file:` URL.
+pub fn refuses_encoded_separator(url: &[u8]) -> bool {
+    bun_core::node_module_flags::pretends_to_be_node()
+        && has_encoded_separator(&url[..strings::index_of_any(url, b"?#").unwrap_or(url.len())])
 }
 
 fn is_malformed(package_json: &Path) -> bool {

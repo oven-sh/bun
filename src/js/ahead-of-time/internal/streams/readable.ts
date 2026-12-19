@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8dadfa0d5d5e47097610a35b57c0a4995fbe3581c552ab126d6f987b7ecd324f.
+// Written against that file with the SHA-256 9dab381af1f72afac8ef058cf517696c4eee8a2ac7693cfb3b6d60f2283460c3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -40,6 +40,7 @@ const NumberParseInt = Number.parseInt as (value: unknown, radix?: number) => nu
 const ArrayPrototypeIndexOf = Array.prototype.indexOf;
 const ObjectKeys = Object.keys;
 const SymbolAsyncIterator = Symbol.asyncIterator;
+const kMaxBufferIndex = 1024;
 const TypedArrayPrototypeSet = Uint8Array.prototype.set;
 
 const { errorOrDestroy } = destroyImpl;
@@ -376,13 +377,34 @@ const pushingMethod = (Readable.prototype.push = function (this: $Node.Readable,
 
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
-  return (state[kState] & Flag.ObjectMode) === 0
-    ? readableAddChunkPushByteMode(this, state, chunk, encoding)
-    : readableAddChunkPushObjectMode(this, state, chunk, encoding);
+  return push(this, state, chunk, encoding);
 });
 
 function push(stream: $Node.Readable, state: ReadableState, chunk, encoding): boolean {
-  return (state[kState] & Flag.ObjectMode) === 0
+  const bits = state[kState];
+  // From inside _read(), with nothing to emit or to schedule, a Buffer is only queued.
+  if (
+    (bits &
+      (Flag.Sync |
+        Flag.ReadingMore |
+        Flag.NeedReadable |
+        Flag.ObjectMode |
+        Flag.Decoder |
+        Flag.Ended |
+        Flag.Destroyed |
+        Flag.Errored)) ===
+      (Flag.Sync | Flag.ReadingMore) &&
+    chunk instanceof Buffer
+  ) {
+    const { length } = chunk;
+    if (length > 0) {
+      state[kState] = bits & ~Flag.Reading;
+      state.length += length;
+      state.buffer.push(chunk);
+      return state.length < state.highWaterMark;
+    }
+  }
+  return (bits & Flag.ObjectMode) === 0
     ? readableAddChunkPushByteMode(stream, state, chunk, encoding)
     : readableAddChunkPushObjectMode(stream, state, chunk, encoding);
 }
@@ -829,7 +851,91 @@ const finishRead = IS_COMPILED_AHEAD_OF_TIME
     }
   : undefined;
 
+// read(state, NaN) for the steady state of pipe(), 'data' and `for await`: a whole chunk is waiting.
+function readFirstChunk(this: $Node.Readable, state: ReadableState) {
+  const bits = (state[kState] &= ~(Flag.EmittedReadable | Flag.EofReadablePending));
+  const objectMode = bits & Flag.ObjectMode;
+  const n = objectMode !== 0 ? 1 : firstChunkLength(state);
+
+  const doRead =
+    (bits & (Flag.Reading | Flag.Destroyed | Flag.Errored | Flag.Constructed)) === Flag.Constructed &&
+    ((bits & Flag.NeedReadable) !== 0 || state.length - n < state.highWaterMark);
+  if (doRead) {
+    state[kState] = bits | Flag.Reading | Flag.Sync;
+    try {
+      this._read(state.highWaterMark);
+    } catch (err) {
+      errorOrDestroy(this, err as Error);
+    }
+    state[kState] &= ~Flag.Sync;
+  }
+
+  const { buffer, bufferIndex, length } = state;
+  // _read() may have done anything to the stream.
+  if (
+    n > 0 &&
+    n < length &&
+    bufferIndex + 1 < buffer.length &&
+    bufferIndex < kMaxBufferIndex &&
+    (state[kState] & (Flag.ObjectMode | Flag.Decoder | Flag.MultiAwaitDrain)) === objectMode
+  ) {
+    const chunk = buffer[bufferIndex];
+    if (objectMode !== 0 || chunk.length === n) {
+      buffer[bufferIndex] = null;
+      state.bufferIndex = bufferIndex + 1;
+      state.length = length - n;
+      state.awaitDrainWriters = null;
+      return chunk;
+    }
+  }
+  return takeFromBuffer(
+    this,
+    state,
+    doRead && (state[kState] & Flag.Reading) === 0 ? howMuchToRead(NaN, state) : n,
+    NaN,
+  );
+}
+
+function takeFromBuffer(stream: $Node.Readable, state: ReadableState, n: number, nOrig: number) {
+  let ret;
+  if (n > 0) ret = fromList(n, state);
+  else ret = null;
+
+  if (ret === null) {
+    state[kState] |= state.length <= state.highWaterMark ? Flag.NeedReadable : 0;
+    n = 0;
+  } else {
+    state.length -= n;
+    if ((state[kState] & Flag.MultiAwaitDrain) !== 0) {
+      ("unlikely");
+      (state.awaitDrainWriters as Set<$Node.AnyStream>).clear();
+    } else {
+      state.awaitDrainWriters = null;
+    }
+  }
+
+  if (state.length === 0) {
+    // If we have nothing in the buffer, then we want to know
+    // as soon as we *do* get something into the buffer.
+    if ((state[kState] & Flag.Ended) === 0) state[kState] |= Flag.NeedReadable;
+
+    // If we tried to read() past the EOF, then emit end on the next tick.
+    if (nOrig !== n && (state[kState] & Flag.Ended) !== 0) endReadable(stream);
+  }
+
+  return ret;
+}
+
 function read(this: $Node.Readable, state: ReadableState, n: number) {
+  if (n !== n && state.length > 0 && (state[kState] & (Flag.Decoder | Flag.Ended)) === 0) {
+    const chunk = readFirstChunk.$call(this, state);
+    if (chunk !== null && (state[kState] & (Flag.ErrorEmitted | Flag.CloseEmitted)) === 0) {
+      state[kState] |= Flag.DataEmitted;
+      emitData(this, chunk);
+    }
+    return chunk;
+  }
+
   if (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(Number, "isNaN") && internals.isPlainReadableState!(state)) {
     const held = state[kState];
     const length = state.length;
@@ -1009,31 +1115,7 @@ function read(this: $Node.Readable, state: ReadableState, n: number) {
     if ((state[kState] & Flag.Reading) === 0) n = howMuchToRead(nOrig, state);
   }
 
-  let ret;
-  if (n > 0) ret = fromList(n, state);
-  else ret = null;
-
-  if (ret === null) {
-    state[kState] |= state.length <= state.highWaterMark ? Flag.NeedReadable : 0;
-    n = 0;
-  } else {
-    state.length -= n;
-    if ((state[kState] & Flag.MultiAwaitDrain) !== 0) {
-      ("unlikely");
-      (state.awaitDrainWriters as Set<$Node.AnyStream>).clear();
-    } else {
-      state.awaitDrainWriters = null;
-    }
-  }
-
-  if (state.length === 0) {
-    // If we have nothing in the buffer, then we want to know
-    // as soon as we *do* get something into the buffer.
-    if ((state[kState] & Flag.Ended) === 0) state[kState] |= Flag.NeedReadable;
-
-    // If we tried to read() past the EOF, then emit end on the next tick.
-    if (nOrig !== n && (state[kState] & Flag.Ended) !== 0) endReadable(this);
-  }
+  const ret = takeFromBuffer(this, state, n, nOrig);
 
   if (ret !== null && (state[kState] & (Flag.ErrorEmitted | Flag.CloseEmitted)) === 0) {
     state[kState] |= Flag.DataEmitted;
@@ -2085,7 +2167,7 @@ function advanceBuffer(state: ReadableState, idx: number, len: number): void {
   if (idx === len) {
     state.buffer.length = 0;
     state.bufferIndex = 0;
-  } else if (idx > 1024) {
+  } else if (idx > kMaxBufferIndex) {
     state.buffer.splice(0, idx);
     state.bufferIndex = 0;
   } else {

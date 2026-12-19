@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 103cc991e9c94212307b8270a155bda7b2f7a0a2b7c4332ec875be97e3affc87.
+// Written against that file with the SHA-256 a4b4131d28af303d1fbdf571c12465d62e84cea3375c2a069cb77b8f21c8b2df.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -867,7 +867,12 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
       this[kUpgradeClientTLS](socket as unknown as $Node.Socket, options.servername);
       // http2-wrapper reads `new TLSSocket(new PassThrough())._handle._parentWrap.constructor` as its JSStreamSocket.
       const handle = this._handle;
-      if (handle) handle._parentWrap = this;
+      if (handle) {
+        // The library's own calls never come here, so a compiled HTTP server leaves the class out.
+        if (socket instanceof NetSocket) handle._parentWrap = socket;
+        else if (CAN_LOAD_NODE_TLS) handle._parentWrap = require("internal/js_stream_socket").underTLS(socket);
+        else handle._parentWrap = this;
+      }
     }
   }
 }
@@ -1580,7 +1585,15 @@ function onConnectStart(this: $Node.TLSSocket) {
   firstFlightBeforeFin(this._handle);
 }
 
+let cipherNames: string[] | undefined;
 function getCiphers() {
+  const names: string[] = (cipherNames ??= listCiphers());
+  const copy = $newArrayWithSize<string>(names.length);
+  for (let i = 0; i < names.length; i++) $putByValDirect(copy, i, names[i]);
+  return copy;
+}
+
+function listCiphers() {
   // As SSLPointer::getCiphers() of ncrypto: a fixed list, whatever the library implements.
   const ciphers = [
     "tls_aes_128_ccm_8_sha256",
@@ -1703,23 +1716,8 @@ function cacheExtraCACertificates(): string[] {
 type CACertInput = string | NodeJS.ArrayBufferView;
 // tls.setDefaultCACertificates(certs)
 // https://github.com/nodejs/node/blob/v25.2.1/lib/tls.js#L202
-// Node validates `certs` as an Array (its ERR_INVALID_ARG_TYPE renders the
-// 'Array' name as "an instance of Array"; Bun's validateArray renders the same
-// name as "of type Array", so build the error directly to match Node here),
-// then hands the certs to the native root store.
 function setDefaultCACertificates(certs: ReadonlyArray<CACertInput>): void {
-  if (!$isArray(certs)) {
-    let received: string;
-    if (certs === null) received = "null";
-    else if (typeof certs === "object") received = `an instance of ${(certs as object).constructor?.name ?? "Object"}`;
-    else if (typeof certs === "string") received = `type string ('${certs}')`;
-    else received = `type ${typeof certs} (${String(certs)})`;
-    const error = new TypeError(`The "certs" argument must be an instance of Array. Received ${received}`) as Error & {
-      code: string;
-    };
-    error.code = "ERR_INVALID_ARG_TYPE";
-    throw error;
-  }
+  if (!$isArray(certs)) throw $ERR_INVALID_ARG_TYPE("certs", ["Array"], certs);
   const snapshot: Array<CACertInput> = [];
   for (let i = 0; i < certs.length; i++) {
     const cert = certs[i];

@@ -9,10 +9,10 @@ use bun_core::strings::CodeUnits;
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
 use bun_url::form_urlencoded;
 
-use super::inspect;
-use super::webidl::{self, IterationKind, Pair, StringType, try_push};
+use super::webidl::{self, IterationKind, Pair, StringType, size_of_text, try_push};
+use super::{ReportedSize, inspect};
 use crate::bindgen::{JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result};
-use crate::generated_bindgen::domurl::js_URLSearchParamsIterator;
+use crate::generated_bindgen::domurl::{js_URLSearchParams, js_URLSearchParamsIterator};
 use crate::js_object::Identifier;
 use crate::{ErrorCode, JSArray, JSObject, JSString, JsResult};
 
@@ -22,6 +22,14 @@ pub struct URLSearchParams {
     pairs: RefCell<BabyVec<Pair>>,
     /// The URL whose parameters these are serializes them when it is next read.
     pub(super) has_changed: Cell<bool>,
+    pub(super) reported_size: ReportedSize,
+}
+
+/// A longer result of `toString()` is not kept.
+const MAX_CACHED_LENGTH: u32 = 256;
+
+fn size_of_list(pairs: &BabyVec<Pair>) -> usize {
+    pairs.capacity() * size_of::<Pair>()
 }
 
 fn parse(search: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocError> {
@@ -73,6 +81,8 @@ fn take(pairs: &mut Converted) -> BabyVec<Pair> {
 
 enum Init {
     Pairs(core::result::Result<BabyVec<Pair>, AllocError>),
+    /// With its share of the size of the text.
+    Copy(BabyVec<Pair>, usize),
     Search(WTFString),
 }
 
@@ -84,6 +94,20 @@ impl Init {
         let Some(object) = init.downcast::<JSObject>() else {
             return Ok(Self::Search(StringType::Usv.convert(cx, init)?));
         };
+        if let Some(other) = init.as_wrapper::<URLSearchParams>()
+            && js_URLSearchParams::has_original_iterator(other)
+        {
+            let (other, mut pairs) = (other.payload_guard(), Converted::new());
+            let theirs = other.pairs.borrow();
+            if pairs.try_reserve_exact(theirs.len()).is_err() {
+                return Ok(Self::Pairs(Err(AllocError)));
+            }
+            pairs.extend(theirs.iter().cloned());
+            // The two have the same strings, which must not be counted twice.
+            let share = other.reported_size.content() / 2;
+            other.reported_size.remove_content(share);
+            return Ok(Self::Copy(take(&mut pairs), share));
+        }
         let Some(method) = object.iterator_property(cx)? else {
             return Ok(Self::Pairs(Ok(Self::convert_record(cx, object)?)));
         };
@@ -155,26 +179,45 @@ fn keep_last_values(heap: &JsHeap<'_>, pairs: &mut Converted) {
 }
 
 impl URLSearchParams {
-    fn with_pairs(pairs: BabyVec<Pair>) -> Self {
-        let pairs = RefCell::new(pairs);
-        let has_changed = Cell::new(false);
-        Self { pairs, has_changed }
+    fn new(pairs: BabyVec<Pair>, text_size: usize) -> Self {
+        Self {
+            reported_size: ReportedSize::new(size_of_list(&pairs), text_size),
+            pairs: RefCell::new(pairs),
+            has_changed: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn estimated_size(&self) -> usize {
+        self.reported_size.get()
+    }
+
+    fn did_change(&self, this: JsWrapper<'_, Self>) {
+        self.has_changed.set(true);
+        js_URLSearchParams::clear_serialized(this);
     }
 
     pub(super) fn from_search(search: EncodedSlice<'_>) -> core::result::Result<Self, AllocError> {
-        parse(search).map(Self::with_pairs)
+        let pairs = parse(search)?;
+        let sizes =
+            (pairs.iter()).map(|it| ReportedSize::claim(&it.0) + ReportedSize::claim(&it.1));
+        let text_size = sizes.sum();
+        Ok(Self::new(pairs, text_size))
     }
 
     /// There are none if it fails.
     pub(super) fn set_search(
         &self,
+        this: JsWrapper<'_, Self>,
         search: EncodedSlice<'_>,
     ) -> (BabyVec<Pair>, core::result::Result<(), AllocError>) {
         self.has_changed.set(false);
-        match parse(search) {
-            Ok(pairs) => (self.pairs.replace(pairs), Ok(())),
-            Err(error) => (self.pairs.take(), Err(error)),
-        }
+        js_URLSearchParams::clear_serialized(this);
+        let (pairs, result) = match parse(search) {
+            Ok(pairs) => (pairs, Ok(())),
+            Err(error) => (BabyVec::new(), Err(error)),
+        };
+        (self.reported_size).set(size_of_list(&pairs), size_of_text(pairs.iter()));
+        (self.pairs.replace(pairs), result)
     }
 
     pub(super) fn serialize(&self) -> core::result::Result<WTFString, AllocError> {
@@ -202,30 +245,38 @@ impl URLSearchParams {
     ) -> Result<'a, JsWrapper<'a, Self>> {
         let init = Init::convert(cx, init)?;
         let structure = new_target.structure(cx)?;
-        let pairs = match init {
-            Init::Pairs(pairs) => pairs?,
+        let params = match init {
+            Init::Pairs(pairs) => Self::new(pairs?, 0),
+            Init::Copy(pairs, share) => Self::new(pairs, share),
             Init::Search(search) => {
-                let pairs = parse(search.to_encoded_slice())?;
+                let params = Self::from_search(search.to_encoded_slice())?;
                 cx.heap.release(search)?;
-                pairs
+                params
             }
         };
-        Ok(structure.create(&cx.heap, Self::with_pairs(pairs)))
+        Ok(structure.create(&cx.heap, params))
     }
 
-    pub(crate) fn append(
+    pub(crate) fn append<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
         name: WTFString,
         value: WTFString,
     ) -> core::result::Result<(), AllocError> {
-        let result = try_push(&mut self.pairs.borrow_mut(), (name, value));
+        let mut pairs = self.pairs.borrow_mut();
+        let result = try_push(&mut pairs, (name, value));
+        self.reported_size.set_list(size_of_list(&pairs));
+        drop(pairs);
         result.map_err(|_| AllocError)?;
-        self.has_changed.set(true);
+        self.did_change(this);
+        self.reported_size.report_growth(heap, this.as_value());
         Ok(())
     }
 
     pub(crate) fn delete<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         name: JsLocal<'a, JSString>,
         value: Option<JsLocal<'a, JSString>>,
@@ -234,7 +285,8 @@ impl URLSearchParams {
         let value = value.map(|it| it.resolve(heap)).transpose()?;
         let is_removed = |pair: &Pair| matches(pair, &name, value.as_deref());
         let removed = webidl::remove_all(&mut self.pairs.borrow_mut(), 0, is_removed);
-        self.has_changed.set(true);
+        self.did_change(this);
+        (self.reported_size).remove_content(size_of_text(removed.0.iter().chain(&removed.1)));
         heap.release(removed)
     }
 
@@ -279,9 +331,10 @@ impl URLSearchParams {
         Ok((self.pairs.borrow().iter()).any(|pair| matches(pair, &name, value.as_deref())))
     }
 
-    pub(crate) fn set(
+    pub(crate) fn set<'a>(
         &self,
-        heap: &JsHeap<'_>,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
         name: WTFString,
         mut value: WTFString,
     ) -> JsResult<()> {
@@ -289,18 +342,20 @@ impl URLSearchParams {
         let mut pairs = self.pairs.borrow_mut();
         let Some(first) = pairs.iter().position(is_named) else {
             drop(pairs);
-            return Ok(self.append(name, value)?);
+            return Ok(self.append(this, heap, name, value)?);
         };
         core::mem::swap(&mut pairs[first].1, &mut value);
         let removed = webidl::remove_all(&mut pairs, first + 1, is_named);
         drop(pairs);
-        self.has_changed.set(true);
+        self.did_change(this);
+        let size = value.byte_length() + size_of_text(removed.0.iter().chain(&removed.1));
+        self.reported_size.remove_content(size);
         heap.release((name, value, removed))
     }
 
-    pub(crate) fn sort(&self) {
+    pub(crate) fn sort(&self, this: JsWrapper<'_, Self>) {
         webidl::sort_by_name(&mut self.pairs.borrow_mut(), |it| it.0.to_encoded_slice());
-        self.has_changed.set(true);
+        self.did_change(this);
     }
 
     pub(crate) fn entries<'a>(
@@ -340,8 +395,21 @@ impl URLSearchParams {
         })
     }
 
-    pub(crate) fn to_js_string<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSString>> {
-        Ok(heap.adopt_string(self.serialize()?))
+    pub(crate) fn to_js_string<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, JsLocal<'a, JSString>> {
+        if let Some(serialized) = js_URLSearchParams::serialized(this, heap) {
+            return Ok(serialized);
+        }
+        let serialized = self.serialize()?;
+        let is_short = serialized.length() <= MAX_CACHED_LENGTH;
+        let serialized = heap.adopt_string(serialized);
+        if is_short {
+            js_URLSearchParams::set_serialized(this, heap, serialized);
+        }
+        Ok(serialized)
     }
 
     pub(crate) fn to_json<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSObject>> {

@@ -19,7 +19,7 @@ import {
 } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
@@ -79,7 +79,50 @@ it("should support net.isIPv6()", () => {
   expect(isIPv6("127.000.000.001")).toBe(false);
 });
 
+it.each(["addAddresses", "addCIDRs", "fromJSON"])("BlockList.%s() does not take an endless list as empty", method => {
+  const list = new Proxy([], { get: (target, key) => (key === "length" ? Infinity : target[key]) });
+  expect(() => new BlockList()[method](list)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+});
+
 describe("net.BlockList subnet rules", () => {
+  it("keeps the subnets inside, around and equal to one that is removed", () => {
+    const list: any = new BlockList();
+    const blocked = () =>
+      ["9.255.255.255", "10.0.0.0", "10.1.0.0", "10.255.255.255", "11.0.0.0"].map(ip => +list.check(ip)).join("");
+    list.addCIDRs(["10.0.0.0/24", "10.0.0.0/8", "10.1.0.9/16", "10.255.255.255/32", "::ffff:10.0.0.0/104", "::/0"]);
+    expect(blocked()).toBe("11111");
+    for (const [cidr, expected] of [
+      ["::/0", "01110"],
+      ["10.1.0.9/16", "01110"],
+      ["10.0.0.0/8", "01110"],
+      ["::ffff:10.0.0.0/104", "01010"],
+      ["10.0.0.0/24", "00010"],
+      ["10.255.255.255/32", "00000"],
+    ]) {
+      list.removeCIDR(cidr);
+      expect([cidr, blocked()]).toEqual([cidr, expected]);
+    }
+  });
+
+  it("counts repeated subnets at each depth, up to the last address", () => {
+    const list: any = new BlockList();
+    const top = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:";
+    const blocked = () => ["0", "ff00", "fff0", "ffff"].map(end => +list.check(top + end, "ipv6")).join("");
+    list.addCIDRs(["ffff/128", "ffff/128", "ff00/120", "0/112", "ff00/120", "ff00/128"].map(end => top + end));
+    for (const [end, expected] of [
+      ["fff0/124", "1111"],
+      ["0/112", "0111"],
+      ["ff00/120", "0111"],
+      ["ff00/120", "0101"],
+      ["ffff/128", "0101"],
+      ["ffff/128", "0100"],
+      ["ff00/128", "0000"],
+    ]) {
+      list.removeCIDR(top + end);
+      expect([end, blocked()]).toEqual([end, expected]);
+    }
+  });
+
   // Expected values verified against Node.js v24.
   it("matches IPv4-mapped IPv6 subnet rules against IPv4 and mapped addresses", () => {
     const blockList = new BlockList();
@@ -136,6 +179,99 @@ describe("net.BlockList subnet rules", () => {
     v6.addSubnet("::", 0, "ipv6");
     expect(v6.check("8592:757c:efae:4e45::f", "ipv6")).toBe(true);
     expect(v6.check("1.2.3.4", "ipv4")).toBe(true);
+  });
+});
+
+describe.concurrent("large writes and reads", () => {
+  const bytes = randomBytes(1024 * 1024);
+  async function transfer(write: (socket: Socket) => void, pauseEvery = Infinity) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    await using server = createServer(socket => {
+      write(socket.on("error", reject));
+      socket.end();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const chunks: Buffer[] = [];
+    const client: Socket = connect({
+      port: (server.address() as AddressInfo).port,
+      host: "127.0.0.1",
+      onread: {
+        buffer: Buffer.alloc(50_000),
+        callback(length, buffer) {
+          if (chunks.push(Buffer.from(buffer.subarray(0, length))) % pauseEvery) return true;
+          setImmediate(() => client.resume());
+          return false;
+        },
+      },
+    });
+    client.on("error", reject).on("close", resolve);
+    await promise;
+    return Buffer.concat(chunks);
+  }
+
+  it.each([Infinity, 13])("corked chunks reach an onread callback that pauses every %p calls", async pauseEvery => {
+    const chunks = ["é€", bytes, "", new Uint8Array(bytes).subarray(7, 9000), bytes.subarray(1), bytes];
+    const received = await transfer(socket => {
+      socket.cork();
+      for (const chunk of chunks) socket.write(chunk);
+    }, pauseEvery);
+    expect(received.compare(Buffer.concat(chunks.map(chunk => Buffer.from(chunk as any))))).toBe(0);
+  });
+
+  it("corked chunks are sent when their list is behind a Proxy", async () => {
+    const received = await transfer(socket => {
+      socket._writev = (chunks, callback) => Socket.prototype._writev!.call(socket, new Proxy(chunks, {}), callback);
+      socket.cork();
+      socket.write(bytes);
+      socket.write(bytes);
+    });
+    expect(received.compare(Buffer.concat([bytes, bytes]))).toBe(0);
+  });
+
+  it.each([1, 5000])("_writeGeneric() leaves a batch of strings of length %d as it is", async length => {
+    const chunks = ["a", "b"].map(it => Buffer.alloc(length, it).toString());
+    let seen: unknown;
+    const received = await transfer((socket: any) => {
+      const original = socket._writeGeneric;
+      socket._writeGeneric = (writev, data, ...rest) => {
+        original.call(socket, writev, data, ...rest);
+        if (writev) seen = data.map(it => it.chunk);
+      };
+      socket.cork();
+      for (const chunk of chunks) socket.write(chunk);
+    });
+    expect({ seen, received: received.toString() }).toEqual({ seen: chunks, received: chunks.join("") });
+  });
+
+  it("_writeGeneric() leaves a batch of Buffers as it is while connecting", () => {
+    const socket: any = new Socket();
+    socket.connecting = true;
+    const entry = { chunk: Buffer.from("a"), encoding: "buffer" };
+    const batch = Object.assign([entry, entry], { allBuffers: true });
+    socket._writeGeneric(true, batch, "", () => {});
+    socket.destroy();
+    expect([...batch]).toEqual([entry, entry]);
+  });
+
+  it("a replaced _writeGeneric() gets corked chunks before they are joined", async () => {
+    const seen: unknown[] = [];
+    await transfer(socket => {
+      (socket as any)._writeGeneric = (writev, data, encoding, callback) => {
+        seen.push(writev, ...data.map(it => it.chunk.length), encoding);
+        callback();
+      };
+      socket.cork();
+      socket.write(bytes);
+      socket.write(bytes);
+    });
+    expect(seen).toEqual([true, bytes.length, bytes.length, ""]);
+  });
+
+  it.each(["latin1", "ascii", "utf8"] as const)("a long string is written as %s", async encoding => {
+    for (const end of ["", "€"]) {
+      const text = bytes.toString("latin1", 0, 5000) + end;
+      expect(await transfer(socket => socket.write(text, encoding))).toEqual(Buffer.from(text, encoding));
+    }
   });
 });
 
@@ -6483,4 +6619,40 @@ it("a socket reads and writes through a handle of the program's", async () => {
   socket.on("data", chunk => (received += chunk)).end("abc");
   await once(socket, "close");
   expect({ received, calls }).toEqual({ received: "ABC", calls: ["abc", "shutdown", "close"] });
+});
+
+it("calls back the writes of a 'connect' listener in order when the peer makes room meanwhile", async () => {
+  const peer = `const { parentPort, workerData: shared } = require("node:worker_threads");
+    const server = require("node:net").createServer(socket => {
+      Atomics.wait(shared, 0, 0);
+      socket.on("data", () => {
+        if (socket.bytesRead < Atomics.load(shared, 0)) return;
+        Atomics.store(shared, 1, 1);
+        Atomics.notify(shared, 1);
+      });
+      server.close();
+    });
+    server.listen(0, "127.0.0.1", () => parentPort.postMessage(server.address().port));`;
+  const source = `const shared = new Int32Array(new SharedArrayBuffer(8));
+    const { Worker } = require("node:worker_threads");
+    new Worker(${JSON.stringify(peer)}, { eval: true, workerData: shared, execArgv: [] }).once("message", port => {
+      const chunk = Buffer.alloc(16 * 1024);
+      const order = [];
+      let count = 0;
+      const socket = require("node:net").connect(port, "127.0.0.1", () => {
+        while (socket.writableLength === 0) {
+          const index = count++;
+          socket.write(chunk, () => order.push(index));
+        }
+        // The peer reads all that the kernel took.
+        Atomics.store(shared, 0, Math.max(1, (count - 1) * chunk.length));
+        Atomics.notify(shared, 0);
+        Atomics.wait(shared, 1, 0);
+        socket.end();
+      });
+      socket.resume().on("close", () => console.log(order.length === count, order.every((index, i) => index === i)));
+    });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
 });

@@ -1429,3 +1429,72 @@ test.each([[[]], [["Profiler.disable"]], [["Profiler.stop"]], [["Profiler.start"
     expect(() => v8.startCpuProfile()).toThrow(expect.objectContaining({ code: "ERR_CPU_PROFILE_TOO_MANY" }));
   },
 );
+
+describe.concurrent("coverage of node:vm code that has been collected", () => {
+  const ways = ["context", "early", "function", "module", "this"];
+  const prelude = `
+    const vm = require("node:vm"), { Session } = require("node:inspector");
+    const source = name => "function used() {} function unused() {} used(); // " + name;
+    const options = (way, i) => ({ filename: "file:///vm/" + way + i });
+    const early = [0, 1, 2].map(i => new vm.Script(source("early" + i), options("early", i)));
+    async function runAndCollect() {
+      for (let i = 0; i < 3; i++) {
+        early.pop().runInNewContext();
+        vm.runInNewContext(source("context" + i), {}, options("context", i));
+        vm.runInThisContext(source("this" + i), options("this", i));
+        vm.compileFunction(source("function" + i), [], options("function", i))();
+        const module = new vm.SourceTextModule(source("module" + i), { identifier: "file:///vm/module" + i, context: vm.createContext() });
+        await module.link(() => {});
+        await module.evaluate();
+      }
+      await new Promise(setImmediate);
+      gc();
+    }
+    function start() {
+      const session = new Session();
+      session.connect();
+      session.post("Profiler.enable");
+      session.post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+      return session;
+    }
+    const print = (error, coverage) => console.log(JSON.stringify(coverage));
+  `;
+  async function run(script: string, env = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--expose-gc", "--experimental-vm-modules", "--no-warnings", "-e", prelude + script],
+      env: { ...bunEnv, ...env },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return stdout;
+  }
+  /** Each script with how often `used` and `unused`, its last two functions, have run. */
+  const counts = ({ result }: inspector.Profiler.TakePreciseCoverageReturnType) =>
+    result
+      .filter(({ url }) => url.startsWith("file:///vm/"))
+      .map(({ url, functions }) => `${url} ${functions.slice(-2).map(it => it.ranges[0].count)}`)
+      .sort();
+  const expected = ways.flatMap(way => [0, 1, 2].map(i => `file:///vm/${way}${i} 1,0`));
+
+  test("is in Profiler.takePreciseCoverage, also after another session has stopped", async () => {
+    const stdout = await run(`
+      const session = start(), other = start();
+      runAndCollect().then(() => (other.disconnect(), session.post("Profiler.takePreciseCoverage", print)));`);
+    expect(counts(JSON.parse(stdout))).toEqual(expected);
+  });
+
+  test("is in NODE_V8_COVERAGE", async () => {
+    using dir = tempDir("vm-coverage", {});
+    await run(`runAndCollect().then(() => start().disconnect());`, { NODE_V8_COVERAGE: String(dir) });
+    const [file] = new Bun.Glob("*.json").scanSync({ cwd: String(dir), absolute: true });
+    expect(counts(await Bun.file(file).json())).toEqual(expected);
+  });
+
+  test("is let go when the last session stops", async () => {
+    const stdout = await run(`
+      const session = start();
+      runAndCollect().then(() => (session.disconnect(), start().post("Profiler.takePreciseCoverage", print)));`);
+    expect(counts(JSON.parse(stdout)).length).toBeLessThan(expected.length);
+  });
+});

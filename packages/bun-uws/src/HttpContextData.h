@@ -46,7 +46,10 @@ struct NodeHttpSocketHooks {
     /* readError: 0, or the error of the failed read (a peer RST). peerEnded: the peer sent its FIN first. */
     void (*onClosed)(void *socketData, int readError, bool peerEnded);
     void (*onDrain)(void *socketData);
-    void (*onRawRead)(void *socketData, const char *data, int length);
+    /* With holdsCheckpoint, no ticks or microtasks run behind the listeners, and the caller owes a runHeldCheckpoint(). */
+    void (*onRawRead)(void *socketData, const char *data, int length, bool holdsCheckpoint);
+    /* The socket can be closed or upgraded when this returns. */
+    void (*runHeldCheckpoint)();
     void (*onReadParsed)(void *socketData);
     void (*onParseFailed)(void *socketData);
     /* A read ended inside a request head, or came behind the FIN. The socket can be closed when this returns. */

@@ -52,6 +52,7 @@ const nativeCodeOfLoaders = [
 const seenCodeEntries = [
   ...machineCodeLoaders,
   ...nativeCodeOfLoaders,
+  "%NodeVMBinding%.countContexts",
   "%NodeVMBinding%.createContext",
   "%NodeVMBinding%.isContext",
   "%NodeVMBinding%.isModuleNamespaceObject",
@@ -149,6 +150,7 @@ const classesWithConstructor = [
   "%NativeZlib%",
   "%NativeZstd%",
   "%NetworkSink%",
+  "%NodeEventTarget%",
   "%QuicEndpoint%",
   "%RecordableHistogram%",
   "%RedisClient%",
@@ -333,6 +335,7 @@ const nativeFiles = [
   "StructuredClone.bind.ts",
   "StructuredCloneBinding.cpp",
   "TestEnvironment.cpp",
+  "TraceSigint.cpp",
   "Undici.cpp",
   "UtilInspect.cpp",
   "WebSocket.bind.ts",

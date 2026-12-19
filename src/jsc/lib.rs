@@ -902,6 +902,7 @@ pub enum BuiltinName {
     stack,
     cause,
     handleEvent,
+    removeEventListener,
     then,
     target,
     code,

@@ -767,9 +767,7 @@ function setTraceSigInt(enable) {
     // Matches node's ERR_WORKER_UNSUPPORTED_OPERATION('Calling util.setTraceSigInt').
     throw $ERR_WORKER_UNSUPPORTED_OPERATION("Calling util.setTraceSigInt is not supported in workers");
   }
-  // Node starts/stops a SIGINT watchdog that prints a stack trace when the
-  // process is interrupted; bun does not implement the watchdog yet, so this
-  // is accepted as a no-op on the main thread.
+  $newCppFunction("TraceSigint.cpp", "jsFunctionSetTraceSigint", 1)(enable);
 }
 
 var cjs_exports: UtilModule = {

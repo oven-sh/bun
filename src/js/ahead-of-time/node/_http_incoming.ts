@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8c56ff0aba54bf7a44fed63cff5d127201121c0c2213c8bcc73eb1e012a91aba.
+// Written against that file with the SHA-256 89666592072425fb083e3222c28de196b4ee8e9c2763f1f06840394fd5412686.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -709,8 +709,9 @@ const incomingMessageDestroy = function _destroy(
     // (node's _destroy null-socket check).
     this[kHandle] = undefined;
     handle.onabort = handle.ondata = undefined;
-    if (!handle.finished && shouldEmitAborted && this.socket) {
-      handle.abort();
+    if (!handle.finished && shouldEmitAborted) {
+      const socket = this.socket;
+      if (socket) handle.abort(!!socket.writableCorked);
     }
     const socket = this.socket;
     if (socket && !socket.destroyed && shouldEmitAborted) {

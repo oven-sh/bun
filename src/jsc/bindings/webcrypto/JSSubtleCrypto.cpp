@@ -162,21 +162,6 @@ JSValue JSSubtleCrypto::getConstructor(VM& vm, const JSGlobalObject* globalObjec
     return getDOMConstructor<JSSubtleCryptoDOMConstructor, DOMConstructorID::SubtleCrypto>(vm, *uncheckedDowncast<const JSDOMGlobalObject>(globalObject));
 }
 
-static Vector<CryptoKeyUsage> convertKeyUsages(JSGlobalObject& lexicalGlobalObject, JSValue value, ASCIILiteral method, ASCIILiteral ordinal)
-{
-    auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
-    JSValue iteratorMethodValue;
-    if (value.isObject()) {
-        iteratorMethodValue = iteratorMethod(&lexicalGlobalObject, asObject(value));
-        RETURN_IF_EXCEPTION(throwScope, {});
-    }
-    if (!iteratorMethodValue || iteratorMethodValue.isUndefined()) {
-        Bun::throwError(&lexicalGlobalObject, throwScope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString("Failed to execute '"_s, method, "' on 'SubtleCrypto': "_s, ordinal, " argument cannot be converted to sequence."_s));
-        return {};
-    }
-    RELEASE_AND_RETURN(throwScope, Converter<IDLSequence<IDLEnumeration<CryptoKeyUsage>>>::convert(lexicalGlobalObject, asObject(value), iteratorMethodValue));
-}
-
 static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_encryptBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperationReturningPromise<JSSubtleCrypto>::ClassParameter castedThis, Ref<DeferredPromise>&& promise)
 {
     promise->setFulfillsWithoutThenLookup();

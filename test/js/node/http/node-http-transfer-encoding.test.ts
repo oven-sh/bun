@@ -5,6 +5,7 @@ import { Agent, ClientRequest, createServer, get, IncomingMessage, request, Serv
 import { createSecureServer } from "http2";
 import { createServer as createHttpsServer } from "https";
 import { AddressInfo, connect, createServer as createNetServer, Server, type Socket } from "net";
+import { join } from "path";
 import type { Duplex } from "stream";
 import { text } from "stream/consumers";
 import { connect as tlsConnect } from "tls";
@@ -2385,3 +2386,131 @@ describe.each(["listen()", "emit('connection')", "allowHTTP1"] as const)(
     });
   },
 );
+
+describe.each(["http", "https"])("%s: writes that res.destroy() follows", protocol => {
+  type Steps = (res: ServerResponse, write: (chunk: string, then?: () => void) => void) => unknown;
+
+  async function run(steps: Steps, requestAhead = "") {
+    const callbacks: Promise<string>[] = [];
+    const listener = (req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/ahead") return void res.writeHead(204).end();
+      steps(res, (chunk, then) => {
+        const { promise, resolve } = Promise.withResolvers<string>();
+        callbacks.push(promise);
+        res.write(chunk, (err?: NodeJS.ErrnoException | null) => {
+          resolve(err ? (err.code ?? err.message) : "ok");
+          then?.();
+        });
+      });
+    };
+    await using server = protocol === "https" ? createHttpsServer(tlsCert, listener) : createServer(listener);
+    server.on("clientError", (_err, socket) => socket.destroy());
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const target = { port: (server.address() as AddressInfo).port, host: "127.0.0.1" };
+    const socket = protocol === "https" ? tlsConnect({ ...target, ca: tlsCert.cert }) : connect(target);
+    let raw = "";
+    socket.on("data", chunk => (raw += chunk)).on("error", () => {});
+    socket.write(requestAhead + "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    await new Promise(resolve => socket.on("close", resolve));
+    return {
+      received: raw.match(/200 OK|<\w>|\r\n0\r\n\r\n/g)?.join("") ?? "",
+      callbacks: await Promise.all(callbacks),
+    };
+  }
+
+  test("leave the head that flushHeaders() sent", async () => {
+    const { received } = await run((res, write) => (write("<a>"), res.flushHeaders(), res.destroy()));
+    expect(received.slice(0, 6)).toBe("200 OK");
+  });
+
+  test("arrive behind the response to an earlier request of the same read", async () => {
+    // In Node this response has no socket yet, so its destroy() leaves the connection open.
+    const steps: Steps = (res, write) => (
+      res.write("<a>"),
+      write("<b>", () => res.req.socket.destroy()),
+      res.destroy()
+    );
+    expect(await run(steps, "GET /ahead HTTP/1.1\r\nHost: x\r\n\r\n")).toEqual({
+      received: "200 OK<a><b>",
+      callbacks: ["ok"],
+    });
+  });
+
+  // Over TLS, Node sends the same bytes but passes ECANCELED to a callback of the tick that destroy() is called in.
+  const delivered: [string, Steps, string[]][] = [
+    ["at once, unlike in Node", (res, write) => (write("<a>"), write("<b>"), res.destroy()), ["ok", "ok"]],
+    ["from the callback", (res, write) => (write("<a>"), write("<b>", () => res.destroy())), ["ok", "ok"]],
+    ["a tick later", res => (res.write("<a>"), res.write("<b>"), process.nextTick(() => res.destroy())), []],
+    ["after uncork()", (res, write) => (write("<a>"), write("<b>"), res.uncork(), res.destroy()), ["ok", "ok"]],
+    [
+      "after uncork(), without callbacks",
+      res => (res.cork(), res.write("<a>"), res.write("<b>"), res.uncork(), res.destroy()),
+      [],
+    ],
+    [
+      "after the socket's cork() and uncork()",
+      (res, write) => (res.socket!.cork(), write("<a>"), write("<b>"), res.socket!.uncork(), res.destroy()),
+      ["ok", "ok"],
+    ],
+    [
+      "after the socket's uncork(), with a Content-Length",
+      (res, write) => (
+        res.writeHead(200, { "content-length": 9 }),
+        write("<a><b>"),
+        res.socket!.uncork(),
+        res.destroy()
+      ),
+      ["ok"],
+    ],
+  ];
+  test.each(delivered)("arrive if it is called %s", async (_name, steps, callbacks) => {
+    const expected = { received: "200 OK<a><b>", callbacks };
+    expect({
+      inListener: await run(steps),
+      inLaterTurn: await run((res, write) => setImmediate(steps, res, write)),
+    }).toEqual({ inListener: expected, inLaterTurn: expected });
+  });
+});
+
+test.concurrent.each(["bun", "node"])("what destroy() sends of a response, started as %s", async argv0 => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), join(import.meta.dir, "../../../aot/parallel/node-http/what-destroy-sends-of-a-response.mjs")],
+    argv0,
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const asNode = argv0 === "node";
+  expect(stderr).toBe("");
+  expect(stdout.trimEnd().split("\n")).toEqual([
+    `1.1 413 write(cb) req.destroy() -> ${asNode ? "nothing ERR_STREAM_DESTROYED" : "413 <w> ok"}`,
+    `1.1 write(cb) write(cb) destroy(err) -> ${asNode ? "nothing gone gone" : "200 <w> <w> ok ok"}`,
+    `1.1 write(cb) destroy(false) -> ${asNode ? "nothing ERR_STREAM_DESTROYED" : "200 <w> ok"}`,
+    `1.1 write(cb) destroy(0) -> ${asNode ? "nothing ERR_STREAM_DESTROYED" : "200 <w> ok"}`,
+
+    // Node sends at least the head of these, so nothing is discarded.
+    "1.1 write('',cb) write(cb) destroy() -> 200 <w> ok ok",
+    "1.1 write('') write(cb) destroy() -> 200 <w> ok",
+    "1.1 write(cb) _send('') destroy() -> 200 <w> ok",
+    "1.1 write(cb) flushHeaders() destroy() -> 200 <w> ok",
+    "1.1 write(cb) uncork() destroy() -> 200 <w> ok",
+    "1.1 uncork() write(cb) socket.uncork() destroy() -> 200 <w> ok",
+    "1.1 length write(cb) socket.uncork() destroy() -> 200 <w> ok",
+    "1.1 socket.cork() write(cb) socket.uncork() destroy() -> 200 <w> ok",
+    "1.1 socket.cork() write() socket.uncork() write(cb) destroy() -> 200 <w> <w> ok",
+
+    "1.1 later flushHeaders() destroy() -> 200",
+    "1.1 later flushHeaders() write(destroy) -> 200 <w> ok",
+    "1.0 later flushHeaders() write(destroy) -> 200 <w> ok",
+    "1.1 later write() cork() write() tick destroy() -> 200 <w>",
+    // An HTTP/1.0 client would take a part for the whole response.
+    "1.0 write() cork() uncork() destroy() -> nothing",
+    "1.0 later flushHeaders() destroy() -> nothing",
+    "1.0 later cork() flushHeaders() write(noop) destroy() -> nothing",
+    "1.0 later cork() flushHeaders() write(noop) req.destroy() -> nothing",
+
+    "1.1 _headerSent cork() uncork() socket.end(403) -> 403",
+    "1.1 413 _headerSent flushHeaders() socket.end(403) -> 403",
+  ]);
+  expect(exitCode).toBe(0);
+});

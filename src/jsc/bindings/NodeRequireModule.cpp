@@ -2,6 +2,7 @@
 
 #include "BunProcess.h"
 #include "ErrorCode.h"
+#include "GeneratedDOMURL.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
 #include "ModuleHooks.h"
@@ -251,6 +252,16 @@ NEVER_INLINE void willRequireESModule(Zig::GlobalObject* globalObject, JSModuleL
     args.append(jsString(vm, key.string()));
     args.append(jsString(vm, moduleFilename(requirer)));
     args.append(jsBoolean(Bun__Node__TraceRequireModule == 2));
+    bool mayNeedToBeCommonJS = requireModuleMode() == RequireModule::Disabled
+        ? key.string().endsWith(".js"_s) || key.string().endsWith(".cjs"_s)
+        : requireModuleMode() == RequireModule::LikeNode && key.string().endsWith(".cjs"_s);
+    if (Bun__pretendsToBeNode && mayNeedToBeCommonJS && loadsTextFromDisk(globalObject)) {
+        MarkedArgumentBuffer checkArgs;
+        checkArgs.append(args.at(0));
+        checkArgs.append(createCheckSyntax(globalObject));
+        callHelper(globalObject, "throwIfInvalidCommonJS"_s, checkArgs);
+        RETURN_IF_EXCEPTION(scope, );
+    }
     if (requireModuleMode() == RequireModule::Disabled)
         RELEASE_AND_RETURN(scope, callHelper(globalObject, "throwRequireESMIfJavaScript"_s, args));
     if (Bun__Node__TraceRequireModule) {
@@ -324,6 +335,95 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutInvalidMain(JSC::JSGlob
     args.append(jsString(vm, packageJSONPath->toWTFString()));
     args.append(jsString(vm, main->toWTFString()));
     callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutInvalidMain"_s, args);
+}
+
+extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutGuessedMain(JSC::JSGlobalObject* lexicalGlobalObject, const BunString* packageJSONPath, const BunString* main, const BunString* path, const BunString* importer)
+{
+    auto& vm = lexicalGlobalObject->vm();
+    if (vm.hasCompiledCode())
+        return;
+    MarkedArgumentBuffer args;
+    for (auto* string : { packageJSONPath, main, path, importer })
+        args.append(jsString(vm, string->toWTFString()));
+    callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutGuessedMain"_s, args);
+}
+
+extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutDoubleSlash(JSC::JSGlobalObject* lexicalGlobalObject, const BunString* message)
+{
+    auto& vm = lexicalGlobalObject->vm();
+    if (vm.hasCompiledCode())
+        return;
+    MarkedArgumentBuffer args;
+    args.append(jsString(vm, message->toWTFString()));
+    callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutDoubleSlash"_s, args);
+}
+
+void explainMissingCommonJSGlobal(Zig::GlobalObject* globalObject, ErrorInstance* error)
+{
+    if (error->errorType() != ErrorType::ReferenceError || globalObject->vm().hasCompiledCode())
+        return;
+    MarkedArgumentBuffer args;
+    args.append(error);
+    callHelper(globalObject, "explainMissingCommonJSGlobal"_s, args);
+}
+
+void throwIfUnknownDataURLFormat(Zig::GlobalObject* globalObject, const String& url)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String mime = url.left(std::min(url.find(','), url.find(';'))).substring(5).trim(isASCIIWhitespace<char16_t>);
+    // More than Node.js knows: Bun also runs TypeScript and JSX.
+    for (auto suffix : { "javascript"_s, "ecmascript"_s, "typescript"_s, "script-jsx"_s, "/jsx"_s, "/tsx"_s, "/json"_s, "/wasm"_s }) {
+        if (mime.endsWithIgnoringASCIICase(suffix))
+            return;
+    }
+    throwError(globalObject, scope, ErrorCode::ERR_UNKNOWN_MODULE_FORMAT, makeString("Unknown module format: "_s, mime.contains('/') ? mime : String("null"_s), " for URL "_s, url));
+}
+
+// A `URL` without a subclass or properties of its own, for which fileURLToPath() cannot throw.
+static bool isPlainFileURL(Zig::GlobalObject* globalObject, JSValue value)
+{
+    using Bindgen::Generated::JSURL;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* url = dynamicDowncast<JSURL>(value);
+    if (!url || url->structure()->didTransition() || url->getPrototypeDirect() != JSURL::prototype(vm, *globalObject))
+        return false;
+    JSValue hrefValue = url->href(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+    String href = hrefValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+#if OS(WINDOWS)
+    constexpr unsigned drive = "file:///"_s.length();
+    if (href.length() < drive + 2 || !isASCIIAlpha(href[drive]) || href[drive + 1] != ':')
+        return false;
+#endif
+    return href.startsWith("file:///"_s) && !href.contains('%');
+}
+
+JSValue resolveImportMetaAsNode(Zig::GlobalObject* globalObject, const String& specifier, const String& url, JSValue parent)
+{
+    auto& vm = globalObject->vm();
+    if (vm.hasCompiledCode())
+        return jsUndefined();
+    bool isFromFile = parent.isUndefined() ? !url.startsWith("data:"_s) : parent.isString() && asString(parent)->tryGetValue()->startsWith("file:///"_s);
+    if (isFromFile && (specifier.startsWith("file:///"_s) || specifier.startsWith("./"_s) || specifier.startsWith("../"_s) || (!specifier.contains(parent.isUndefined() ? "://"_s : ":"_s) && !specifier.endsWith('/'))))
+        return jsUndefined();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (parent.isUndefined() && specifier.startsWith("http"_s) && url.startsWith("file:"_s)) {
+        // URL.parse() also checks the labels of a punycode host.
+        if (URL parsed(specifier); parsed.isValid() && parsed.protocolIsInHTTPFamily() && !parsed.host().contains("xn--"_s))
+            return jsString(vm, parsed.string());
+    } else if (!specifier.startsWith('.') && !specifier.contains(':') && !specifier.endsWith('/')) {
+        bool isFromFileURL = isPlainFileURL(globalObject, parent);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (isFromFileURL)
+            return jsUndefined();
+    }
+    MarkedArgumentBuffer args;
+    args.append(jsString(vm, specifier));
+    args.append(jsString(vm, url));
+    args.append(parent);
+    RELEASE_AND_RETURN(scope, callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "resolveImportMeta"_s, args));
 }
 
 JSValue loadWithRelativeResolveCache(Zig::GlobalObject* globalObject, JSValue require, JSValue request, JSValue parent)

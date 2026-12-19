@@ -102,3 +102,37 @@ it.concurrent.each([
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: expectedExitCode });
 });
+
+it.concurrent.each([true, false])("process calls errorMonitor listeners first (handled: %p)", async handled => {
+  const script = `
+    const seen = [];
+    process.on("exit", () => console.log(seen.join("|")));
+    process.on(${handled} ? "error" : "uncaughtException", error => seen.push("listener " + error));
+    process.on(require("events").errorMonitor, (...args) => seen.push("monitor " + args));
+    const { emit } = process;
+    process.emit = function (type) {
+      if (typeof type === "symbol") seen.push(type.description);
+      return emit.apply(this, arguments);
+    };
+    process.emit("other");
+    process.emit("error", new Error("oops"), 1);`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+    "events.errorMonitor|monitor Error: oops,1|listener Error: oops\n",
+    "",
+    0,
+  ]);
+});
+
+it.concurrent("a replaced process.emit() can filter warnings", async () => {
+  const script = `
+    const { emit } = process;
+    process.emit = function (type, warning) {
+      return type === "warning" && warning.message === "hidden" ? false : emit.apply(this, arguments);
+    };
+    process.removeAllListeners("warning").on("warning", warning => console.log(warning.message));
+    process.emitWarning("hidden");
+    process.emitWarning("shown");`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["shown\n", "", 0]);
+});

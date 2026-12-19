@@ -304,6 +304,7 @@ export default b.declarations(
       "normalizeEncoding",
       "parseEnv",
       "getBlobDisplaySize",
+      "stripEscapeSequences",
       "uvTranslateSysError",
     ),
     ...nativeBindings(
@@ -312,6 +313,7 @@ export default b.declarations(
       "countEventListeners",
       "getEventListeners",
       "getMaxListeners",
+      "isWebMessagePort",
       "setMaxListeners",
     ),
     ...nativeBindings("NewCppFunction", "NodeUtilTypesModule.cpp", "jsFunctionIsError"),
@@ -477,7 +479,15 @@ export default b.declarations(
   ),
   extendAll(
     ["PerformanceTimeline"],
-    ...nativeBindings("Bindgen", "node_timing.bind.ts", "didLoadPerfHooks", "loopCounters", "loopTimes", "milestone"),
+    ...nativeBindings(
+      "Bindgen",
+      "node_timing.bind.ts",
+      "didLoadPerfHooks",
+      "loopCounter",
+      "loopCounterBigInt",
+      "loopTimes",
+      "milestone",
+    ),
     ...nativeBindings("NewCppFunction", "GCPerformanceEntries.cpp", "jsFunctionSetGCPerformanceEntryListener"),
   ),
   extendAll(["SourceMaps"], ...nativeBindings("Bindgen", "sourcemap.bind.ts", "ownSourceMap", "readSourceMap")),

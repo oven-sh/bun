@@ -48,6 +48,13 @@ pub fn try_push<T>(list: &mut BabyVec<T>, element: T) -> core::result::Result<()
 /// The first element, and the others.
 pub type Removed<T> = (Option<T>, Vec<T>);
 
+#[inline]
+pub fn size_of_text<'p>(pairs: impl Iterator<Item = &'p Pair>) -> usize {
+    pairs
+        .map(|it| it.0.byte_length() + it.1.byte_length())
+        .sum()
+}
+
 /// Of what is at `start` or after it.
 #[inline]
 pub fn remove_all<T>(
@@ -166,8 +173,10 @@ fn convert_pair<'a>(
         room.take(cx)
     };
     let (object, is_query) = (item.downcast::<JSObject>(), string_type == StringType::Usv);
+    let is_plain_array =
+        || (item.downcast::<JSArray>()).is_some_and(|it| it.is_iterated_unobservably());
     match object {
-        Some(object) if is_query => {
+        Some(object) if is_query && !is_plain_array() => {
             if let Some(method) = object.iterator_property(cx)?.and_then(JsLocal::as_callable) {
                 object.try_for_each_with(cx, method, each)?;
             }

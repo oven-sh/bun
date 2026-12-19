@@ -2533,3 +2533,15 @@ describe("parsePKCS12 does not print a passphrase that it refuses", () => {
     );
   });
 });
+
+it("getCiphers() returns a new array each time", () => {
+  const names = crypto.getCiphers().splice(0);
+  expect(names).toContain("aes-256-gcm");
+  expect(crypto.getCiphers()).toEqual(names);
+});
+
+it("getHashes() returns a new array each time", () => {
+  const names = crypto.getHashes().splice(0);
+  expect(names).toContain("sha256");
+  expect(crypto.getHashes()).toEqual(names);
+});

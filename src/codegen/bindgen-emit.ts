@@ -1356,13 +1356,24 @@ function cppOwnClocks(type: ClassType): string {
   if (type.ownClocks.length === 0) return "";
   const read = (clock: Method) => `Bun::Bindgen::encodeRealNumber(${methodSymbolName(type, clock)}(globalObject))`;
   const id = (clock: Method) => `js${type.name}InstanceFunction_${clock.name}`;
+  // An enumerable symbol, as kPerformanceBrand in Node's lib/internal/perf/performance.js: a proxy and a copy have it too.
+  const brand = `JSC::Identifier::fromUid(vm.symbolRegistry().symbolForKey(${asciiLiteral(low(type.name))}))`;
   return `${type.ownClocks
     .map(
       clock => `
 ${cppExtern(methodSymbolName(type, clock), clock, [], "double")}
 static JSC_DECLARE_HOST_FUNCTION(${id(clock)});
-JSC_DEFINE_HOST_FUNCTION(${id(clock)}, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(${id(clock)}, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun__pretendsToBeNode && !callFrame->thisValue().inherits<${type.cpp}>()) [[unlikely]] {
+        auto& vm = JSC::getVM(globalObject);
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        auto* receiver = callFrame->thisValue().toThis(globalObject, JSC::ECMAMode::strict()).getObject();
+        bool hasBrand = receiver && receiver->hasOwnProperty(globalObject, ${brand});
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!hasBrand)
+            return Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.name)});
+    }
     return ${read(clock)};
 }
 extern "C" {
@@ -1380,7 +1391,7 @@ JSC_DEFINE_JIT_OPERATION(${id(clock)}WithoutTypeCheck, JSC::EncodedJSValue, (JSC
 `,
     )
     .join("")}
-extern "C" void ${symbolName(type, "putOwnClocks")}(JSC::JSGlobalObject* globalObject, ${type.cpp}* object)
+static void put${type.name}Clocks(JSC::JSGlobalObject* globalObject, JSC::JSObject* object)
 {
     auto& vm = JSC::getVM(globalObject);
 ${type.ownClocks
@@ -1390,6 +1401,15 @@ ${type.ownClocks
 `,
   )
   .join("")}}
+
+extern "C" void ${symbolName(type, "putOwnClocks")}(JSC::JSGlobalObject* globalObject, ${type.cpp}* object)
+{
+    auto& vm = JSC::getVM(globalObject);
+    if (Bun__pretendsToBeNode)
+        object->putDirect(vm, ${brand}, JSC::jsBoolean(true));
+    else
+        put${type.name}Clocks(globalObject, object);
+}
 `;
 }
 
@@ -1669,7 +1689,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const constantRow = (constant: Constant) =>
     row(
       constant.name,
-      `JSC::PropertyAttribute::ConstantInteger | JSC::PropertyAttribute::ReadOnly${attributes(isConstantConfigurable(type, constant), constant.enumerable)}`,
+      `JSC::PropertyAttribute::ConstantInteger${constant.writable ? "" : " | JSC::PropertyAttribute::ReadOnly"}${attributes(isConstantConfigurable(type, constant), constant.enumerable)}`,
       `JSC::HashTableValue::ConstantType, ${constant.value}`,
     );
   /** In the order the schema has them, which `for-in` shows. */
@@ -1728,6 +1748,10 @@ const JSC::HashTable Bun::Bindgen::Generated::JS${name}Table = { ${type.ownGette
   const construct = type.construct;
   const [construction] = type.constructions;
   const recordStatements = () => records.map(record => `\n    ${record}`).join("");
+  const clocksOfPrototype =
+    type.ownClocks.length > 0
+      ? `\n    if (Bun__pretendsToBeNode)\n        put${name}Clocks(globalObject, prototype);`
+      : "";
   /** What the table does not have. */
   const finishPrototype = `${
     privateFunctions.length > 0
@@ -1830,7 +1854,7 @@ ${
     auto* prototype = this;
     [[maybe_unused]] auto* globalObject = this->globalObject();
     Bun::reifyStaticPropertyTable(vm, ${type.cpp}::info(), JS${name}PrototypeTableValues, *prototype);
-${finishPrototype}
+${finishPrototype}${clocksOfPrototype}
 }
 
 void Bun::Bindgen::Generated::setup${name}ClassStructure(JSC::LazyClassStructure::Initializer& init)
@@ -1844,7 +1868,7 @@ void Bun::Bindgen::Generated::setup${name}ClassStructure(JSC::LazyClassStructure
     JSC::VM& vm = init.vm;
     JSC::JSGlobalObject* globalObject = init.global;${recordStatements()}
     JSC::JSObject* prototype = Bun::Bindgen::createClassPrototype(vm, globalObject, ${type.base ? `Bun::Bindgen::prototypeForClass<${type.base.cpp}>(globalObject)` : `globalObject->${type.forBind || type.callInstance ? "functionPrototype" : type.prototypeBase === "Error" ? "errorPrototype" : "objectPrototype"}()`}, ${type.cpp}::info(), ${span(`JS${name}PrototypeTableValues`, prototypeRows)});
-${finishPrototype}
+${finishPrototype}${clocksOfPrototype}
     init.setPrototype(prototype);
     init.setStructure(${type.cpp}::createStructure(vm, globalObject, prototype));
 ${
@@ -2166,6 +2190,7 @@ export function cppSource(file: SchemaFile, guards: Guards): string {
     if (!(type instanceof ClassType)) continue;
     for (const used of type.signatureTypes) used.getHeaders(headers);
     if (type.builtins.length > 0) headers.add("WebCoreJSBuiltins.h");
+    if (type.ownClocks.length > 0) headers.add("ErrorCode.h").add("NodeCommandLine.h");
     for (const { definition } of type.importedFunctions) headers.add(`Generated${definition.origin!.namespace}.h`);
     if (type.webIDL) for (const header of webIDLHeaders) headers.add(header);
     for (const cell of type.internalFieldClasses.values()) headers.add(cell.header);
@@ -2729,7 +2754,7 @@ pub extern "C" fn ${symbolName(type, key)}(this: &${rustPath}) -> usize {
 `,
     )
     .join("")}${
-    type.passStructure
+    type.passStructure && type.hasOwnStruct
       ? `// SAFETY: \`create_with_structure\` creates an instance of this class.
 unsafe impl bindgen::JsCreateWithStructure for ${rustPath} {
     type Wrapped = ${refCounted ? "bun_ptr::RefPtr<Self>" : type.base ? `(${type.base.rustPathIn(scope)}, Self)` : "Self"};

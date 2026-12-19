@@ -2748,9 +2748,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.visit_scope_count = 1;
         self.fn_or_arrow_data_visit.is_outside_fn_or_arrow = true;
         self.has_es_module_syntax = self.has_es_module_syntax
+            || self.options.is_always_esm(self.source.path.text)
             || self.esm_import_keyword.len > 0
             || self.esm_export_keyword.len > 0
-            || self.top_level_await_keyword.len > 0;
+            || self.top_level_await_keyword.len > 0
+            || self.conflicts_with_commonjs_wrapper();
 
         if let Some(factory) = self.lexer.jsx_pragma.jsx() {
             // `Span.text` is a `StoreStr` into lexer-owned source; valid for 'a.

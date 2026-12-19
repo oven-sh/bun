@@ -170,6 +170,7 @@
 #include "ModuleLoader.h"
 #include "NodeCommandLine.h"
 #include "ProcessTimeout.h"
+#include "TraceSigint.h"
 #include "ModuleHooks.h"
 #include "../modules/ObjectModule.h"
 #include "NodeRealmFlags.h"
@@ -288,6 +289,7 @@ extern "C" long Bun__crashHandlerFromJSCFrame(void*, void*, void*, void*);
 
 // bun_icu_default_locale.cpp
 extern "C" void Bun__ensureICUDefaultLocale();
+extern "C" void Bun__useLocaleOfEnvironment();
 
 namespace Bun {
 // LintHost.cpp
@@ -373,6 +375,10 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 
         std::set_terminate([]() { Zig__GlobalObject__onCrash(); });
         WTF::initializeMainThread();
+#if !OS(WINDOWS)
+        if (Bun__pretendsToBeNode)
+            Bun__useLocaleOfEnvironment();
+#endif
 
         // Use JSC::initialize with a callback to set Options during initialization.
         // The callback runs BEFORE IPInt::initialize() so we can configure WASM options early.
@@ -541,6 +547,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
         }); // end JSC::initialize lambda
         g_jscConfig.shellTimeoutCheckCallback = [](JSC::VM& vm) {
             Bun::interruptForHeapSizeLimit(vm);
+            Bun::handleTracedSigint(vm);
             JSC::callRemovable<Bun::Feature::NodeOptions, JSC::RemovedFeatureStub::ReturnDefault, Bun::handleProcessTimeoutIfExpired>(vm);
             JSC::callRemovable<Bun::Feature::Inspector, JSC::RemovedFeatureStub::ReturnDefault, Bun::interruptForInspectorMessages>(vm);
         };
@@ -863,6 +870,8 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionConte
     vm.setOnComputeErrorInfo(computeErrorInfoWrapperToString);
     vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
     vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
+    if (JSC::Options::useV8StackTraces()) [[unlikely]]
+        vm.setOnAppendStackTrace(Zig::appendTimerDispatchFrame);
 
     // Ensure that the TerminationException singleton is constructed. Workers need this so
     // that we can request their termination from another thread. For the main thread, we
@@ -1339,6 +1348,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globa
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    WebCore::clientData(vm)->requireCacheDeletions++;
     JSValue keyValue = callFrame->argument(0);
     if (!keyValue.isString())
         return JSValue::encode(jsBoolean(false));
@@ -1582,6 +1592,13 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         JSValue error = promise->result();
         Bun::evictModulesThatHaveLoaded(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        if (Bun__pretendsToBeNode && error.inherits<ErrorInstance>()) [[unlikely]] {
+            Bun::explainMissingCommonJSGlobal(globalObject, uncheckedDowncast<ErrorInstance>(error));
+            RETURN_IF_EXCEPTION(scope, {});
+            // If nothing catches it, the source line to print is in the module, and not this require().
+            scope.throwException(globalObject, JSC::Exception::create(vm, error, JSC::Exception::StackCaptureAction::DoNotCaptureStack));
+            return {};
+        }
         scope.throwException(globalObject, error);
         return {};
     }
@@ -2017,13 +2034,6 @@ extern "C" void JSC__AOT__noteGlobalObjectStoodInForReceiverOfEvents(JSGlobalObj
 
 extern "C" EncodedJSValue Zig__GlobalObject__utilInspectFunction(JSGlobalObject* globalObject) { return JSValue::encode(defaultGlobalObject(globalObject)->utilInspectFunction()); }
 
-JSC_DEFINE_CUSTOM_GETTER(JSBuffer_getter,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::PropertyName))
-{
-    return JSC::JSValue::encode(uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->JSBufferConstructor());
-}
-
 JSC_DEFINE_CUSTOM_GETTER(AbortSignal_getter,
     (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
         JSC::PropertyName))
@@ -2419,6 +2429,13 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateUninitializedArrayBuffer,
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSArrayBuffer::create(globalObject->vm(), globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(arrayBuffer))));
 }
 
+static JSValue CryptoConstructorCallback(VM& vm, JSObject* globalObject)
+{
+    // Making the instance puts `subtle` on the prototype.
+    uncheckedDowncast<Zig::GlobalObject>(globalObject)->cryptoObject();
+    return Bun::Bindgen::Generated::Crypto::getCryptoConstructor(vm, globalObject);
+}
+
 JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, PropertyName attributeName))
 {
     // Node brand-checks the receiver: Crypto.prototype.subtle on anything but
@@ -2435,8 +2452,7 @@ JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObje
 
 extern "C" JSC::EncodedJSValue ExpectMatcherUtils_createSigleton(JSC::JSGlobalObject* lexicalGlobalObject);
 
-// Do nothing.
-// This is consistent with Node.js
+// Do nothing. Node.js has no setter.
 // This makes libraries polyfilling `globalThis.crypto.subtle` not throw.
 JSC_DEFINE_CUSTOM_SETTER(setterSubtleCrypto,
     (JSC::JSGlobalObject*, JSC::EncodedJSValue,
@@ -2781,6 +2797,7 @@ void GlobalObject::finishCreation(VM& vm)
     ASSERT(inherits(info()));
 
     setConsoleClient(WebCore::clientData(vm)->consoleClient());
+    WebCore::clientData(vm)->didCreateGlobalObject(this);
 
     if (Bun::codeGenerationFromStrings() != Bun::CodeGenerationFromStrings::Allowed) [[unlikely]]
         setEvalEnabled(false, Bun::codeGenerationFromStringsDisallowedMessage());
@@ -2788,6 +2805,7 @@ void GlobalObject::finishCreation(VM& vm)
         JSC::AOT::disallowEvaluation(this);
 
     Bun::applyDisableProtoFlag(this);
+    Bun::rememberUnusedDefaultDateFormats(*this);
 
     m_bindgenAdditions.initialize();
     m_markdownTagStrings.initialize();
@@ -3205,8 +3223,8 @@ void GlobalObject::finishCreation(VM& vm)
              prototype->putDirectCustomAccessor(
                  init.vm,
                  Identifier::fromString(init.vm, "subtle"_s),
-                 JSC::CustomGetterSetter::create(init.vm, getterSubtleCrypto, setterSubtleCrypto),
-                 PropertyAttribute::DontDelete | PropertyAttribute::CustomAccessor);
+                 JSC::CustomGetterSetter::create(init.vm, getterSubtleCrypto, Bun__pretendsToBeNode ? nullptr : setterSubtleCrypto),
+                 PropertyAttribute::CustomAccessor | (Bun__pretendsToBeNode ? PropertyAttribute::ReadOnly : PropertyAttribute::None));
 
              init.set(crypto);
          } },
@@ -3837,6 +3855,11 @@ JSC_DEFINE_CUSTOM_GETTER(getPrivateArrayBuffer, (JSC::JSGlobalObject * globalObj
     return materializePrivateGlobal(globalObject, name, globalObject->arrayBufferConstructor());
 }
 
+JSC_DEFINE_CUSTOM_GETTER(getPrivateBuffer, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    return materializePrivateGlobal(globalObject, name, uncheckedDowncast<Zig::GlobalObject>(globalObject)->JSBufferConstructor());
+}
+
 JSC_DEFINE_CUSTOM_GETTER(getPrivateRequireMap, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
 {
     return materializePrivateGlobal(globalObject, name, uncheckedDowncast<Zig::GlobalObject>(globalObject)->requireMap());
@@ -3895,7 +3918,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
             putDirectNativeFunction(vm, this, builtinNames.privateName(entry.name), entry.length, entry.function, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     }
 
-    putDirectCustomAccessor(vm, static_cast<JSVMClientData*>(vm.clientData)->builtinNames().BufferPrivateName(), JSC::CustomGetterSetter::create(vm, JSBuffer_getter, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
+    putDirectCustomAccessor(vm, static_cast<JSVMClientData*>(vm.clientData)->builtinNames().BufferPrivateName(), JSC::CustomGetterSetter::create(vm, getPrivateBuffer, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.TransformStreamPrivateName(), CustomGetterSetter::create(vm, TransformStream_getter, nullptr), attributesForStructure(static_cast<unsigned>(PropertyAttribute::DontEnum)) | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.TransformStreamDefaultControllerPrivateName(), CustomGetterSetter::create(vm, TransformStreamDefaultController_getter, nullptr), attributesForStructure(static_cast<unsigned>(PropertyAttribute::DontEnum)) | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.ReadableByteStreamControllerPrivateName(), CustomGetterSetter::create(vm, ReadableByteStreamController_getter, nullptr), attributesForStructure(PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly) | PropertyAttribute::CustomValue);
@@ -3990,9 +4013,10 @@ JSC_DEFINE_HOST_FUNCTION(functionJsGc,
 
     void* bunVM = globalObject->bunVM();
     auto collect = [&vm, bunVM, isMinor] {
-        if (isMinor)
+        if (isMinor) {
+            SetForScope forced(WebCore::clientData(vm)->forcedCollection, CollectionScope::Eden);
             vm.heap.collectSync(CollectionScope::Eden);
-        else
+        } else
             Bun__gc(bunVM, true);
     };
     if (!isAsync) {
@@ -4539,6 +4563,9 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
 #else
             bool isLocalFileURL = url.isValid() && !url.isEmpty() && url.host().isEmpty();
 #endif
+            // Left as a URL, it gets Node's error from the resolver.
+            if (Bun__pretendsToBeNode && url.path().contains('%') && (url.path().containsIgnoringASCIICase("%2f"_s) || url.path().containsIgnoringASCIICase("%5c"_s))) [[unlikely]]
+                isLocalFileURL = false;
             if (isLocalFileURL) {
                 keyString = url.fileSystemPath();
                 if (!keyString.isNull() && !(url.query().isEmpty() && url.fragmentIdentifier().isEmpty()))
@@ -4984,6 +5011,11 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     }
 
     if (Bun__pretendsToBeNode && !loadHooksResult && typeAttributeString.isEmpty()) [[unlikely]] {
+        if (!runsScript && moduleKey.startsWith("data:"_s)) {
+            Bun::throwIfUnknownDataURLFormat(static_cast<Zig::GlobalObject*>(globalObject), moduleKey);
+            if (scope.exception()) [[unlikely]]
+                return didThrow();
+        }
         loadHooksResult = Bun::wrapWasmModule(static_cast<Zig::GlobalObject*>(globalObject), moduleKeyJS);
         if (scope.exception()) [[unlikely]]
             return didThrow();
@@ -5690,7 +5722,7 @@ static NEVER_INLINE void handleResponseOnStreamingAction(JSGlobalObject* lexical
 
     // We were able to get the slice synchronously.
     if (readableStreamMaybe.isNull()) {
-        compiler->finalize(globalObject);
+        WebCore::finalizeWasmStreaming(globalObject, compiler, promise);
         if (scope.exception()) [[unlikely]]
             promise->rejectWithCaughtException(vm, scope);
         return;
@@ -5702,6 +5734,7 @@ static NEVER_INLINE void handleResponseOnStreamingAction(JSGlobalObject* lexical
     MarkedArgumentBuffer arguments;
 
     arguments.append(readableStreamMaybe);
+    arguments.append(promise);
     JSC::call(globalObject, builtin, callData, wrapper, arguments);
     if (scope.exception()) [[unlikely]]
         promise->rejectWithCaughtException(vm, scope);

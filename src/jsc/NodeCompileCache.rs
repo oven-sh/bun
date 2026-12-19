@@ -3,6 +3,7 @@
 //! stored source is byte-compared on load so stale caches recompile normally.
 
 use crate::resolved_source::ModuleSystem;
+use crate::{JSGlobalObject, JsResult};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bstr::ByteSlice;
@@ -333,6 +334,13 @@ pub fn init_from_env_once() {
     });
 }
 
+/// `node -e` runs before the first fetch. In a standalone executable, the variable alone enables nothing.
+pub(crate) fn init_from_env_unless_standalone() {
+    if crate::virtual_machine::standalone_module_graph().is_none() {
+        init_from_env_once();
+    }
+}
+
 fn init_logging() {
     if let Some(v) = env_var::NODE_DEBUG_NATIVE::get() {
         let enabled = bun_core::strings::split(v, b",").any(|item| {
@@ -350,57 +358,88 @@ fn init_logging_once() {
     ONCE.call_once(init_logging);
 }
 
+/// `process.env[name]`, or `at_startup` where that must not configure the cache of the whole process:
+/// in a Worker, in a standalone executable, and for a variable that a `.env` file has set.
+fn current_env(
+    global: &JSGlobalObject,
+    name: &'static str,
+    at_startup: Option<&[u8]>,
+) -> JsResult<Option<Vec<u8>>> {
+    let vm = global.bun_vm();
+    if vm.worker_ref().is_none()
+        && crate::virtual_machine::standalone_module_graph().is_none()
+        && vm.env_loader().get(name.as_bytes()) == at_startup
+        && let Some(env) = global.process_env_if_created()
+    {
+        return match env.get_own_truthy(global, name)? {
+            Some(value) => Ok(Some(
+                bun_core::slice_to_nul(value.to_utf8(global)?.slice()).to_vec(),
+            )),
+            None => Ok(None),
+        };
+    }
+    Ok(at_startup.map(<[u8]>::to_vec))
+}
+
 /// `module.enableCompileCache(dir | {directory, portable})`. `None` values
 /// resolve like Node: dir from `NODE_COMPILE_CACHE` else the tmpdir default;
 /// portable from `NODE_COMPILE_CACHE_PORTABLE=1`.
 pub fn enable(
+    global: &JSGlobalObject,
     explicit_dir: Option<&[u8]>,
     portable: Option<bool>,
     read_only: Option<bool>,
-) -> EnableResult {
+) -> JsResult<EnableResult> {
+    macro_rules! variable {
+        ($name:ident) => {
+            current_env(global, stringify!($name), env_var::$name::get())?
+        };
+    }
+
     init_logging_once();
-    if env_var::NODE_DISABLE_COMPILE_CACHE::get().is_some() {
+    init_from_env_unless_standalone();
+    if variable!(NODE_DISABLE_COMPILE_CACHE).is_some() {
         cclog!("[compile cache] Disabled by NODE_DISABLE_COMPILE_CACHE.\n");
         // A previously-uninitialized state stays off.
         let _ = ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-        return EnableResult::Disabled {
+        return Ok(EnableResult::Disabled {
             message: "Disabled by NODE_DISABLE_COMPILE_CACHE",
-        };
+        });
     }
 
     if is_enabled() {
-        return EnableResult::AlreadyEnabled {
+        return Ok(EnableResult::AlreadyEnabled {
             directory: get_dir(),
-        };
+        });
     }
 
+    let dir_from_env = variable!(NODE_COMPILE_CACHE).filter(|dir| !dir.is_empty());
     let default_buf;
-    let dir: &[u8] = match explicit_dir {
+    let dir: &[u8] = match explicit_dir.or(dir_from_env.as_deref()) {
         // "" resolves to cwd, like Node's path.resolve("").
         Some(d) => d,
-        None => match env_var::NODE_COMPILE_CACHE::get_not_empty() {
-            Some(d) => d,
-            None => {
-                default_buf =
-                    bun_paths::Path::from_parts(&[platform_tmp_dir(), b"node-compile-cache"]);
-                &default_buf
-            }
-        },
+        None => {
+            // Not from `process.env`: `TemporaryFolder::of` panics if the variables keep changing.
+            #[cfg(windows)]
+            let tmp = platform_tmp_dir();
+            // The order of Node's `os.tmpdir()`.
+            #[cfg(not(windows))]
+            let candidates = [variable!(TMPDIR), variable!(TMP), variable!(TEMP)];
+            #[cfg(not(windows))]
+            let tmp = (candidates.iter().filter_map(|dir| dir.as_deref()))
+                .find(|dir| !dir.is_empty())
+                .unwrap_or(b"/tmp");
+            default_buf = bun_paths::Path::from_parts(&[tmp, b"node-compile-cache"]);
+            &default_buf
+        }
     };
-    enable_with_dir(
+    let is_portable = variable!(NODE_COMPILE_CACHE_PORTABLE).as_deref() == Some(b"1");
+    let is_read_only = variable!(NODE_COMPILE_CACHE_READONLY).as_deref() == Some(b"1");
+    Ok(enable_with_dir(
         dir,
-        portable.unwrap_or_else(portable_from_env),
-        read_only.unwrap_or_else(read_only_from_env),
-    )
-}
-
-/// Node's `os.tmpdir()` order on POSIX: TMPDIR -> TMP -> TEMP -> /tmp.
-#[cfg(not(windows))]
-fn platform_tmp_dir() -> &'static [u8] {
-    env_var::TMPDIR::get_not_empty()
-        .or_else(env_var::TMP::get_not_empty)
-        .or_else(env_var::TEMP::get_not_empty)
-        .unwrap_or(b"/tmp")
+        portable.unwrap_or(is_portable),
+        read_only.unwrap_or(is_read_only),
+    ))
 }
 
 /// Node's order on Windows: TEMP -> TMP -> the folder of Windows. It is used if it belongs to the current user.
@@ -570,6 +609,7 @@ fn try_enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableRes
 /// The version-tagged cache directory (`module.getCompileCacheDir()`), or
 /// `None` when the cache is not enabled.
 pub fn get_dir() -> Option<Vec<u8>> {
+    init_from_env_unless_standalone();
     if !is_enabled() {
         return None;
     }
@@ -1256,6 +1296,7 @@ pub fn persist_now() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__NodeCompileCache__enable(
+    global: &JSGlobalObject,
     dir: Option<&BunString>,
     // -1 = not specified (fall back to the environment).
     portable: i32,
@@ -1265,11 +1306,15 @@ pub extern "C" fn Bun__NodeCompileCache__enable(
 ) -> i32 {
     let dir_utf8 = dir.map(|d| d.to_utf8());
     let dir_slice = dir_utf8.as_ref().map(|d| d.slice());
-    let result = enable(
+    let Ok(result) = enable(
+        global,
         dir_slice,
         (portable >= 0).then_some(portable != 0),
         (read_only >= 0).then_some(read_only != 0),
-    );
+    ) else {
+        // The caller sees the exception.
+        return STATUS_FAILED;
+    };
     match result {
         EnableResult::Failed { message } => {
             out_message.write(BunString::clone_utf8(message.as_bytes()));

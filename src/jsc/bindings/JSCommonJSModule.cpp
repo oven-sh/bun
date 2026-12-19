@@ -1121,6 +1121,9 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
         }
         break;
     }
+    // Behind the wrapper, a hashbang is a syntax error.
+    if (sourceString.startsWith("#!"_s)) [[unlikely]]
+        sourceString = makeString("//"_s, StringView(sourceString).substring(2));
     if (zigGlobalObject->hasOverriddenModuleWrapper) [[unlikely]] {
         wrappedString = makeString(
             zigGlobalObject->m_moduleWrapperStart,
@@ -1375,11 +1378,25 @@ WTF::Vector<WTF::String> JSCommonJSModule::parentFilenames()
     return filenames;
 }
 
-void JSCommonJSModule::addChild(JSC::VM& vm, JSCommonJSModule* child)
+bool JSCommonJSModule::hasChild(JSCommonJSModule* child) const
 {
     // The search takes no lock: only the JS thread writes m_children, and the GC marker thread only reads it.
     JSValue value = child;
-    if (child->hasBeenAddedAsChild && m_children.reverseFindIf([&](auto& listed) { return listed.get() == value; }) != WTF::notFound)
+    if (!child->hasBeenAddedAsChild)
+        return false;
+    size_t index = child->lastIndexAsChild;
+    if (index < m_children.size() && m_children[index].get() == value)
+        return true;
+    index = m_children.reverseFindIf([&](auto& listed) { return listed.get() == value; });
+    if (index == WTF::notFound)
+        return false;
+    child->lastIndexAsChild = static_cast<uint16_t>(index);
+    return true;
+}
+
+void JSCommonJSModule::addChild(JSC::VM& vm, JSCommonJSModule* child)
+{
+    if (hasChild(child))
         return;
     child->hasBeenAddedAsChild = true;
     WTF::Locker locker { cellLock() };
@@ -1461,8 +1478,76 @@ void JSCommonJSModule::forgetCompiledModulesAmongChildren()
     recordsBesideModuleObjects().find(this)->value.compiledModulesAmongChildren.clear();
 }
 
+static RepeatedRequests& ensureRepeatedRequests(JSCommonJSModule* requirer)
+{
+    auto* clientData = WebCore::clientData(requirer->vm());
+    uint32_t deletions = clientData->requireCacheDeletions;
+    requirer->hasRepeatedRequests = true;
+    auto& record = *clientData->repeatedRequests.ensure(requirer, [] { return makeUnique<RepeatedRequests>(); }).iterator->value;
+    // `delete require.cache[require.resolve(request)]` leaves the old key in place if the request now names another file.
+    if (std::exchange(record.seenRequireCacheDeletions, deletions) != deletions) [[unlikely]]
+        record.entries.clear();
+    return record;
+}
+
+JSString* JSCommonJSModule::findRepeatedRequest(Zig::GlobalObject* globalObject, JSString* request, JSString* from)
+{
+    if (!hasRepeatedRequests)
+        return nullptr;
+    auto& requests = ensureRepeatedRequests(this).entries;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto requestString = request->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    auto fromString = from->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    auto entry = requests.find(requestString.data);
+    if (entry == requests.end())
+        return nullptr;
+
+    auto* key = entry->value.key.get();
+    auto* module = entry->value.module.get();
+    if (key && module && entry->value.from == fromString.data) {
+        JSValue cached = JSValue::decode(JSC__JSMap__get(requireMapOf(globalObject, moduleGraph()), globalObject, JSValue::encode(key)));
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (cached == module)
+            return key;
+    }
+    requests.remove(entry);
+    return nullptr;
+}
+
+void JSCommonJSModule::didResolveRequest(Zig::GlobalObject* globalObject, JSString* request, JSString* from, JSString* key)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto keyString = key->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    // A blob: URL can be revoked.
+    if (!isAbsolutePath(keyString.data))
+        return;
+    JSValue cached = JSValue::decode(JSC__JSMap__get(requireMapOf(globalObject, moduleGraph()), globalObject, JSValue::encode(key)));
+    RETURN_IF_EXCEPTION(scope, );
+    auto* module = dynamicDowncast<JSCommonJSModule>(cached);
+    if (!module || !(m_childrenValue || hasChild(module)))
+        return;
+
+    auto requestString = request->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    auto fromString = from->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    // Otherwise the answer depends on the working directory.
+    if (!isAbsolutePath(fromString.data))
+        return;
+    // Unlike `key`, the filename lives as long as the module.
+    auto* filename = dynamicDowncast<JSString>(module->filename());
+    if (filename && WTF::equal(filename->tryGetValueImpl(), keyString->impl()))
+        key = filename;
+    ensureRepeatedRequests(this).entries.set(requestString.data, RepeatedRequests::Entry { fromString.data, JSC::Weak<JSString>(key), JSC::Weak<JSCommonJSModule>(module) });
+}
+
 JSCommonJSModule::~JSCommonJSModule()
 {
+    if (hasRepeatedRequests)
+        WebCore::clientData(vm())->repeatedRequests.remove(this);
     if (!hasRecordBesideCell) [[likely]]
         return;
     WTF::Locker locker { recordsBesideModuleObjectsLock };
@@ -2171,6 +2256,8 @@ static JSObject* generateCommonJSModuleExports(JSC::JSGlobalObject* lexicalGloba
 
     if (entry) {
         if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
+            bool scansText = Bun__pretendsToBeNode && requireModuleMode() == RequireModule::LikeNode && !vm.hasCompiledCode();
+            SourceCode loaded = scansText ? moduleObject->sourceCode : SourceCode();
             if (!moduleObject->hasEvaluated) {
                 JSC::EnsureStillAliveScope keepAlive(moduleObject);
                 runningModule = moduleObject;
@@ -2226,6 +2313,10 @@ static JSObject* generateCommonJSModuleExports(JSC::JSGlobalObject* lexicalGloba
             RETURN_IF_EXCEPTION(scope, nullptr);
             populateESMExports(globalObject, exports, exportNames, exportValues, moduleObject->ignoreESModuleAnnotation, mayBeLazy);
             RETURN_IF_EXCEPTION(scope, nullptr);
+            if (scansText) [[unlikely]] {
+                addStaticExportNames(globalObject, moduleKey.string(), loaded, exports, exportNames, exportValues);
+                RETURN_IF_EXCEPTION(scope, nullptr);
+            }
             for (size_t i = 0; i < exportValues.size(); ++i) {
                 if (!exportValues.at(i)) [[unlikely]]
                     return exports.getObject();

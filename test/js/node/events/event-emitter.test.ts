@@ -1321,3 +1321,44 @@ test("emit() itself calls each of several listeners", () => {
     .map(line => line.trim().split(" ")[1]);
   expect(functions).toEqual(["second", "emit"]);
 });
+
+describe.each([15, 16, 17, 40])("a list of %d listeners", count => {
+  test.each([
+    ["data", false],
+    ["data", true],
+    ["error", false],
+  ])("that changes during an emit of %s (captureRejections: %p)", (type, captureRejections) => {
+    const emitter = new EventEmitter({ captureRejections }).setMaxListeners(0);
+    const calls: unknown[] = [];
+    const ids = Array.from({ length: count - 1 }, (_, id) => id);
+    const listeners = ids.map(id => () => void calls.push(id));
+    emitter.on(type, function change() {
+      emitter.on(type, () => void calls.push("last"));
+      emitter.off(type, listeners[3]).off(type, change);
+      emitter.prependListener(type, () => void calls.push("first"));
+    });
+    for (const listener of listeners) emitter.on(type, listener);
+
+    emitter.emit(type);
+    expect(calls.splice(0)).toEqual(ids);
+    emitter.emit(type);
+    expect(calls).toEqual(["first", ...ids.toSpliced(3, 1), "last"]);
+  });
+});
+
+test.each(["setPrototypeOf", "assign"] as const)("once() takes a MessagePort made an emitter by %s", async how => {
+  const port = Object[how](new MessageChannel().port1, EventEmitter.prototype);
+  const promise = EventEmitter.once(port, "x");
+  port.emit("x", 1);
+  expect(await promise).toEqual([1]);
+});
+
+test.each([false, true])("throws if a monitor removes the last 'error' listener (capture: %p)", captureRejections => {
+  const emitter = new EventEmitter({ captureRejections });
+  const listener = mock();
+  const monitor = mock(() => void emitter.off("error", listener));
+  const error = new Error("oops");
+  emitter.on("error", listener).on(EventEmitter.errorMonitor, monitor);
+  expect(() => emitter.emit("error", error)).toThrow(error);
+  expect([monitor.mock.calls.length, listener.mock.calls.length]).toEqual([1, 0]);
+});

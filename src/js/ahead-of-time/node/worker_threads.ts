@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9f1837bcb871aa4f384f38acf92b161a88b5e351676f30fcf1bd7299c6bf6dde.
+// Written against that file with the SHA-256 bc7ece9584df53738113ec10139eb141063336a3f7dd0fdc3b92772ab4c8767b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -9,7 +9,6 @@ declare const self: EventTarget & {
 type WebWorker = globalThis.Worker;
 
 const EventEmitter = require("node:events");
-const { NodeEventTarget, kCreateEvent, defineNodeEventTargetMethods } = require("internal/event_target");
 const { throwNotImplemented, builtinChannel, asyncWrap, readOption } = require("internal/shared");
 const { validateString, validateObject, validateInteger, validateNumber } = require("internal/validators");
 
@@ -83,7 +82,7 @@ const {
   (port: unknown) => unknown,
   Map<unknown, unknown>,
   string,
-  (port: unknown) => boolean,
+  (port: unknown) => boolean | undefined,
   (value: unknown) => void,
   (value: unknown) => boolean,
   (value: unknown) => void,
@@ -126,39 +125,6 @@ interface PackedTransfer {
 let urlRevokeRegistry: FinalizationRegistry<string> | undefined = undefined;
 
 const MessagePort = _MessagePort;
-Object.setPrototypeOf(MessagePort.prototype, NodeEventTarget.prototype);
-
-const messagePortPrototype = MessagePort.prototype;
-// A load that has failed further down has left it there.
-if (!Object.hasOwn(messagePortPrototype, kCreateEvent)) {
-  Object.defineProperty(messagePortPrototype, kCreateEvent, {
-    __proto__: null,
-    value: function (data: unknown, type: string) {
-      if (type !== "message" && type !== "messageerror") return new CustomEvent(type, { detail: data });
-      return new MessageEvent(type, { data });
-    },
-  });
-}
-
-// node's close(cb) registers cb as a one-time "close" listener before the native close.
-// closedMessagePorts lets moveMessagePortToContext report ERR_CLOSED_MESSAGE_PORT.
-const closedMessagePorts = new WeakSet();
-const nativeMessagePortClose = MessagePort.prototype.close;
-Object.defineProperty(MessagePort.prototype, "close", {
-  __proto__: null,
-  value: function close(this: MessagePort, cb?: () => void) {
-    closedMessagePorts.add(this);
-    // node's mechanism is literally `this.once('close', cb)`, so cb interleaves
-    // with other close listeners in registration order. The close event fires at
-    // task-queue timing (before setImmediate) rather than node's close-callbacks
-    // phase (after) — a known Bun divergence that would need a native fix.
-    if (typeof cb === "function") this.once("close", cb);
-    return nativeMessagePortClose.$call(this);
-  },
-  writable: true,
-  enumerable: true,
-  configurable: true,
-});
 
 // node-style util.inspect output for MessagePort (shows whether the channel is
 // still active). Symbol-keyed so it does not appear in getOwnPropertyNames.
@@ -227,7 +193,20 @@ function setupWorkerStdio(stdio) {
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
   const { Console } = require("node:console");
-  (globalThis as unknown as { console: unknown }).console = new Console(stdoutStream, stderrStream);
+  const namespace: any = new Console(stdoutStream, stderrStream);
+  namespace.Console = Console;
+  if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
+    // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.
+    for (const key of Object.getOwnPropertySymbols(Console.prototype)) {
+      if (Object.hasOwn(namespace, key)) continue;
+      Object.defineProperty(namespace, key, Object.getOwnPropertyDescriptor(Console.prototype, key)!);
+    }
+    Object.setPrototypeOf(namespace, {});
+    for (const name of ["assert", "dir", "table"]) {
+      Object.defineProperty(namespace[name], "length", { __proto__: null, value: 0 });
+    }
+  }
+  (globalThis as unknown as { console: unknown }).console = namespace;
 }
 
 // In a compiled program, StructuredCloneBinding.cpp marks no object for internal/worker/transfer_hooks.
@@ -589,7 +568,7 @@ function fakeParentPort() {
     value: self.removeEventListener.bind(self),
   });
 
-  defineNodeEventTargetMethods(fake, self);
+  require("internal/event_target").defineNodeEventTargetMethods(fake, self);
 
   return fake;
 }
@@ -689,7 +668,8 @@ function markAsUncloneable(obj) {
 // The port of a context is made of text that is evaluated there.
 function moveMessagePortToContext(port, _context) {
   if (port instanceof MessagePort) {
-    if (closedMessagePorts.has(port)) {
+    const isClosed = _isMessagePortActive(port) === undefined;
+    if (isClosed) {
       throw $ERR_CLOSED_MESSAGE_PORT("Cannot send data on closed MessagePort");
     }
   } else {

@@ -18,4 +18,13 @@ Local<Object> Context::Global()
     return currentHandleScope()->createLocal<Object>(global->vm(), global->globalThis());
 }
 
+// An isolate has one Context, which is always the current one.
+void Context::Enter()
+{
+}
+
+void Context::Exit()
+{
+}
+
 } // namespace v8

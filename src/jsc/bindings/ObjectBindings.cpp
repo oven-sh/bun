@@ -12,6 +12,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/NumberObject.h>
+#include <JavaScriptCore/ObjectConstructorInlines.h>
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/PropertySlot.h>
 #include <JavaScriptCore/SymbolObject.h>
@@ -118,6 +119,14 @@ static void markObjectWithPrivateName(VM& vm, JSObject& object, const Identifier
 void markAsUncloneable(VM& vm, JSObject& object)
 {
     markObjectWithPrivateName(vm, object, WebCore::builtinNames(vm).isUncloneablePrivateName());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionMarkAsHostObject, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = globalObject->vm();
+    if (auto* object = dynamicDowncast<JSFinalObject>(callFrame->argument(0)); object && !vm.hasCompiledCode())
+        object->putDirect(vm, WebCore::builtinNames(vm).isUncloneablePrivateName(), hostObjectMark(), PropertyAttribute::DontEnum | 0);
+    return encodedJSUndefined();
 }
 
 void markAsUntransferable(VM& vm, JSObject& object)
@@ -311,7 +320,12 @@ extern "C" void JSC__JSObject__putHiddenGetter(JSObject* object, JSGlobalObject*
 
 extern "C" JSObject* JSC__createIteratorResultObject(JSGlobalObject* globalObject, EncodedJSValue value, bool isDone)
 {
-    return createIteratorResultObject(globalObject, JSValue::decode(value), isDone);
+    static_assert(iteratorResultObjectValuePropertyOffset == 0 && iteratorResultObjectDonePropertyOffset == 1);
+    const EncodedJSValue slots[] = { value, JSValue::encode(jsBoolean(isDone)) };
+    Structure* structure = globalObject->iteratorResultObjectStructure();
+    // This also makes the size a constant, which it is not in createIteratorResultObject().
+    RELEASE_ASSERT(structure->inlineCapacity() == std::size(slots));
+    [[clang::always_inline]] return JSFinalObject::createWithButterflyCopyingInlineStorage(globalObject->vm(), structure, nullptr, reinterpret_cast<const WriteBarrierBase<Unknown>*>(slots));
 }
 
 static EncodedJSValue getOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName name)
@@ -403,10 +417,27 @@ extern "C" bool JSC__JSObject__setProperty(JSObject* object, JSGlobalObject* glo
     return !scope.exception();
 }
 
+static bool objectPrototypeMayHaveEnumerableProperties(JSGlobalObject* globalObject)
+{
+    Structure* structure = globalObject->objectPrototype()->structure();
+    bool found = hasIndexedProperties(structure->indexingType());
+    structure->forEachProperty(globalObject->vm(), [&](const PropertyTableEntry& entry) {
+        found |= !(entry.attributes() & PropertyAttribute::DontEnum);
+        return !found;
+    });
+    return found;
+}
+
 extern "C" EncodedJSValue JSC__JSObject__copyEnumerableProperties(JSObject* object, JSGlobalObject* globalObject, bool includesInherited)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (object->structure()->canPerformFastPropertyEnumerationCommon()
+        && object->getPrototypeDirect() == globalObject->objectPrototype()
+        && !(includesInherited && objectPrototypeMayHaveEnumerableProperties(globalObject))) {
+        if (JSObject* clone = tryCreateObjectViaCloning(vm, globalObject, object))
+            return JSValue::encode(clone);
+    }
     PropertyNameArrayBuilder names(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
     if (includesInherited)
         object->getPropertyNames(globalObject, names, DontEnumPropertiesMode::Exclude);

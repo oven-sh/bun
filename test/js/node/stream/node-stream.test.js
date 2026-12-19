@@ -2800,3 +2800,29 @@ it("reduce() hears a timeout signal that nothing else holds", async () => {
   Bun.gc(true);
   expect(await Promise.all(all.map(([, reduced]) => reduced))).toEqual(Array(10).fill("aborted"));
 });
+
+it.each([
+  ["pushes", stream => stream.push(Buffer.from("e")), Buffer.from("ab"), 3],
+  ["ends the stream", stream => stream.push(null), Buffer.from("ab"), 2],
+  ["unshifts", stream => (stream.unshift("xyz"), stream.push("e")), Buffer.from("xyz"), 5],
+  ["reads", stream => (stream.read(1), stream.push("e")), Buffer.from("b"), 3],
+  ["sets an encoding", stream => stream.setEncoding("utf8").push("e"), "abcde", 0],
+])("read() with chunks waiting, when _read() %s", (_, change, chunk, left) => {
+  const stream = new Readable({ read: () => change(stream) });
+  stream.push("ab");
+  stream.push("cd");
+  const result = [stream.read(), stream.readableLength];
+  stream.destroy();
+  expect(result).toEqual([chunk, left]);
+});
+
+it("a Writable behind a Proxy that prints its keys writes a batch", () => {
+  const sizes = [];
+  const writable = new Writable({ writev: (chunks, callback) => (sizes.push(chunks.length), callback()) });
+  const proxy = new Proxy(writable, { get: (target, key) => target[`${key}`] });
+  proxy.cork();
+  proxy.write("a");
+  proxy.write("b");
+  proxy.uncork();
+  expect(sizes).toEqual([2]);
+});

@@ -472,8 +472,62 @@ fn content_type_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Blo
     })
 }
 
+/// An array of what `arg` yields, or `arg` itself if it needs no iterating.
+fn collect_parts(global: &JSGlobalObject, arg: JSValue) -> JsResult<JSValue> {
+    if arg.is_null() && bun_core::node_module_flags::pretends_to_be_node() {
+        return Err(global.throw_invalid_arguments(format_args!("new Blob() expects an Array")));
+    }
+    // Bun takes a buffer or a wrapper as the only part.
+    let ty = arg.js_type_loose();
+    if ty.is_array() || is_buffer_or_wrapper(ty) {
+        return Ok(arg);
+    }
+    JsScope::of(global, |cx| {
+        let Some(object) = JsLocal::new(&cx.heap, arg).downcast::<jsc::JSObject>() else {
+            return Ok(arg);
+        };
+        let Some(method) = object.iterator_property(cx)?.and_then(JsLocal::as_callable) else {
+            return Ok(arg);
+        };
+        let parts = JSValue::create_empty_array(global, 0)?;
+        let mut len = 0;
+        let mut append = |mut part: JSValue| -> JsResult<()> {
+            if part.is_object() && !is_buffer_or_wrapper(part.js_type_loose()) {
+                part = part.to_js_string(global)?.to_js();
+            }
+            parts.put_index(global, len, part)?;
+            len += 1;
+            Ok(())
+        };
+        if ty == jsc::JSType::Set {
+            // This one has a fast path for a `Set`.
+            arg.try_for_each(global, append)?;
+        } else {
+            object.try_for_each_with(cx, method, |_, part| append(part.to_js()))?;
+        }
+        Ok(parts)
+    })
+}
+
+fn is_buffer_or_wrapper(ty: jsc::JSType) -> bool {
+    ty.is_array_buffer_like() || ty == jsc::JSType::DOMWrapper
+}
+
+/// An argument of `slice()`, which is a `[Clamp] long long`, as an offset in `0..=size`.
+fn slice_offset(index: JSValue, size: i64) -> Option<i64> {
+    let index = match index.get_int32() {
+        Some(index) => index.into(),
+        None => index.get_number()?.round_ties_even() as i64,
+    };
+    Some(match index {
+        ..0 => index.saturating_add(size).max(0),
+        _ => index.min(size),
+    })
+}
+
 /// What `new Blob()` and `new File()` share.
 fn blob_from_parts(global: &JSGlobalObject, parts: JSValue, options: JSValue) -> JsResult<Blob> {
+    let mut parts = collect_parts(global, parts)?;
     if options.is_undefined_or_null() {
         return Blob::get::<false, true>(global, parts);
     }
@@ -481,7 +535,6 @@ fn blob_from_parts(global: &JSGlobalObject, parts: JSValue, options: JSValue) ->
         return Err(global.throw_invalid_argument_type_value("options", "object", options));
     }
 
-    let mut parts = parts;
     if let Some(endings) = options.get_dictionary_member(global, b"endings")? {
         match endings.to_utf8(global)?.slice() {
             b"transparent" => {}
@@ -1429,55 +1482,44 @@ impl BlobExt for Blob {
         }
 
         // A file that was empty when its size was asked for may have bytes by now, and those in /proc always say 0.
-        if self.size.get() == 0 && (self.is_file_slice.get() || size_on_disk(self).is_none()) {
-            return Ok(Blob::default().into_js(global_this));
-        }
+        let is_empty =
+            self.size.get() == 0 && (self.is_file_slice.get() || size_on_disk(self).is_none());
         let known_size = match self.size.get() {
             0 => MAX_SIZE,
             size => size,
         };
 
-        // A string in place of `start` or `end` is the content type.
+        // A string in place of `start` or `end` is the content type, unless the Blob is empty.
         let (start, end, content_type) = match (start.to_js(), end.to_js(), content_type.to_js()) {
+            args if is_empty => args,
             (start, _, _) if start.is_string() => (JSValue::UNDEFINED, JSValue::UNDEFINED, start),
             (start, end, _) if end.is_string() => (start, JSValue::UNDEFINED, end),
             args => args,
         };
 
-        let is_negative = |index: JSValue| index.is_number() && index.to_int64() < 0;
-        let size = match is_negative(start) || is_negative(end) {
-            true => size_on_disk(self),
-            false => None,
-        };
-        let size_i64 = i64::try_from(size.unwrap_or(known_size)).unwrap_or(i64::MAX);
-
-        // If the optional start parameter is not used as a parameter, let relativeStart be 0.
-        let mut relative_start: i64 = 0;
-        // If the optional end parameter is not used, let relativeEnd be size.
-        let mut relative_end: i64 = size_i64;
-
-        if start.is_number() {
-            let start = start.to_int64();
-            if start < 0 {
-                relative_start = start.saturating_add(size_i64).max(0);
-            } else {
-                relative_start = start.min(size_i64);
-            }
-        }
-
-        if end.is_number() {
-            let end = end.to_int64();
-            if end < 0 {
-                relative_end = end.saturating_add(size_i64).max(0);
-            } else {
-                relative_end = end.min(size_i64);
-            }
-        }
-
         let blob_content_type = match content_type.is_undefined() {
             true => BlobContentType::default(),
             false => content_type_from_js(global_this, content_type)?,
         };
+
+        if is_empty {
+            let empty = Blob::default();
+            empty
+                .content_type_was_set
+                .set(!blob_content_type.is_empty());
+            empty.content_type.set(blob_content_type);
+            return Ok(empty.into_js(global_this));
+        }
+
+        // `slice_offset` rounds -0.5 to 0.
+        let is_negative = |index: JSValue| index.get_number().is_some_and(|it| it < -0.5);
+        let size = match is_negative(start) || is_negative(end) {
+            true => size_on_disk(self),
+            false => None,
+        };
+        let size = i64::try_from(size.unwrap_or(known_size)).unwrap_or(i64::MAX);
+        let relative_start = slice_offset(start, size).unwrap_or(0);
+        let relative_end = slice_offset(end, size).unwrap_or(size);
 
         let blob =
             self.get_slice_from(global_this, relative_start, relative_end, blob_content_type);
@@ -1530,7 +1572,10 @@ impl BlobExt for Blob {
         _: JsWrapper<'_, RefCountedBlob>,
         cx: &mut JsScope<'_>,
     ) -> JsResult<JSValue> {
-        Ok(match self.get_name_string() {
+        let may_be_empty = self.interface.get() == BlobInterface::File
+            || !bun_core::node_module_flags::pretends_to_be_node();
+        let name = (self.get_name_string()).filter(|it| may_be_empty || !it.is_empty());
+        Ok(match name {
             Some(name) => name.to_js(cx.global())?,
             None => JSValue::UNDEFINED,
         })
@@ -1545,7 +1590,13 @@ impl BlobExt for Blob {
         let (global_this, js_this, value) = (cx.global(), this_value.to_js(), value.to_js());
         // by default we don't have a name so lets allow it to be set undefined
         if value.is_undefined_or_null() {
-            self.name.set(BunString::DEAD);
+            // `DEAD` is computed again. `EMPTY` stays, also in a copy.
+            let stays = bun_core::node_module_flags::pretends_to_be_node();
+            self.name.set(if stays {
+                BunString::EMPTY
+            } else {
+                BunString::DEAD
+            });
             js::name_set_cached(js_this, global_this, value);
             return Ok(());
         }
@@ -2231,8 +2282,8 @@ impl BlobExt for Blob {
         let mut joiner = bun_core::string_joiner::StringJoiner::default();
         let mut could_have_non_ascii = false;
         let mut part_ends: Vec<SizeType> = Vec::new();
-        let streams_by_part =
-            source == JsSource::CloneArray && bun_core::node_module_flags::pretends_to_be_node();
+        let is_sequence = source == JsSource::CloneArray;
+        let is_as_in_node = is_sequence && bun_core::node_module_flags::pretends_to_be_node();
 
         loop {
             match current.js_type_loose() {
@@ -2276,11 +2327,18 @@ impl BlobExt for Blob {
                         }
                     }
 
-                    while let Some(item) = iter.next()? {
-                        if item.is_undefined_or_null() {
+                    loop {
+                        // The `toString()` of a part can change the length.
+                        if is_sequence && parts_can_run_js {
+                            let index = iter.i;
+                            iter = jsc::JSArrayIterator::init(current, global)?;
+                            iter.i = index;
+                        }
+                        let Some(item) = iter.next()? else { break };
+                        if !is_as_in_node && item.is_undefined_or_null() {
                             continue;
                         }
-                        if streams_by_part && joiner.len > 0 {
+                        if is_as_in_node && joiner.len > 0 {
                             part_ends.push(joiner.len as SizeType);
                         }
 
@@ -4942,7 +5000,7 @@ fn decode_text<'a, const IN_STORE: bool>(
         Err(_) => return Err(bun_string_jsc::throw_utf16_transcode_failure(global, buf)),
     };
     if IN_STORE {
-        blob.set_is_ascii_flag(matches!(text, Text::Ascii(_)));
+        blob.set_is_ascii_flag(bom.is_none() && matches!(text, Text::Ascii(_)));
     }
     Ok(text)
 }

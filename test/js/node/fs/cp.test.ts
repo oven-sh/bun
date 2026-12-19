@@ -932,3 +932,92 @@ test.skipIf(isWindows).each([
   await expect(fs.promises.cp(src, dest, { force: true })).rejects.toMatchObject({ code });
   expect(fs.readlinkSync(dest)).toBe(real);
 });
+
+describe.skipIf(isWindows).each(impls)("%s to a new directory", (_, copy) => {
+  test("keeps modes and resolves links at every depth", async () => {
+    using dir = tempDir("cp-new-tree", { "from/a/b/c/f": "1", "from/a/d/f": "2", "from/e/f": "3", "from/g": {} });
+    const modes = { "": 0o750, "a": 0o555, "a/b": 0o700, "a/b/c": 0o500, "a/d": 0o777, "e/f": 0o477, "g": 0o711 };
+    fs.symlinkSync("../d/", `${dir}/from/a/b/link`);
+    fs.symlinkSync("/missing/../target", `${dir}/from/e/link`);
+    for (const name in modes) fs.chmodSync(`${dir}/from/${name}`, modes[name]);
+    try {
+      await copy(`${dir}/from`, `${dir}/to/`, { recursive: true });
+      const modeOf = (name: string) => [name, fs.statSync(`${dir}/to/${name}`).mode & 0o777];
+      expect(Object.fromEntries(Object.keys(modes).map(modeOf))).toEqual(modes);
+      expect(["a/b/c", "a/d", "e"].map(name => fs.readFileSync(`${dir}/to/${name}/f`, "utf8")).join()).toBe("1,2,3");
+      expect(fs.readlinkSync(`${dir}/to/a/b/link`)).toBe(`${dir}/from/a/d`);
+      expect(fs.readlinkSync(`${dir}/to/e/link`)).toBe("/missing/../target");
+    } finally {
+      for (const name of ["from/a", "from/a/b/c", "to/a", "to/a/b/c"]) {
+        if (fs.existsSync(`${dir}/${name}`)) fs.chmodSync(`${dir}/${name}`, 0o700);
+      }
+    }
+  });
+
+  test.skipIf(!isLinux)("copies a file whose name is not UTF-8", async () => {
+    using dir = tempDir("cp-new-tree", { from: {} });
+    const fileIn = (name: string) => Buffer.concat([Buffer.from(`${dir}/${name}/`), Buffer.of(0xff)]);
+    fs.writeFileSync(fileIn("from"), "a");
+    await copy(`${dir}/from`, `${dir}/to`, { recursive: true });
+    expect(fs.readFileSync(fileIn("to"), "utf8")).toBe("a");
+  });
+});
+
+test.skipIf(!isLinux)("a copy to a new directory resolves links when the cwd is deleted", async () => {
+  using dir = tempDir("cp-no-cwd", { "from/file": "a", "cwd": {} });
+  fs.symlinkSync("file", `${dir}/from/link`);
+  const script = `
+    const fs = require("fs"), dir = process.argv[1];
+    fs.rmdirSync(dir + "/cwd");
+    fs.cpSync(dir + "/from", dir + "/sync", { recursive: true });
+    fs.promises.cp(dir + "/from", dir + "/async", { recursive: true });`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script, String(dir)],
+    cwd: `${dir}/cwd`,
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  expect(fs.readlinkSync(`${dir}/sync/link`)).toBe(`${dir}/from/file`);
+  expect(fs.readlinkSync(`${dir}/async/link`)).toBe(`${dir}/from/file`);
+});
+
+describe.skipIf(isWindows)("cpSync with dereference, over a link to the same file", () => {
+  test.each([
+    ["replaces the link", "../file", {}, false],
+    ["replaces the link that the source leads through", "../to/link", {}, false],
+    ["replaces the link that a filter accepts", "../file", { filter: () => true }, false],
+    ["keeps the link that a filter rejects", "../file", { filter: (src: string) => !src.endsWith("link") }, true],
+    ["keeps the link without force", "../file", { force: false }, true],
+  ])("%s", (_, target, options, staysLink) => {
+    using dir = tempDir("cp-dereference", { file: "a", from: {}, to: {} });
+    fs.symlinkSync(target, `${dir}/from/link`);
+    fs.symlinkSync("../file", `${dir}/to/link`);
+    fs.cpSync(`${dir}/from`, `${dir}/to`, { recursive: true, dereference: true, ...options });
+    expect(fs.lstatSync(`${dir}/to/link`).isSymbolicLink()).toBe(staysLink);
+    expect(["file", "to/link"].map(name => fs.readFileSync(`${dir}/${name}`, "utf8"))).toEqual(["a", "a"]);
+  });
+
+  test("never replaces that file itself", () => {
+    using dir = tempDir("cp-dereference", { "from": {}, "to/file": "a" });
+    fs.symlinkSync("../to/file", `${dir}/from/file`);
+    expect(() => fs.cpSync(`${dir}/from`, `${dir}/to`, { recursive: true, dereference: true })).toThrow(
+      expect.objectContaining({ code: "ERR_FS_CP_EINVAL" }),
+    );
+    expect(fs.readFileSync(`${dir}/to/file`, "utf8")).toBe("a");
+  });
+});
+
+test.skipIf(isWindows).each([
+  ["file/x", false, "lstat"],
+  ["file/x", true, "stat"],
+  ["link", true, "stat"],
+])("cpSync to %s, which is below a file, with dereference: %p", (name, dereference, syscall) => {
+  using dir = tempDir("cp-below-file", { source: "a", file: "b" });
+  fs.symlinkSync("file/x", join(String(dir), "link"));
+  const path = join(String(dir), name);
+  expect(() => fs.cpSync(join(String(dir), "source"), path, { dereference })).toThrow(
+    expect.objectContaining({ code: "ENOTDIR", syscall, path }),
+  );
+});

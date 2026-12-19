@@ -569,11 +569,18 @@ const runsAsNode = new Set([
   "client-proxy/test-use-env-proxy-cli-http.mjs",
   "client-proxy/test-use-env-proxy-cli-https.mjs",
   "es-module/test-cjs-esm-warn.js",
+  "es-module/test-esm-assertionless-json-import.js",
+  "es-module/test-esm-basic-imports.mjs",
+  "es-module/test-esm-data-urls.js",
+  "es-module/test-esm-double-encoding.mjs",
+  "es-module/test-disable-require-module-with-detection.js",
   "es-module/test-esm-dynamic-import-commonjs.js",
   "es-module/test-esm-dynamic-import-commonjs.mjs",
   "es-module/test-esm-dynamic-import.js",
+  "es-module/test-esm-encoded-path.mjs",
   "es-module/test-esm-error-cache.js",
   "es-module/test-esm-export-not-found.mjs",
+  "es-module/test-esm-extension-lookup-deprecation.mjs",
   "es-module/test-esm-extensionless-esm-and-wasm.mjs",
   "es-module/test-esm-import-assertion-warning.mjs",
   "es-module/test-esm-import-attributes-identity.mjs",
@@ -581,8 +588,12 @@ const runsAsNode = new Set([
   "es-module/test-esm-import-meta-main-eval.mjs",
   "es-module/test-esm-import-meta-main.mjs",
   "es-module/test-esm-import-meta-resolve-hooks.mjs",
+  "es-module/test-esm-import-meta-resolve.mjs",
+  "es-module/test-esm-imports-deprecations.mjs",
+  "es-module/test-esm-imports.mjs",
   "es-module/test-esm-in-require-cache-2.mjs",
   "es-module/test-esm-in-require-cache.js",
+  "es-module/test-esm-invalid-data-urls.js",
   "es-module/test-esm-invalid-pjson.js",
   "es-module/test-esm-json-cache.mjs",
   "es-module/test-esm-live-binding.mjs",
@@ -591,6 +602,7 @@ const runsAsNode = new Set([
   "es-module/test-esm-loader-mock.mjs",
   "es-module/test-esm-loader-programmatically.mjs",
   "es-module/test-esm-loader-resolve-type.mjs",
+  "es-module/test-esm-loader-search.js",
   "es-module/test-esm-loader-spawn-promisified.mjs",
   "es-module/test-esm-loader-text-format.mjs",
   "es-module/test-esm-loader-thenable.mjs",
@@ -624,6 +636,12 @@ const runsAsNode = new Set([
   "es-module/test-import-require-tla-twice.js",
   "es-module/test-require-esm-from-imported-cjs.js",
   "es-module/test-require-module-cycle-esm-esm-cjs-esm.js",
+  "es-module/test-require-module-dont-detect-cjs.js",
+  "es-module/test-require-module-dynamic-import-1.js",
+  "es-module/test-require-module-dynamic-import-2.js",
+  "es-module/test-require-module-error-catching.js",
+  "es-module/test-require-module-errors.js",
+  "es-module/test-require-module-preload.js",
   "es-module/test-require-module-tla-execution.js",
   "es-module/test-require-module-tla-instantiation-error.js",
   "es-module/test-require-module-tla-nested.js",
@@ -633,6 +651,8 @@ const runsAsNode = new Set([
   "es-module/test-require-module-tla-retry-import.js",
   "es-module/test-require-module-tla-retry-require.js",
   "es-module/test-require-module-tla-unresolved.js",
+  "es-module/test-require-module-twice.js",
+  "es-module/test-require-module.js",
   "es-module/test-typescript-eval.mjs",
   "es-module/test-wasm-memory-out-of-bound.js",
   "ffi/test-ffi-module.js",
@@ -719,6 +739,7 @@ const runsAsNode = new Set([
   "parallel/test-blob.js",
   "parallel/test-buffer-alloc.js",
   "parallel/test-buffer-constants.js",
+  "parallel/test-child-process-advanced-serialization-host-objects.js",
   "parallel/test-cli-bad-options.js",
   "parallel/test-cli-eval.js",
   "parallel/test-cli-node-options-disallowed.js",
@@ -744,6 +765,7 @@ const runsAsNode = new Set([
   "parallel/test-debugger-probe-script-throws.js",
   "parallel/test-debugger-probe-target-syntax-error.js",
   "parallel/test-debugger-watch-validation.js",
+  "parallel/test-debugger-probe-startup-disconnect.js",
   "parallel/test-dns-memory-error.js",
   "parallel/test-dotenv-edge-cases.js",
   "parallel/test-dotenv.js",
@@ -752,14 +774,19 @@ const runsAsNode = new Set([
   "parallel/test-errors-systemerror.js",
   "parallel/test-esm-loader-hooks-inspect-brk.js",
   "parallel/test-esm-loader-hooks-inspect-wait.js",
+  "parallel/test-eventtarget.js",
   "parallel/test-fastutf8stream-flush-sync.js",
   "parallel/test-force-repl-with-eval.js",
   "parallel/test-force-repl.js",
   "parallel/test-fs-access.js",
+  "parallel/test-fs-cp-async-special-files-in-tree.mjs",
+  "parallel/test-fs-cp-sync-dereference-nested-symlink.mjs",
   "parallel/test-fs-readdir-stack-overflow.js",
   "parallel/test-fs-rm.js",
   "parallel/test-fs-write-sigxfsz.js",
   "parallel/test-global.js",
+  "parallel/test-http-outgoing-destroyed.js",
+  "parallel/test-icu-env.js",
   "parallel/test-inspect-async-hook-setup-at-inspect.js",
   "parallel/test-inspector-async-hook-setup-at-inspect-brk.js",
   "parallel/test-inspector-async-stack-traces-set-interval.js",
@@ -768,8 +795,10 @@ const runsAsNode = new Set([
   "parallel/test-inspector.js",
   "parallel/test-internal-modules.js",
   "parallel/test-module-builtin-experimental.js",
+  "parallel/test-module-builtin-policies.js",
   "parallel/test-module-circular-dependency-warning.js",
   "parallel/test-module-loading-deprecated.js",
+  "parallel/test-module-loading-globalpaths.js",
   "parallel/test-module-main-fail.js",
   "parallel/test-module-main-preserve-symlinks-fail.js",
   "parallel/test-navigator.js",
@@ -803,6 +832,7 @@ const runsAsNode = new Set([
   "parallel/test-sqlite-session.js",
   "parallel/test-sqlite.js",
   "parallel/test-stack-size-limit.js",
+  "parallel/test-startup-empty-regexp-statics.js",
   "parallel/test-stdin-script-child.js",
   "parallel/test-throw-error-with-getter-throw-traced.mjs",
   "parallel/test-throw-undefined-or-null-traced.mjs",
@@ -842,8 +872,11 @@ const runsAsNode = new Set([
   "sequential/test-watch-mode-watch-flags.mjs",
   "sequential/test-watch-mode-worker.mjs",
   "sequential/test-watch-mode.mjs",
+  "test-runner/test-output-abort-runs-after-hook.mjs",
   "test-runner/test-output-arbitrary-output-colored.mjs",
+  "test-runner/test-output-coverage-failure.mjs",
   "test-runner/test-output-default-output.mjs",
+  "test-runner/test-output-dot-reporter.mjs",
   "test-runner/test-output-eval-dot.mjs",
   "test-runner/test-output-eval-spec.mjs",
   "test-runner/test-output-eval-tap.mjs",
@@ -851,11 +884,17 @@ const runsAsNode = new Set([
   "test-runner/test-output-hooks-spec-reporter.mjs",
   "test-runner/test-output-hooks.mjs",
   "test-runner/test-output-junit-empty-diagnostic.mjs",
+  "test-runner/test-output-output-cli.mjs",
+  "test-runner/test-output-output.mjs",
   "test-runner/test-output-source-mapped-locations.mjs",
+  "test-runner/test-output-spec-reporter-cli.mjs",
+  "test-runner/test-output-spec-reporter.mjs",
+  "test-runner/test-output-test-runner-plan-timeout.mjs",
   "test-runner/test-output-test-runner-watch-spec.mjs",
   "test-runner/test-output-test-timeout-flag-with-test.mjs",
   "test-runner/test-output-test-timeout-flag.mjs",
   "test-runner/test-output-timeout-in-before-each.mjs",
+  "test-runner/test-output-unfinished-suite-async-error.mjs",
   "test-runner/test-run-watch-different-cwd-dependency.mjs",
   "test-runner/test-run-watch-different-cwd-rename.mjs",
   "wasi/test-wasi-worker-terminate.js",
@@ -875,7 +914,7 @@ function pathInNodeSuite(path: string): string {
 
 /** These skip without what test/js/node/tools/build-helpers.ts builds. */
 const needsNodeHelpers =
-  /test-(?:child-process-stdio-overlapped|permission-drop-addons|process-dlopen-error-message-crash|process-execve-no-args|vfs-addon)\.js$/;
+  /test-(?:child-process-stdio-overlapped|dlopen-binary|dlopen-binary-image-cleanup|permission-dlopen-binary|permission-drop-addons|process-dlopen-error-message-crash|process-execve-no-args|vfs-addon)\.js$/;
 
 /** These skip without a terminal. */
 const needsTerminal = /test-(?:repl-stdin-push-null|util-styletext)\.js$/;
@@ -893,13 +932,17 @@ const resolutionGatingFlags = new Set([
 
 /** Files of test/js/node/test that start a hundred processes or more. */
 const startsManyProcesses =
-  /\/test-(?:runner-(?:cli|cli-randomize|coverage|coverage-thresholds|flag-propagation|global-setup-teardown|reporters|run)|watch-mode|benchmark-node-bench-tools)\.m?js$/;
+  /\/test-(?:runner-(?:cli|cli-randomize|coverage|coverage-thresholds|flag-propagation|global-setup-teardown|reporters|run)|watch-mode|benchmark-node-bench-tools|icu-env)\.m?js$/;
 
 function getNodeParallelTestTimeout(testPath: string): number {
   if (options.step?.includes("-asan-") && startsManyProcesses.test(testPath)) return 180_000;
   if (testPath.endsWith("test-watch-mode.mjs")) return 60_000; // waits for some thirty restarts, one at a time
+  if (testPath.endsWith("test-icu-env.js")) return isCI ? 60_000 : 180_000; // starts some 130 processes, one at a time
   if (testPath.endsWith("test-runner-cli.js")) return 60_000; // runs the test runner dozens of times, one at a time
   if (isWindows && testPath.includes("test-inspector-exit-worker-in-wait-for-connection")) return 60_000; // the text itself sleeps 30 seconds on Windows
+  if (testPath.endsWith("test-common-wpt-allowed-rejections.js")) return 180_000; // starts dozens of processes, one at a time
+  if (testPath.includes("/test/wpt/")) return 180_000; // each runs a folder of Web Platform Tests
+  if (testPath.includes("/test/pummel/")) return 180_000; // Node gives this folder six times its timeout
   if (testPath.includes("test-dns")) return 60_000;
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;
@@ -1789,8 +1832,23 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   if (!failedResults.length) {
     await Promise.all(beforeFirstTest);
 
+    // These skip without ESLint. The other files still run if it cannot be installed.
+    const needsESLint = (path: string) => isNodeTest(path) && basename(path).startsWith("test-eslint-");
+    let eslintInstallError: string | undefined;
+    if (!isQuiet && tests.some(needsESLint)) {
+      total++;
+      const install = await runTest("test/js/node/tools/eslint/package.json", () =>
+        spawnBunInstall(execPath, {
+          args: ["install", "--frozen-lockfile", "--ignore-scripts"],
+          cwd: join(testsPath, "js/node/tools/eslint"),
+        }),
+      );
+      if (!install?.ok) eslintInstallError = `installing ESLint failed: ${install?.error}`;
+    }
+
     const runOneTest = async (testPath: string, concurrent: boolean, saysDuration = false) => {
       await awaitNapiPrebuild(testPath);
+      const eslintError = needsESLint(testPath) ? eslintInstallError : undefined;
       const absoluteTestPath = join(testsPath, testPath);
       const title = relative(cwd, absoluteTestPath).replaceAll(sep, "/");
       if (isNodeTest(testPath)) {
@@ -1831,7 +1889,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         if (isRunDriver && !title.includes("needs-test")) runWithBunTest = false;
         if (needsNodeRunner.has(title.slice("test/js/node/test/".length))) runWithBunTest = false;
         // node:test has two implementations: Node's runner in a plain script, and one on bun:test under `bun test`.
-        const asNode = runsAsNode.has(title.slice("test/js/node/test/".length));
+        const asNode = runsAsNode.has(title.slice("test/js/node/test/".length)) || title.includes("/test/wpt/");
         const subcommands =
           !runWithBunTest || asNode ? ["run"] : testContent.includes("bun:test") ? ["test"] : ["run", "test"];
         const env: SpawnEnv = {
@@ -1846,7 +1904,11 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           // As Node's tools/test.py sets it. Without it, these files run subtests at once that share a file or race a clock.
           env.TEST_PARALLEL = /\/test\/(?:sequential|abort)\//.test(pathInNodeSuite(title)) ? "0" : "1";
         }
-        if (/test-util-styletext|test-console-tty-colors|test-util-debug\.js|test-repl-colors/.test(title)) {
+        if (
+          /test-util-styletext|test-console-tty-colors|test-util-debug\.js|test-repl-colors|test-output-.*-color(?:-tty)?\.mjs/.test(
+            title,
+          )
+        ) {
           // These assert node's own color decisions against a TTY, so they need a
           // color-capable environment they can then override per case. Drop the forced
           // settings above, spawnBun's FORCE_COLOR, and CI (which resolves to "no color"
@@ -1917,7 +1979,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
                 // These abort a child on purpose.
                 disableCoreFiles:
                   !isWindows &&
-                  (crashesIntentionally || /js\/node\/test\/(?:abort\/|report\/test-report-fatalerror-)/.test(title)),
+                  (crashesIntentionally ||
+                    /js\/node\/test\/(?:abort\/|pummel\/test-heap|report\/test-report-fatalerror-)/.test(title)),
                 env: {
                   ...env,
                   // test/common/tmpdir.js derives `.tmp.${TEST_SERIAL_ID}` from this;
@@ -1932,6 +1995,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             if (result.ok && subcommands[1]) result = await spawnSubcommand(subcommands[1]);
             if (nodeHelpersError && needsNodeHelpers.test(title)) {
               result = { ...result, ok: false, error: nodeHelpersError };
+            }
+            if (eslintError) {
+              result = { ...result, ok: false, error: eslintError };
             }
             const { ok, error, stdout, crashes, exitCode, signalCode, duration } = result;
             const mb = 1024 ** 3;
@@ -1952,6 +2018,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             };
           },
           concurrent,
+          eslintError ? 1 : undefined,
         );
       } else {
         let attempt = 0;
@@ -3612,8 +3679,9 @@ function isJavaScriptTest(path: string): boolean {
   return isJavaScript(path) && /\.test|spec\./.test(basename(path));
 }
 
+// wpt/test-compression.js needs the .webm of fixtures/wpt/media, which is not here.
 const nodeSuites =
-  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|report|test-runner|trace_events|wasi)\/test-[^/]+$/;
+  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|pummel|report|test-runner|test426|trace_events|wasi|wpt(?!\/test-compression\.js))\/test-[^/]+$/;
 
 function isNodeTest(path: string): boolean {
   // Do not run node tests on macOS x64 in CI, those machines are slow and expensive.

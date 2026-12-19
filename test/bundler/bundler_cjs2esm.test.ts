@@ -123,7 +123,7 @@ describe("bundler", () => {
           "/test.js": `import { bad, foo } from "./out.js"; console.log(bad, foo);`,
         },
         ...options,
-        cjs2esm: true,
+        cjs2esm: !minify,
         run: { file: "/test.js", stdout: "undefined bar" },
       });
     }
@@ -145,6 +145,20 @@ describe("bundler", () => {
       });
     }
   }
+  itBundled("cjs2esm/AmbiguousBadNameIsLeftOut", {
+    files: {
+      "/entry.js": `export * from "./star.js"; import * as ns from "./star.js"; console.log(Object.keys(ns).join());`,
+      "/star.js": `export * from "./a.js"; export * from "./b.js";`,
+      "/a.js": `export { bad, foo } from "./bar.cjs";`,
+      "/b.js": `export { bad, foo } from "./bar.cjs";`,
+      "/bar.cjs": `exports.foo = "bar";`,
+    },
+    runtimeFiles: {
+      "/test.js": `import * as out from "./out.js"; console.log(Object.keys(out).join());`,
+    },
+    cjs2esm: true,
+    run: { file: "/test.js", stdout: "foo\nfoo" },
+  });
   itBundled("cjs2esm/ExportsFunction", {
     files: {
       "/entry.js": /* js */ `

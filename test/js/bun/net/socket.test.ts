@@ -10065,3 +10065,71 @@ it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver",
   expect(stdout).toBe("true served served served received received\n");
   expect(exitCode).toBe(0);
 });
+
+// The server has input that it hasn't read, and output on its way to a client that doesn't read yet.
+describe.skipIf(isWindows)("closing a socket with unread input keeps what is on its way", () => {
+  const output = Buffer.alloc(200_000, "x");
+
+  it.each([
+    ["a running child that has its fd goes on writing", "running", "answer"],
+    ["a child that had its fd has exited", "exited", "answer"],
+    ["the program has only read its fd", "none", ""],
+  ])("%s", async (_, state, answer) => {
+    const script = `for await (const _ of Bun.stdin.stream()); process.stdout.write("answer");`;
+    const closed = Promise.withResolvers<Bun.Subprocess<"pipe", number, "inherit"> | undefined>();
+    const close = async (socket: Bun.Socket) => {
+      expect(socket.write(output)).toBe(output.length);
+      const fd = (socket as any).fd as number;
+      expect(fd).toBeGreaterThan(2);
+      let child: Bun.Subprocess<"pipe", number, "inherit"> | undefined;
+      if (state !== "none") {
+        child = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdio: ["pipe", fd, "inherit"] });
+      }
+      if (state === "exited") {
+        child!.stdin.end();
+        await child!.exited;
+      }
+      socket.end();
+      closed.resolve(child);
+    };
+    using listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open(socket) {
+          socket.pause();
+          setTimeout(() => close(socket).catch(closed.reject), 50);
+        },
+        data() {},
+      },
+    });
+    const received = Promise.withResolvers<string>();
+    let text = "";
+    const client = await Bun.connect({
+      hostname: "127.0.0.1",
+      port: listener.port,
+      socket: {
+        open(socket) {
+          socket.pause();
+          socket.write("nobody reads this");
+        },
+        data(_, chunk) {
+          text += chunk.toString("latin1");
+        },
+        close() {
+          received.resolve(text);
+        },
+        error(_, error) {
+          received.reject(error);
+        },
+      },
+    });
+    const child = await closed.promise;
+    child?.stdin.end();
+    client.resume();
+    const all = await received.promise;
+    expect(all.length).toBe(output.length + answer.length);
+    expect(all.slice(output.length)).toBe(answer);
+    if (child) expect(await child.exited).toBe(0);
+  });
+});

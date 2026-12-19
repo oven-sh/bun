@@ -617,6 +617,7 @@ impl Subprocess {
         self.set_event_loop_timer_refd(false);
 
         jsc_vm.on_subprocess_exit(&self.process);
+        jsc_vm.rare_data().forget_fds_of_child(self.pid());
 
         if self.terminal_kind == TerminalKind::Inline
             && !this_jsvalue.is_empty()

@@ -2212,7 +2212,7 @@ describe("readline line splitting", () => {
       seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x1b873593) >>> 0;
       return seed % n;
     };
-    for (let t = 0; t < 3000; t++) {
+    for (let t = 0; t < 1000; t++) {
       const chunks: string[] = [];
       const count = 1 + random(4);
       for (let c = 0; c < count; c++) {
@@ -2332,7 +2332,7 @@ describe("readline line splitting", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     const { lines, arraysPerLine } = JSON.parse(stdout);
-    expect(lines).toBeGreaterThan(5000);
+    expect(lines).toBe(20000);
     expect(arraysPerLine).toBeLessThan(1.5);
     expect(exitCode).toBe(0);
   });

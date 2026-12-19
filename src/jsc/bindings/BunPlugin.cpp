@@ -10124,11 +10124,16 @@ JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)
     return mock && mock->state == Zig::JSModuleMock::State::Settled ? mock->result.get() : nullptr;
 }
 
-bool isESModulePatchedByMockModule(JSC::JSModuleLoader* loader, const String& key, JSC::JSObject* moduleMock)
+bool isESModulePatchedByMockModule(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const String& key, JSC::JSObject* moduleMock)
 {
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
     auto* mock = dynamicDowncast<Zig::JSModuleMock>(moduleMock);
     // jest.mock() and vi.mock() patch a module only to reach its importers: as in Jest, require() gets what the factory returned.
     if (!mock || mock->function != Zig::ModuleMockFunction::MockModule)
+        return false;
+    // require() of most builtins takes another path, which returns what the factory returned, so the others do too.
+    if (Zig::isBuiltinModuleKey(key))
         return false;
     // Until its own patch lands, a mock has the namespace object that the mock before it patched.
     if (!mock->patchedNamespace || mock->hasPendingPatch)
@@ -10138,8 +10143,14 @@ bool isESModulePatchedByMockModule(JSC::JSModuleLoader* loader, const String& ke
     auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
     if (cyclic && (cyclic->status() != JSC::CyclicModuleRecord::Status::Evaluated || cyclic->evaluationError()))
         return false;
-    auto* entry = loader->registryEntry(JSC::Identifier::fromString(loader->vm(), key));
-    return entry && entry->record() == record;
+    // An entry of another type is what an import with that type, such as "text", has made of the file.
+    auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, key));
+    if (!entry || entry->record() != record || entry->moduleType() != JSC::ScriptFetchParameters::Type::JavaScript)
+        return false;
+    // require() returns that export in place of the namespace object, and the patch of the other exports doesn't reach it.
+    auto moduleExports = record->resolveExport(globalObject, JSC::Identifier::fromString(vm, "module.exports"_s));
+    RETURN_IF_EXCEPTION(scope, false);
+    return moduleExports.type != JSC::AbstractModuleRecord::Resolution::Type::Resolved;
 }
 
 bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMock, JSC::JSValue defaultValue)

@@ -457,8 +457,7 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
         if (defaultValue && !defaultValue.isUndefined()) {
             bool isOfOriginal = moduleMock && Bun::hasDefaultOfOriginal(globalObject, moduleMock, defaultValue);
             RETURN_IF_EXCEPTION(scope, {});
-            if (!isOfOriginal)
-                return defaultValue;
+            return isOfOriginal ? JSValue(object) : defaultValue;
         }
     }
     return {};
@@ -549,14 +548,17 @@ static JSValue handleVirtualModuleResult(
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});
             }
-            if (!exports && wasModuleMock) {
+            if (!exports && wasModuleMock && !fetch.typeAttribute) {
                 JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, commonJSModule->moduleGraph());
                 RETURN_IF_EXCEPTION(scope, {});
+                bool isPatched = Bun::isESModulePatchedByMockModule(globalObject, loader, specifier->toWTFString(BunString::ZeroCopy), object);
+                RETURN_IF_EXCEPTION(scope, {});
                 // Like import(), require() then returns the namespace object of the loaded module, not the factory's object.
-                if (Bun::isESModulePatchedByMockModule(loader, specifier->toWTFString(BunString::ZeroCopy), object))
+                if (isPatched)
                     return jsNumber(-1);
-                exports = exportsObject;
             }
+            if (!exports && wasModuleMock)
+                exports = exportsObject;
             if (exports) {
                 commonJSModule->setExportsObject(exports);
                 commonJSModule->hasEvaluated = true;

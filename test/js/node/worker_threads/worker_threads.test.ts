@@ -714,6 +714,7 @@ describe.each(["bun", "node"])("node:console is the console of a worker as %s", 
        const bytes = Uint8Array.of(97, 98, 99);
        const written = imported.write("é", new DataView(bytes.buffer, 1, 1), bytes.buffer);
        bytes.fill(0);
+       process.stdout.write = text => imported.write(text);
        log(written);`,
       "true\nébabc6\n",
     ],

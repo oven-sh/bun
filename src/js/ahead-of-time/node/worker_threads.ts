@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4501df66db6ea13b261fc6c2496d1eb09371220f382f98c06e75c08ee14ffb57.
+// Written against that file with the SHA-256 aa3e6591e0f4434eeba0902664472232641c337b3104d298a78cd103c11ba892.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -203,9 +203,10 @@ function setupWorkerStdio(stdio) {
   namespace.recordEnd = recordEnd;
   namespace.screenshot = screenshot;
   namespace[Symbol.asyncIterator] = console[Symbol.asyncIterator];
+  const writeToStream: Function = stdoutStream.write;
   namespace.write = function write(...chunks: (string | ArrayBufferView | ArrayBuffer)[]) {
     const bytes = Buffer.concat(chunks.map(toBytes));
-    stdoutStream.write(bytes);
+    writeToStream.$call(stdoutStream, bytes);
     return bytes.length;
   };
   namespace.Console = Console;

@@ -191,9 +191,10 @@ function setupWorkerStdio(stdio) {
   namespace.recordEnd = recordEnd;
   namespace.screenshot = screenshot;
   namespace[Symbol.asyncIterator] = console[Symbol.asyncIterator];
+  const writeToStream: Function = stdoutStream.write;
   namespace.write = function write(...chunks: (string | ArrayBufferView | ArrayBuffer)[]) {
     const bytes = Buffer.concat(chunks.map(toBytes));
-    stdoutStream.write(bytes);
+    writeToStream.$call(stdoutStream, bytes);
     return bytes.length;
   };
   namespace.Console = Console;

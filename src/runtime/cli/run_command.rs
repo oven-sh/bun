@@ -1121,7 +1121,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         }
         if cli::node_options::is_node() {
             vm.transpiler.with_mut(|b| {
-                b.options.minify_syntax = false;
                 if !cli::node_options::process().flag("--strip-types") {
                     (bun_core::node_module_flags::NO_STRIP_TYPES)
                         .store(true, ::core::sync::atomic::Ordering::Relaxed);

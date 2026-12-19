@@ -3363,6 +3363,7 @@ impl VirtualMachine {
                 t.resolver.opts.restrict_require_extensions_to_node();
             }
             if pretends_to_be_node() {
+                t.options.minify_syntax = false;
                 t.resolver.opts.prefer_node_require_extensions();
             }
         });

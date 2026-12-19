@@ -3385,7 +3385,7 @@ pub mod bv2_impl {
             for (abs_path, key_loader, flags) in bare.chain(keyed) {
                 let server_target = self.transpiler.options.target;
                 // A module with a key loader is built by that loader in each graph.
-                let client_loader = key_loader.or(flags.html().then_some(Loader::Html));
+                let client_loader = key_loader.or_else(|| flags.html().then_some(Loader::Html));
 
                 struct TargetCheck {
                     should_dispatch: bool,

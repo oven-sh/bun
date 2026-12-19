@@ -452,9 +452,13 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
             if (!actualElement || !expectedElement)
                 return sparseArraySubsequence(globalObject, gcBuffer, cycles, scope, actualObject, actualPos, expectedObject, i);
             actualPos++;
+            if (actualElement == expectedElement) {
+                matched = true;
+                break;
+            }
             if (areDifferentNumbers(actualElement, expectedElement))
                 continue;
-            bool equal = actualElement == expectedElement || compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
+            bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
             RETURN_IF_EXCEPTION(scope, false);
             if (equal) {
                 matched = true;

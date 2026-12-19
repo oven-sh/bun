@@ -4921,16 +4921,34 @@ pub(crate) unsafe extern "C" fn Bun__loadEmbeddedSQLiteExtension(
         return EmbeddedSQLiteExtension::IsNotEmbedded;
     };
     // SAFETY: the caller's contract.
+    unsafe {
+        bun_removable_features::call_removable_or!(
+            SqliteExtensions,
+            ReturnDefault,
+            { EmbeddedSQLiteExtension::IsNotEmbedded },
+            load_embedded_sqlite_extension,
+            graph,
+            path,
+            entry_point,
+            load,
+            context,
+            unwritten
+        )
+    }
+}
+
+/// SAFETY: as `Bun__loadEmbeddedSQLiteExtension`.
+unsafe fn load_embedded_sqlite_extension(
+    graph: &bun_standalone_graph::Graph,
+    path: *const core::ffi::c_char,
+    entry_point: *const core::ffi::c_char,
+    load: LoadSQLiteExtension,
+    context: *mut c_void,
+    unwritten: &mut bun_core::String,
+) -> EmbeddedSQLiteExtension {
+    // SAFETY: the caller's contract.
     let path = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
-    let written = bun_removable_features::call_removable_or!(
-        SqliteExtensions,
-        ReturnDefault,
-        { Ok(None) },
-        write_embedded_sqlite_extension,
-        graph,
-        path
-    );
-    let written = match written {
+    let written = match write_embedded_sqlite_extension(graph, path) {
         Ok(Some(written)) => written,
         Ok(None) => return EmbeddedSQLiteExtension::IsNotEmbedded,
         Err(err) => {

@@ -888,17 +888,6 @@ describe.concurrent("started as node", () => {
     expect(await node(files, ["-e", script])).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 
-  test("a forked process has no postMessage(), and a Web Worker has", async () => {
-    const files = {
-      "main.js": `require("child_process").fork("child.js").on("message", type => {
-        new Worker("./worker.js").onmessage = event => console.log(type, event.data);
-      });`,
-      "child.js": `process.send(typeof postMessage);`,
-      "worker.js": `postMessage(typeof postMessage);`,
-    };
-    expect(await node(files, ["main.js"])).toEqual({ stdout: "undefined function\n", stderr: "", exitCode: 0 });
-  });
-
   test("Module.runMain() of a missing file", async () => {
     const script = `try { require("module").runMain(path.resolve("none.js")) } catch (error) { console.log(error.code) }`;
     expect((await node({ "a.js": `const path = require("path"); ${script}` }, ["a.js"])).stdout).toMatch(

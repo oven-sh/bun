@@ -923,6 +923,8 @@ describe("bundler", () => {
       "/pkg/package.json": `{ "name": "pkg", "sideEffects": false }`,
     };
     const expectExportsObjectInSharedChunk = (api: BundlerTestBundleAPI) => {
+      // No chunk imports a binding from the chunk of a.js.
+      expect(jsFilesIn(api).filter(f => /from\s*"\.\/a\.js"/.test(api.readFile("/out/" + f)))).toEqual([]);
       if (minifyIdentifiers) return;
       api.expectFile("/out/a.js").not.toContain("var exports_d");
       expect(jsFilesIn(api).filter(f => api.readFile("/out/" + f).includes("var exports_d = {}"))).toHaveLength(1);

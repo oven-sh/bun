@@ -1,7 +1,7 @@
 use bun_collections::VecExt;
 use core::ffi::c_void;
 
-use crate::generated_bindgen::yaml_object::{ParseOptions, ParseOptionsArgument};
+use crate::generated_bindgen::yaml_object::ParseOptionsArgument;
 use bun_ast::{Expr, expr::Data as ExprData};
 use bun_collections::string_hash_map::EntryRef;
 use bun_collections::zig_hash_map::MapEntry;
@@ -1037,12 +1037,11 @@ pub(crate) fn parse<'a>(
                 reviver.to_js(),
             ));
         }
-        ParseOptionsArgument::Options(ParseOptions {
-            unique_keys: Some(false),
-        }) => DuplicateKeys::Allow,
-        ParseOptionsArgument::Options(_) | ParseOptionsArgument::Ignored(_) => {
-            DuplicateKeys::Reject
-        }
+        ParseOptionsArgument::Options(options) => match options.unique_keys {
+            Some(false) => DuplicateKeys::Allow,
+            Some(true) | None => DuplicateKeys::Reject,
+        },
+        ParseOptionsArgument::Ignored(_) => DuplicateKeys::Reject,
     };
     MarkedArgumentBuffer::new(|roots| {
         let mut pending = Vec::new();

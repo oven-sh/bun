@@ -2941,6 +2941,8 @@ struct KeyTable {
     slots: Vec<u32>,
     /// For each key of the list, 31 bits of its hash, and `MERGED` when it came from a `<<`.
     entries: Vec<u32>,
+    /// What the keys are hashed with once a document has made many of them share a hash, which it cannot do with this.
+    secret: Option<std::hash::RandomState>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3057,15 +3059,16 @@ impl KeyIndex {
         if self.table.slots.is_empty() {
             self.spill(list, tables);
         }
-        let KeyTable { slots, entries } = &mut self.table;
         // More keys than this would fill a table that 31 bits of a hash address.
-        let number = u32::try_from(entries.len() + 1).map_err(|_| AllocError)?;
+        let number = u32::try_from(self.table.entries.len() + 1).map_err(|_| AllocError)?;
         if number >= Self::MERGED >> 1 {
             return Err(AllocError);
         }
-        let tag = Self::entry(hash, KeySource::Written);
+        let tag = Self::entry(self.table.hash(key, hash), KeySource::Written);
+        let KeyTable { slots, entries, .. } = &mut self.table;
         let mask = slots.len() - 1;
         let mut at = tag as usize & mask;
+        let mut passed = 0;
         while slots[at] != 0 {
             let index = slots[at] as usize - 1;
             if entries[index] & !Self::MERGED == tag
@@ -3081,10 +3084,15 @@ impl KeyIndex {
                 return Ok(KeyPlace::Taken);
             }
             at = (at + 1) & mask;
+            passed += 1;
         }
-        slots[at] = number;
-        entries.push(Self::entry(hash, source));
-        if entries.len() * 2 > slots.len() {
+        if passed > KeyTable::FEW_SLOTS && self.table.is_crowded(passed) {
+            self.table.hash_with_secret(list);
+            return self.place_in_table(list, key, hash, source, tables);
+        }
+        self.table.slots[at] = number;
+        self.table.entries.push(tag | Self::entry(0, source));
+        if self.table.entries.len() * 2 > self.table.slots.len() {
             self.table.grow();
         }
         Ok(KeyPlace::New)
@@ -3095,6 +3103,7 @@ impl KeyIndex {
     fn spill(&mut self, list: &[G::Property], tables: &mut Vec<KeyTable>) {
         let mut table = tables.pop().unwrap_or_default();
         table.entries.clear();
+        table.secret = None;
         for (index, prop) in list.iter().enumerate() {
             let source = if self.merged & (1 << index) != 0 {
                 KeySource::Merged
@@ -3110,6 +3119,36 @@ impl KeyIndex {
 }
 
 impl KeyTable {
+    /// The hash of `key` in this table. `hash` is `yaml_key_name_hash(key)`.
+    #[inline]
+    fn hash(&self, key: &Expr, hash: u64) -> u64 {
+        match &self.secret {
+            None => hash,
+            Some(secret) => yaml_key_name_secret_hash(secret, key),
+        }
+    }
+
+    /// A lookup passes more slots than this only in a table of more than 64, or in a crowded one.
+    const FEW_SLOTS: usize = 48;
+
+    /// Whether `passed` is more slots in a row than a hash that spreads the keys leaves taken, with half of them free.
+    #[cold]
+    fn is_crowded(&self, passed: usize) -> bool {
+        self.secret.is_none() && passed > 8 * self.slots.len().ilog2() as usize
+    }
+
+    /// Hashes every key again, with a secret. A document can give its keys one `yaml_key_name_hash`, and a lookup then passes them all.
+    #[cold]
+    fn hash_with_secret(&mut self, list: &[G::Property]) {
+        let secret = std::hash::RandomState::new();
+        for (entry, prop) in self.entries.iter_mut().zip(list) {
+            let hash = (prop.key.as_ref()).map_or(0, |key| yaml_key_name_secret_hash(&secret, key));
+            *entry = KeyIndex::entry(hash, KeySource::Written) | (*entry & KeyIndex::MERGED);
+        }
+        self.secret = Some(secret);
+        self.fill_slots(self.slots.len());
+    }
+
     #[cold]
     fn grow(&mut self) {
         self.fill_slots(self.slots.len() * 2);
@@ -3168,57 +3207,33 @@ fn yaml_scalar_key_name<'a>(key: &'a Expr, buf: &'a mut [u8; 124]) -> Option<&'a
     }
 }
 
-#[inline(always)]
-fn yaml_fold(a: u64, b: u64) -> u64 {
-    let product = u128::from(a) * u128::from(b);
-    (product as u64) ^ ((product >> 64) as u64)
-}
-
-#[inline(always)]
-fn yaml_name_hash(name: &[u8]) -> u64 {
-    let len = name.len();
-    let (head, tail) =
-        if let (Some(head), Some(tail)) = (name.first_chunk::<8>(), name.last_chunk::<8>()) {
-            if len > 16 {
-                return bun_wyhash::hash(name);
-            }
-            (u64::from_le_bytes(*head), u64::from_le_bytes(*tail))
-        } else if let (Some(head), Some(tail)) = (name.first_chunk::<4>(), name.last_chunk::<4>()) {
-            (
-                u64::from(u32::from_le_bytes(*head)),
-                u64::from(u32::from_le_bytes(*tail)),
-            )
-        } else if let (Some(&first), Some(&last)) = (name.first(), name.last()) {
-            (
-                u64::from(first) | (u64::from(name[len / 2]) << 8),
-                u64::from(last),
-            )
-        } else {
-            (0, 0)
-        };
-    yaml_fold(
-        head ^ 0x2d35_8dcc_aa6c_78a5,
-        tail ^ 0x8bb8_4b93_962e_acc9 ^ len as u64,
-    )
-}
-
 /// Equal for keys that `yaml_key_name_eql` says are equal.
 #[inline(always)]
 fn yaml_key_name_hash(key: &Expr) -> u64 {
     if let ast::ExprData::EString(s) = &key.data {
         debug_assert!(s.is_utf8() && s.next.is_none());
-        return yaml_name_hash(s.data.slice());
+        return bun_wyhash::hash(s.data.slice());
     }
     yaml_non_string_key_name_hash(key)
 }
 
 #[inline(never)]
 fn yaml_non_string_key_name_hash(key: &Expr) -> u64 {
-    if let Some(id) = collection_id(key) {
-        return yaml_fold(id as u64, 0x9e37_79b9_7f4a_7c15);
-    }
     let mut buf = [0u8; 124];
-    yaml_scalar_key_name(key, &mut buf).map_or(u64::MAX, yaml_name_hash)
+    match yaml_scalar_key_name(key, &mut buf) {
+        Some(name) => bun_wyhash::hash(name),
+        None => bun_wyhash::hash(&collection_id(key).unwrap_or(0).to_ne_bytes()),
+    }
+}
+
+/// As `yaml_key_name_hash`, but what it is for a key cannot be known from the key.
+fn yaml_key_name_secret_hash(secret: &std::hash::RandomState, key: &Expr) -> u64 {
+    use core::hash::BuildHasher;
+    let mut buf = [0u8; 124];
+    match yaml_scalar_key_name(key, &mut buf) {
+        Some(name) => secret.hash_one(name),
+        None => secret.hash_one(collection_id(key)),
+    }
 }
 
 /// Whether two keys are one property: scalars that JavaScript gives one name (`1`, `"1"` and `0x1`), or one collection.
@@ -3378,36 +3393,39 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }
         }
 
-        let prop = G::Property {
+        if let MappingKeys::Names(index) = &mut props.keys {
+            return self.append_unique(index, &mut props.list, key, value);
+        }
+        props.list.push(Self::property(key, value));
+        Ok(())
+    }
+
+    fn property(key: Expr, value: Expr) -> G::Property {
+        G::Property {
             flags: E::own_key_property_flags(&key),
             key: Some(key),
             value: Some(value),
             ..Default::default()
-        };
-        if let MappingKeys::Names(index) = &mut props.keys {
-            return self.append_unique(index, &mut props.list, prop, &key);
         }
-        props.list.push(prop);
-        Ok(())
     }
 
-    /// Appends `prop` unless a written key names the property of `key`. One from a `<<` gives its place to `prop`.
+    /// Appends `key: value` unless a written key names the property of `key`. One from a `<<` gives its place.
     #[inline(never)]
     fn append_unique(
         &mut self,
         index: &mut KeyIndex,
         list: &mut G::PropertyList,
-        prop: G::Property,
-        key: &Expr,
+        key: Expr,
+        value: Expr,
     ) -> Result<(), ParseError> {
-        match index.place(list, key, KeySource::Written, &mut self.key_tables)? {
-            KeyPlace::New => list.push(prop),
-            KeyPlace::Overrides(merged) => list[merged] = prop,
+        match index.place(list, &key, KeySource::Written, &mut self.key_tables)? {
+            KeyPlace::New => list.push(Self::property(key, value)),
+            KeyPlace::Overrides(merged) => list[merged] = Self::property(key, value),
             KeyPlace::Taken => {
                 if let Ok(start) = usize::try_from(key.loc.start) {
                     self.token.start = Pos::from(start);
                 }
-                self.duplicate_key = Some(*key);
+                self.duplicate_key = Some(key);
                 return Err(ParseError::DuplicateKey);
             }
         }

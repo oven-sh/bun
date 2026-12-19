@@ -2996,6 +2996,59 @@ config:
         expect(() => YAML.parse(mapping(0, false) + "k3: again\n")).toThrow(duplicateKey);
       });
 
+      // Such keys share a slot of the index at every size of it, and each lookup would pass all of them.
+      describe("keys that are written to have one hash", () => {
+        // wyhash reads the bytes 0 to 4 and 8 to 12 of a key of 16 as one word. This is the word that makes it ignore the rest.
+        const head = Buffer.from("d17e03e7", "hex");
+        const middle = Buffer.from("db28b4a0", "hex");
+        const key = (i: number) => {
+          const rest = i.toString(16).padStart(8, "0");
+          return Buffer.concat([head, Buffer.from(rest.slice(0, 4)), middle, Buffer.from(rest.slice(4))]);
+        };
+        const mapping = (count: number, indent = "") =>
+          Array.from({ length: count }, (_, i) => [Buffer.from(indent), key(i), Buffer.from(`: ${i}\n`)]).flat();
+
+        test("have one hash", () => {
+          expect(new Set(Array.from({ length: 100 }, (_, i) => Bun.hash.wyhash(key(i)))).size).toBe(1);
+        });
+
+        // When every lookup passes every key, a release build takes 17 seconds for 80,000 keys.
+        test("a mapping of them is parsed in linear time", () => {
+          const count = isDebug || isASAN ? 10_000 : 80_000;
+          const value = YAML.parse(Buffer.concat(mapping(count))) as object;
+          expect(Object.keys(value)).toHaveLength(count);
+          expect(Object.values(value).every((value, i) => value === i)).toBe(true);
+        });
+
+        test.each([17, 100, 1000])("a duplicate among %d of them is found", count => {
+          const lines = mapping(count);
+          for (const again of [0, 15, 16, count >> 1, count - 1]) {
+            const input = Buffer.concat([...lines, key(again), Buffer.from(": again\n")]);
+            expect(() => YAML.parse(input)).toThrow(duplicateKey);
+            expect(Object.keys(YAML.parse(input, { uniqueKeys: false }) as object)).toHaveLength(count);
+          }
+          const input = Buffer.concat([...lines, key(count), Buffer.from(": once\n")]);
+          expect(Object.keys(YAML.parse(input) as object)).toHaveLength(count + 1);
+        });
+
+        test("a key that overrides a merged one of them", () => {
+          const count = 1000;
+          const base = [Buffer.from("base: &base\n"), ...mapping(count, "  ")];
+          const own = [Buffer.from("own:\n  <<: *base\n")];
+          const written = [0, 15, 16, 500, 999].flatMap(i => [Buffer.from("  "), key(i), Buffer.from(": written\n")]);
+          const input = Buffer.concat([...base, ...own, ...written]);
+          const values = Object.values((YAML.parse(input) as any).own);
+          expect(values).toHaveLength(count);
+          expect(values.filter(value => value === "written")).toHaveLength(5);
+          for (const again of [0, 500, 999]) {
+            const twice = Buffer.concat([input, Buffer.from("  "), key(again), Buffer.from(": again\n")]);
+            expect(() => YAML.parse(twice)).toThrow(duplicateKey);
+          }
+          const once = Buffer.concat([input, Buffer.from("  "), key(1), Buffer.from(": once\n")]);
+          expect(Object.values((YAML.parse(once) as any).own).filter(value => value === "once")).toHaveLength(1);
+        });
+      });
+
       test("a key that is a number, in a mapping of more than 16 keys", () => {
         const lines = Array.from({ length: 40 }, (_, i) => `${i}: ${i}`);
         expect(Object.keys(YAML.parse(lines.join("\n")) as object)).toHaveLength(40);

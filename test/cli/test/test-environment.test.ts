@@ -1710,7 +1710,19 @@ describe.concurrent("test environment", () => {
             await Bun.sleep(1);
           }, 60_000);`,
       });
-      const { stderr, exitCode } = await bunTest(String(dir), flag, "--timeout=50");
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", flag, "--timeout=50"],
+        cwd: String(dir),
+        env: { ...bunEnv, NODE_PATH: undefined },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 45_000,
+        killSignal: "SIGKILL",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (!summary(stderr)) {
+        throw new Error(`bun test ${flag} did not get to its summary. It printed:\n${stdout}\n${stderr}`);
+      }
       expect(stderr).toContain("error: The test environment did not finish closing within 50ms");
       expect(summary(stderr)).toEqual(["2 pass", "0 fail", "1 error"]);
       expect(exitCode).toBe(1);

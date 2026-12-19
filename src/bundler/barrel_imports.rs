@@ -117,8 +117,8 @@ fn apply_barrel_optimization_impl<'a>(
     };
     // An import that came after the start of the parse can have found side effects.
     let found = this.graph.input_files.items_side_effects()[source_index as usize];
-    let is_side_effects_false = result.side_effects.merged_with(found)
-        == bun_ast::SideEffects::NoSideEffectsPackageJson;
+    let is_side_effects_false =
+        result.side_effects.merged_with(found) == bun_ast::SideEffects::NoSideEffectsPackageJson;
     if !is_explicit && !is_side_effects_false {
         return Ok(());
     }

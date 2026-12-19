@@ -13,6 +13,7 @@ use bun_ast::flags;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as js_ast, B, Binding, E, Expr, G, S, Stmt};
 use bun_collections::VecExt;
+use bun_core::node_module_flags::pretends_to_be_node;
 
 // `ListManaged(Stmt)` in the parser is arena-backed (`p.arena`).
 type StmtList<'bump> = BumpVec<'bump, Stmt>;
@@ -2230,6 +2231,42 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// `typeof Enum["Previous"] === "number" ? Enum["Previous"] + 1 : undefined`
+    #[cold]
+    fn enum_value_after(p: &mut Self, enum_ref: Ref, previous: &'a [u8], loc: js_ast::Loc) -> Expr {
+        let read_previous = |p: &mut Self| {
+            p.record_usage(enum_ref);
+            let index = E::Index {
+                target: Expr::init_identifier(enum_ref, loc),
+                index: p.new_expr(E::String::init_re_encode_utf8(previous, p.arena), loc),
+                optional_chain: None,
+                is_import_property_use: false,
+            };
+            p.new_expr(index, loc)
+        };
+        let type_of = E::Unary {
+            op: js_ast::OpCode::UnTypeof,
+            value: read_previous(p),
+            flags: E::UnaryFlags::empty(),
+        };
+        let is_number = E::Binary {
+            op: js_ast::OpCode::BinStrictEq,
+            left: p.new_expr(type_of, loc),
+            right: p.new_expr(E::String::init(b"number"), loc),
+        };
+        let plus_one = E::Binary {
+            op: js_ast::OpCode::BinAdd,
+            left: read_previous(p),
+            right: p.new_expr(E::Number::new(1.0), loc),
+        };
+        let value = E::If {
+            test: p.new_expr(is_number, loc),
+            yes: p.new_expr(plus_one, loc),
+            no: p.new_expr(E::Undefined {}, loc),
+        };
+        p.new_expr(value, loc)
+    }
+
     fn s_enum(
         p: &mut Self,
         stmts: &mut StmtList<'a>,
@@ -2271,6 +2308,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // previous value if the previous value is numeric. Otherwise values
         // without initializers are initialized to undefined.
         let mut next_numeric_value: Option<f64> = Some(0.0);
+        let mut previous_name: &'a [u8] = b"";
 
         let mut value_exprs: BumpVec<'a, Expr> = BumpVec::with_capacity_in(values.len(), p.arena);
 
@@ -2349,9 +2387,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 p.ref_to_ts_namespace_member
                     .insert(value.ref_, js_ast::ts::Data::EnumNumber(num));
+            } else if p.options.features.commonjs_at_runtime && pretends_to_be_node() {
+                // `node` folds fewer initializers than `bun run`, whose values `--aot` has to match.
+                value.value = Some(Self::enum_value_after(
+                    p,
+                    data.arg,
+                    previous_name,
+                    value.loc,
+                ));
             } else {
                 value.value = Some(p.new_expr(E::Undefined {}, value.loc));
             }
+            previous_name = name;
 
             let is_assign_target =
                 p.options.features.minify_syntax && js_lexer::is_identifier(name);

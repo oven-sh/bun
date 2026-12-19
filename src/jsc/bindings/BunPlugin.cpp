@@ -3442,6 +3442,7 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    mock->namespaceForRequire.clear();
     JSObject* exports = mock->result.get();
     auto* commonJSExports = dynamicDowncast<Bun::JSCommonJSModule>(exports);
     String specifier = mock->specifier->value(globalObject);
@@ -3621,7 +3622,8 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
     }
     bool canRequireReturnIt = moduleNamespaceObject && canRequireReturnPatchedNamespace(globalObject, mock, moduleNamespaceObject);
     RETURN_IF_EXCEPTION(scope, );
-    mock->namespaceForRequire.setMayBeNull(vm, mock, canRequireReturnIt ? moduleNamespaceObject : nullptr);
+    if (canRequireReturnIt)
+        mock->namespaceForRequire.set(vm, mock, moduleNamespaceObject);
 
     if (auto* moduleObject = loaded.commonJSModule) {
         // A getter above may have evicted it, and a patch on an evicted module could never be undone.

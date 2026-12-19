@@ -3890,41 +3890,71 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
     );
   });
 
-  test.each(isolationFlags)(
-    "returns the module that a preload has mocked, until a reset undoes the patch %j",
-    async args => {
-      await expectFixturesToPass(
-        {
-          ...files,
-          "preload.ts": `
+  test.each(isolationFlags)("returns the module that a preload has mocked, while it has the patch %j", async args => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "displaced.ts": dep,
+        "unmocked.ts": dep,
+        "read-once.ts": dep,
+        "preload.ts": `
           import { mock } from "bun:test";
           import * as dep from "./dep";
-          globalThis.dep = dep;
+          import * as displaced from "./displaced";
+          import * as unmocked from "./unmocked";
+          import * as patchedOnce from "./read-once";
+          let reads = 0;
+          const readOnce = {
+            get a() {
+              if (reads++) throw new Error("read again");
+              return "mocked-a";
+            },
+          };
+          Object.assign(globalThis, { dep, displaced, unmocked, patchedOnce, readOnce });
           mock.module("./dep", () => ({ a: "mocked-a" }));
+          mock.module("./displaced", () => ({ a: "mocked-a" }));
+          mock.module("./unmocked", () => ({ a: "mocked-a" }));
+          mock.module("./read-once", () => readOnce);
         `,
-          "1.test.ts": `
-          import { expect, jest, test } from "bun:test";
+        "1.test.ts": `
+          import { expect, mock, test, vi } from "bun:test";
           test("returns the preload's", () => {
             expect(require("./dep")).toBe(dep);
             expect([dep.a, dep.b]).toEqual(["mocked-a", "real-b"]);
+          });
+          test("this file ends the patches of three of the preload's mocks", () => {
+            mock.module("./displaced", () => ({ a: "mocked-again" }));
+            vi.doUnmock("./unmocked");
+            mock.module("./read-once", () => ({ a: "mocked-again" }));
+            expect([displaced.a, unmocked.a, patchedOnce.a]).toEqual(["mocked-again", "real-a", "mocked-again"]);
+          });
+        `,
+        "2.test.ts": `
+          import { expect, jest, test } from "bun:test";
+          test.each(["displaced", "unmocked"])("returns the module that the preload's mock has patched again: %s", name => {
+            expect(require("./" + name)).toBe(globalThis[name]);
+            expect([globalThis[name].a, globalThis[name].b]).toEqual(["mocked-a", "real-b"]);
+          });
+          test("returns what the factory returned where that patch has failed", () => {
+            // With --isolate, the first patch is still there.
+            expect(require("./read-once")).toBe(patchedOnce.a === "mocked-a" ? patchedOnce : readOnce);
           });
           test("returns what the factory returns after jest.resetModules()", () => {
             jest.resetModules();
             expect({ ...require("./dep") }).toEqual({ a: "mocked-a" });
           });
         `,
-          "2.test.ts": `
+        "3.test.ts": `
           import { expect, test } from "bun:test";
           test("the next file gets the mock", () => {
             expect(require("./dep").a).toBe("mocked-a");
           });
         `,
-        },
-        3,
-        ["--preload", "./preload.ts", ...args],
-      );
-    },
-  );
+      },
+      7,
+      ["--preload", "./preload.ts", ...args],
+    );
+  });
 
   test.each(isolationFlags)("returns it after an async factory and after an unmock %j", async args => {
     await expectFixturesToPass(

@@ -129,6 +129,23 @@ console.log(most < 900, kept.length);`,
     expect(await run(cwd, "./main")).toBe("true 13001\n");
   });
 
+  // This only tells where transparent huge pages are set to "always", as on Debian.
+  test.each([[[]], [["--without", "inference"]]])(
+    "a small program takes no huge page, with %j",
+    async flags => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `import { readFileSync } from "node:fs";
+console.log(readFileSync("/proc/self/smaps", "utf8"));`,
+      });
+      await build(cwd, ...flags);
+      // Those of the tier lie above Bun's executable, in the low 4 GB.
+      const mappings = (await run(cwd, "./main")).split(/^(?=\w+-\w+ )/m).filter(text => /^[3-9a-f]\w{7}-/.test(text));
+      expect(mappings).not.toBeEmpty();
+      expect(mappings.filter(text => /^AnonHugePages: +[1-9]/m.test(text))).toEqual([]);
+    },
+    300_000,
+  );
+
   test.skipIf(!canJoinPages)(
     "huge pages that a rest has split are joined once they are full again",
     async () => {

@@ -272,7 +272,11 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
         && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE && getpagesize() <= MAX_SYSTEM_PAGE
         && header.heap_size <= HEAP_END - HEAP && offset + header.heap_offset + header.heap_size <= lseek(fd, 0, SEEK_END)
         && offset + SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= lseek(fd, 0, SEEK_END);
-    errno = isValid ? reserveAddresses() : ENOEXEC;
+    int refusal = isValid ? reserveAddresses() : ENOEXEC;
+    // Some systems make huge pages unasked, and little of the tables and the stack is ever touched.
+    if (!refusal)
+        madvise((P)LARGE_TABLES, HEAP - LARGE_TABLES, MADV_NOHUGEPAGE);
+    errno = refusal;
     bool isMapped = !errno
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
@@ -287,9 +291,10 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
     close(fd);
     if (failure)
         return failure;
-    madvise((P)LARGE_TABLES, sizeof(LargeTables), MADV_NOHUGEPAGE);
     program = header;
     choose_layout();
+    // Nor would a small heap fill one.
+    madvise((P)((HEAP + header.heap_size + MAX_SYSTEM_PAGE - 1) & -(u64)MAX_SYSTEM_PAGE), state.gap + 2 * HUGE_PAGE, MADV_NOHUGEPAGE);
     if (header.reads)
         plan_reads();
     if (ahead.file)

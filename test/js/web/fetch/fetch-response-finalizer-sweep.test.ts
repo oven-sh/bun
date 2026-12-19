@@ -141,3 +141,59 @@ test.skipIf(!isASAN)("a body that is still arriving outlives the realm that fetc
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 });
+
+test("a Response that is collected while its failing body aborts a pipeTo() destination leaves others alone", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      /* js */ `
+        let upstream;
+        const server = require("node:net").createServer(socket => {
+          upstream = socket;
+          socket.once("data", () => socket.write("HTTP/1.1 200 OK\\r\\nContent-Length: 100\\r\\n\\r\\n"));
+        });
+        await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+
+        const held = {};
+        const untouched = [];
+        const aborted = Promise.withResolvers();
+        async function pipe() {
+          held.response = await fetch("http://127.0.0.1:" + server.address().port);
+          held.clone = held.response.clone();
+          // start() never settles, so error() leaves it "erroring", and the pipe aborts it without a microtask.
+          const destination = new WritableStream({
+            start(controller) {
+              held.controller = controller;
+              return new Promise(() => {});
+            },
+          });
+          held.response.body.pipeTo(destination).catch(() => {});
+          held.controller.error(new Error("destination"));
+          held.controller.signal.addEventListener("abort", () => {
+            lockBodyAgainAndDrop();
+            Bun.gc(true);
+            for (let i = 0; i < 2000; i++) untouched.push(new Response("body"));
+            aborted.resolve();
+          });
+        }
+        function lockBodyAgainAndDrop() {
+          held.response.clone();
+          held.response.body;
+          held.response = null;
+        }
+        await pipe();
+        await new Promise(setImmediate);
+        upstream.destroy();
+        server.close();
+        await aborted.promise;
+        console.log(untouched.filter(response => response.bodyUsed).length);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});

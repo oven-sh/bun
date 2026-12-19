@@ -1226,6 +1226,14 @@ static bool seesCompiledModules(JSC::JSGlobalObject* globalObject, JSValue requi
     return Bun::hasCompiledModules() && moduleLoaderOfRequirer(globalObject, requirer) == globalObject->moduleLoader();
 }
 
+// A script that doesn't find a module in require.cache takes it as removed.
+static void didMissInRequireCache(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSModuleLoader* loader, const String& key)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    if (globalObject->onLoadPlugins.evictedHeldModules.contains(key) && loader == Bun::testFileModuleLoader(globalObject)) [[unlikely]]
+        Bun::didRemoveModuleInTest(globalObject, key);
+}
+
 // A key that is not an atom already names no module, and does not become one.
 static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* globalObject, JSValue keyValue, JSValue requirer)
 {
@@ -1238,7 +1246,10 @@ static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* glo
     if (!loader)
         return nullptr;
     auto* entry = loader->registryEntry(JSC::Identifier::fromUid(globalObject->vm(), atom.data));
-    return entry && isModuleEvaluated(entry->record()) ? entry->record() : nullptr;
+    if (entry && isModuleEvaluated(entry->record()))
+        return entry->record();
+    didMissInRequireCache(globalObject, loader, String { atom.data });
+    return nullptr;
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -1292,6 +1303,8 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globa
         if (mapKey.first == key.impl() && entry && !isModuleLoadSettled(entry.get()))
             return JSValue::encode(jsBoolean(false));
     }
+    didMissInRequireCache(globalObject, moduleLoader, key.string());
+    RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsBoolean(moduleLoader->removeEntry(key))); // takes the loader's cellLock itself
 }
 
@@ -1367,6 +1380,12 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject 
             keys.append(jsString(vm, key));
     };
     if (auto* loader = moduleLoaderOfRequirer(globalObject, callFrame->argument(0))) {
+        for (auto& key : copyToVector(defaultGlobalObject(globalObject)->onLoadPlugins.evictedHeldModules.keys())) {
+            if (loader->registryEntry(JSC::Identifier::fromString(vm, key)))
+                continue;
+            didMissInRequireCache(globalObject, loader, key);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         Bun::forEachModuleRegistrySpecifier(loader, [&](UniquedStringImpl* specifier, JSC::ModuleRegistryEntry* entry) {
             if (isModuleEvaluated(entry->record()) && !Bun::isRecordOfCompiledFile(entry->record()))
                 add(String { specifier });
@@ -4280,6 +4299,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     if (!useImportMap)
         RELEASE_AND_RETURN(scope, key.toPropertyKey(globalObject));
 
+    bool holdsForTestFile = globalObject->onLoadPlugins.testFile > 1 && loader == Bun::testFileModuleLoader(globalObject);
     WTF::String keyString;
     WTF::String queryOfFileURL;
     if (key.isString()) {
@@ -4295,8 +4315,11 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
                 chars = narrowed.span();
             }
             if (chars.data()) {
-                if (int index = ModuleLoader__builtinAliasIndex(chars.data(), chars.size()); index >= 0)
+                if (int index = ModuleLoader__builtinAliasIndex(chars.data(), chars.size()); index >= 0) {
+                    if (holdsForTestFile) [[unlikely]]
+                        Bun::holdModuleForTestFile(globalObject, Bun::builtinModuleKeys[index], String());
                     return Identifier::fromString(vm, Bun::builtinModuleKeys[index]);
+                }
             }
         }
         if (moduleName->startsWith("file://"_s)) {
@@ -4378,6 +4401,8 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         Bun::evictModuleThatNothingFetches(globalObject, resolvedKey);
         RETURN_IF_EXCEPTION(scope, {});
     }
+    if (holdsForTestFile) [[unlikely]]
+        Bun::holdModuleForTestFile(globalObject, resolved, referrerString, isImportStatement);
     // Only module mocks need these, and only the end of a test file is sure to clear them.
     if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
         globalObject->onLoadPlugins.keyOfImportCall = resolved;
@@ -4457,6 +4482,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
 
     auto sourceURL = sourceOrigin.url();
     String sourceOriginStringHolder;
+    String caller;
     int64_t referrerAsyncOrder = -1;
     if (sourceURL.isEmpty()) {
         sourceOriginStringHolder = String("."_s);
@@ -4467,6 +4493,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             ? JSC::Identifier::fromString(vm, sourceOriginStringHolder)
             : JSC::Identifier::fromString(vm, makeString(sourceOriginStringHolder, query));
         referrerAsyncOrder = loader->asyncEvaluationOrderForKey(referrerKey);
+        caller = referrerKey.string();
     } else if (sourceURL.protocol() == "builtin"_s) {
         ASSERT(sourceURL.string().startsWith("builtin://"_s));
         sourceOriginStringHolder = sourceURL.string().substringSharingImpl(10 /* builtin:// */);
@@ -4481,6 +4508,8 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     globalObject->onResolvePlugins.isResolvingImportCall = false;
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+    if (globalObject->onLoadPlugins.testFileHasMocked && !caller.isNull()) [[unlikely]]
+        Bun::noteImportCall(globalObject, loader, caller, key.string());
 
     // The loader runs a compiled CommonJS module to make its record.
     if (phase == JSC::ModulePhase::Source && Bun::hasCompiledModules()) [[unlikely]] {
@@ -4516,7 +4545,11 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             return imported;
     }
 
-    auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
+    JSC::JSPromise* result = nullptr;
+    if (!globalObject->onLoadPlugins.modulesGivenBack.isEmpty() && phase == JSC::ModulePhase::Evaluation && (!parameters || parameters->type() == JSC::ScriptFetchParameters::Type::JavaScript)) [[unlikely]]
+        result = Bun::importModuleGivenBack(globalObject, loader, key);
+    if (!result && !scope.exception())
+        result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }

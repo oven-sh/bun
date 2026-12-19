@@ -13,6 +13,8 @@ held | rerun-each-without-mock namespace-barrel collected cold | silent | late.r
 held | rerun-each-without-mock namespace-barrel collected warm | silent | late.run2:first | 14
 held | rerun-each-without-mock namespace-barrel kept cold | silent | late.run2:first | 14
 held | rerun-each-without-mock namespace-barrel kept warm | silent | late.run2:first | 14
+looped | require star-barrel jest.doMock unmock named-file-before | reported elsewhere | main:again | 10
+shared | require star-barrel jest.doMock unmock named-file-before | reported elsewhere | main:user | 18
 straight | default dependency mock.module reset | needless notice
 straight | default dependency vi.doMock reset named-file-before | needless notice
 straight | default dependency vi.doMock reset | needless notice
@@ -20,6 +22,8 @@ straight | default itself mock.module reset partial-factory namespace-file-after
 straight | default itself mock.module reset | needless notice
 straight | default itself vi.doMock reset named-file-before | needless notice
 straight | default itself vi.doMock reset | needless notice
+straight | default named-barrel mock.module unmock named-file-before | silent | main:again | 10
+straight | default namespace-barrel mock.module unmock named-file-before | silent | main:again | 10
 straight | default star-barrel vi.doMock reset required-again named-file-mocks-after spy-on-oldest | reported | other:@4 | 11
 straight | dynamic dependency jest.doMock reset namespace-file-mocks-before named-preload | needless notice
 straight | dynamic dependency mock.module reset | needless notice
@@ -28,6 +32,7 @@ straight | dynamic dependency vi.doMock reset | needless notice
 straight | dynamic itself mock.module reset | needless notice
 straight | dynamic itself vi.doMock reset named-file-before | needless notice
 straight | dynamic itself vi.doMock reset | needless notice
+straight | dynamic namespace-barrel jest.doMock unmock named-file-before | silent | main:again | 10
 straight | named dependency mock.module reset named-file-mocks-after named-preload helper | needless notice
 straight | named dependency mock.module reset | needless notice
 straight | named dependency vi.doMock reset async-factory namespace-file-mocks-after named-preload helper typescript | needless notice
@@ -36,16 +41,20 @@ straight | named dependency vi.doMock reset | needless notice
 straight | named itself mock.module reset | needless notice
 straight | named itself vi.doMock reset named-file-before | needless notice
 straight | named itself vi.doMock reset | needless notice
+straight | named named-barrel jest.doMock unmock named-file-before | silent | main:again | 10
 straight | named namespace-barrel mock.module reset async-factory namespace-file-after spy-on-oldest | needless notice
 straight | named namespace-barrel mock.module reset partial-factory required-again named-file-mocks-before named-preload arrows | needless notice
 straight | named namespace-barrel vi.mock reset async-factory named-file-before arrows | needless notice
+straight | named star-barrel jest.doMock unmock named-file-before | silent | main:again | 10
 straight | namespace dependency mock.module reset | needless notice
 straight | namespace dependency vi.doMock reset named-file-before | needless notice
 straight | namespace dependency vi.doMock reset | needless notice
 straight | namespace itself mock.module reset | needless notice
 straight | namespace itself vi.doMock reset named-file-before | needless notice
 straight | namespace itself vi.doMock reset | needless notice
+straight | namespace named-barrel mock.module unmock namespace-file-before | silent | main:again | 10
 straight | namespace named-barrel vi.mock reset async-factory required-again named-file-after namespace-preload arrows typescript | needless notice
+straight | namespace namespace-barrel jest.doMock unmock named-file-before | silent | main:again | 10
 straight | namespace namespace-barrel vi.doMock reset required-again namespace-file-after named-preload spy-on-newest typescript | reported | other:kept.again | 1
 straight | require dependency jest.doMock reset async-factory named-file-after spy-on-newest arrows typescript | needless notice
 straight | require dependency mock.module reset | needless notice
@@ -54,6 +63,8 @@ straight | require dependency vi.doMock reset | needless notice
 straight | require itself mock.module reset | needless notice
 straight | require itself vi.doMock reset named-file-before | needless notice
 straight | require itself vi.doMock reset | needless notice
+straight | require namespace-barrel mock.module unmock namespace-file-before | silent | main:again | 10
+straight | require star-barrel jest.doMock unmock named-file-before | silent | main:again | 10
 straight | unloaded dependency mock.module reset | needless notice
 straight | unloaded dependency vi.doMock reset named-file-before | needless notice
 straight | unloaded dependency vi.doMock reset | needless notice

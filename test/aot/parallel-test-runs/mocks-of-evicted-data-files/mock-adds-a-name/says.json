@@ -1,0 +1,6 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a name that the mock adds is there for an importer that ran before. `bun test` gives it undefined.",
+  "printed": ["sale runs 2", "a 2,2,", "b 2,2,", "sale runs cMock", "c cMock,cMock,fee", "d 2,2,"],
+  "tests": ["(pass) a", "(pass) b", "(pass) c", "(pass) d"],
+  "exitCode": 0
+}

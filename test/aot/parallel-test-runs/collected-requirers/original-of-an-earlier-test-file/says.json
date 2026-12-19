@@ -1,0 +1,6 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: the importer runs once more under a mock of a later test file.",
+  "printed": ["b tax", "sale runs tax fx", "c tax,fx,fx", "sale runs tax fxMock", "c tax,fxMock,fxMock"],
+  "tests": ["(pass) b", "(pass) c"],
+  "exitCode": 0
+}

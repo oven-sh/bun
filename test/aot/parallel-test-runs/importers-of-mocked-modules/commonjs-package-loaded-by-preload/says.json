@@ -1,0 +1,15 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: the importer of the mocked package comes back from before the mock. `bun test` runs it once more.",
+  "printed": [
+    "SAID kiln runs",
+    "SAID first runs",
+    "SAID second runs",
+    "SAID b real real",
+    "SAID second runs",
+    "SAID b real mock",
+    "SAID c real",
+    "SAID c real"
+  ],
+  "tests": ["(pass) b", "(pass) b", "(pass) c", "(pass) c"],
+  "exitCode": 0
+}

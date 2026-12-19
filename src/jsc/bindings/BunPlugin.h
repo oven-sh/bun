@@ -156,11 +156,71 @@ public:
         // Modules a preload loaded that the running test file evicted. Restored when the file ends.
         WTF::HashMap<String, JSC::Strong<JSC::JSCell>> evictedPreloadModules = {};
         WTF::HashMap<String, JSC::Strong<JSC::JSCell>> evictedPreloadCommonJSModules = {};
+        // These two also keep what a mock evicts although it ran before the mock. This is the test file that loaded it.
+        WTF::HashMap<String, unsigned> testFileOfKeptModules = {};
+        struct RequiredByKeptModule {
+            String key;
+            bool isByBody { false };
+            JSC::Strong<JSC::JSCell> instance;
+        };
+        WTF::HashMap<String, Vector<RequiredByKeptModule>> requiresOfKeptModules = {};
+        // The module object that says who required an ES module doesn't come back with it, so these need requiresOfModules.
+        WTF::HashSet<String> modulesGivenBack = {};
+        // What the running test file has loaded and run, except under one of its own mocks.
+        WTF::HashSet<String> modulesFromBeforeMocks = {};
+        // Who has called import() for a module while a mock of the running test file was in place. The loader keeps no such edge.
+        WTF::HashMap<String, WTF::HashSet<String>> importCallersUnderMocks = {};
+        // Those of a module that the test file has mocked, or that was evicted since.
+        WTF::HashSet<String> callersThatMayKeepMocks = {};
+        bool testFileHasMocked { false };
+        unsigned numberOfFetches { 0 };
+        unsigned numberOfFetchesBeforeLastMock { 0 };
         // Starts at 1 so that a missing testFileOfModule entry (0) means a preload fetched the module.
         unsigned testFile = 1;
         // The modules that have called mock.module(), vi.mock() and the like since the running test file started.
         WTF::HashSet<String> mockingModules = {};
         WTF::HashMap<String, unsigned> testFileOfModule = {};
+        // What has been imported or required since the running test file started, whichever file fetched it, and what the evicted ones among them import.
+        WTF::HashSet<String> modulesHeldByTestFile = {};
+        // Of those, what was asked for by import(), require() and the like. Then by import statements, with the module that has the statement.
+        WTF::HashSet<String> modulesRequestedByCalls = {};
+        // Those that the engine has yet to hear of.
+        WTF::Vector<String> modulesRequestedSinceMock = {};
+        Vector<std::pair<String, String>> modulesRequestedByStatements = {};
+        // Like loadedByImportActual, for what an earlier test file loaded.
+        WTF::HashSet<String> heldByImportActual = {};
+        // A mock of what an earlier test file loaded has its factory called at once. From what the factory asks for to the mocked module: it is held once that one is.
+        WTF::HashMap<String, String> modulesToHoldWith = {};
+        // By module, what it has required, and whether its body was first to. That an earlier test file called a function that did doesn't mean this one has.
+        WTF::HashMap<String, WTF::HashMap<String, bool>> requiresOfModules = {};
+        // A held module that a mock has evicted only because an earlier test file loaded it or one of its imports. Later mocks patch it too.
+        struct EvictedModule {
+            JSC::Strong<JSC::JSCell> record;
+            JSC::Strong<JSC::JSCell> commonJSModule;
+            // Like JSModuleMock::originalExports. If the record has live exports, their source before the patch.
+            JSC::Strong<JSC::JSObject> originalExports;
+            // It is a mock, or the test file has only asked for its mock.
+            bool lacksOriginal { false };
+            // It would have left the registry by now if the test file ran alone.
+            bool wasReset { false };
+            bool isUnderKeyOfOriginal { false };
+            // If the test file ran alone, it would have run before the mock.
+            bool hasRunForTestFile { false };
+        };
+        WTF::HashMap<String, Vector<EvictedModule, 1>> evictedHeldModules = {};
+        // Two modules can export one variable, and their mocks can end in any order.
+        struct PatchedVariable {
+            JSC::Strong<JSC::JSObject> moduleNamespace;
+            JSC::Identifier exportName;
+            // From before the first of the patches in place. Empty if it had no value yet.
+            JSC::Strong<JSC::Unknown> original;
+            // For each patch in place, the object that has what it overwrote, and under which name.
+            Vector<std::pair<JSC::Strong<JSC::JSObject>, JSC::Identifier>, 1> savedIn;
+            bool wasPatchedThroughEvictedModule { false };
+            bool wasChangedThroughEvictedModule { false };
+        };
+        // By environment and offset.
+        WTF::HashMap<std::pair<JSC::JSCell*, unsigned>, PatchedVariable> patchedVariables = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};
         // The compiled files that required a file that runs from source after it had loaded. The module object of that file only names the first one.
@@ -305,6 +365,17 @@ public:
         void clear()
         {
             clearKeepingBodyMocks();
+            requiresOfModules.clear();
+            modulesFromBeforeMocks.clear();
+            importCallersUnderMocks.clear();
+            callersThatMayKeepMocks.clear();
+            evictedPreloadModules.clear();
+            evictedPreloadCommonJSModules.clear();
+            testFileOfKeptModules.clear();
+            requiresOfKeptModules.clear();
+            modulesGivenBack.clear();
+            evictedHeldModules.clear();
+            patchedVariables.clear();
 #if ENABLE(AOT)
             bodyMocks.clear();
             bodyMocksByFile.clear();
@@ -457,6 +528,7 @@ class JSSourceCode;
 }
 
 namespace Bun {
+class JSCommonJSModule;
 JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock, Zig::BunPlugin::OnLoad::Matches& onLoad);
 JSC::JSValue findModuleMock(Zig::GlobalObject*, const BunString* specifier);
 // Returns null if the factory has settled or the generated ES module will call it (never when `synchronous`), else a promise for that.
@@ -499,7 +571,14 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* mod
 #endif
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
+void noteImportCall(Zig::GlobalObject*, JSC::JSModuleLoader*, const String& caller, const String& key);
+// The loader has no source for these. If a mock evicted the module before the import() got to it, the loader would fetch it again and could wait for a factory that waits for this import().
+JSC::JSPromise* importModuleGivenBack(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);
+// Not needed in the first test file.
+void holdModuleForTestFile(Zig::GlobalObject*, const String& key, const String& requester, bool isImportStatement = false);
+void didRemoveModuleInTest(Zig::GlobalObject*, const String& key);
+void willRequireInTest(Zig::GlobalObject*, JSCommonJSModule* requirer, const String& from, const String& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 // The name of the module that the loader makes of the file.
 String pathAndQueryOfFileURL(const URL&);

@@ -2,8 +2,8 @@
 
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
-use bun_ast::symbol::{Kind, follow_symbols};
-use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
+use bun_ast::symbol::{Kind, Use, follow_symbols};
+use bun_ast::{Expr, ExprData, OpCode, Part, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
@@ -157,6 +157,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// An ES module stores `exports.foo` on its namespace object unless a top-level statement declares the export, so
+    /// the parts that name it need that object.
+    pub(crate) fn use_exports_for_undeclared_names(&mut self, parts: &mut [Part]) {
+        for export in self.commonjs_named_exports.values() {
+            if !export.needs_decl {
+                continue;
+            }
+            for part in parts.iter_mut() {
+                let Some(uses) = part.symbol_uses.get(&export.loc_ref.ref_) else {
+                    continue;
+                };
+                let count = uses.count_estimate();
+                (part.symbol_uses)
+                    .get_or_put_value(self.exports_ref, Use::default())
+                    .value_ptr
+                    .merge(Use::unscoped(count));
+                self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate += count;
+            }
+        }
+    }
+
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
         // CommonJS that is written in TypeScript has "export" too, if only for its types.
@@ -212,6 +233,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             });
         let len = name.len() as i32;
         (!is_declared).then_some((name, Range { loc: root.loc, len }))
+    }
+
+    /// "exports.foo = ...", "exports[foo] = ..." and "module.exports.foo = ..."
+    pub(crate) fn note_store_on_exports_in_esm(&mut self, assign_target: Expr) {
+        if self.options.bundle
+            && !self.stores_on_exports_in_esm
+            && !self.is_control_flow_dead
+            && self.why_es_module().is_some()
+        {
+            let object = match assign_target.data {
+                ExprData::EDot(dot) => dot.target,
+                ExprData::EIndex(index) => index.target,
+                _ => return,
+            };
+            self.stores_on_exports_in_esm = self.root_of_exports(object).is_some();
+        }
+    }
+
+    /// Without names in `commonjs_named_exports`, something else uses the whole object. Only ES module output lists names.
+    pub(crate) fn may_store_on_exports(&self) -> bool {
+        self.stores_on_exports_in_esm
+            || (self.commonjs_named_exports.values().iter())
+                .any(|export| export.needs_decl && export.assign_count > 0)
+            || (self.commonjs_named_exports.count() == 0 && self.should_unwrap_common_js_to_esm())
     }
 
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."

@@ -826,7 +826,7 @@ static RefPtr<JSC::SourceProvider> commonJSProviderOfPluginContents(Zig::GlobalO
 {
     if (!pluginContents || globalObject->hasOverriddenModuleWrapper)
         return nullptr;
-    auto provider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program);
+    auto provider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, false, key);
     if (Bun::IsolatedModuleCache::canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
         Bun::IsolatedModuleCache::insert(globalObject->vm(), key, provider.get(), pluginContents);
     return RefPtr<JSC::SourceProvider>(WTF::move(provider));
@@ -1534,7 +1534,7 @@ static JSValue fetchESMSourceCode(
             if (waitsForOtherImports(globalObject, *specifier)) {
                 bool ignoreESModuleAnnotation = res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule;
                 if (!provider) {
-                    provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Program);
+                    provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Program, false, specifier->toWTFString(BunString::ZeroCopy));
                     if (useIsolationCache)
                         Bun::IsolatedModuleCache::insertIfAbsent(vm, specifier->toWTFString(BunString::ZeroCopy), static_cast<Zig::SourceProvider&>(*provider));
                 }

@@ -1730,3 +1730,53 @@ test.concurrent.each([
   expect(rows[0][0]).toBe("util.js");
   expect(rows[1]).toEqual(rows[0]);
 });
+
+// Each key with another query runs the file once more, and a line counts if one of the runs covered it.
+describe.concurrent("a CommonJS file that runs again under a query", () => {
+  const usesOf = {
+    "import()": `(await import("./util.js")).a(); const again = await import("./util.js?again"); again.b(); again.c();`,
+    "require(), then import()": `require("./util.js").a(); const again = await import("./util.js?again"); again.b(); again.c();`,
+    "require()": `require("./util.js").a(); const again = require("./util.js?again"); again.b(); again.c();`,
+    "import() with two queries": `(await import("./util.js")).a(); (await import("./util.js?1")).b(); (await import("./util.js?2")).c();`,
+    "a first run that calls nothing": `require("./util.js"); const again = await import("./util.js?again"); again.a(); again.b(); again.c();`,
+  };
+  const ways = [[], ["--isolate"], ["--parallel=2"]];
+
+  test.each(Object.entries(usesOf).flatMap(([name, uses]) => ways.map(flags => [name, flags, uses] as const)))(
+    "has the lines of all runs: %s %j",
+    async (_, flags, uses) => {
+      using dir = tempDir("coverage-query", {
+        "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = { lines = 1.0, functions = 1.0 }\n`,
+        "util.js": `function a() {\n  return 1;\n}\nfunction b() {\n  return 2;\n}\nfunction c() {\n  return 3;\n}\nmodule.exports = { a, b, c };\n`,
+        "a.test.mjs": `
+          import { test } from "bun:test";
+          import { createRequire } from "node:module";
+          const require = createRequire(import.meta.url);
+          test("loads", async () => { ${uses} });
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "test",
+          "--coverage",
+          "--coverage-reporter=text",
+          "--coverage-reporter=lcov",
+          "--coverage-dir=lcov",
+          ...flags,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith("util.js")) ?? "";
+      expect(row.split("|").map(cell => cell.trim())).toEqual(["util.js", "100.00", "100.00", ""]);
+      const lcov = await Bun.file(path.join(String(dir), "lcov", "lcov.info")).text();
+      expect(lcov).toContain("DA:");
+      expect(lcov).not.toMatch(/^DA:\d+,0$/m);
+      expect(exitCode).toBe(0);
+    },
+  );
+});

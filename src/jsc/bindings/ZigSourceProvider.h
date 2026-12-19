@@ -38,7 +38,9 @@ public:
         Zig::GlobalObject*,
         ResolvedSource& resolvedSource,
         JSC::SourceProviderSourceType sourceType = JSC::SourceProviderSourceType::Module,
-        bool isBuiltIn = false);
+        bool isBuiltIn = false,
+        // Of a CommonJS file. Unlike its source URL, the key has the query.
+        const WTF::String& moduleKey = WTF::String());
     ~SourceProvider();
     unsigned hash() const override;
     StringView source() const override;

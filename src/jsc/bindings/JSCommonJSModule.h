@@ -260,7 +260,7 @@ inline bool hasCommonJSExtension(WTF::StringView path)
 // run the file before: then the import has nothing to run again.
 bool hasRunAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
 // The same for a file with any extension, in the require cache of the global object.
-bool hasFileRunAsCommonJS(Zig::GlobalObject*, const WTF::String& path);
+bool hasFileRunAsCommonJS(Zig::GlobalObject*, const WTF::String& moduleKey);
 bool isRunningAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
 
 class RequireResolveFunctionPrototype final : public JSC::JSNonFinalObject {

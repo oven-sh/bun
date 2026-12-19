@@ -456,11 +456,18 @@ bool hasRunAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, c
     return module && module->hasBegunToRun;
 }
 
-bool hasFileRunAsCommonJS(Zig::GlobalObject* globalObject, const WTF::String& path)
+bool hasFileRunAsCommonJS(Zig::GlobalObject* globalObject, const WTF::String& moduleKey)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    auto* module = findInRequireMap(globalObject, globalObject->moduleLoader(), Identifier::fromString(vm, path));
+    auto* loader = globalObject->moduleLoader();
+    WTF::String key = moduleKey;
+    // A file that is imported by its file: URL is in the require map by its path.
+    if (auto& keys = keysOfFileURLsOf(globalObject, moduleGraphOfLoader(globalObject, loader)); !keys.isEmpty()) [[unlikely]] {
+        if (auto found = keys.find(key); found != keys.end())
+            key = key.left(found->value.pathLength);
+    }
+    auto* module = findInRequireMap(globalObject, loader, Identifier::fromString(vm, key));
     scope.assertNoExceptionExceptTermination();
     return module && module->hasBegunToRun;
 }
@@ -1831,7 +1838,7 @@ void JSCommonJSModule::evaluate(
         source.is_static = false;
     }
 
-    auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
+    auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn, key);
     this->ignoreESModuleAnnotation = source.tag == ResolvedSourceTagPackageJSONTypeModule;
     if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
         Bun::IsolatedModuleCache::insertIfAbsent(vm, key, sourceProvider.get());
@@ -1961,7 +1968,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         source.is_static = false;
     }
 
-    auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
+    auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn, requireMapKey->tryGetValue().data);
     if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
         WTF::String sourceURL = sourceProvider->sourceURL();
         Bun::IsolatedModuleCache::insertIfAbsent(vm, sourceURL, sourceProvider.get());

@@ -43,6 +43,22 @@ impl Resolver<'_> {
             return Some(found);
         }
         let tsconfig = tsconfig?;
+        let first_name = bun_paths::components(glob).next().unwrap_or_default();
+        let is_in_base_url = |it: &TSConfigJSON| {
+            it.has_base_url() && bun_sys::exists(&Path::resolve(&[&it.base_url, first_name]))
+        };
+        if self.tsconfig_with_references(dir_info).is_some()
+            && !is_in_base_url(&tsconfig)
+            && let Some(found) =
+                self.find_in_references(&tsconfig, dir_info, PartialEq::eq, |this, it| {
+                    match it.has_paths_key_for(glob) {
+                        true => this.import_meta_glob_in_tsconfig_paths(it, glob),
+                        false => is_in_base_url(it).then(|| (it.base_url.to_vec(), glob.to_vec())),
+                    }
+                })
+        {
+            return Some(found);
+        }
         tsconfig
             .has_base_url()
             .then(|| (tsconfig.base_url.to_vec(), glob.to_vec()))

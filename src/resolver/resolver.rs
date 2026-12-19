@@ -823,10 +823,34 @@ impl<'a> Resolver<'a> {
         let Some(dir_info) = self.dir_info_cached(source_dir).ok().flatten() else {
             return MatchStatus::NotFound;
         };
-        match self.match_paths_of_dir(dir_info, import_path, kind, out) {
-            Some(_) => MatchStatus::Success,
-            None => MatchStatus::NotFound,
+        if self
+            .match_paths_of_dir(dir_info, import_path, kind, out)
+            .is_some()
+        {
+            return MatchStatus::Success;
         }
+        let dir = self
+            .real_dir_of_preserved_link(dir_info)
+            .unwrap_or(dir_info);
+        if let Some(tsconfig) = self.tsconfig_with_references(dir)
+            && let Some(found) =
+                self.find_file_in_references(&tsconfig, dir, |this, project, out| {
+                    this.match_tsconfig_paths(
+                        project,
+                        import_path,
+                        kind,
+                        kind.is_entry_point(),
+                        out,
+                    )
+                })
+            && !crate::tsconfig_references::has_package_directory(dir_info, import_path)
+            && !self.is_installed(import_path, kind, dir_info, WrittenIn::Code)
+        {
+            *out = found;
+            self.keep_behind_preserved_link(dir_info, out);
+            return MatchStatus::Success;
+        }
+        MatchStatus::NotFound
     }
 
     /// The tsconfig whose `paths` led to `out`.
@@ -2768,6 +2792,29 @@ impl<'a> Resolver<'a> {
                 }
                 *out = MatchResult::default();
             }
+        }
+
+        // "references" go after what is installed, and before what auto-install would fetch.
+        let dir = self
+            .real_dir_of_preserved_link(dir_info)
+            .unwrap_or(dir_info);
+        if let Some(tsconfig) = self.tsconfig_with_references(dir) {
+            let no_install = GlobalCache::disable;
+            if !(self.load_package(import_path, kind, dir_info, no_install, written_in, out))
+                .is_success()
+            {
+                let found = self.find_file_in_references(&tsconfig, dir, |this, project, out| {
+                    this.load_via_tsconfig(project, import_path, kind, as_written, out)
+                });
+                if let Some(found) = found {
+                    *out = found;
+                    self.keep_behind_preserved_link(dir_info, out);
+                    return MatchStatus::Success;
+                }
+            } else if global_cache != GlobalCache::force {
+                return MatchStatus::Success;
+            }
+            *out = MatchResult::default();
         }
         self.load_package(import_path, kind, dir_info, global_cache, written_in, out)
     }
@@ -5665,6 +5712,12 @@ impl<'a> Resolver<'a> {
                         tsconfig.name_jsx_files_by_real_path();
                     }
                     let last = busted.and_then(|busted| busted.tsconfig_json);
+                    // To compare those too.
+                    if let Some(tsconfig) = &tsconfig
+                        && last.is_some_and(|last| last.referenced_projects.get().is_some())
+                    {
+                        self.referenced_projects(tsconfig);
+                    }
                     info.tsconfig_json = tsconfig.map(|it| match last {
                         Some(last) if *last == *it => {
                             TSConfigJSON::destroy(it);
@@ -5697,7 +5750,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The configuration file at `tsconfigpath`, with what it inherits from those that it extends.
-    fn load_tsconfig(
+    pub(crate) fn load_tsconfig(
         &mut self,
         tsconfigpath: &[u8],
         fd: FD,
@@ -5794,6 +5847,8 @@ impl<'a> Resolver<'a> {
                     mc.preserve_imports_not_used_as_values = Some(value);
                 }
                 mc.abs_path = core::mem::take(&mut parent_config.abs_path);
+                mc.references = core::mem::take(&mut parent_config.references);
+                (mc.project_files).override_with(core::mem::take(&mut parent_config.project_files));
 
                 // TypeScript replaces paths across extends (child overrides parent
                 // entirely), so when a more-specific config defines paths, replace

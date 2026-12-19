@@ -333,6 +333,8 @@ Bun supports import path re-mapping through TypeScript's [`compilerOptions.paths
 
 Your `paths` also apply to the imports of a dependency that has no `tsconfig.json` of its own. There, an installed package goes before one of your files that only `baseUrl` or the `"*"` pattern matches.
 
+If neither your `tsconfig.json` nor an installed package resolves an import, Bun tries the `paths` and `baseUrl` of the projects in its [`references`](https://www.typescriptlang.org/tsconfig#references), such as Vite's `tsconfig.app.json`. It asks the projects of the same package whose `files` or `include` cover the directory of the importing file, and all of them have to find the same file. A referenced directory or `tsconfig.json` only applies to the files below it. Their other options don't apply. Keep an alias in `tsconfig.json` itself if it starts with `/`, or if a compiled executable imports a computed name through it.
+
 Bun also supports [Node.js-style subpath imports](https://nodejs.org/api/packages.html#subpath-imports) in `package.json`, where mapped paths must start with `#`. TypeScript and editors resolve these too, and you can use both mechanisms together.
 
 ```json package.json icon="file-json"

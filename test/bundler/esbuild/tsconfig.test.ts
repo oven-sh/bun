@@ -1376,6 +1376,94 @@ describe("bundler", () => {
     });
   });
 
+  describe.concurrent("tsconfig/References", () => {
+    const solution = (...paths: string[]) => ({ files: [], references: paths.map(path => ({ path })) });
+    const aliasTo = (directory: string) => options({ paths: { "@/*": [directory + "/*"] } });
+    const vite = {
+      "src/main.ts": `import "@/a";`,
+      "src/a.ts": `console.log("app");`,
+      "tools/a.ts": `console.log("tools");`,
+      "tsconfig.json": solution("./tsconfig.node.json", "./tsconfig.app.json"),
+      "tsconfig.node.json": { include: ["vite.config.*"], ...aliasTo("./tools") },
+      "tsconfig.app.json": { include: ["env.d.ts", "src"], ...aliasTo("./src") },
+    };
+    const installed = { "node_modules/a/index.js": `console.log("installed");` };
+
+    // prettier-ignore
+    test.each([
+      ["each directory has the paths of its project", { "src/main.ts": `import "@/a"; import "../vite.config";`, "vite.config.ts": `import "@/a";` }, ["app", "tools"]],
+      ["baseUrl", { "src/main.ts": `import "a";`, "tsconfig.app.json": options({ baseUrl: "src" }) }, ["app"]],
+      ["import.meta.glob", { "src/main.ts": `import.meta.glob("@/a*.ts", { eager: true });` }, ["app"]],
+      ["the paths of tsconfig.json go first", { "tsconfig.json": { ...vite["tsconfig.json"], ...aliasTo("./tools") } }, ["tools"]],
+      ["an installed package goes first", { "src/main.ts": `import "a";`, "tsconfig.app.json": options({ paths: { a: ["./src/a"] } }), ...installed }, ["installed"]],
+      ["import.meta.glob beside a baseUrl", { "src/main.ts": `import.meta.glob("@/a*.ts", { eager: true });`, "tsconfig.json": { ...vite["tsconfig.json"], ...options({ baseUrl: "." }) } }, ["app"]],
+      ["projects that agree", { "tsconfig.node.json": { include: ["src/**/*.test.ts"], ...aliasTo("./src") } }, ["app"]],
+      ["a project that refers on, and to itself", { "package.json": {}, "tsconfig.json": solution("./config/all.json"), "config/all.json": solution("./all.json", "../tsconfig.app.json") }, ["app"]],
+      ["not those of other packages", { "package.json": {}, "tsconfig.json": solution("./tools/lib.json", "./tsconfig.app.json"), "tools/package.json": {}, "tools/lib.json": { include: ["../src"], ...aliasTo(".") } }, ["app"]],
+      ["missing and broken projects", { "tsconfig.json": solution("./missing.json", "\0.json", "./broken.json", "./tsconfig.app.json"), "broken.json": "{" }, ["app"]],
+      ["are not inherited", { "tsconfig.json": { extends: "./base.json", ...vite["tsconfig.json"] }, "base.json": solution("./all.json"), "all.json": aliasTo("./tools") }, ["app"]],
+    ])("%s", async (_, files, expected) => {
+      expect(await expectOutput({ ...vite, ...files }, expected)).toEqual([]);
+    });
+
+    async function bundle(dir: string, entry: string, config = {}) {
+      const build = await Bun.build({ entrypoints: [`${dir}/${entry}`], minify: true, throw: false, ...config });
+      return build.success ? (await build.outputs[0].text()).trim() : build.logs[0].message;
+    }
+
+    test.each([
+      [{}, true],
+      [{ files: [] }, false],
+      [{ files: ["src/[id]/page.ts"], exclude: ["src"] }, true],
+      [{ files: ["src/main.ts"] }, false],
+      [{ include: ["."] }, true],
+      [{ include: ["src/[id]"] }, true],
+      [{ include: ["sr"] }, false],
+      [{ include: ["src/*"] }, false],
+      [{ include: ["s?c/*/*.ts"] }, true],
+      [{ include: ["**/*d]/**/*"] }, true],
+      [{ include: [".\\src\\**\\*"] }, true],
+      [{ exclude: ["src"] }, false],
+      [{ exclude: ["src/**/[id]/*"] }, false],
+      [{ exclude: ["**/*.test.ts"] }, true],
+      [{ extends: "./config/relative.json" }, false],
+      [{ extends: "./config/relative.json", include: ["src"] }, true],
+      [{ extends: "./config/template.json" }, true],
+    ])("%j has src/[id]: %p", async (project, expected) => {
+      using dir = createProject({
+        ...vite,
+        "src/main.ts": `import "./[id]/page";`,
+        "src/[id]/page.ts": `import "@/a";`,
+        "tsconfig.app.json": { ...project, ...aliasTo("./src") },
+        "config/relative.json": { include: ["src"] },
+        "config/template.json": { include: ["${configDir}/src"] },
+      });
+      expect(await bundle(dir, "src/main.ts")).toStartWith(
+        expected ? `console.log("app");` : `Could not resolve: "@/a"`,
+      );
+    });
+
+    test.each([aliasTo("./tools"), {}])("nothing resolves if another project of the directory has %j", async other => {
+      using dir = createProject({ ...vite, "tsconfig.node.json": { include: ["src/**/*.server.ts"], ...other } });
+      expect(await bundle(dir, "src/main.ts")).toStartWith(`Could not resolve: "@/a"`);
+    });
+
+    test("an alias is not an external package", async () => {
+      using dir = createProject({
+        ...vite,
+        "node_modules/a/package.json": { main: "not-built-yet.js" },
+        "src/main.ts": `import "a"; import "@/a";`,
+        "tsconfig.app.json": options({ paths: { "@/*": ["./src/*"], a: ["./tools/a"] } }),
+      });
+      expect(await bundle(dir, "src/main.ts", { packages: "external" })).toBe(`import"a";console.log("app");`);
+    });
+
+    test("do not apply in node_modules", async () => {
+      using dir = createProject({ ...vite, "src/node_modules/pkg/index.js": `import "@/a";` });
+      expect(await bundle(dir, "src/node_modules/pkg/index.js")).toStartWith(`Could not resolve: "@/a"`);
+    });
+  });
+
   describe.concurrent("tsconfig/Override", () => {
     test("is read in place of the nearest one, and goes before node_modules", async () => {
       const files = {

@@ -6,6 +6,9 @@ use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
 use enumset::{EnumSet, EnumSetType};
+use std::sync::OnceLock;
+
+use crate::tsconfig_references::{Patterns, ProjectFiles, parse_references};
 
 // D042: `options::jsx::{Pragma, Runtime, ImportSource, RUNTIME_MAP, ...}` is
 // the canonical `bun_options_types::jsx` module. `merge_jsx` uses
@@ -197,6 +200,12 @@ pub struct TSConfigJSON {
     /// `None` = unset (keeps native [[Define]] class-field semantics).
     pub use_define_for_class_fields: Option<bool>,
     pub(crate) has_compiler_options: bool,
+
+    pub(crate) project_files: ProjectFiles,
+    /// Not inherited through "extends".
+    pub(crate) references: Box<[Box<[u8]>]>,
+    /// See `Resolver::referenced_projects`.
+    pub(crate) referenced_projects: OnceLock<Box<[TSConfigJSON]>>,
 }
 
 pub(crate) struct PathsWildcardMatch<'a> {
@@ -221,6 +230,9 @@ impl Default for TSConfigJSON {
             experimental_decorators: None,
             use_define_for_class_fields: None,
             has_compiler_options: false,
+            project_files: ProjectFiles::default(),
+            references: Box::default(),
+            referenced_projects: OnceLock::new(),
         }
     }
 }
@@ -241,6 +253,9 @@ impl PartialEq for TSConfigJSON {
             experimental_decorators,
             use_define_for_class_fields,
             has_compiler_options,
+            project_files,
+            references,
+            referenced_projects,
         } = self;
         *abs_path == other.abs_path
             && *base_url == other.base_url
@@ -256,6 +271,9 @@ impl PartialEq for TSConfigJSON {
             && *experimental_decorators == other.experimental_decorators
             && *use_define_for_class_fields == other.use_define_for_class_fields
             && *has_compiler_options == other.has_compiler_options
+            && *project_files == other.project_files
+            && *references == other.references
+            && *referenced_projects == other.referenced_projects
     }
 }
 
@@ -523,6 +541,16 @@ impl TSConfigJSON {
                     b"extends" if extends_value.is_none() => extends_value = Some(&property.value),
                     b"compilerOptions" if compiler_opts.is_none() => {
                         compiler_opts = Some(&property.value)
+                    }
+                    b"references" => result.references = parse_references(&property.value),
+                    b"files" => {
+                        result.project_files.files = Patterns::parse(&property.value, source)
+                    }
+                    b"include" => {
+                        result.project_files.include = Patterns::parse(&property.value, source)
+                    }
+                    b"exclude" => {
+                        result.project_files.exclude = Patterns::parse(&property.value, source)
                     }
                     _ => {}
                 }
@@ -965,7 +993,7 @@ mod tests {
 
     #[test]
     fn each_field_tells_two_configs_apart() {
-        let changes: [fn(&mut TSConfigJSON); 13] = [
+        let changes: [fn(&mut TSConfigJSON); _] = [
             |it| it.abs_path = Box::from(*b"a"),
             |it| it.base_url = Box::from(*b"a"),
             |it| it.base_url_for_paths = Box::from(*b"a"),
@@ -979,6 +1007,9 @@ mod tests {
             |it| it.experimental_decorators = Some(true),
             |it| it.use_define_for_class_fields = Some(true),
             |it| it.has_compiler_options = true,
+            |it| it.project_files.files = Some(Patterns::default()),
+            |it| it.references = Box::new([Box::default()]),
+            |it| it.referenced_projects = OnceLock::from(Box::default()),
         ];
         for change in changes {
             let (mut a, mut b) = (TSConfigJSON::default(), TSConfigJSON::default());

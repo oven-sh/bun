@@ -3564,6 +3564,20 @@ describe.concurrent("after a failed lookup", () => {
       ["a.js", "b.js", "MODULE_NOT_FOUND"],
     ],
     [
+      "an edit of a project that tsconfig.json refers to",
+      {
+        "tsconfig.json": `{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }`,
+        "tsconfig.app.json": `{ "compilerOptions": { "paths": { "it": ["./a.js"] } } }`,
+        "a.js": "",
+        "b.js": "",
+      },
+      `show(() => here.resolve("it"));
+      write("tsconfig.app.json", '{ "compilerOptions": { "paths": { "it": ["./b.js"] } } }');
+      missIn(".");
+      show(() => here.resolve("it"));`,
+      ["a.js", "b.js"],
+    ],
+    [
       "a folder has the tsconfig.json that its parent has now",
       { "src/a.js": "" },
       `show(() => from("src").resolve("it"));

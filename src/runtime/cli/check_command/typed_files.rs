@@ -236,6 +236,7 @@ fn view_of_installing_program(options: &mut CompilerOptions, carried_root: Optio
     config::merge_compiler_options(options, view, &[]);
 }
 
+#[inline(never)]
 fn bun_types_of_compiler() -> Option<(&'static [u8], Texts)> {
     Some(bun_aot::load::carried_bun_types())
 }

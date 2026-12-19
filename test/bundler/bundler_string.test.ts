@@ -285,6 +285,23 @@ describe("bundler", () => {
     });
   }
 
+  itBundled("string/DefineThatIsNotAsciiInAnotherFile", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { Part, lead, trail } from "./parts";
+        console.log(Part.Face < Part.Last, Part.Lead + Part.Trail === Part.Face, lead + trail === "😀");
+      `,
+      "/parts.ts": /* ts */ `
+        export enum Part { Face = FACE, Last = LAST, Lead = LEAD, Trail = TRAIL }
+        export const lead = LEAD, trail = TRAIL;
+      `,
+    },
+    define,
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("Part."),
+    run: { stdout: "true true true" },
+  });
+
   itBundled("string/PathThatIsNotAscii", {
     files: {
       "/café/日本.js": /* js */ `

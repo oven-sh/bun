@@ -24,7 +24,7 @@ pub fn operands_of(expr: Expr, op: OpCode) -> Option<(Expr, Expr)> {
 
 /// The operand of `expr`, if its operator is `op`.
 #[inline]
-fn operand_of(expr: Expr, op: OpCode) -> Option<Expr> {
+pub fn operand_of(expr: Expr, op: OpCode) -> Option<Expr> {
     let e = expr.data.e_unary()?;
     (e.op == op).then_some(e.value)
 }

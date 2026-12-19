@@ -3842,7 +3842,7 @@ describe("bundler", () => {
     },
     stdout: "before\nt start\nt end\ngot u late\nthen late",
     output(out) {
-      expect(out).toContain("await __importAsync(init_t, () => ({}))");
+      expect(out).toContain("await (init_t() || Promise.resolve().then(init_t)).then(() => ({}))");
     },
   });
 

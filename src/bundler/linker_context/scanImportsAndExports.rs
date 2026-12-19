@@ -504,16 +504,7 @@ pub(crate) fn scan_imports_and_exports(
             }
         }
 
-        this.start_async_modules_in_place();
-        mark_wrapped_cycles(
-            this.graph.meta.items_flags_mut(),
-            this.graph.ast.items_import_records(),
-        );
-        number_import_cycles(
-            this.graph.meta.items_flags_mut(),
-            this.graph.ast.items_import_records(),
-            &reachable,
-        );
+        mark_wrapped_cycles(meta.flags, ast.import_records);
 
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars
@@ -1081,20 +1072,26 @@ pub(crate) fn scan_imports_and_exports(
             );
 
             // Several of them are awaited together. A file with a wrapper has the use in its part.
-            let calls_of_wrappers = || {
-                (ast.import_records[id].as_slice().iter())
-                    .filter(|it| it.kind == ImportKind::Stmt && it.source_index.is_valid())
-                    .map(|it| meta.flags[it.source_index.get() as usize])
-                    .filter(|it| it.wrap == WrapKind::Esm)
+            let is_call_of_wrapper = |record: &ImportRecord, is_async: bool| {
+                let other = record.source_index;
+                record.kind == ImportKind::Stmt && other.is_valid() && {
+                    let other_flags = meta.flags[other.get() as usize];
+                    other_flags.wrap == WrapKind::Esm
+                        && other_flags.is_async_or_has_async_dependency == is_async
+                }
             };
+            let records = ast.import_records[id].as_slice();
+            let mut async_dependencies = records.iter().filter(|it| is_call_of_wrapper(it, true));
+            let mut stars = ast.export_star_import_records[id].iter();
             let waits_for_several = wrap == WrapKind::None
-                && calls_of_wrappers().any(|it| it.is_async_or_has_async_dependency)
-                && calls_of_wrappers().nth(1).is_some();
+                && async_dependencies.next().is_some()
+                && (async_dependencies.next().is_some()
+                    || stars.any(|&star| is_call_of_wrapper(&records[star as usize], false)));
 
             let parts_len = uses.parts[id].len() as usize;
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
-                let mut esm_async_uses: u32 = 0;
+                let mut promise_all_uses: u32 = 0;
                 let mut import_once_uses: u32 = 0;
                 let mut to_common_js_uses: u32 = 0;
                 let mut runtime_require_uses: u32 = 0;
@@ -1248,7 +1245,7 @@ pub(crate) fn scan_imports_and_exports(
                         && other_flags.wrap == WrapKind::Esm
                         && other_flags.is_async_or_has_async_dependency
                     {
-                        esm_async_uses += 1;
+                        promise_all_uses += 1;
                     }
 
                     if other_flags.wrap != WrapKind::None {
@@ -1516,8 +1513,8 @@ pub(crate) fn scan_imports_and_exports(
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
-                        b"__esmAsync",
-                        esm_async_uses,
+                        b"__promiseAll",
+                        promise_all_uses,
                     );
                 }
             }
@@ -1560,44 +1557,6 @@ fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRec
         for import in imports {
             flags[import].is_imported_in_cycle |=
                 component_of[import] == component_of[id] && flags[import].wrap == WrapKind::Cjs;
-        }
-    }
-}
-
-/// The modules of a cycle fail together, so their wrappers share an error.
-fn number_import_cycles(
-    flags: &mut [js_meta::Flags],
-    import_records: &[ImportRecordList<'_>],
-    reachable: &[Index],
-) {
-    if !flags.iter().any(|it| it.is_on_cycle) {
-        return;
-    }
-    let imports: Vec<Vec<IndexInt>> = (flags.iter().zip(import_records))
-        .map(|(it, records)| match it.wrap {
-            WrapKind::Esm if it.is_on_cycle => (records.iter())
-                .filter(|it| it.source_index.is_valid() && it.kind == ImportKind::Stmt)
-                .map(|it| it.source_index.get())
-                .filter(|&it| flags[it as usize].wrap == WrapKind::Esm)
-                .collect(),
-            _ => Vec::new(),
-        })
-        .collect();
-    let (_, cycles) = bun_sema::components::strongly_connected_components(&imports);
-    let mut cycle_of: Vec<Option<usize>> = vec![None; flags.len()];
-    for (number, cycle) in cycles.iter().enumerate().filter(|it| it.1.len() > 1) {
-        cycle.iter().for_each(|&it| cycle_of[it] = Some(number));
-    }
-    // The number of a file depends on when it was parsed, and the one of a cycle is written into the bundle.
-    let mut count = 0;
-    for file in reachable {
-        let Some(cycle) = cycle_of.get(file.get() as usize).copied().flatten() else {
-            continue;
-        };
-        if flags[file.get() as usize].import_cycle.is_none() {
-            count += 1;
-            let number = core::num::NonZeroU32::new(count);
-            (cycles[cycle].iter()).for_each(|&it| flags[it].import_cycle = number);
         }
     }
 }

@@ -4597,6 +4597,38 @@ fn is_tmpdir_mounted_noexec() -> bool {
     false
 }
 
+/// Whether `path` is a regular file with exactly these contents, and not a link to one. `owner`: the user it has to belong to.
+fn is_written_file(
+    folder: bun_sys::Fd,
+    path: &bun_core::ZStr,
+    contents: &[u8],
+    owner: Option<u32>,
+) -> bool {
+    use bun_sys::{File, O, S};
+
+    const MOST_AT_ONCE: usize = 256 * 1024;
+    let flags = O::RDONLY | O::CLOEXEC | O::NOFOLLOW | O::NONBLOCK;
+    let Ok(file) = File::openat(folder, path, flags, 0) else {
+        return false;
+    };
+    let Ok(stat) = bun_sys::fstat(file.fd()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let is_of_other = owner.is_some_and(|owner| stat.st_uid != owner);
+    // There the files lie in a folder that only the user can write.
+    #[cfg(windows)]
+    let (is_of_other, _) = (false, owner);
+    if is_of_other || !S::ISREG(stat.st_mode as u32) || stat.st_size as usize != contents.len() {
+        return false;
+    }
+    let mut buffer = vec![0; contents.len().min(MOST_AT_ONCE)];
+    contents.chunks(MOST_AT_ONCE).all(|expected| {
+        let read = &mut buffer[..expected.len()];
+        matches!(file.read_all(read), Ok(length) if length == expected.len()) && *read == *expected
+    })
+}
+
 /// A random number that stays the same for this process and all its threads.
 fn number_of_process() -> u64 {
     static NUMBER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -4684,16 +4716,8 @@ fn write_embedded_file(
     let in_tmpdir = |name: &[u8]| {
         bun_paths::Path::resolve(&[bun_core::top_level_dir(), Fs::RealFS::tmpdir_path(), name])
     };
-    // `lstatat` so a planted symlink fails the ISREG check instead of being
-    // followed.
-    let is_whole_and_ours = |name: &bun_core::ZStr| {
-        let Ok(st) = bun_sys::lstatat(tmpdir_fd, name) else {
-            return false;
-        };
-        let size_ok = st.st_size as usize == file_contents.len();
-        let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
-        size_ok && ours
-    };
+    let is_whole_and_ours =
+        |name: &bun_core::ZStr| is_written_file(tmpdir_fd, name, file_contents, Some(uid));
     // Reuse the canonical file from a previous run if it is still there.
     // A relative one is in the working directory, where a file of ours can have any author.
     let is_in_place =
@@ -4741,11 +4765,7 @@ fn write_embedded_file(
     let extname = bstr::BStr::new(extname);
     let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
     let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
-    let is_whole = || {
-        bun_sys::lstat(&path).is_ok_and(|it| {
-            bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
-        })
-    };
+    let is_whole = || is_written_file(bun_sys::Fd::cwd(), &path, file_contents, None);
     if is_whole() {
         return Ok(path);
     }
@@ -4860,11 +4880,7 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     };
     for (path, contents) in files {
         let to = written_path(path);
-        let is_written = || {
-            bun_sys::lstat(&to).is_ok_and(|it| {
-                bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == contents.len()
-            })
-        };
+        let is_written = || is_written_file(bun_sys::Fd::cwd(), &to, contents, None);
         if is_written() {
             continue;
         }

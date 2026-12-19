@@ -110,9 +110,11 @@ impl Content {
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum BuildState {
-    /// The next bundle that reaches the file must build it. Output that is the same stays out of the hot update.
+    /// The next bundle that reaches the file must build it. In the client graph, output that is the same stays out
+    /// of the hot update.
     Stale,
-    /// Stale because the watcher reported the file. Its output goes into the hot update also when it is the same.
+    /// Stale because of a report from the watcher. In the client graph, the output goes into the hot update also
+    /// when it is the same.
     SourceChanged,
     /// Stale, and the failure can be looked up in `Graphs::bundling_failures`.
     Failed,

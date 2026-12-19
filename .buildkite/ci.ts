@@ -877,6 +877,52 @@ function getWindowsCargoTestStep(platform: Platform): CommandStep {
   };
 }
 
+/**
+ * The tests of packages/bun-static. A pull request that changes the tier, or has [static tests] in its commit's subject,
+ * has to pass them all, on x64 and arm64. The tier also reads src/js and the bundler's output as text, so any other
+ * change may break it: main runs a few files on x64 to show when. The tier is experimental, so those fail no build.
+ */
+function getStaticTierTestStep(
+  platform: Platform,
+  { changedFiles = [] }: PipelineOptions,
+  buildId: string | undefined,
+): CommandStep | undefined {
+  const { arch, distro, profile = "release" } = platform;
+  if (distro !== "debian" || profile !== "release") return;
+  const runsEverything =
+    !isMainBranch() &&
+    (changedFiles.some(file => /^packages\/bun-static\/(?!.*\.md$)|static_tier|static_http_parser|BunStatic/.test(file)) ||
+      /\[static tests?\]/i.test(getCommitMessage() ?? ""));
+  if (!runsEverything && !(isMainBranch() && arch === "x64")) return;
+
+  const buildStep = `${getTargetKey(platform)}-build-bun`;
+  const triplet = getTargetTriplet(platform);
+  // ($$ is a literal $ after pipeline-upload interpolation.)
+  const which = runsEverything
+    ? "--shard $$((BUILDKITE_PARALLEL_JOB + 1))/$$BUILDKITE_PARALLEL_JOB_COUNT"
+    : "static bridge library modules system";
+  return {
+    key: `${getPlatformKey(platform)}-test-static`,
+    label: `${getPlatformLabel(platform)} - test-static`,
+    depends_on: buildId ? [] : [buildStep],
+    agents: getEc2Agent(platform, { instanceType: arch === "aarch64" ? "r8g.4xlarge" : "c7i.4xlarge" }),
+    retry: getRetry(),
+    cancel_on_build_failing: isMergeQueue(),
+    timeout_in_minutes: 45,
+    ...(runsEverything ? { parallelism: 4 } : { soft_fail: true, env: { STATIC_TIER_SOFT_FAIL: "1" } }),
+    command: [
+      `buildkite-agent artifact download '${triplet}.zip' . --step ${buildStep}${buildId ? ` --build ${buildId}` : ""}`,
+      `unzip -o '${triplet}.zip' '${triplet}/bun'`,
+      `chmod +x ${triplet}/bun`,
+      `export PATH="$$PWD/${triplet}:$$PATH"`,
+      "bun install --no-save --cwd packages/bun-static",
+      // Many tests end a program on purpose.
+      "ulimit -c 0",
+      `bun packages/bun-static/test/run.ts ${which}`,
+    ],
+  };
+}
+
 interface TestOptions {
   buildId?: string | undefined;
   testFiles?: string[] | undefined;
@@ -1920,11 +1966,12 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
           // Test shards run on their native platform image; when this build
           // bakes it, they wait for it.
           const dependsOn = getImageDependsOn(target, baking);
+          const staticStep = testFiles?.length ? undefined : getStaticTierTestStep(target, options, buildId);
           return getStepWithDependsOn(
             {
               key: getPlatformKey(target),
               group: getPlatformLabel(target),
-              steps: [step],
+              steps: staticStep ? [step, staticStep] : [step],
             },
             ...dependsOn,
           );

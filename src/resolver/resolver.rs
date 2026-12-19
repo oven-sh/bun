@@ -2615,6 +2615,23 @@ impl<'a> Resolver<'a> {
         busted
     }
 
+    /// For a `specifier` that was not found: whether a whole package is missing, not a file of one or of a tsconfig alias.
+    pub fn names_missing_package(&mut self, source_dir: &[u8], specifier: &[u8]) -> bool {
+        let name = Package::parse_name(specifier).unwrap_or_default();
+        if !strings::is_npm_package_name(name) {
+            return false;
+        }
+        // A module of a plugin resolves from the project.
+        let source_dir = match bun_paths::is_absolute(source_dir) {
+            true => bun_paths::without_trailing_sep(source_dir),
+            false => bun_core::top_level_dir(),
+        };
+        let is_alias = (self.read_dir_info_ignore_error(source_dir))
+            .and_then(|dir| self.enclosing_tsconfig_json(dir))
+            .is_some_and(|tsconfig| tsconfig.has_paths_key_for(specifier));
+        !is_alias && self.find_folder_with_package(source_dir, name).is_none()
+    }
+
     /// The nearest folder around `source_dir` where the disk has the package in `node_modules`.
     /// Package managers install beside a package.json or where a `node_modules` is already, so nothing is asked of the other folders.
     /// An executable reads no package.json, and the program may run in the folder of its user.

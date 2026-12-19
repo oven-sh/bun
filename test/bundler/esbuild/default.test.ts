@@ -4315,14 +4315,69 @@ describe.concurrent("bundler", () => {
     target: "node",
     format: "cjs",
     bundleErrors: {
-      "/entry.js": [
-        'Could not resolve: "./missing-file"',
-        'Could not resolve: "missing-pkg"',
-        'Could not resolve: "@scope/missing-pkg"',
-      ],
+      "/entry.js": ['Could not resolve: "./missing-file"'],
     },
     external: ["external-pkg", "@scope/external-pkg", "{{root}}/external-file"],
   });
+  for (const target of ["node", "bun"] as const) {
+    for (const format of ["esm", "cjs"] as const) {
+      itBundled(`default/RequireResolveOfMissingPackage-${target}-${format}`, {
+        files: {
+          "/entry.js": /* js */ `
+            const later = () => require.resolve("installed-" + "later");
+            const never = () => require.resolve("@scope/never/file");
+            console.log(require("./name.js")(later()));
+            try { never(); } catch (e) { console.log(e.code); }
+            try { require.resolve("no-warning"); } catch {}
+          `,
+          "/name.js": `module.exports = require("node:path").basename;`,
+        },
+        runtimeFiles: { "/node_modules/installed-later/index.js": "" },
+        target,
+        format,
+        outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+        bundleWarnings: {
+          "/entry.js": [`Could not resolve: "installed-later"`, `Could not resolve: "@scope/never/file"`],
+        },
+        run: { runtime: target, stdout: "index.js\nMODULE_NOT_FOUND" },
+      });
+    }
+  }
+  itBundled("default/RequireResolveOfMissingPackageAPI", {
+    files: { "/entry.js": `console.log(() => require.resolve("missing"));` },
+    backend: "api",
+    target: "node",
+    allowUnresolved: ["missing"],
+    onAfterApiBundle(build) {
+      expect(build.logs.map(log => `${log.level}: ${log.message}`)).toEqual([
+        `warn: Could not resolve: "missing". Maybe you need to "bun install"?`,
+      ]);
+    },
+  });
+  for (const [name, specifier, options] of [
+    ["RelativePath", "./missing", {}],
+    ["SubpathImport", "#missing", {}],
+    ["NotExported", "pkg/hidden", {}],
+    ["NotExportedBySelf", "app/hidden", {}],
+    ["FileOfInstalledPackage", "plain/typo", {}],
+    ["TsconfigAlias", "@app/typo", {}],
+    ["Browser", "missing", { target: "browser" }],
+    ["DevServerFormat", "missing", { format: "internal_bake_dev" }],
+    ["RejectUnresolved", "missing", { allowUnresolved: [] as string[] }],
+  ] as const) {
+    itBundled(`default/RequireResolveStillErrors${name}`, {
+      files: {
+        "/entry.js": `console.log(() => require.resolve("${specifier}"));`,
+        "/node_modules/pkg/package.json": `{ "exports": "./index.js" }`,
+        "/node_modules/plain/index.js": "",
+        "/package.json": `{ "name": "app", "exports": "./entry.js" }`,
+        "/tsconfig.json": `{ "compilerOptions": { "paths": { "@app/*": ["./src/*"] } } }`,
+      },
+      target: "bun",
+      ...options,
+      bundleErrors: { "/entry.js": [`Could not resolve: "${specifier}"`] },
+    });
+  }
   itBundled("default/InjectMissing", {
     files: {
       "/entry.js": ``,

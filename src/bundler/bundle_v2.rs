@@ -6421,9 +6421,24 @@ pub mod bv2_impl {
                                     .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
                                     && !self.transpiler.options.ignore_module_resolution_errors
                                 {
+                                    let transpiler = self.transpiler_for_target(target);
+                                    let notes =
+                                        transpiler.resolver.explain_esm_failure(import_record.kind);
+                                    if notes.is_empty()
+                                        && crate::resolve_import::can_resolve_at_run_time(
+                                            transpiler,
+                                            source_dir,
+                                            import_record,
+                                        )
+                                    {
+                                        crate::resolve_import::warn_left_to_run_time(
+                                            log,
+                                            source,
+                                            import_record,
+                                        );
+                                        continue 'outer;
+                                    }
                                     last_error = Some(err.into());
-                                    let notes = (self.transpiler_for_target(target).resolver)
-                                        .explain_esm_failure(import_record.kind);
                                     if !notes.is_empty() {
                                         log.add_resolve_error_with_notes(
                                             Some(source),

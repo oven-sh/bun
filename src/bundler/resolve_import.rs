@@ -1,12 +1,12 @@
 //! What the bundler adds to the resolver, which it shares with the runtime.
 
-use bun_ast::{ImportKind, ImportRecord, Loader, SideEffects};
+use bun_ast::{ImportKind, ImportRecord, Loader, Log, SideEffects, Source};
 use bun_core::strings;
 use bun_paths::{Path, fs};
 use bun_resolver::fs::PathResolverExt as _;
 use bun_resolver::{Error, Result as ResolveResult};
 
-use crate::options::{BundleOptions, ImportSuffix, ModuleType};
+use crate::options::{BundleOptions, Format, ImportSuffix, ModuleType};
 use crate::transpiler::Transpiler;
 
 /// The namespace of the empty modules that stand in for what a "browser" map disables.
@@ -114,6 +114,38 @@ fn is_binary_file(path: &[u8]) -> bool {
     bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)
         .and_then(|file| file.read_all(&mut start))
         .is_ok_and(|_| strings::contains_char(&start, 0))
+}
+
+/// `require.resolve("pkg")` needs no code of the package, so the output can look for it when the call runs.
+pub(crate) fn can_resolve_at_run_time(
+    transpiler: &mut Transpiler<'_>,
+    source_dir: &[u8],
+    record: &ImportRecord,
+) -> bool {
+    let options = &transpiler.options;
+    record.kind == ImportKind::RequireResolve
+        && options.target.is_server_side()
+        // Its `hmr.requireResolve()` returns the argument.
+        && options.output_format != Format::InternalBakeDev
+        // The build of a framework prints no warnings.
+        && options.framework.is_none()
+        && options.allow_unresolved.allows(record.path.text)
+        && (transpiler.resolver).names_missing_package(source_dir, record.path.text)
+}
+
+#[cold]
+pub(crate) fn warn_left_to_run_time(log: &Log, source: &Source, record: &ImportRecord) {
+    let note =
+        "require.resolve() will look for it at run time. If that is intended, mark it as external";
+    log.add_range_warning_fmt_with_notes(
+        Some(source),
+        record.range,
+        Box::new([bun_ast::range_data(None, bun_ast::Range::NONE, note)]),
+        format_args!(
+            "Could not resolve: {}. Maybe you need to \"bun install\"?",
+            bun_core::fmt::quote(record.path.text)
+        ),
+    );
 }
 
 /// For a "file://" URL, what `bun run` takes it for: the path, and the query with its `?`.

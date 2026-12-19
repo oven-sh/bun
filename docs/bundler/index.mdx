@@ -985,6 +985,8 @@ var value = z.string().parse("Hello world!");
 console.log(_.upperCase(value));
 ```
 
+With `target: "bun"` or `target: "node"`, a `require.resolve()` of a package that isn't installed also stays as-is, and the bundler prints a warning. Mark the package as external to remove the warning. The build fails instead with `--reject-unresolved`, or with an `allowUnresolved` list that doesn't match the specifier.
+
 To mark all imports as external, use the wildcard `*`:
 
 <Tabs>

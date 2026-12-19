@@ -100,7 +100,7 @@ pub mod options {
         }
 
         /// shape is the extracted template representation (may be "").
-        pub(crate) fn allows(&self, shape: &[u8]) -> bool {
+        pub fn allows(&self, shape: &[u8]) -> bool {
             match self {
                 AllowUnresolved::All => true,
                 AllowUnresolved::None => false,

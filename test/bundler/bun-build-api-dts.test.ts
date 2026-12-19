@@ -117,6 +117,68 @@ export { join };
     expect(filesIn(join(root, "out"))).toEqual([...WRITTEN, "index.js.map"].sort());
   });
 
+  test("a stylesheet gets the source map that was asked for", async () => {
+    using dir = tempDir("build-api-dts-css-sourcemap", { ...project, "src/page.css": `body { color: red }\n` });
+    const root = String(dir);
+    const build = (outdir: string, dts: boolean) =>
+      Bun.build({
+        entrypoints: [join(root, "src/index.ts"), join(root, "src/page.css")],
+        outdir: join(root, outdir),
+        tsconfig: join(root, "tsconfig.json"),
+        sourcemap: "linked",
+        dts,
+      });
+    const [plain, built] = [await build("plain", false), await build("out", true)];
+    expect({ plain: plain.logs, built: built.logs }).toEqual({ plain: [], built: [] });
+    expect(filesIn(join(root, "out"))).toEqual([...WRITTEN, "index.js.map", "page.css", "page.css.map"].sort());
+    const read = (name: string) => readFileSync(join(root, name), "utf8");
+    expect(read("out/page.css")).toContain("/*# sourceMappingURL=page.css.map */");
+    expect(read("out/page.css.map")).toBe(read("plain/page.css.map"));
+  });
+
+  test("a stylesheet gets no source map if none was asked for", async () => {
+    using dir = tempDir("build-api-dts-css-no-sourcemap", { ...project, "src/page.css": `body { color: red }\n` });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts"), join(root, "src/page.css")],
+      outdir: join(root, "out"),
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+    });
+    expect(built.logs).toEqual([]);
+    expect(filesIn(join(root, "out"))).toEqual([...WRITTEN, "page.css"].sort());
+    expect(built.outputs.map(output => output.kind).sort()).not.toContain("sourcemap");
+  });
+
+  test("the source map names what the bundle renamed if the .aot.ts files are left out", async () => {
+    using dir = tempDir("build-api-dts-skipped-sourcemap", {
+      ...project,
+      "src/index.ts": `import { a } from "./a";
+import { b } from "./b";
+export const sum: number = a() + b();
+`,
+      "src/a.ts": `const helper = (): number => 1;
+export const a = (): number => helper();
+`,
+      "src/b.ts": `const helper = (): number => 2;
+export const b = (): number => helper();
+`,
+    });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      outdir: join(root, "out"),
+      tsconfig: join(root, "tsconfig.json"),
+      sourcemap: "external",
+      format: "cjs",
+      dts: true,
+    });
+    expect(built.logs.map(log => log.message)).toEqual([
+      "the .aot.ts files that --aot compiles a package from are left out: they do not support a format other than esm yet",
+    ]);
+    expect(JSON.parse(readFileSync(join(root, "out/index.js.map"), "utf8")).names).toEqual(["helper"]);
+  });
+
   test("a type error fails the build", async () => {
     using dir = tempDir("build-api-dts-error", {
       ...project,

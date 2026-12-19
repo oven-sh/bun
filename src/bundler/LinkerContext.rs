@@ -988,7 +988,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             SourceMapOptions {
                 omit_contents: self.writes_to_disk() && !is_in_html && has_map_file,
                 chunk_abs_dir: &chunk_abs_dir,
-                sources_are_urls: self.options.full_source_maps,
+                // Nothing in Bun reads the map of a stylesheet.
+                sources_are_urls: self.options.full_source_maps
+                    || matches!(chunk.content, crate::chunk::Content::Css(_)),
                 debug_id: output.debug_id(chunk),
                 can_have_shifts: matches!(
                     output.intermediate_output,
@@ -1099,11 +1101,11 @@ impl<'l> LinkerOptions<'l> {
             tree_shaking: options.tree_shaking,
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
-            minify_restructure: options.minify_restructure && !options.is_library,
+            minify_restructure: options.minify_restructure && !options.library.is_library(),
             keep_names: options.keep_names,
             hides_plugin_frames: Default::default(),
             minify_identifiers: options.minify_identifiers,
-            is_library: options.is_library,
+            is_library: options.library.is_library(),
             banner: &options.banner,
             footer: &options.footer,
             css_chunking: options.css_chunking,
@@ -1116,7 +1118,7 @@ impl<'l> LinkerOptions<'l> {
                 crate::options::PlaceholderField::Hash,
             ),
             module_preload: options.module_preload,
-            source_maps: options.source_map,
+            source_maps: options.javascript_source_map(),
             css_source_maps: match options.output.omit_css_sourcemaps {
                 true => SourceMapOption::None,
                 false => options.source_map_that_fits_destination(),

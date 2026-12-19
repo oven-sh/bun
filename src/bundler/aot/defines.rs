@@ -37,7 +37,7 @@ pub(crate) fn fold_options<'s>(
         dropped_labels: intern_slice(options.drop_labels.iter().map(|it| &**it), arena, atoms),
         features: arena.alloc_slice_copy(&features),
         preserves_unused_imports: options.trim_unused_imports == Some(false),
-        minifies_syntax: options.minify_syntax && !options.is_library,
+        minifies_syntax: options.minify_syntax && !options.library.is_library(),
         ..FoldOptions::default()
     }
 }

@@ -171,6 +171,100 @@ describe.concurrent("bun build --dts", () => {
     expect(read("_.._/shared/shared.d.ts")).toBe(`export type Shared = number;\n`);
   });
 
+  const withStylesheet = {
+    ...project,
+    "src/page.css": `body { color: red }\n`,
+  };
+  const filesIn = (dir: string, folder: string) =>
+    readdirSync(join(dir, folder), { recursive: true }).map(String).sort();
+
+  test.each(["linked", "external", "inline"])(
+    "--no-bundle --sourcemap=%s writes the source maps that it writes without --dts",
+    async sourcemap => {
+      using dir = tempDir("build-dts-no-bundle-sourcemap", withStylesheet);
+      const root = String(dir);
+      const args = ["build", "./src/index.ts", "./src/page.css", "--no-bundle", `--sourcemap=${sourcemap}`];
+      const [plain, built] = await Promise.all([
+        bun(root, ...args, "--outdir", "plain"),
+        bun(root, ...args, "--outdir", "out", "--dts"),
+      ]);
+      expect(built.stderr).toBe(
+        "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --no-bundle yet\n",
+      );
+      const written = filesIn(root, "plain");
+      expect(written).toEqual(
+        sourcemap === "inline" ? ["index.js", "page.css"] : ["index.js", "index.js.map", "page.css", "page.css.map"],
+      );
+      expect(filesIn(root, "out")).toEqual(["index.d.ts", ...written]);
+      const read = (folder: string, name: string) => readFileSync(join(root, folder, name), "utf8");
+      expect(Object.fromEntries(written.map(name => [name, read("out", name)]))).toEqual(
+        Object.fromEntries(written.map(name => [name, read("plain", name)])),
+      );
+      expect(read("out", "index.js").includes("//# sourceMappingURL=")).toBe(sourcemap !== "external");
+      expect({ plain: plain.exitCode, built: built.exitCode }).toEqual({ plain: 0, built: 0 });
+    },
+  );
+
+  test("a stylesheet gets the source map that was asked for", async () => {
+    using dir = tempDir("build-dts-css-sourcemap", withStylesheet);
+    const root = String(dir);
+    const args = ["build", "./src/index.ts", "./src/page.css", "--sourcemap=linked"];
+    const [plain, built] = await Promise.all([
+      bun(root, ...args, "--outdir", "plain"),
+      bun(root, ...args, "--outdir", "out", "--dts"),
+    ]);
+    expect(built.stderr).toBe("");
+    expect(filesIn(root, "out")).toEqual([
+      "index.aot.ts",
+      "index.d.ts",
+      "index.js",
+      "index.js.map",
+      "join.d.ts",
+      "page.css",
+      "page.css.map",
+    ]);
+    const read = (folder: string, name: string) => readFileSync(join(root, folder, name), "utf8");
+    expect(read("out", "page.css")).toContain("/*# sourceMappingURL=page.css.map */");
+    expect(read("out", "page.css.map")).toBe(read("plain", "page.css.map"));
+    expect({ plain: plain.exitCode, built: built.exitCode }).toEqual({ plain: 0, built: 0 });
+  });
+
+  test("a stylesheet gets no source map if none was asked for", async () => {
+    using dir = tempDir("build-dts-css-no-sourcemap", withStylesheet);
+    const root = String(dir);
+    const built = await bun(root, "build", "./src/index.ts", "./src/page.css", "--outdir", "out", "--dts");
+    expect(built.stderr).toBe("");
+    expect(filesIn(root, "out")).toEqual(["index.aot.ts", "index.d.ts", "index.js", "join.d.ts", "page.css"]);
+    expect(readFileSync(join(root, "out/page.css"), "utf8")).not.toContain("sourceMappingURL");
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("the source map names what the bundle renamed if the .aot.ts files are left out", async () => {
+    using dir = tempDir("build-dts-skipped-sourcemap", {
+      ...project,
+      "src/index.ts": `import { a } from "./a";
+import { b } from "./b";
+export const sum: number = a() + b();
+`,
+      "src/a.ts": `const helper = (): number => 1;
+export const a = (): number => helper();
+`,
+      "src/b.ts": `const helper = (): number => 2;
+export const b = (): number => helper();
+`,
+    });
+    const root = String(dir);
+    const built = await bun(
+      root,
+      ...["build", "./src/index.ts", "--outdir", "out", "--dts", "--format=cjs", "--sourcemap=external"],
+    );
+    expect(built.stderr).toBe(
+      "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --format other than esm yet\n",
+    );
+    expect(JSON.parse(readFileSync(join(root, "out/index.js.map"), "utf8")).names).toEqual(["helper"]);
+    expect(built.exitCode).toBe(0);
+  });
+
   test.each<[string, string, object, string, ...string[]]>([
     ["src/a.js", "out/a.d.ts", { module: "src/a.js" }, ": number"],
     ["src/a.js", "out/a.d.ts", { module: "src/a.js" }, " = 1", "--no-bundle"],

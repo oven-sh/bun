@@ -136,6 +136,15 @@ static i64 pace_waves(Marker& m, Usage usage, i64 young, i64 spare) {
   else if (full_at >= 0 && work < 4 * crest) full_at = i64_max(full_at, last_live + (crest - last_live) * 3 / 8 - (marked_bytes - old_bytes()));
   return free;
 }
+// A full collection waits for more cells to get old. If a large heap dies and the work after it leaves nothing behind, none ever does.
+// So one also comes once that heap has been allocated many times over, and more rarely while those find it as it was.
+static B is_full_overdue(Marker& m, i64 young) {
+  static i64 allocated, live, fruitless;
+  B is_due = (allocated += young) > marked_bytes << (4 + 2 * fruitless) && marked_bytes > 16 << 20;
+  if (m.is_young()) return is_due;
+  fruitless = 8 * std::abs(marked_bytes - live) > live ? 0 : i64_min(fruitless + is_due, 3);
+  return allocated = 0, live = marked_bytes, false;
+}
 // As "pace". Only new pages count, so the holes among the survivors come for free.
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   static i64 newcomers, streak, young_work, patience, last_old, least_room;
@@ -167,6 +176,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   i64 most = last_live + i64_max((headroom + haste) * 3 / 4, patience) - (marked_bytes - old_bytes());
   full_at = room < least_room ? -1 : i64_min(last_old + spare * (old_cells_die && is_full_paid ? 1 : 3) / 8 + patience, most);
   if (is_prebuilding) return INSPECTS(THE_BUILD) ? 0 : 256 << 10;
+  if (is_full_overdue(m, young) && !typed_at) full_at = -1;
   i64 least = i64_min(typed_at ? pace_spurt(m.reason, usage.live, young - (usage.live - before)) : pace_waves(m, usage, young, spare), room / 2);
   return i64_max(i64_max(last_live + spare / 2 - usage.used, least), ((least_heap() >> has_leisure) + spare) / 6 + i64_min(young_work / 4, spare / 6));
 }

@@ -58,16 +58,15 @@ console.log(status("VmHWM") < 1.5 * early);`,
   test("gives back the pages of one high crest while it stays busy", async () => {
     using cwd = tempDir("bun-static-waves", {
       "main.mjs": `${WAVE}
-for (let n = 0; n < 3; n++) wave(2e6 + process.argv.length);
+for (let n = 0; n < 3; n++) wave(+process.argv[2]);
 let n = 0;
 while (status("RssAnon") > status("VmHWM") / 4 && ++n < 2000) wave(5e4);
 console.log(n < 2000);`,
     });
     await build(cwd, "--without", "inference");
-    // The clock has a say in where the last full collection falls. With or without a crest, no other may follow it.
-    let tries = 0;
-    while (++tries < 10 && (await run(cwd, "./main")).stdout !== "true\n");
-    expect(tries).toBeLessThan(10);
+    // With some sizes, enough gets old for another full collection anyway.
+    for (let size = 15e5; size <= 22e5; size += 1e5)
+      expect([size, (await run(cwd, "./main", `${size}`)).stdout]).toEqual([size, "true\n"]);
   }, 300_000);
 
   test("does not count on pages that it gives back", async () => {

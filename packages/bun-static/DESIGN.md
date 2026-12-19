@@ -638,7 +638,7 @@ A few survivors on each page would keep all of the pages. So in parts, a full co
 - It compresses [cold strings](#cold-strings).
 - **A large program's heap starts in small pages**, since the last huge page would be half empty. Those of the first 32 MB are joined with `MADV_COLLAPSE` once they fill one (`join_small_pages`). Before Linux 6.1, that is left to the kernel's background thread. While large cells that stay are filling the heap, it gets huge pages at once (`reach_huge_page`). Any that a rest or trimming has split is joined too, once it is full again. Joining gets 4% of the time at most.
 
-A busy program with nobody at its terminal remembers the last _crest_ of its heap (`pace_waves`), and fills the free pages that are still resident up to there before it collects. The crest sinks as the program allocates, quickly while collections take under 2% of the time, and is forgotten at a rest, or when so much dies that its pages are given back.
+A busy program with nobody at its terminal remembers the last _crest_ of its heap (`pace_waves`), and fills the free pages that are still resident up to there before it collects. The crest sinks as the program allocates, quickly while collections take under 2% of the time, and is forgotten at a rest, or when so much dies that its pages are given back. If nothing more gets old, a heap of over 16 MB still has a full collection once 16 times its size has been allocated, or up to 1,024 times while those find it unchanged (`is_full_overdue`).
 
 A busy program also _trims_ its heap (`pacing.h`, `--without trimming`):
 

@@ -147,8 +147,7 @@ impl<'a> GlobPattern<'a> {
             return NamePattern::Exact(pattern);
         };
 
-        if pattern.len() >= 3 && pattern[0] == b'*' && pattern[pattern.len() - 1] == b'*' {
-            let substring = &pattern[1..pattern.len() - 1];
+        if let [b'*', substring @ .., b'*'] = pattern {
             if !substring.is_empty() && !strings::contains_char(substring, b'*') {
                 return NamePattern::Contains(substring);
             }
@@ -251,12 +250,12 @@ Explain why a package is installed
         pm: &mut PackageManager,
         positionals: &[&[u8]],
     ) -> Result<(), crate::Error> {
-        if positionals.len() < 2 {
+        let Some(package_pattern) = positionals.get(1) else {
             Self::print_usage();
             Global::exit(1);
-        }
+        };
 
-        Self::exec_with_manager(pm, positionals[1], pm.options.top_only)
+        Self::exec_with_manager(pm, package_pattern, pm.options.top_only)
     }
 
     fn exec_with_manager(

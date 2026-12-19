@@ -119,6 +119,8 @@ fn contents_of(blob: &Blob) -> Option<Blob> {
     let contents = Blob::init_with_store(blob.store()?.clone());
     contents.offset.set(blob.offset.get());
     contents.size.set(blob.size.get());
+    contents.is_file_slice.set(blob.is_file_slice.get());
+    contents.ends_like_stream.set(blob.ends_like_stream.get());
     Some(contents)
 }
 
@@ -146,13 +148,18 @@ fn file_range(blob: &Blob) -> Option<FileRange> {
     let store::Data::File(file) = &blob.store()?.data else {
         return None;
     };
+    use crate::webcore::blob::{MAX_SIZE, is_slice_of_its_own, part_of_file};
+    let (offset, max_len) = match is_slice_of_its_own(blob) {
+        true => part_of_file(blob),
+        false => (0, MAX_SIZE),
+    };
     Some(FileRange {
         location: match &file.pathlike {
             PathOrFileDescriptor::Path(path) => Location::Path(FilePath::new(path.slice())),
             PathOrFileDescriptor::Fd(fd) => Location::Fd(*fd),
         },
-        offset: blob.offset.get(),
-        max_len: blob.size.get(),
+        offset,
+        max_len,
     })
 }
 

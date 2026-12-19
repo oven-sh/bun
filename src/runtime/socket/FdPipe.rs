@@ -53,6 +53,10 @@ impl Mode {
     }
 }
 
+/// kqueue doesn't reliably report a FIFO's readiness on macOS, and the write could wait forever.
+#[cfg(not(windows))]
+const WAITS_UNTIL_WRITABLE: bool = cfg!(target_os = "linux");
+
 /// The reader of a pipe. It never closes the descriptor and never holds the loop: the socket's `poll_ref` does.
 #[cfg(not(windows))]
 struct ReadSide {
@@ -76,8 +80,8 @@ impl ReadSide {
         }
         let is_read_only = access == libc::O_RDONLY;
         let mut is_non_blocking = status & libc::O_NONBLOCK != 0;
-        // A blocking write that the pipe has no room for would wait for the reader, which is this thread. A read end keeps its mode: the reader asks `poll(2)` before each read of a blocking one.
-        if !is_read_only && !is_non_blocking {
+        // A blocking write that the pipe has no room for would wait for the reader, which is this thread. Where the loop cannot wait for room, the write has to block to complete. A read end keeps its mode: the reader asks `poll(2)` before each read of a blocking one.
+        if WAITS_UNTIL_WRITABLE && !is_read_only && !is_non_blocking {
             sys::set_nonblocking(fd).map_err(sys::SystemErrno::from)?;
             is_non_blocking = true;
         }
@@ -219,8 +223,7 @@ impl FdPipe {
     #[cfg(not(windows))]
     fn wait_until_writable(&self) -> bool {
         use bun_io::PollKind;
-        // kqueue doesn't reliably report a FIFO's readiness on macOS, and the write could wait forever.
-        if !cfg!(target_os = "linux") {
+        if !WAITS_UNTIL_WRITABLE {
             return false;
         }
         let Some(fd) = self.write_poll_fd() else {

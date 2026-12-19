@@ -2468,6 +2468,51 @@ describe("Socket fd adoption", () => {
       expect(exitCode).toBe(0);
     });
 
+    // Another process empties the FIFO. Where the event loop cannot wait for room in it, the write has to block.
+    it("writes more than the pipe holds to a blocking descriptor that another process reads", async () => {
+      using dir = tempDir("net-socket-fd-drained", {});
+      const path = join(String(dir), "drained.fifo");
+      execFileSync("mkfifo", [path]);
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const fs = require("node:fs");
+            const net = require("node:net");
+            const fd = fs.openSync(${JSON.stringify(path)}, fs.constants.O_RDWR);
+            const socket = new net.Socket({ fd, writable: true });
+            const events = [];
+            socket.on("error", err => events.push("error:" + err.code));
+            socket.on("close", () => console.log(JSON.stringify({ events, readBack: socket.bytesRead })));
+            socket.resume();
+            socket.write(Buffer.alloc(300_000, "z"), err => {
+              events.push("write:" + (err ? err.code : "all"));
+              socket.destroy();
+            });
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      // Ends when the socket has closed the descriptor.
+      await using reader = Bun.spawn({ cmd: ["cat", path], stdout: "pipe", stderr: "inherit" });
+      const [drained, stdout, stderr, exitCode] = await Promise.all([
+        reader.stdout.bytes(),
+        proc.stdout.text(),
+        proc.stderr.text(),
+        proc.exited,
+      ]);
+      const report = stdout.trim() ? JSON.parse(stdout) : {};
+      expect({ events: report.events, total: drained.length + report.readBack, stderr }).toEqual({
+        events: ["write:all"],
+        total: 300_000,
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    });
+
     it("net.connect({ fd }) reads one too", async () => {
       using pipe = fifo("connect.fifo");
       const socket = pipe.adopt(pipe.rfd, {}, options => connect(options as any));

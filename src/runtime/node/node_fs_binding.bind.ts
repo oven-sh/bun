@@ -175,6 +175,14 @@ export const readdirSync = syncFunction("readdir");
 export const readFileSync = syncFunction("readFile");
 export const statSync = syncFunction("stat");
 
+/** The bytes of a file that the executable holds and the disk does not have. */
+export const readEmbeddedFile = b.fn({
+  args: { path: b.string.utf8 },
+  returns: b.any.returning("Buffer", "undefined"),
+  capability: "js",
+  throws: true,
+});
+
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
 

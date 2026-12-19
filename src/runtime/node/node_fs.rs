@@ -734,6 +734,20 @@ fn read_file_in_graph(
     None
 }
 
+/// The bytes of a file that the executable holds, if the disk does not have `path`.
+pub(crate) fn read_embedded_file(path: &[u8]) -> Option<StringOrBytes> {
+    let is_missing_on_disk = || {
+        sys::lstatat(FD::cwd(), &bun_core::ZBox::from_bytes(path))
+            .is_err_and(|err| is_missing_error(&err))
+    };
+    let graph = graph_before_disk(path).or_else(|| {
+        graph_after_disk(path).filter(|graph| graph.may_answer_for(path) && is_missing_on_disk())
+    })?;
+    let file = graph.find_data(path)?;
+    let bytes = embedded_file_bytes(graph, file.utf8_contents());
+    Some(StringOrBytes::Bytes(bytes))
+}
+
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
     compiled_program_graph()?.find_data(path)
 }

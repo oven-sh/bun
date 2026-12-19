@@ -1,5 +1,5 @@
 // Each case keeps one piece of each of `count` texts of `size` characters and nothing else of them. It prints which part
-// of the bytes of the texts is still in use after a collection: about 1 where each piece keeps its text.
+// of the bytes of the texts is in use after a collection for as long as the pieces are: about 1 where each piece keeps its text.
 import path from "node:path";
 
 const count = 200;
@@ -35,7 +35,8 @@ const makers: Record<string, (text: string, length: number) => string> = {
   "path.basename": text => path.basename(text),
 };
 
-// The pieces are the elements of an array that stays, and of nothing else.
+// The pieces are the elements of an array that stays to the end, and of nothing else. Memory that a collection after the
+// next one would free, such as machine code that is no longer run, is then no part of what a case measures.
 const kept: string[] = [];
 function keepPieces(width: string, name: string, length: number) {
   const flat = widths[width];
@@ -52,12 +53,11 @@ function keepPieces(width: string, name: string, length: number) {
 }
 
 function partOfTextsKept(width: string, name: string, length: number) {
+  Bun.gc(true);
+  const before = process.memoryUsage().external;
   keepPieces(width, name, length);
   Bun.gc(true);
-  const withPieces = process.memoryUsage().external;
-  kept.length = 0;
-  Bun.gc(true);
-  return (withPieces - process.memoryUsage().external) / (count * size * (width === "8-bit" ? 1 : 2));
+  return (process.memoryUsage().external - before) / (count * size * (width === "8-bit" ? 1 : 2));
 }
 
 const results: Record<string, number> = {};

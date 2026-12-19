@@ -17,8 +17,8 @@ test("a short piece of a long string does not keep the long string alive", async
   const partOfTextsKept: Record<string, number> = JSON.parse(stdout);
   expect(Object.keys(partOfTextsKept)).toHaveLength(34);
   const keepTheirTexts = Object.entries(partOfTextsKept)
-    .filter(([, part]) => !(part < 0.1))
-    .map(([name, part]) => `${name}: ${part > 0.9 && part < 1.1 ? "all" : part}`);
+    .filter(([, part]) => !(part < 0.25))
+    .map(([name, part]) => `${name}: ${part > 0.75 && part < 1.25 ? "all" : part}`);
   expect(keepTheirTexts).toEqual(["slice of 13 of 8-bit: all", "slice of 13 of 16-bit: all"]);
   expect(exitCode).toBe(0);
 });

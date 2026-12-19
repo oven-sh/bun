@@ -346,6 +346,8 @@ fn spawn_maybe_sync(
         stdio[2] = Stdio::Pipe;
     }
     let mut lazy = false;
+    // `node:child_process` passes an array under a private name: what each pipe above stderr read is pushed to it.
+    let mut sync_output = JSValue::ZERO;
     let mut on_exit_callback = JSValue::ZERO;
     let mut on_disconnect_callback = JSValue::ZERO;
     // `env_loader()` is the audited safe accessor for the per-VM DotEnv loader
@@ -580,6 +582,14 @@ fn spawn_maybe_sync(
                             extra_fds.push(opt);
                             i += 1;
                         }
+                        if flavor == Flavor::Sync && !extra_fds.is_empty() {
+                            let array =
+                                args.fast_get(cx.global(), jsc::BuiltinName::spawnSyncOutput)?;
+                            if let Some(array) = array {
+                                debug_assert!(array.js_type().is_array());
+                                sync_output = array;
+                            }
+                        }
                     } else {
                         return Err(cx
                             .global()
@@ -726,7 +736,10 @@ fn spawn_maybe_sync(
                     // 'Infinity' does not set maxBuffer
                     let value = val.coerce_to_int64(cx.global())?;
                     if value > 0
-                        && (stdio[0].is_piped() || stdio[1].is_piped() || stdio[2].is_piped())
+                        && (stdio[0].is_piped()
+                            || stdio[1].is_piped()
+                            || stdio[2].is_piped()
+                            || !sync_output.is_empty())
                     {
                         max_buffer = Some(value);
                     }
@@ -1099,6 +1112,16 @@ fn spawn_maybe_sync(
         Fd::INVALID
     };
 
+    let reads_extra_pipes = flavor == Flavor::Sync
+        && (spawned_extra_pipes.iter()).any(|pipe| matches!(pipe, ExtraPipe::OwnedFd(_)));
+    let extra_outputs: Box<[JsCell<Readable>]> = if reads_extra_pipes {
+        (spawned_extra_pipes.iter())
+            .map(|_| JsCell::new(Readable::Ignore))
+            .collect()
+    } else {
+        Box::default()
+    };
+
     // When run synchronously, subprocess isn't garbage collected.
     //
     // Note: build
@@ -1119,8 +1142,12 @@ fn spawn_maybe_sync(
         stderr: JsCell::new(Readable::Ignore),
         ref_count: bun_ptr::RefCount::init(),
         stdio_pipes: JsCell::new(core::mem::take(&mut spawned_extra_pipes)),
+        extra_outputs,
         ipc_data: JsCell::new(None),
         flags: Cell::new(match flavor {
+            Flavor::Sync if sync_output.is_empty() => {
+                Subprocess::Flags::IS_SYNC | Subprocess::Flags::DISCARDS_EXTRA_OUTPUTS
+            }
             Flavor::Sync => Subprocess::Flags::IS_SYNC,
             Flavor::Async => Subprocess::Flags::empty(),
         }),
@@ -1201,7 +1228,15 @@ fn spawn_maybe_sync(
     };
     // SAFETY: both refs become fields of the owner.
     let new = |kind| max_buffer.map(|max| unsafe { max_buf::OwnerRef::new(max, kind, owner) });
-    let (stderr_maxbuf, stdout_maxbuf) = (new(max_buf::Kind::Stderr), new(max_buf::Kind::Stdout));
+    // As in Node.js, a call that returns what the extra pipes read has one `maxBuffer` for all of its output.
+    let shares_maxbuf = reads_extra_pipes && !sync_output.is_empty();
+    let stdout_maxbuf = new(max_buf::Kind::Stdout);
+    let stderr_maxbuf = if shares_maxbuf {
+        None
+    } else {
+        new(max_buf::Kind::Stderr)
+    };
+    let shared_maxbuf = stdout_maxbuf.as_ref().filter(|_| shares_maxbuf);
     subprocess.stdout.set(Readable::init(
         &stdout,
         event_loop,
@@ -1214,8 +1249,23 @@ fn spawn_maybe_sync(
         event_loop,
         bun_ptr::ParentRef::new(subprocess),
         spawned_stderr,
-        stderr_maxbuf.as_ref(),
+        stderr_maxbuf.as_ref().or(shared_maxbuf),
     ));
+    if reads_extra_pipes {
+        subprocess.stdio_pipes.with_mut(|pipes| {
+            for (slot, output) in pipes.iter_mut().zip(&subprocess.extra_outputs) {
+                if let Some(pipe) = core::mem::replace(slot, ExtraPipe::Unavailable).into_owned() {
+                    output.set(Readable::init(
+                        &Stdio::Pipe,
+                        event_loop,
+                        bun_ptr::ParentRef::new(subprocess),
+                        Some(pipe),
+                        shared_maxbuf,
+                    ));
+                }
+            }
+        });
+    }
     subprocess.stdout_maxbuf.set(stdout_maxbuf);
     subprocess.stderr_maxbuf.set(stderr_maxbuf);
 
@@ -1367,7 +1417,10 @@ fn spawn_maybe_sync(
     // Start the readers before the Writable::Buffer stdin writer so that if
     // the writer's start() throws below, on_process_exit drains started readers.
     let pipes = [&subprocess.stdout, &subprocess.stderr].map(|out| out.get().pipe());
-    for pipe in pipes.iter().flatten() {
+    let extra_pipes: Vec<_> = (subprocess.extra_outputs.iter())
+        .filter_map(|out| out.get().pipe())
+        .collect();
+    for pipe in pipes.iter().flatten().chain(&extra_pipes) {
         pipe.start(flavor == Flavor::Async && lazy);
         if flavor == Flavor::Async && !lazy {
             pipe.read_all();
@@ -1485,7 +1538,7 @@ fn spawn_maybe_sync(
             let _ = subprocess.try_kill(subprocess.kill_signal);
         }
         // A read that passes `maxBuffer` kills the child.
-        pipes.iter().flatten().for_each(PipeReader::read_all);
+        (pipes.iter().flatten().chain(&extra_pipes)).for_each(PipeReader::read_all);
     }
 
     let mut did_timeout = false;
@@ -1547,6 +1600,12 @@ fn spawn_maybe_sync(
             }
 
             pipes.iter().rev().flatten().for_each(PipeReader::watch);
+            for pipe in &extra_pipes {
+                if sync_output.is_empty() {
+                    pipe.discard();
+                }
+                pipe.watch();
+            }
 
             // Tick the isolated event loop without passing timeout to avoid blocking
             // The timeout check is done at the top of the loop
@@ -1605,7 +1664,7 @@ fn spawn_maybe_sync(
 
     let signal_code = subprocess.signal_code_to_js(cx.global());
     let exit_code = subprocess.exit_code_to_js();
-    let read_error = subprocess
+    let mut read_error = subprocess
         .stdout
         .with_mut(|s| s.take_read_error())
         .or_else(|| subprocess.stderr.with_mut(|s| s.take_read_error()));
@@ -1615,6 +1674,20 @@ fn spawn_maybe_sync(
     let stderr = subprocess
         .stderr
         .with_mut(|s| s.to_buffered_value(cx.global()))?;
+    // Before any throw: the caller of `node:child_process` gets these next to an error.
+    if !sync_output.is_empty() {
+        for output in subprocess.extra_outputs.iter() {
+            let error = output.with_mut(|s| s.take_read_error());
+            read_error = read_error.or(error);
+            let bytes = output.with_mut(|s| s.to_buffered_value(cx.global()))?;
+            let entry = if bytes.is_undefined() {
+                JSValue::NULL
+            } else {
+                bytes
+            };
+            sync_output.push(cx.global(), entry)?;
+        }
+    }
     let resource_usage = subprocess.create_resource_usage_object(cx.global());
     let exited_due_to_timeout = did_timeout;
     let exited_due_to_max_buffer = subprocess.exited_due_to_maxbuf.get();

@@ -5237,6 +5237,7 @@ enum class BuiltinNamesMap : uint8_t {
     defaultTimeout,
     fdIsWriteOnly,
     detail,
+    spawnSyncOutput,
 };
 
 static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char name)
@@ -5360,6 +5361,9 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
     }
     case BuiltinNamesMap::detail: {
         return clientData->builtinNames().detailPrivateName();
+    }
+    case BuiltinNamesMap::spawnSyncOutput: {
+        return clientData->builtinNames().spawnSyncOutputPrivateName();
     }
     default: {
         ASSERT_NOT_REACHED();

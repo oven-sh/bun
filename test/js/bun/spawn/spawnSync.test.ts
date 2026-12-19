@@ -336,3 +336,46 @@ it.skipIf(!isLinux)("a writer finalized during spawnSync leaves its fd number us
     exitCode: 0,
   });
 });
+
+// Nobody can read a pipe above stderr of a sync spawn but the call itself: it reads and drops what the child writes.
+describe("a pipe at stdio index >= 3", () => {
+  // More than a pipe holds on any platform: the child blocks if nothing reads it.
+  const size = 1_000_000;
+
+  it("spawnSync returns when the child writes more than the pipe holds", () => {
+    const fill =
+      `const fs = require("node:fs"); for (let b = Buffer.alloc(${size}), n = 0; n < b.length; ) ` +
+      `n += fs.writeSync(3, b, n); fs.writeSync(1, "done");`;
+    const cmd = isWindows ? [bunExe(), "-e", fill] : ["/bin/sh", "-c", `head -c ${size} /dev/zero >&3; printf done`];
+    // The call only returns at its timeout when the child is blocked.
+    const result = Bun.spawnSync({ cmd, stdio: ["ignore", "pipe", "pipe", "pipe"], env: bunEnv, timeout: 4000 });
+    expect({
+      exitCode: result.exitCode,
+      stdout: result.stdout.toString(),
+      stderr: result.stderr.toString(),
+      exitedDueToTimeout: result.exitedDueToTimeout,
+      keys: Object.keys(result).sort(),
+    }).toEqual({
+      exitCode: 0,
+      stdout: "done",
+      stderr: "",
+      exitedDueToTimeout: false,
+      keys: ["exitCode", "exitedDueToTimeout", "pid", "resourceUsage", "stderr", "stdout", "success"],
+    });
+  });
+
+  // The descendant reads the pipe, which never has a byte for it, so it exits when the call closes its end.
+  it.skipIf(isWindows)("spawnSync does not wait for a descendant of the child that holds the pipe", () => {
+    const result = Bun.spawnSync({
+      cmd: ["/bin/sh", "-c", "(read _ <&3) >/dev/null 2>&1 & printf done"],
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
+      env: bunEnv,
+      timeout: 4000,
+    });
+    expect({
+      exitCode: result.exitCode,
+      stdout: result.stdout.toString(),
+      exitedDueToTimeout: result.exitedDueToTimeout,
+    }).toEqual({ exitCode: 0, stdout: "done", exitedDueToTimeout: false });
+  });
+});

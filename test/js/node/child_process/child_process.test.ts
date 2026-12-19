@@ -2587,3 +2587,213 @@ for (let i = 0; i < 60; i++) test("test " + i, async () => {
     expect(exitCode).toBe(0);
   }, 30_000);
 });
+
+// Node.js reads a pipe above stderr as it reads stdout and stderr, and returns the bytes in `output`:
+// https://github.com/nodejs/node/blob/v26.3.0/src/spawn_sync.cc#L765-L786
+describe("a pipe at stdio index >= 3 of a sync spawn", () => {
+  const stdio: StdioOptions = ["ignore", "pipe", "pipe", "pipe"];
+  // More than a pipe holds on any platform: the child blocks if nothing reads it.
+  const size = 1_000_000;
+  // The call only returns at its timeout when the child is blocked.
+  const timeout = 4000;
+
+  // A child that writes `count` times `byte` to each `fd`, in order, then exits with `code`.
+  function writer(writes: [fd: number, byte: string, count: number][], code = 0): [string, string[]] {
+    if (isWindows) {
+      const script = writes.map(
+        ([fd, byte, count]) =>
+          `for (let b = Buffer.alloc(${count}, "${byte}"), n = 0; n < b.length; ) n += fs.writeSync(${fd}, b, n);`,
+      );
+      return [bunExe(), ["-e", `const fs = require("node:fs"); ${script.join(" ")} process.exit(${code});`]];
+    }
+    const script = writes.map(([fd, byte, count]) => `head -c ${count} /dev/zero | tr '\\0' ${byte} >&${fd}; `);
+    return ["/bin/sh", ["-c", `${script.join("")}exit ${code}`]];
+  }
+  const lengths = (output: unknown[] | null) => output?.map(entry => (entry as Buffer | null)?.length ?? null);
+
+  it("spawnSync returns what the child writes, also when it is more than the pipe holds", () => {
+    const { status, signal, error, output } = spawnSync(
+      ...writer([
+        [3, "c", size],
+        [1, "a", 4],
+      ]),
+      { stdio, env: bunEnv, timeout },
+    );
+    expect({ status, signal, error, lengths: lengths(output), intact: Buffer.alloc(size, "c").equals(output?.[3]!) }).toEqual({
+      status: 0,
+      signal: null,
+      error: undefined,
+      lengths: [null, 4, 0, size],
+      intact: true,
+    });
+  });
+
+  // The child writes to the pipes at 3 and 6 and leaves the pipe at 5 alone.
+  const slots: StdioOptions = ["ignore", "pipe", "pipe", "pipe", "ignore", "pipe", "pipe"];
+  const toSlots = writer([
+    [3, "c", 3],
+    [6, "f", 6],
+    [1, "a", 1],
+    [2, "b", 2],
+  ]);
+
+  it("output has an entry for each stdio slot", () => {
+    const { output } = spawnSync(...toSlots, { stdio: slots, env: bunEnv });
+    expect(output).toEqual([
+      null,
+      Buffer.from("a"),
+      Buffer.from("bb"),
+      Buffer.from("ccc"),
+      null,
+      Buffer.alloc(0),
+      Buffer.from("ffffff"),
+    ]);
+  });
+
+  it("encoding applies to every entry of output", () => {
+    const { output } = spawnSync(...toSlots, { stdio: slots, env: bunEnv, encoding: "utf8" });
+    expect(output).toEqual([null, "a", "bb", "ccc", null, "", "ffffff"]);
+  });
+
+  it("an entry above stderr that is not a pipe is null in output", () => {
+    const { output } = spawnSync(...writer([[1, "a", 1]]), {
+      stdio: ["ignore", "pipe", "pipe", "ignore", null, undefined],
+      env: bunEnv,
+      encoding: "utf8",
+    });
+    expect(output).toEqual([null, "a", "", null, null, null]);
+  });
+
+  it("execFileSync returns when the child writes more than the pipe holds", () => {
+    const [file, args] = writer([
+      [3, "c", size],
+      [1, "a", 4],
+    ]);
+    expect(execFileSync(file, args, { stdio, env: bunEnv, encoding: "utf8", timeout })).toBe("aaaa");
+  });
+
+  it("the error that execFileSync throws has what the child wrote to the pipe", () => {
+    const [file, args] = writer([[3, "c", 3]], 1);
+    let error: any;
+    try {
+      execFileSync(file, args, { stdio, env: bunEnv, encoding: "utf8" });
+    } catch (e) {
+      error = e;
+    }
+    expect({ status: error?.status, output: error?.output }).toEqual({ status: 1, output: [null, "", "", "ccc"] });
+  });
+
+  // The pipe is not one of the descriptors that cmd.exe gives to the process it starts.
+  it.skipIf(isWindows)("the error that execSync throws has what the child wrote to the pipe", () => {
+    let error: any;
+    try {
+      execSync("printf ccc >&3; exit 1", { stdio, env: bunEnv, encoding: "utf8" });
+    } catch (e) {
+      error = e;
+    }
+    expect({ status: error?.status, output: error?.output }).toEqual({ status: 1, output: [null, "", "", "ccc"] });
+  });
+
+  // What jest-image-snapshot does: the child gets its input on stdin and answers on the pipe.
+  it("spawnSync writes `input` to the child while it reads the pipe", () => {
+    const input = Buffer.alloc(size, "i");
+    // Copies stdin to the pipe. The end of a stdin pipe is an EOF error on Windows.
+    const copy =
+      `const fs = require("node:fs"); const chunk = Buffer.alloc(65536); for (;;) { let n = 0; ` +
+      `try { n = fs.readSync(0, chunk); } catch (e) { if (e.code !== "EOF") throw e; } if (n === 0) break; ` +
+      `for (let at = 0; at < n; ) at += fs.writeSync(3, chunk, at, n - at); }`;
+    const [file, args] = isWindows ? [bunExe(), ["-e", copy]] : ["/bin/sh", ["-c", "cat >&3"]];
+    const { status, signal, error, output } = spawnSync(file, args, {
+      input,
+      stdio: ["pipe", "ignore", "ignore", "pipe"],
+      env: bunEnv,
+      maxBuffer: 2 * size,
+      timeout,
+    });
+    expect({ status, signal, error, output: output?.map((entry, fd) => (fd === 3 ? input.equals(entry!) : entry)) }).toEqual({
+      status: 0,
+      signal: null,
+      error: undefined,
+      output: [null, null, null, true],
+    });
+  });
+
+  // Node.js has one maxBuffer for every output pipe of the call:
+  // https://github.com/nodejs/node/blob/v26.3.0/src/spawn_sync.cc#L648-L655
+  describe("maxBuffer", () => {
+    const maxBuffer = 1000;
+    const shapes: [counted: string, stdio: StdioOptions, out: number, err: number][] = [
+      ["stdout and the pipe", ["ignore", "pipe", "ignore", "pipe"], 500, 0],
+      ["stderr and the pipe", ["ignore", "ignore", "pipe", "pipe"], 0, 500],
+      ["the pipe when it is the only one", ["ignore", "ignore", "ignore", "pipe"], 0, 0],
+    ];
+    for (const [counted, stdio, out, err] of shapes) {
+      for (const over of [0, 1]) {
+        it(`counts ${counted}: ${over ? "one byte over the limit is ENOBUFS" : "at the limit"}`, () => {
+          const three = maxBuffer - out - err + over;
+          const writes: Parameters<typeof writer>[0] = [[3, "c", three]];
+          if (out) writes.push([1, "a", out]);
+          if (err) writes.push([2, "b", err]);
+          const result = spawnSync(...writer(writes), { stdio, env: bunEnv, maxBuffer });
+          expect({ error: (result.error as NodeJS.ErrnoException)?.code, lengths: lengths(result.output) }).toEqual({
+            error: over ? "ENOBUFS" : undefined,
+            lengths: [null, stdio[1] === "pipe" ? out : null, stdio[2] === "pipe" ? err : null, three],
+          });
+          // A child that goes over the limit is killed, unless it exits first.
+          if (!over) expect([result.status, result.signal]).toEqual([0, null]);
+        });
+      }
+    }
+  });
+
+  // The descendant has nothing of the call but the pipe. It reads the pipe, which never has a byte for it, so it
+  // exits when the call closes its end.
+  describe.skipIf(isWindows)("a descendant of the child holds the pipe", () => {
+    it("the call waits for the end of the pipe, as it does for stdout", () => {
+      // The descendant writes once the child is gone: `kill -0` fails when the call has seen the child exit.
+      const script = "printf early >&3; (while kill -0 $$; do :; done; printf late >&3) >/dev/null 2>&1 & exit 0";
+      const { status, signal, error, output } = spawnSync("/bin/sh", ["-c", script], {
+        stdio,
+        env: bunEnv,
+        encoding: "utf8",
+      });
+      expect({ status, signal, error, output }).toEqual({
+        status: 0,
+        signal: null,
+        error: undefined,
+        output: [null, "", "", "earlylate"],
+      });
+    });
+
+    it("timeout ends the wait", () => {
+      const script = "printf early >&3; (read _ <&3) >/dev/null 2>&1 & exit 0";
+      const { status, signal, error, output } = spawnSync("/bin/sh", ["-c", script], {
+        stdio,
+        env: bunEnv,
+        encoding: "utf8",
+        timeout: 500,
+      });
+      expect({ status, signal, error: (error as NodeJS.ErrnoException)?.code, output }).toEqual({
+        status: 0,
+        signal: null,
+        error: "ETIMEDOUT",
+        output: [null, "", "", "early"],
+      });
+    });
+  });
+
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L1035-L1043
+  describe("an 'ipc' entry throws ERR_IPC_SYNC_FORK", () => {
+    const ipc: StdioOptions = ["ignore", "pipe", "pipe", "ipc"];
+    it.each([
+      ["spawnSync", () => spawnSync(bunExe(), ["-e", ""], { stdio: ipc, env: bunEnv })],
+      ["spawnSync, at index 0", () => spawnSync(bunExe(), ["-e", ""], { stdio: ["ipc", "pipe", "pipe"], env: bunEnv })],
+      ["execFileSync", () => execFileSync(bunExe(), ["-e", ""], { stdio: ipc, env: bunEnv })],
+      ["execSync", () => execSync("exit 0", { stdio: ipc, env: bunEnv })],
+    ] as const)("%s", (_, call) => {
+      expect(call).toThrow(
+        expect.objectContaining({ code: "ERR_IPC_SYNC_FORK", message: "IPC cannot be used with synchronous forks" }),
+      );
+    });
+  });
+});

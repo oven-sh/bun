@@ -259,9 +259,22 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
       closeSync(terminal.master);
       results.add(await text.catch(error => `rejected: ${error.code}`));
     }
-    // What read() returns in the moment between close() and the hangup.
-    results.delete("rejected: EIO");
     expect([...results]).toEqual(["typed\n"]);
+  });
+
+  // Where read() fails with EIO from then on. On the other side it does so only for a moment, which the test above
+  // can miss.
+  test("ends a read of the side that a terminal emulator has", async () => {
+    const terminal = openTerminal();
+    try {
+      const text = Bun.file(terminal.master).text();
+      await untilWatched(terminal.master);
+      writeSync(terminal.fd, "printed");
+      closeSync(terminal.fd);
+      expect(await text).toBe("printed");
+    } finally {
+      closeSync(terminal.master);
+    }
   });
 });
 

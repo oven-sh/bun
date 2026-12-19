@@ -5,6 +5,7 @@ import { expect } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
+import { without } from "./harness/capabilities";
 import { built, spawned, withoutDebugInformation } from "./harness/commands";
 import { afterAll } from "./harness/default-timeout";
 import { compileCommand } from "./harness/flags";
@@ -203,8 +204,7 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     }
   });
 
-  // Root can read every folder.
-  test.skipIf(isWindows || process.getuid?.() === 0)(
+  test.skipIf(isWindows || !!without("non-root user"))(
     "where the user cannot read the folder of the build it opens the database that it holds",
     async () => {
       chmodSync(source, 0);

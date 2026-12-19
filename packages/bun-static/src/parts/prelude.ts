@@ -131,7 +131,8 @@ async function supply(snapshot: Snapshot, { system }: Order, { members, ...needs
 async function compilePrelude(source: string, order: Order) {
   const [text, words] = [new ProgramText(source, order.system?.end), new Words(source, order.words)];
   const imported = new Set(order.system && NAMESPACES.flatMap(pattern => text.all(pattern)));
-  const namespaces = [...imported].filter(name => isBuiltin(name) && name !== "bun").sort();
+  // Here "bun:main" is this file, which would wait for itself.
+  const namespaces = [...imported].filter(name => isBuiltin(name) && name !== "bun" && name !== "bun:main").sort();
   // That makes the lazy members of a module.
   for (const name of namespaces) await import(name);
   const snapshot = new Snapshot("", {

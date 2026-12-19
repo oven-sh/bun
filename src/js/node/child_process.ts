@@ -1330,7 +1330,7 @@ class ChildProcess extends EventEmitter {
   #getBunSpawnIo(i: 0, autoResume?: boolean): $Node.Writable | null | undefined;
   #getBunSpawnIo(i: 1 | 2, autoResume?: boolean): $Node.Readable | null | undefined;
   #getBunSpawnIo(i: number, autoResume?: boolean): StdioStream | null | undefined;
-  #getBunSpawnIo(i: number, autoResume = false) {
+  #getBunSpawnIo(i: number, autoResume = false): StdioStream | null | undefined {
     if ($debug && this.#handle === null) {
       $debug("ChildProcess: getBunSpawnIo: this.#handle is null. This means the subprocess already exited");
     }

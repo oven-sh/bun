@@ -2254,10 +2254,16 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(TypeId::ERROR);
         }
         let param = self.type_param(file, mapped.param);
+        let template = self.type_from_node(file, mapped.ty);
         let mut pairs = self.types().mapping(mapper).to_vec();
+        // `combineTypeMappers`: `index` is also substituted in what the type parameters in `template` are mapped to.
+        for pair in &mut pairs {
+            if self.is_access_too_deep(pair.0, pair.1) && self.mentions(template, pair.0) {
+                pair.1 = self.instantiation_too_deep();
+            }
+        }
         pairs.push((param, index));
         let with_key = self.types().mapper(pairs);
-        let template = self.type_from_node(file, mapped.ty);
         let template = self.instantiate(template, with_key);
         // Unless it declares `?` itself, the optionality comes from its modifiers type, with or
         // without `-?`.

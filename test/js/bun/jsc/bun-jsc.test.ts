@@ -696,7 +696,7 @@ describe("deserialize rejects a CryptoKey whose hash tag is not a digest", () =>
       ["encrypt", "decrypt"],
     );
     const bytes = new Uint8Array(serialize(publicKey));
-    // key class, algorithm tag, isRestrictedToHash, hash tag
+    // key class, algorithm tag, whether a hash follows, hash tag
     const offset = Buffer.from(bytes).indexOf(Buffer.from([2, 3, 1, 0, 0, 0, 16]));
     expect(offset).toBeGreaterThan(0);
     expect(acceptedHashes(bytes, offset + 6)).toEqual(digests);
@@ -801,7 +801,7 @@ it("deserialize rejects an RSA CryptoKey with no hash", async () => {
     ["verify"],
   );
   const bytes = Buffer.from(serialize(publicKey));
-  // key class, algorithm tag, isRestrictedToHash, hash tag
+  // key class, algorithm tag, whether a hash follows, hash tag
   const offset = bytes.indexOf(Buffer.from([2, 2, 1, 0, 0, 0, 16]));
   expect(offset).toBeGreaterThan(0);
 

@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "headers-handwritten.h"
+#include <JavaScriptCore/ArrayConstructor.h>
 #include <JavaScriptCore/ButterflyInlines.h>
 #include <JavaScriptCore/IndexingTypeInlines.h>
 #include <JavaScriptCore/JSArrayInlines.h>
@@ -11,6 +12,8 @@
 namespace Bun {
 
 using namespace JSC;
+
+extern "C" bool JSC__JSArray__isArray(JSGlobalObject* globalObject, EncodedJSValue value) { return isArray(globalObject, JSValue::decode(value)); }
 
 extern "C" uint32_t JSC__JSArray__length(JSArray* array) { return array->length(); }
 extern "C" uint32_t JSC__JSArray__vectorLength(JSArray* array) { return array->getVectorLength(); }

@@ -135,7 +135,7 @@ static BYOBReadArguments convertBYOBReadArguments(JSC::VM& vm, JSGlobalObject* g
     RETURN_IF_EXCEPTION(scope, result);
     if (minValue.isUndefined())
         return result;
-    result.min = convertToIntegerEnforceRange<uint64_t>(*globalObject, minValue);
+    result.min = convertToUInt64EnforceRange(*globalObject, minValue);
     RETURN_IF_EXCEPTION(scope, result);
     return result;
 }

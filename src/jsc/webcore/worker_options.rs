@@ -130,9 +130,10 @@ impl<'a> Requested<'a> {
             let env = match env.map(|it| it.downcast().ok_or(it)) {
                 Some(Ok(env)) => Some(env),
                 Some(Err(other)) => {
-                    let expected = c"object or one of undefined, null, or worker_threads.SHARE_ENV";
+                    let expected =
+                        "of type object or one of undefined, null, or worker_threads.SHARE_ENV";
                     let cx = cx.default_realm();
-                    return Err((cx.throw_invalid_arg_type(c"options.env", expected, other)).into());
+                    return Err(cx.invalid_arg_type(&"options.env", expected, other));
                 }
                 None => cx.heap.process_env_if_created(),
             };

@@ -3,7 +3,7 @@
 use bun_boringssl as boringssl;
 use bun_jsc::bindgen::JsHeap;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{ContextId, JSGlobalObject, JSValue, JsResult};
+use bun_jsc::{ContextId, JSGlobalObject, JSValue, JsResult, x509_jsc};
 use bun_uws::ClientTls;
 
 use super::{Flags, Route, WebSocket, js};
@@ -141,7 +141,7 @@ fn call_check_server_identity(
     let Some(cert) = tls.peer_certificate() else {
         return Ok(false);
     };
-    let js_cert = crate::api::bun_x509::to_js(&cert, global)?;
+    let js_cert = x509_jsc::to_legacy_object(&cert, global)?;
     let js_hostname = bun_jsc::bun_string_jsc::create_utf8_for_js(global, hostname)?;
     let verdict = callback.call(global, JSValue::UNDEFINED, &[js_hostname, js_cert])?;
     js_hostname.ensure_still_alive();

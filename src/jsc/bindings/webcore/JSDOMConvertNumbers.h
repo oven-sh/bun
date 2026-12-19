@@ -50,15 +50,7 @@ template<> WEBCORE_EXPORT uint64_t convertToInteger<uint64_t>(JSC::JSGlobalObjec
 // `x` truncated, or a TypeError if that is not in the range.
 double enforceRange(JSC::JSGlobalObject&, double x, double minimum, double maximum);
 
-template<typename T> T convertToIntegerEnforceRange(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int8_t convertToIntegerEnforceRange<int8_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT uint8_t convertToIntegerEnforceRange<uint8_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int16_t convertToIntegerEnforceRange<int16_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT uint16_t convertToIntegerEnforceRange<uint16_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int32_t convertToIntegerEnforceRange<int32_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT uint32_t convertToIntegerEnforceRange<uint32_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT int64_t convertToIntegerEnforceRange<int64_t>(JSC::JSGlobalObject&, JSC::JSValue);
-template<> WEBCORE_EXPORT uint64_t convertToIntegerEnforceRange<uint64_t>(JSC::JSGlobalObject&, JSC::JSValue);
+WEBCORE_EXPORT uint64_t convertToUInt64EnforceRange(JSC::JSGlobalObject&, JSC::JSValue);
 
 template<typename T> T convertToIntegerClamp(JSC::JSGlobalObject&, JSC::JSValue);
 template<> WEBCORE_EXPORT int8_t convertToIntegerClamp<int8_t>(JSC::JSGlobalObject&, JSC::JSValue);
@@ -137,18 +129,6 @@ template<> struct Converter<IDLUnsignedShort> : DefaultConverter<IDLUnsignedShor
     }
 };
 
-template<> struct JSConverter<IDLUnsignedShort> {
-    using Type = typename IDLUnsignedShort::ImplementationType;
-
-    static constexpr bool needsState = false;
-    static constexpr bool needsGlobalObject = false;
-
-    static JSC::JSValue convert(Type value)
-    {
-        return JSC::jsNumber(value);
-    }
-};
-
 template<> struct Converter<IDLLong> : DefaultConverter<IDLLong> {
     static int32_t convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
     {
@@ -172,18 +152,6 @@ template<> struct Converter<IDLUnsignedLong> : DefaultConverter<IDLUnsignedLong>
     static uint32_t convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
     {
         return convertToInteger<uint32_t>(lexicalGlobalObject, value);
-    }
-};
-
-template<> struct JSConverter<IDLUnsignedLong> {
-    using Type = typename IDLUnsignedLong::ImplementationType;
-
-    static constexpr bool needsState = false;
-    static constexpr bool needsGlobalObject = false;
-
-    static JSC::JSValue convert(Type value)
-    {
-        return JSC::jsNumber(value);
     }
 };
 
@@ -239,27 +207,6 @@ template<typename T> struct Converter<IDLClampAdaptor<T>> : DefaultConverter<IDL
 
 template<typename T> struct JSConverter<IDLClampAdaptor<T>> {
     using Type = typename IDLClampAdaptor<T>::ImplementationType;
-
-    static constexpr bool needsState = false;
-    static constexpr bool needsGlobalObject = false;
-
-    static JSC::JSValue convert(Type value)
-    {
-        return JSConverter<T>::convert(value);
-    }
-};
-
-template<typename T> struct Converter<IDLEnforceRangeAdaptor<T>> : DefaultConverter<IDLEnforceRangeAdaptor<T>> {
-    using ReturnType = typename IDLEnforceRangeAdaptor<T>::ImplementationType;
-
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
-    {
-        return convertToIntegerEnforceRange<ReturnType>(lexicalGlobalObject, value);
-    }
-};
-
-template<typename T> struct JSConverter<IDLEnforceRangeAdaptor<T>> {
-    using Type = typename IDLEnforceRangeAdaptor<T>::ImplementationType;
 
     static constexpr bool needsState = false;
     static constexpr bool needsGlobalObject = false;

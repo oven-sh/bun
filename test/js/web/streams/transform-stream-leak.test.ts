@@ -4,14 +4,7 @@ import { bunEnv, bunExe } from "harness";
 // Spawning a debug/ASAN child plus two synchronous full GCs is slow.
 const timeout = 60_000;
 
-// DOMGuardedObject GC-root cycle leaks every unclosed TransformStream.
-//
-// InternalWritableStream was registering itself in the global object's
-// m_guardedObjects set, which the global object marks on every GC. The
-// guarded internal stream object reaches back to the JSWritableStream
-// wrapper via @controller.@writeAlgorithm -> TransformStream -> @writable,
-// so JSWritableStream could never be swept, ~InternalWritableStream never
-// ran, and the m_guardedObjects entry was never removed.
+// A TransformStream and its writable side refer to each other, so a GC root on either keeps both until they close.
 test(
   "dropped TransformStream is collectable",
   async () => {

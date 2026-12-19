@@ -53,9 +53,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForJSNextTickQueue { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSModuleGraph { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSSocketHandlers { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSDiffieHellman { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSDiffieHellmanGroup { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSECDH { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTTYWrapObject { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForHandleScopeImpl { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForStrongRootBlock { nullptr };
@@ -67,7 +64,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForFunctionTemplate { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForV8Function { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSNodeHTTPServerSocket { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSX509Certificate { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWasmStreamingCompiler { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSWebView { nullptr };
 
@@ -117,8 +113,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForWritableStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultController { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultWriter { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCryptoKey { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForSubtleCrypto { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextDecoderStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextEncoderStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWorkerGlobalScope { nullptr };
@@ -126,14 +120,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForBakeGlobalScope { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForEventEmitter { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSSign { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSVerify { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSHmac { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSHash { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSCipher { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSSecretKeyObject { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSPublicKeyObject { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSPrivateKeyObject { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForJSConnectionsList { nullptr };
 };

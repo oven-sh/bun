@@ -29,7 +29,7 @@ import {
   verify,
 } from "crypto";
 import fs from "fs";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { totalmem } from "node:os";
 import { createContext, runInContext, runInThisContext, Script } from "node:vm";
 import path from "path";
@@ -48,6 +48,9 @@ function readFile(...args: [path: string, encoding: BufferEncoding]) {
 const publicPem = readFile(path.join(import.meta.dir, "fixtures", "rsa_public.pem"), "ascii");
 const privatePem = readFile(path.join(import.meta.dir, "fixtures", "rsa_private.pem"), "ascii");
 const privateEncryptedPem = readFile(path.join(import.meta.dir, "fixtures", "rsa_private_encrypted.pem"), "ascii");
+const ecPrivatePem = readFile(path.join(import.meta.dir, "fixtures", "ec_p256_private.pem"), "ascii");
+const ecPrivateKey = createPrivateKey(ecPrivatePem);
+const ecPublicKey = createPublicKey(ecPrivateKey);
 
 // Constructs a regular expression for a PEM-encoded key with the given label.
 function getRegExpForPEM(label: string, cipher?: string) {
@@ -138,6 +141,31 @@ describe("crypto.KeyObjects", () => {
     const deciphered = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 
     expect(plaintext).toEqual(deciphered);
+  });
+
+  test("key objects have Node's class hierarchy", () => {
+    const classesOf = (key: KeyObject) => {
+      const names: string[] = [];
+      for (let Class = key.constructor; Class !== Function.prototype; Class = Object.getPrototypeOf(Class)) {
+        names.push(Class.name);
+      }
+      return names;
+    };
+    expect(classesOf(ecPrivateKey)).toEqual(["PrivateKeyObject", "AsymmetricKeyObject", "KeyObject"]);
+    expect(classesOf(ecPublicKey)).toEqual(["PublicKeyObject", "AsymmetricKeyObject", "KeyObject"]);
+    expect(classesOf(createSecretKey(Buffer.alloc(16)))).toEqual(["SecretKeyObject", "KeyObject"]);
+  });
+
+  test("DEP0203 is emitted even if the CryptoKey is then rejected", async () => {
+    const script = `
+      process.on("warning", warning => console.log(warning.code));
+      const { publicKey } = await crypto.subtle.generateKey("X25519", false, ["deriveBits"]);
+      try { require("node:crypto").createHmac("sha256", publicKey); } catch (error) { console.log(error.code); }
+    `;
+    // The warning is emitted, but not printed.
+    expect(await bunRun(["-e", script], { NODE_NO_WARNINGS: "1" })).toSpawn(
+      "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE\nDEP0203",
+    );
   });
 
   test("Passing an existing public key object to createPublicKey should throw", async () => {
@@ -409,6 +437,32 @@ describe("crypto.KeyObjects", () => {
     expect(passphraseReads).toBe(1);
     expect(detachable.byteLength).toBe(0);
     expect(transferred.byteLength).toBe(der.byteLength);
+  });
+
+  test.each([
+    ["an array", () => []],
+    ["a function", () => () => {}],
+  ])("export() and createPrivateKey() refuse %s as options", (_, make) => {
+    const invalid = expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" });
+    expect(() => ecPublicKey.export(Object.assign(make(), { format: "pem", type: "spki" } as const))).toThrow(invalid);
+    expect(() => createPrivateKey(Object.assign(make(), { key: ecPrivatePem }))).toThrow(invalid);
+  });
+
+  test.each<[string, string, (key: any) => unknown]>([
+    ["sign.sign", "privateKey", key => createSign("sha256").sign(key)],
+    ["privateEncrypt", "privateKey", key => privateEncrypt(key, Buffer.from("data"))],
+    ["privateDecrypt", "privateKey", key => privateDecrypt(key, Buffer.from("data"))],
+    ["verify.verify", "key", key => createVerify("sha256").verify(key, 1 as any)],
+    ["publicEncrypt", "key", key => publicEncrypt(key, Buffer.from("data"))],
+    ["createPrivateKey", "key", key => createPrivateKey(key)],
+  ])("%s() names the key argument %s and validates it first", (_, name, use) => {
+    expect(() => use({ key: "", format: "banana", padding: "x", oaepHash: 1 })).toThrow(
+      expect.objectContaining({
+        name: "TypeError",
+        code: "ERR_INVALID_ARG_VALUE",
+        message: `The property '${name}.format' is invalid. Received 'banana'`,
+      }),
+    );
   });
 
   [
@@ -719,6 +773,15 @@ describe("crypto.KeyObjects", () => {
     );
   });
 
+  test.each([
+    [undefined, "Invalid JWK format"],
+    ["oct", "oct is not a supported JWK key type"],
+  ])("kty %p is an invalid JWK", (kty, message) => {
+    expect(() => createPublicKey({ key: { kty }, format: "jwk" })).toThrow(
+      expect.objectContaining({ name: "TypeError", code: "ERR_CRYPTO_INVALID_JWK", message }),
+    );
+  });
+
   test('type: "sec1" takes what it took before', () => {
     const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
     const ed25519 = generateKeyPairSync("ed25519").privateKey;
@@ -769,6 +832,19 @@ describe("crypto.KeyObjects", () => {
     expect(createPrivateKey("\ufeff" + privatePem).equals(createPrivateKey(privatePem))).toBe(true);
     expect(createPublicKey("\ufeff" + publicPem).equals(createPublicKey(publicPem))).toBe(true);
     expect(createPublicKey("\ufeff" + privatePem).equals(createPublicKey(publicPem))).toBe(true);
+  });
+
+  test.each([
+    ["PUBLIC KEY", "ERR_OSSL_EVP_DECODE_ERROR"],
+    ["RSA PUBLIC KEY", "ERR_OSSL_RSA_BAD_ENCODING"],
+    ["CERTIFICATE", "ERR_OSSL_ASN1_DECODE_ERROR"],
+  ])("createPublicKey() skips a malformed %s block before a private key", (label, code) => {
+    const block = `-----BEGIN ${label}-----\n${btoa("nonsense")}\n-----END ${label}-----\n`;
+    expect(createPublicKey(block + ecPrivatePem).equals(ecPublicKey)).toBe(true);
+    expect(() => createPublicKey(block + privateEncryptedPem)).toThrow(
+      expect.objectContaining({ name: "TypeError", code: "ERR_MISSING_PASSPHRASE" }),
+    );
+    expect(() => createPublicKey(block)).toThrow(expect.objectContaining({ name: "Error", code }));
   });
 
   test("private encrypted should work", async () => {
@@ -905,7 +981,31 @@ describe("crypto.KeyObjects", () => {
         type: "pkcs8",
         passphrase: "super-secret",
       });
-    }).toThrow("The property 'options.cipher' is invalid. Received undefined");
+    }).toThrow("The property 'options.cipher' is required when a passphrase is specified. Received undefined");
+  });
+
+  test.each([undefined, null, "x", 1])(
+    "Exporting with a passphrase and the format %p throws ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+    format => {
+      expect(() => ecPrivateKey.export({ format, passphrase: "a" } as any)).toThrow(
+        expect.objectContaining({
+          name: "Error",
+          code: "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+          message: `The selected key encoding ${format} does not support encryption.`,
+        }),
+      );
+    },
+  );
+
+  test("Generating a JWK with a cipher throws ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS", () => {
+    const options: any = { privateKeyEncoding: { format: "jwk", cipher: "aes-128-cbc", passphrase: "a" } };
+    const error = expect.objectContaining({
+      name: "Error",
+      code: "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+      message: "The selected key encoding jwk does not support encryption.",
+    });
+    expect(() => generateKeyPairSync("ed25519", options)).toThrow(error);
+    expect(() => generateKeyPair("ed25519", options, () => {})).toThrow(error);
   });
 
   test("secret export buffer format (default)", async () => {
@@ -2006,6 +2106,12 @@ test("ECDSA should work", async () => {
   }).toThrow(/The property 'options.dsaEncoding' is invalid. Received 'ieee-p136'/);
 });
 
+test.each(["ED448", "X448"])("generateKeyPairSync('ec') rejects namedCurve %s", namedCurve => {
+  expect(() => generateKeyPairSync("ec", { namedCurve })).toThrow(
+    expect.objectContaining({ name: "Error", code: "ERR_OSSL_EVP_UNSUPPORTED_ALGORITHM" }),
+  );
+});
+
 function randomProp() {
   return "prop" + crypto.randomUUID().replace(/-/g, "");
 }
@@ -2026,10 +2132,36 @@ describe("generateKeyPair('dh')", () => {
     expect(secret(fromGroup, fromPrime)).toEqual(secret(fromPrime, fromGroup));
   });
 
+  test("a secret keeps its leading zeros", () => {
+    // 2 ** 512 + 75: all but 75 residues fit in 64 of its 65 bytes.
+    const prime = Buffer.concat([Buffer.of(1), Buffer.alloc(63), Buffer.of(75)]);
+    const [alice, bob] = [0, 1].map(() => generateKeyPairSync("dh", { prime, generator: 2 }));
+    expect(secret(alice, bob)).toHaveLength(65);
+    expect(secret(alice, bob)[0]).toBe(0);
+    expect(secret(alice, bob)).toEqual(secret(bob, alice));
+  });
+
   test("uses the generator", () => {
     const [two, three, alsoThree] = [2, 3, 3].map(generator => generateKeyPairSync("dh", { prime, generator }));
     expect(secret(three, alsoThree)).toEqual(secret(alsoThree, three));
     expect(() => secret(two, three)).toThrow();
+  });
+
+  test("structuredClone() and postMessage() keep the keys usable", async () => {
+    const [alice, bob]: any[] = [0, 1].map(() => generateKeyPairSync("dh", { group: "modp5" } as any));
+    const keys = { privateKey: alice.privateKey, publicKey: bob.publicKey };
+    expect(diffieHellman(structuredClone(keys))).toEqual(secret(bob, alice));
+
+    const { port1, port2 } = new MessageChannel();
+    const { promise, resolve, reject } = Promise.withResolvers<MessageEvent>();
+    port2.onmessage = resolve;
+    port2.onmessageerror = reject;
+    try {
+      port1.postMessage(keys);
+      expect(diffieHellman((await promise).data)).toEqual(secret(bob, alice));
+    } finally {
+      port1.close();
+    }
   });
 });
 

@@ -930,7 +930,9 @@ pub use store::Store;
 /// The classes of `bun_runtime` that a structured clone takes.
 pub mod serializable {
     use bun_alloc::AllocError;
+    use bun_boringssl_sys::OwnedX509;
     use bun_core::RacyBytes;
+    use bun_crypto::key::KeyObjectData;
 
     use crate::JSValue;
     use crate::bindgen::{JsHeap, JsLocal};
@@ -940,11 +942,16 @@ pub mod serializable {
         Blob,
         BlockList,
         Histogram,
+        KeyObject,
+        X509Certificate,
     }
 
     /// What an object and its clones have in common.
     pub trait Shared: Send + Sync {
         fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a>;
+        fn memory_cost(&self) -> usize {
+            0
+        }
     }
 
     bun_core::declare_linked! {
@@ -955,6 +962,10 @@ pub mod serializable {
             heap: &JsHeap<'_>,
             from: &mut RacyBytes<'_>,
         ) -> Result<Option<JSValue>, AllocError>;
+        fn __bun_key_object_data_from_js(value: JSValue) -> Option<KeyObjectData>;
+        fn __bun_create_key_object(heap: &JsHeap<'_>, data: KeyObjectData) -> JSValue;
+        fn __bun_x509_from_js(value: JSValue) -> Option<OwnedX509>;
+        fn __bun_create_x509_certificate(heap: &JsHeap<'_>, cert: OwnedX509) -> JSValue;
     }
 
     impl Class {
@@ -963,7 +974,7 @@ pub mod serializable {
         }
     }
 
-    /// `None` unless it is a `BlockList` or a `Histogram`.
+    /// `None` unless it is a `BlockList`, a `Histogram` or a `KeyObject`.
     pub(crate) fn share(value: JSValue) -> Option<Box<dyn Shared>> {
         __bun_share_with_clones(value)
     }
@@ -979,5 +990,21 @@ pub mod serializable {
         from: &mut RacyBytes<'_>,
     ) -> Result<Option<JsLocal<'a>>, AllocError> {
         Ok(__bun_read_blob(heap.default_realm(), from)?.map(|it| JsLocal::new(heap, it)))
+    }
+
+    pub(crate) fn key_object_data_from_js(key_object: JSValue) -> Option<KeyObjectData> {
+        __bun_key_object_data_from_js(key_object)
+    }
+
+    pub(crate) fn create_key_object<'a>(heap: &JsHeap<'a>, data: KeyObjectData) -> JsLocal<'a> {
+        JsLocal::new(heap, __bun_create_key_object(heap, data))
+    }
+
+    pub(crate) fn x509_from_js(x509_certificate: JSValue) -> Option<OwnedX509> {
+        __bun_x509_from_js(x509_certificate)
+    }
+
+    pub(crate) fn create_x509_certificate<'a>(heap: &JsHeap<'a>, cert: OwnedX509) -> JsLocal<'a> {
+        JsLocal::new(heap, __bun_create_x509_certificate(heap, cert))
     }
 }

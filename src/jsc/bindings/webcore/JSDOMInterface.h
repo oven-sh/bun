@@ -27,12 +27,6 @@ public:
 
     static JSC::JSObject* prototype(JSC::VM& vm, JSDOMGlobalObject& globalObject) { return getDOMPrototype<JSClass>(vm, globalObject); }
 
-    static Impl* toWrapped(JSC::VM&, JSC::JSValue value)
-    {
-        auto* wrapper = dynamicDowncast<JSClass>(value);
-        return wrapper ? &wrapper->wrapped() : nullptr;
-    }
-
     static void destroy(JSC::JSCell* cell) { static_cast<JSClass*>(cell)->JSClass::~JSClass(); }
 
     template<typename CellType, JSC::SubspaceAccess mode> static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm)

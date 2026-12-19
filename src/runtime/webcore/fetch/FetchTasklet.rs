@@ -24,7 +24,6 @@ use bun_threading::guarded::GuardedLock;
 use bun_threading::{Guarded, Mutex};
 use bun_url::URL as ZigURL;
 
-use crate::api::bun_x509 as X509;
 use crate::generated_bindgen::fetch_tasklet::{
     Bun__FetchTasklet__onRejectRequestStream, Bun__FetchTasklet__onResolveRequestStream,
 };
@@ -1145,9 +1144,9 @@ impl FetchTasklet {
         if certificate_info.cert.is_empty() {
             return Err(None);
         }
-        let x509 = OwnedX509::from_der(&certificate_info.cert).ok_or(None)?;
+        let cert = OwnedX509::from_der(&*certificate_info.cert).ok_or(None)?;
         let global_object = self.global_this;
-        let js_cert = X509::to_js(&x509, &global_object)
+        let js_cert = jsc::x509_jsc::to_legacy_object(&cert, &global_object)
             .map_err(|e| Some(global_object.take_exception(e)))?;
         let js_hostname: JSValue =
             bun_string_jsc::create_utf8_for_js(&global_object, &certificate_info.hostname)

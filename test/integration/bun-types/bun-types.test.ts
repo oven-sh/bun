@@ -325,7 +325,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Cookie.bind.ts": "typeof Bun",
   "Counters.bind.ts": null,
   "Crypto.bind.ts":
-    'typeof Bun & { Crypto: Class<Omit<Crypto, "subtle">>; timingSafeEqual: typeof import("node:crypto").timingSafeEqual }',
+    'typeof Bun & { Crypto: Class<Crypto>; timingSafeEqual: typeof import("node:crypto").timingSafeEqual }',
   "CryptoHasher.bind.ts": "typeof Bun",
   "DOMException.bind.ts": "typeof globalThis",
   "DOMURL.bind.ts": "typeof globalThis & typeof Bun",
@@ -384,6 +384,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "SocketConfig.bind.ts": null,
   "Stat.bind.ts": null,
   "StructuredClone.bind.ts": 'typeof globalThis & typeof import("bun:jsc")',
+  "SubtleCrypto.bind.ts": null,
   "TOMLObject.bind.ts": "typeof Bun.TOML",
   "Terminal.bind.ts": "typeof Bun",
   "TextDecoder.bind.ts": "{ TextDecoder: typeof TextDecoder }",
@@ -439,6 +440,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "jest.bind.ts": null,
   "js_bun_spawn_bindings.bind.ts": "typeof Bun",
   "jsc_hooks.bind.ts": null,
+  "key_object.bind.ts": null,
   "linear_fifo_testing.bind.ts": null,
   "macros.bind.ts": null,
   "memory_pressure.bind.ts": null,
@@ -491,6 +493,8 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "vi_utils.bind.ts": null,
   "vi_wait.bind.ts": null,
   "virtual_machine_exports.bind.ts": null,
+  "x509_certificate.bind.ts": null,
+  "x509_jsc.bind.ts": null,
 };
 
 /** `jest` and `vi` each have their own function for these: `jestUseFakeTimers` and `viUseFakeTimers`. */

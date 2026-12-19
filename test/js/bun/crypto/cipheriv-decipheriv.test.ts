@@ -1,5 +1,13 @@
 import { expect, it } from "bun:test";
-import { BinaryLike, CipherGCM, createCipheriv, createDecipheriv, DecipherGCM, randomBytes } from "crypto";
+import {
+  BinaryLike,
+  CipherGCM,
+  createCipheriv,
+  createDecipheriv,
+  DecipherGCM,
+  getCipherInfo,
+  randomBytes,
+} from "crypto";
 
 /**
  * Perform a sample encryption and decryption
@@ -114,6 +122,14 @@ it("only zero-sized iv or null should be accepted in ECB mode", () => {
   expect(() => createCipheriv("aes-128-ecb", randomBytes(16), randomBytes(16))).toThrow();
 });
 
+it("bf-ecb has no ivLength and ignores an IV", () => {
+  expect(getCipherInfo("bf-ecb")!.ivLength).toBeUndefined();
+  for (const iv of [null, "", Buffer.alloc(8)]) {
+    const cipher = createCipheriv("bf-ecb", Buffer.alloc(8), iv).setAutoPadding(false);
+    expect(cipher.update(Buffer.alloc(8), undefined, "hex") + cipher.final("hex")).toBe("4ef997456198dd78");
+  }
+});
+
 it("should allow only valid iv lengths in GCM mode", () => {
   expect(sampleEncryptDecryptGCM("aes-256-gcm", randomBytes(32), randomBytes(1))).toBe(true);
   expect(sampleEncryptDecryptGCM("aes-256-gcm", randomBytes(32), randomBytes(96))).toBe(true);
@@ -224,6 +240,17 @@ it("should encrypt & decrypt well-known values", () => {
   });
 });
 
+// The second update() takes all of the input but one byte.
+it.each([0, 1, 8191, 8192, 8193, 8194, 100_000])("should decrypt %p bytes in GCM mode", length => {
+  const zeros = Buffer.alloc(16);
+  const plain = Buffer.alloc(length, "abc");
+  const cipher = createCipheriv("aes-128-gcm", zeros, zeros);
+  const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const decipher = createDecipheriv("aes-128-gcm", zeros, zeros).setAuthTag(cipher.getAuthTag());
+  const parts = [decipher.update(encrypted.subarray(0, 1)), decipher.update(encrypted.subarray(1)), decipher.final()];
+  expect(Buffer.concat(parts).equals(plain)).toBe(true);
+});
+
 it("should work with authTagLength missing from options", () => {
   const cipher = createCipheriv("aes-128-gcm", randomBytes(16), randomBytes(16), {});
   cipher.update("hi");
@@ -244,6 +271,19 @@ it("should not accept negative authTagLength, or other coercable values", () => 
   }
 });
 
+it.each([2 ** 31, 2 ** 32 - 2])(
+  "should print an authTagLength of %p as unsigned in ERR_CRYPTO_INVALID_AUTH_TAG",
+  authTagLength => {
+    expect(() => createCipheriv("aes-128-gcm", Buffer.alloc(16), Buffer.alloc(16), { authTagLength })).toThrow(
+      expect.objectContaining({
+        name: "TypeError",
+        code: "ERR_CRYPTO_INVALID_AUTH_TAG",
+        message: `Invalid authentication tag length: ${authTagLength}`,
+      }),
+    );
+  },
+);
+
 it("should ignore authTagLength for non-authenticated cipher modes", () => {
   // aes-128-cbc is not an authenticated mode. Node only retains
   // options.authTagLength for authenticated modes, so getAuthTag() must report
@@ -260,6 +300,25 @@ it("should ignore authTagLength for non-authenticated cipher modes", () => {
   gcm.update("hi");
   gcm.final();
   expect(gcm.getAuthTag().length).toBe(12);
+});
+
+it.each([
+  ["ctsMode", "CS1"],
+  ["xtsStandard", "IEEE"],
+])("should fail when the cipher does not support options.%s", (name, value) => {
+  expect(() => createCipheriv("aes-128-cbc", Buffer.alloc(16), Buffer.alloc(16), { [name]: value })).toThrow(
+    expect.objectContaining({
+      name: "Error",
+      code: "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+      message: `aes-128-cbc does not support the ${name} option`,
+    }),
+  );
+});
+
+it("should check the iv before options.ctsMode", () => {
+  expect(() => createCipheriv("aes-128-cbc", Buffer.alloc(16), "", { ctsMode: "CS1" } as any)).toThrow(
+    expect.objectContaining({ name: "TypeError", code: "ERR_CRYPTO_INVALID_IV" }),
+  );
 });
 
 it("setAutoPadding(false) after update() keeps the block a padded decipher holds back", () => {

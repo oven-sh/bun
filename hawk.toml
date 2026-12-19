@@ -96,14 +96,6 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 [[override]]
 lint = "hawk::dead_public"
 crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::NotSupportedError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
 item = "js_error_code::DOMExceptionCode::InUseAttributeError"
 kind = "enum_variant"
 level = "expect"
@@ -120,14 +112,6 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 [[override]]
 lint = "hawk::dead_public"
 crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::SyntaxError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
 item = "js_error_code::DOMExceptionCode::InvalidModificationError"
 kind = "enum_variant"
 level = "expect"
@@ -137,14 +121,6 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 lint = "hawk::dead_public"
 crate = "bun_jsc"
 item = "js_error_code::DOMExceptionCode::NamespaceError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::InvalidAccessError"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
@@ -248,14 +224,6 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 [[override]]
 lint = "hawk::dead_public"
 crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::DataError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
 item = "js_error_code::DOMExceptionCode::TransactionInactiveError"
 kind = "enum_variant"
 level = "expect"
@@ -273,14 +241,6 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 lint = "hawk::dead_public"
 crate = "bun_jsc"
 item = "js_error_code::DOMExceptionCode::VersionError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::OperationError"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
@@ -329,30 +289,6 @@ reason = "external code table: mirrors the DOM exception code numbering shared w
 lint = "hawk::dead_public"
 crate = "bun_jsc"
 item = "js_error_code::DOMExceptionCode::OutOfMemoryError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::ExistingExceptionError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::InvalidThisError"
-kind = "enum_variant"
-level = "expect"
-reason = "external code table: mirrors the DOM exception code numbering shared with JSC"
-
-[[override]]
-lint = "hawk::dead_public"
-crate = "bun_jsc"
-item = "js_error_code::DOMExceptionCode::CryptoOperationFailedError"
 kind = "enum_variant"
 level = "expect"
 reason = "external code table: mirrors the DOM exception code numbering shared with JSC"

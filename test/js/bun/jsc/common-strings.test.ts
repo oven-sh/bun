@@ -2,6 +2,7 @@
 // (src/jsc/bindings/BunCommonStrings.h). The table is filled lazily and kept
 // alive by a GC marking constraint, so every value is read before and after a
 // full GC, from the main global, from node:vm contexts, and from a Worker.
+// Those of an enumeration, like the type of a key, come from the strings that bindgen keeps for it instead.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 

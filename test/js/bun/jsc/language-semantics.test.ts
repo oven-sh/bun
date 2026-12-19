@@ -77,3 +77,75 @@ test("a binding of with that its Symbol.unscopables getter deletes reads as unde
     sloppy(`const o = { x: 1, get [Symbol.unscopables]() { delete o.x; return null; } }; with (o) { return x; }`),
   ).toBeUndefined();
 });
+
+// The rounds leave freed tables of properties, so the next ones are in memory that was written to. A key that is not
+// there is looked up past the deleted ones. A frozen object has a copy of a table, with its deleted entries.
+test.each([8, 300, 3000])("an object of %d properties finds the ones it has after others were deleted", count => {
+  const names = Array.from({ length: count }, (_, index) => "k" + index);
+  const absent = Array.from({ length: count }, (_, index) => "absent" + index);
+  const build = () => {
+    const object: Record<string, number> = {};
+    for (let index = 0; index < count; index++) object[names[index]] = index;
+    return object;
+  };
+  const state = (object: Record<string, number>) => ({
+    keys: Object.keys(object),
+    values: names.map(name => object[name]),
+    has: names.filter(name => name in object).length,
+    hasAbsent: absent.filter(name => name in object || object[name] !== undefined).length,
+  });
+
+  for (let round = 0; round < 3; round++) {
+    const freed = build();
+    for (let index = 0; index < count; index += 2) delete freed[names[index]];
+  }
+  Bun.gc(true);
+
+  const object = build();
+  // One deleted entry: the table is not built again.
+  delete object[names[1]];
+  expect(state(object)).toEqual({
+    keys: names.filter((_, index) => index !== 1),
+    values: names.map((_, index) => (index === 1 ? undefined : index)),
+    has: count - 1,
+    hasAbsent: 0,
+  });
+
+  // Enough of them, and the table is built again without the deleted ones.
+  for (let index = 0; index < count; index += 2) delete object[names[index]];
+  const odd = names.filter((_, index) => index % 2 && index !== 1);
+  expect(state(object)).toEqual({
+    keys: odd,
+    values: names.map((_, index) => (index % 2 && index !== 1 ? index : undefined)),
+    has: odd.length,
+    hasAbsent: 0,
+  });
+
+  // A copy with room for as many, and one that grows.
+  expect(Object.keys(structuredClone(object))).toEqual(odd);
+  expect(Object.keys({ ...object, last: 1 })).toEqual([...odd, "last"]);
+
+  const frozen = build();
+  delete frozen[names[1]];
+  delete frozen[names[2]];
+  Object.freeze(frozen);
+  expect(state(frozen)).toEqual({
+    keys: names.filter((_, index) => index !== 1 && index !== 2),
+    values: names.map((_, index) => (index === 1 || index === 2 ? undefined : index)),
+    has: count - 2,
+    hasAbsent: 0,
+  });
+  expect(Object.isFrozen(frozen)).toBe(true);
+
+  // What was deleted comes back behind what stayed.
+  object[names[0]] = -1;
+  object[names[1]] = -2;
+  delete object[names[3]];
+  expect(Object.keys(object)).toEqual([...odd.filter(name => name !== names[3]), names[0], names[1]]);
+  expect([object[names[0]], object[names[1]], object[names[3]], object[names[5]]]).toEqual([
+    -1,
+    -2,
+    undefined,
+    count > 5 ? 5 : undefined,
+  ]);
+});

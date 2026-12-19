@@ -34,30 +34,51 @@ fn cross_chunk_refs(chunks: &[Chunk]) -> Vec<Ref> {
 
 /// Names no chunk may use for a cross-chunk binding: keywords and the like,
 /// every unbound or must-not-be-renamed name in any module scope of the
-/// bundle, and the entry points' own export names. A per-chunk renamer only
-/// avoids its own chunk's; a bundle-wide name has to avoid all of them.
+/// bundle, and the export names that an entry point's chunk needs for itself.
+/// A per-chunk renamer only avoids its own chunk's; a bundle-wide name has to
+/// avoid all of them.
 fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
     let mut reserved =
         renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
     let scopes = c.graph.ast.items_module_scope();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
-    for chunk in chunks {
-        if let Content::Javascript(js) = &chunk.content {
-            for &source_index in js.files_in_chunk_order.iter() {
-                renamer::compute_reserved_names_for_scope(
-                    &scopes[source_index as usize],
-                    &c.graph.symbols,
-                    &mut reserved,
-                );
-            }
+    let resolved_exports = c.graph.meta.items_resolved_exports();
+    let mut aliases: bun_hash::FxHashSet<&[u8]> = Default::default();
+    let mut own_names: Vec<&[u8]> = Vec::new();
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        let Content::Javascript(js) = &chunk.content else {
+            continue;
+        };
+        for &source_index in js.files_in_chunk_order.iter() {
+            renamer::compute_reserved_names_for_scope(
+                &scopes[source_index as usize],
+                &c.graph.symbols,
+                &mut reserved,
+            );
         }
-        // An entry point's own `export {}` names share its export namespace
-        // with the cross-chunk exports it may carry.
-        if chunk.entry_point.is_entry_point() {
-            for alias in export_aliases[chunk.entry_point.source_index() as usize].iter() {
+        if !chunk.entry_point.is_entry_point() {
+            continue;
+        }
+        let entry_point = chunk.entry_point.source_index() as usize;
+        for alias in export_aliases[entry_point].iter() {
+            // An entry point's own `export {}` names share its export namespace
+            // with the cross-chunk exports it may carry.
+            if js.exports_to_other_chunks.count() > 0 {
                 reserved.put(alias, 1);
             }
+            aliases.insert(alias);
+            if let Some(export) = resolved_exports[entry_point].get(alias) {
+                let ref_ = c.graph.symbols.follow(export.data.import_ref);
+                let symbol = c.graph.symbol(ref_);
+                if symbol.chunk_index() == Some(chunk_index as u32) {
+                    own_names.push(symbol.original_name);
+                }
+            }
         }
+    }
+    // An export that an entry point's chunk declares wins an exported name over a shared binding.
+    for name in own_names.into_iter().filter(|it| aliases.contains(it)) {
+        reserved.put(name, 1);
     }
     reserved
 }

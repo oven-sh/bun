@@ -91,6 +91,50 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("splitting/SharedExportOfLazyFileKeepsItsName", {
+    files: {
+      "/entry.js": `
+        import { User, load } from "./user.js";
+        console.log(User.name, load.name);
+        import("./user.js").then(m => console.log(Object.keys(m).join(), m.User === User));
+      `,
+      "/user.js": `export class User {} export function load() {}`,
+    },
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "User load\nUser,load true" },
+  });
+
+  itBundled("splitting/SharedExportOfEntryPointsKeepsItsName", {
+    files: {
+      "/a.js": `export { User } from "./user.js";`,
+      "/b.js": `export * from "./user.js";`,
+      "/c.js": `import { User } from "./user.js"; class Admin extends User {} export { Admin as User };`,
+      "/user.js": `export class User {}`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    outdir: "/out",
+    runtimeFiles: {
+      "/test.js": `for (const name of "abc") console.log((await import("./out/" + name + ".js")).User.name);`,
+    },
+    run: { file: "/test.js", stdout: "User\nUser\nAdmin" },
+  });
+
+  for (const [kind, keyword] of Object.entries({ Named: "export", Default: "export default" })) {
+    itBundled(`splitting/Own${kind}ExportKeepsItsNameBesideSharedBinding`, {
+      files: {
+        "/a.js": `import { User as Base } from "./user.js"; ${keyword} class User extends Base {} console.log(User.name);`,
+        "/b.js": `export { User } from "./user.js";`,
+        "/user.js": `export class User {}`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      outdir: "/out",
+      run: { file: "/out/a.js", stdout: "User" },
+    });
+  }
+
   itBundled("splitting/NestedDynamicImportWithCSS", {
     files: {
       "/entry.js": `

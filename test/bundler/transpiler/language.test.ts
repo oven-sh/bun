@@ -40,6 +40,49 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "function f() {}\n1",
     runs: ["run"],
   },
+  "the text of a function in a block beside a let": {
+    code: `
+      function a() { let f = 1; { function f() {} console.log(String(f)); } return f; }
+      function b() { { function f() {} console.log(String(f)); } return 2; let f; }
+      console.log(a(), b());`,
+    output: "function f() {}\nfunction f() {}\n1 2",
+    runs: ["run"],
+  },
+  "a function in a block that is named let, like a parameter": {
+    code: `function test(let) { { function let() {} console.log(typeof let); } } test();`,
+    output: "function",
+    runs: ["run"],
+  },
+  "a function in a case beside an unreachable declaration": {
+    code: `
+      var f = "outer";
+      function a(x) { done: { switch (x) { case 1: function f() {} } break done; class f {} } return f; }
+      function b(x) { done: { switch (x) { case 1: function f() {} } break done; const [f] = x; } return f; }
+      console.log(a(1), b(1));`,
+    output: "outer outer",
+    runs: ["run"],
+  },
+  "a function in a block beside an unreachable let": {
+    code: `
+      var f = "outer";
+      function a(x) { if (x) { return; let f; { function f() {} } } return f; }
+      function b() { done: { { function f() {} } break done; let f; } return f; }
+      console.log(a(), b());`,
+    output: "outer outer",
+    runs: ["run"],
+  },
+  "a function in a block beside an enum": {
+    file: "entry.cts",
+    code: `
+      enum E { A }
+      { function E() {} console.log(String(E)); }
+      { function E() { E = 1; } E(); console.log(E); }
+      switch (process.pid) { default: function E() {} }
+      console.log(typeof E);
+      module.exports = E;`,
+    output: "function E() {}\n1\nobject",
+    runs: ["run"],
+  },
   "module.require beside another require": {
     code: `
       const log = [];

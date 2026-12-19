@@ -111,8 +111,9 @@ bun_core::declare_scope!(cache, visible);
 /// Version 68: Fixes to the parser of version 61.
 /// Version 69: The computed key of a member with an experimental decorator is evaluated once.
 /// `var arguments` is printed in a function with a block function of that name beside parameters that are not simple.
-/// Version 70: An entry has the places of the counters of `--coverage`. Inlined values and `;` are mapped to where they are.
-const EXPECTED_VERSION: u32 = 70;
+/// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
+/// Version 71: An entry has the places of the counters of `--coverage`. Inlined values and `;` are mapped to where they are.
+const EXPECTED_VERSION: u32 = 71;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

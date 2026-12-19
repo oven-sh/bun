@@ -26,14 +26,17 @@ const suites: { suite: string; rule?: string; expected: string; every: [number, 
   { suite: "upstream", expected: "expected.txt", every: isSample ? [50, 2000] : [1, 20] },
   { suite: "more", expected: "expected-more.txt", every: isSample ? [100, 5000] : [1, 200] },
   { suite: "oxlint", expected: "expected-oxlint.txt", every: isSample ? [50, 1] : [1, 1] },
-  // This rule looks at all types that a type consists of. One of its cases has a type without an end.
-  {
+];
+if (!isWindows) {
+  // This rule looks at all types that a type consists of. One of its cases has a type without an end. All of them are
+  // files in a project: the cases' paths are POSIX paths.
+  suites.push({
     suite: "upstream",
     rule: "no-unnecessary-type-assertion",
     expected: "expected.txt",
     every: isSample ? [1, 50] : [1, 1],
-  },
-];
+  });
+}
 
 let dir: ReturnType<typeof tempDir> | undefined;
 let root = "";

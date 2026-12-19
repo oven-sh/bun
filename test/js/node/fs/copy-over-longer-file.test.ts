@@ -4,6 +4,7 @@ import {
   constants,
   copyFileSync,
   cpSync,
+  existsSync,
   linkSync,
   promises,
   readdirSync,
@@ -105,6 +106,41 @@ describe.skipIf(!isLinux).each(Object.keys(forced))("%s with COPYFILE_FICLONE_FO
     expect(readFileSync(source).equals(Buffer.alloc(block + 100, "new"))).toBe(true);
     const names = to === "itself" ? ["source", "target"] : ["link", "source", "target"];
     expect(readdirSync(String(dir)).sort()).toEqual(names);
+  });
+
+  // A limit for the size of files makes the system refuse the clone, also after the target has been cut.
+  test.skipIf(!clones).each([
+    [3000, 12_000],
+    [4096, 9000],
+    [9000, 3000],
+  ])("leaves no file that is cut if %d bytes over %d are refused", async (size, before) => {
+    using dir = tempDir("copy-force-refused", {
+      source: Buffer.alloc(size, "new"),
+      target: Buffer.alloc(before, "old"),
+      "copy.mjs": `
+        import { constants, copyFileSync, promises } from "node:fs";
+        try {
+          ${way.includes("promises") ? "await promises.copyFile" : "copyFileSync"}("source", "target", constants.COPYFILE_FICLONE_FORCE);
+        } catch (error) {
+          console.log(error.code);
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", 'ulimit -f 1 && exec "$0" "$@"', bunExe(), "copy.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringMatching(/^E[A-Z]+\n$/),
+      stderr: "",
+      exitCode: 0,
+    });
+    const target = join(String(dir), "target");
+    if (existsSync(target)) expect(readFileSync(target).equals(Buffer.alloc(before, "old"))).toBe(true);
   });
 
   test.skipIf(clones).each([0, 100, 2 * block])("leaves a file of %d bytes as it was if it fails", async before => {

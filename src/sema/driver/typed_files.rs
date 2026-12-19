@@ -1374,6 +1374,9 @@ enum Order {
     Open(u32),
     Close(u32),
     Slot,
+    /// In a minified `class A{a}`, the type of `a` (a `Slot`) and a member after it both go before the `}`.
+    /// The type has to be first: `a?: number;abstract b(): void`.
+    AfterLastMember,
 }
 
 struct Insertions {
@@ -4027,6 +4030,10 @@ impl<'a> Transfer<'_, 'a, '_> {
         for (index, module) in written.iter().enumerate() {
             let Some(module) = module else { continue };
             let (syntax, file) = (&module.syntax, module.syntax.file);
+            let mut ignored_tokens: Vec<u32> = (file.comment_directives.iter())
+                .map(|it| syntax.after_trivia(it.end))
+                .collect();
+            ignored_tokens.sort_numbers();
             for class in file.classes.iter() {
                 let Some(&close) =
                     output_classes.get(&(index as u32, syntax.class_body_pos(class)))
@@ -4050,14 +4057,26 @@ impl<'a> Transfer<'_, 'a, '_> {
                         None if is_terminated => {
                             insertions.add_line_before(javascript, close, text)
                         }
-                        None => {
-                            insertions.add_line_before(javascript, close, &[b";", text].concat())
-                        }
+                        None => insertions.add_line_in_order(
+                            javascript,
+                            close,
+                            Order::AfterLastMember,
+                            &[b";", text].concat(),
+                        ),
                     }
                 };
                 for (place, member) in members.iter().enumerate() {
                     if syntax.is_type_only_member(member) {
-                        add(place, &module.text(member.start, member.loc.end));
+                        // `copy_directives` needs a mapping, which `abstract run(): Missing` does not have.
+                        let until = ignored_tokens.partition_point(|&it| it <= member.start);
+                        let is_ignored = ignored_tokens[..until].last().is_some_and(|&it| {
+                            it as usize >= line_start(syntax.text, member.start as usize)
+                        });
+                        let directive: &[u8] = if is_ignored { b"// @ts-ignore\n" } else { b"" };
+                        add(
+                            place,
+                            &[directive, &module.text(member.start, member.loc.end)].concat(),
+                        );
                     } else if member.kind == MemberKind::Property
                         && !output_members.contains_key(&(index as u32, syntax.member_key(member)))
                         && member.ty.is_some()

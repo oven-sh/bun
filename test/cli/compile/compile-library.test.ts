@@ -3271,3 +3271,59 @@ console.log(new Canvas().add(square).add(square).total(), double(2));
     expect(await run(app, [node, "app.mjs"])).toEqual({ stdout: "9 8\n", stderr: "", exitCode: 0 });
   });
 });
+
+test.concurrent("an abstract member follows the type of a minified last field in an .aot.ts file", async () => {
+  using dir = tempDir("library-last-field", {
+    "package.json": `{ "name": "x", "version": "1.0.0", "type": "module" }`,
+    "tsconfig.json": tsconfig,
+    "index.ts": `export abstract class Task { static current?: Task; abstract run(): void; }`,
+  });
+  const { stderr, exitCode } = await bun(String(dir), "build", "--library", "index.ts", "--minify-whitespace");
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  expect(text(join(String(dir), "dist/index.aot.ts"))).toMatch(/current\?: Task\s*;\s*abstract run/);
+});
+
+test.concurrent.each([[[]], [["--minify-whitespace"]]])(
+  "a type-only member keeps its @ts-ignore in an .aot.ts file with %j",
+  async flags => {
+    using dir = tempDir("library-ignored-member", {
+      "package.json": `{ "name": "x", "version": "1.0.0", "type": "module" }`,
+      "tsconfig.json": tsconfig,
+      "index.ts": `export abstract class Task {
+  // @ts-expect-error
+  declare owner: Missing;
+  static current?: Task;
+  // @ts-ignore
+  abstract run(): Missing; abstract stop(): Missing;
+}`,
+    });
+    const { stderr, exitCode } = await bun(String(dir), "build", "--library", "index.ts", ...flags);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const typed = text(join(String(dir), "dist/index.aot.ts"));
+    expect(typed).toMatch(/@ts-ignore.*\n.*declare owner/);
+    expect(typed).toMatch(/@ts-ignore.*\n.*abstract run/);
+    expect(typed).toMatch(/@ts-ignore.*\n.*abstract stop/);
+  },
+);
+
+test.concurrent("a path that a comment moves to the next line keeps its @ts-ignore in an .aot.ts file", async () => {
+  using dir = tempDir("library-moved-path", {
+    "package.json": `{ "name": "x", "version": "1.0.0", "type": "module" }`,
+    "tsconfig.json": tsconfig,
+    "index.ts": `export async function load(): Promise<unknown> {
+  // @ts-ignore
+  return await import(/* @vite-ignore 任意 */ "optional");
+}`,
+  });
+  const { stderr, exitCode } = await bun(
+    String(dir),
+    "build",
+    "--library",
+    "index.ts",
+    "--target=bun",
+    "-e",
+    "optional",
+  );
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  expect(text(join(String(dir), "dist/index.aot.ts"))).toMatch(/@ts-ignore.*\n.*"optional"/);
+});

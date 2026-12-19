@@ -52,6 +52,7 @@ pub mod signals;
 #[path = "ThreadSafeStreamBuffer.rs"]
 pub mod thread_safe_stream_buffer;
 mod verbose;
+pub use verbose::{trace_client_request, trace_client_response};
 
 // ── crate-root re-exports ──
 pub use async_http::AsyncHTTP;
@@ -902,7 +903,7 @@ use crate::http_request_body::StreamFraming;
 use crate::internal_state::{RequestStage, ResponseStage, TransportEnd, WaitingFor};
 use crate::proxy_tunnel::TunnelClosed;
 use crate::ssl_wrapper::SSLWrapper;
-use crate::verbose::{CurlFormatter, HeaderFormatter, ResponseFormatter, trace_line_prefix};
+use crate::verbose::{CurlFormatter, HeaderFormatter, trace_line_prefix};
 
 bun_core::declare_scope!(fetch, visible);
 
@@ -1270,15 +1271,27 @@ pub(crate) fn print_request(
     curl: bool,
 ) {
     if curl {
-        let command = CurlFormatter {
-            request,
-            url,
-            ignore_insecure,
-            body,
-        };
-        bun_core::pretty_errorln!("{}", command);
+        print_curl_command(request, url, ignore_insecure, body);
     }
+    print_request_head(protocol, request, url);
+}
 
+pub(crate) fn print_curl_command(
+    request: &Request<'_>,
+    url: &[u8],
+    ignore_insecure: bool,
+    body: &[u8],
+) {
+    let command = CurlFormatter {
+        request,
+        url,
+        ignore_insecure,
+        body,
+    };
+    bun_core::pretty_errorln!("{}", command);
+}
+
+pub(crate) fn print_request_head(protocol: Protocol, request: &Request<'_>, url: &[u8]) {
     let ver: &str = match protocol {
         Protocol::Http1_1 => "HTTP/1.1",
         Protocol::Http2 => "HTTP/2",
@@ -1315,8 +1328,11 @@ pub(crate) fn print_request(
 
 #[cold]
 fn print_response(response: &Response) {
-    bun_core::pretty_errorln!("{}", ResponseFormatter(response));
-    Output::flush();
+    trace_client_response(
+        response.status_code,
+        response.status_text(),
+        response.headers.iter(),
+    );
 }
 
 /// After a send over a plain socket failed for good. What the peer answers is still delivered.

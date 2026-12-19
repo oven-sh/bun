@@ -151,11 +151,28 @@ const timingSafeEqual: Route[] = [
   [view => nodeCrypto.timingSafeEqual(eight(), view)],
 ];
 const crc32: Route[] = [[view => require("node:zlib").crc32(view)]];
+// A request of node:http hands the first chunk of its body to the trace of BUN_CONFIG_VERBOSE_FETCH when its head goes to a connected socket. The request reads the
+// variable when it is made, and has its socket a tick later: both are over before a view is weighed. A stream wraps any other view in a Buffer, which moves the bytes.
+const tracedRequests: import("node:http").ClientRequest[] = [];
+process.env.BUN_CONFIG_VERBOSE_FETCH = "curl";
+for (let count = 0; count < 2; count++) {
+  const { Duplex } = require("node:stream");
+  const createConnection = () =>
+    new Duplex({ read() {}, write: (chunk: unknown, encoding: string, done: () => void) => done() });
+  const headers = { "Content-Type": "text/plain", "Content-Length": 8 };
+  const request = new (require("node:http").ClientRequest)({ method: "POST", headers, createConnection });
+  await new Promise(resolve => request.once("socket", resolve));
+  tracedRequests.push(request);
+}
+process.env.BUN_CONFIG_VERBOSE_FETCH = "";
+const traceClientRequest: Route[] = [[view => tracedRequests.pop()!.end(view), () => Buffer.alloc(8, 97)]];
 const routes: Record<string, Route[]> = {
   "native:Bindgen:Crypto.bind.ts:timingSafeEqual": timingSafeEqual,
   "%NativeFunctions%.CryptoBindTsTimingSafeEqual": timingSafeEqual,
   "native:Bindgen:node_zlib_binding.bind.ts:crc32": crc32,
   "%NativeFunctions%.Node_zlib_bindingBindTsCrc32": crc32,
+  "native:Bindgen:node_http_binding.bind.ts:traceClientRequest": traceClientRequest,
+  "%NativeFunctions%.Node_http_bindingBindTsTraceClientRequest": traceClientRequest,
   "%NativeZlib%.prototype.writeAllSync": [[view => require("node:zlib").gzipSync(view)]],
   "%NativeBrotli%.prototype.writeAllSync": [[view => require("node:zlib").brotliCompressSync(view)]],
   "%NativeZstd%.prototype.writeAllSync": [[view => require("node:zlib").zstdCompressSync(view)]],

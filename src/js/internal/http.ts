@@ -279,6 +279,9 @@ const STATUS_CODES = {
 
 const setMaxHTTPHeaderSize = $bindgen("node_http_binding.bind.ts", "setMaxHTTPHeaderSize");
 const getMaxHTTPHeaderSize = $bindgen("node_http_binding.bind.ts", "getMaxHTTPHeaderSize");
+const verboseFetchLevel = $bindgen("node_http_binding.bind.ts", "verboseFetchLevel");
+const traceClientRequest = $bindgen("node_http_binding.bind.ts", "traceClientRequest");
+const traceClientResponse = $bindgen("node_http_binding.bind.ts", "traceClientResponse");
 const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
@@ -481,5 +484,8 @@ export {
   serverSymbol,
   setMaxHTTPHeaderSize,
   tlsSymbol,
+  traceClientRequest,
+  traceClientResponse,
   utcDate,
+  verboseFetchLevel,
 };

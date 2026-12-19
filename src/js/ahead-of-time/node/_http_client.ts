@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 89e3b93945d35393cd120e7d15a548fb21476a4e854a2ae515edefa5fecdff05.
+// Written against that file with the SHA-256 64b07d28fa7ae8d4a5dc06103a8bd037e2cd8cbb191e233aa65eefd0fc1ca1de.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -29,7 +29,7 @@ const { parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoi
 const http = require("internal/http");
 const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
-const { checkShouldUseProxy } = http;
+const { checkShouldUseProxy, verboseFetchLevel, traceClientRequest, traceClientResponse } = http;
 // A symbol taken out of a pattern is a plain `symbol` for the type checker, and what it keys is untyped.
 const kSkipPendingData: typeof http.kSkipPendingData = http.kSkipPendingData;
 const kUniqueHeaders: typeof http.kUniqueHeaders = http.kUniqueHeaders;
@@ -41,6 +41,7 @@ const { validateInteger, validateBoolean, validateString, validateOneOf } = requ
 const { getTimerDuration } = require("internal/timers");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const finished = require("internal/streams/end-of-stream");
+const { isUint8Array } = require("node:util/types");
 
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
@@ -177,6 +178,29 @@ function traceClientResponseEnd(req: $Node.ClientRequest) {
   }
 }
 
+// BUN_CONFIG_VERBOSE_FETCH prints a request and its responses in the format of fetch(). Node has no such trace.
+const kVerboseTrace = Symbol("kVerboseTrace");
+const kHeadNotSent = 0;
+const kHeadSent = 1;
+const kHeadPrinted = 2;
+
+interface VerboseTrace {
+  __proto__: null;
+  curl: boolean;
+  /** What comes before the request target in the URL that is printed. */
+  origin: string;
+  state: typeof kHeadNotSent | typeof kHeadSent | typeof kHeadPrinted;
+  /** The head as `_send` sent it. */
+  head: string;
+  /** For the curl command: what was written with the head. */
+  firstChunk: $Node.HttpChunk;
+  /** A subclass can have a `_send` of its own. */
+  send: $Node.ClientRequest["_send"];
+}
+
+/** What the trace reads of a connection. */
+type TracedSocket = $Node.HttpClientSocket & { secureConnecting?: boolean; _rejectUnauthorized?: boolean };
+
 type ResponseListener = (response: $Node.IncomingMessage) => void;
 
 declare global {
@@ -269,6 +293,7 @@ declare global {
       [kClientAsyncContext]?: import("./async_hooks").Frame;
       [kTraceRequestActive]?: boolean;
       [kClientRequestStatistics]?: object;
+      [kVerboseTrace]?: VerboseTrace;
     }
 
     type ClientRequestConstructor = typeof ClientRequest;
@@ -283,6 +308,75 @@ declare global {
 // Compiled ahead of time, a store that names the property makes it a field of the class, and every read of the name on another message first takes that message for a request of a client.
 function storeUnderName(request: $Node.ClientRequest, name: string, value: unknown) {
   (request as any)[name] = value;
+}
+
+function startVerboseTrace(req: $Node.ClientRequest, level: number, port: number | string) {
+  let host = req.host;
+  if (host.includes(":") && host.charCodeAt(0) !== 91 /* '[' */) host = `[${host}]`;
+  const protocol = req.protocol;
+  req[kVerboseTrace] = {
+    __proto__: null,
+    curl: level === 2,
+    origin: `${protocol}//${host}${+port !== (protocol === "https:" ? 443 : 80) ? ":" + port : ""}`,
+    state: kHeadNotSent,
+    head: "",
+    firstChunk: "",
+    send: req._send,
+  };
+  // On the request and not on the prototype: a request without the trace passes through no function more.
+  ObjectDefineProperty(req, "_send", {
+    __proto__: null,
+    value: sendAndTraceHead,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+function sendAndTraceHead(
+  this: $Node.ClientRequest,
+  data: $Node.HttpChunk,
+  encoding?: string | null,
+  callback?: $Node.HttpWriteCallback | null,
+  byteLength?: number,
+) {
+  const trace = this[kVerboseTrace];
+  if (trace === undefined) return OutgoingMessage.prototype._send.$call(this, data, encoding, callback, byteLength);
+  const header = this._header;
+  const sendsHead = trace.state === kHeadNotSent && !this._headerSent && typeof header === "string";
+  const result = trace.send.$call(this, data, encoding, callback, byteLength);
+  if (sendsHead && this._headerSent) {
+    trace.state = kHeadSent;
+    trace.head = header as string;
+    if (trace.curl && (typeof data === "string" || isUint8Array(data))) trace.firstChunk = data;
+    const socket = this.socket;
+    // A request without a socket holds the head back until onSocketNT().
+    if (socket && socket._httpMessage === this) printHeadOnceConnected(this, socket);
+  }
+  return result;
+}
+
+// As fetch(), which prints a request when its head has gone to a connection: a connection that fails prints none.
+function printHeadOnceConnected(req: $Node.ClientRequest, socket: TracedSocket) {
+  if (socket.destroyed || !socket.writable) return;
+  if (socket.connecting || socket.secureConnecting) {
+    socket.once(socket.encrypted ? "secureConnect" : "connect", printTracedHead.bind(undefined, req, socket));
+  } else {
+    printTracedHead(req, socket);
+  }
+}
+
+function printTracedHead(req: $Node.ClientRequest, socket: TracedSocket) {
+  const trace = req[kVerboseTrace]!;
+  if (trace.state !== kHeadSent || socket._httpMessage !== req) return;
+  trace.state = kHeadPrinted;
+  // An agent can have rendered the head again since (http-proxy-agent), or have taken it away.
+  const rendered: unknown = req._header;
+  const head = typeof rendered === "string" ? rendered : trace.head;
+  const firstChunk = trace.firstChunk;
+  trace.head = trace.firstChunk = "";
+  const insecure = socket.encrypted === true && socket._rejectUnauthorized === false;
+  traceClientRequest(head, trace.origin, firstChunk, insecure, trace.curl);
 }
 
 function ClientRequest(
@@ -496,6 +590,10 @@ function ClientRequest(
       this.shouldKeepAlive = true;
     }
   }
+
+  // Before anything below can render the head and send it.
+  const verbose = verboseFetchLevel();
+  if (verbose !== 0) startVerboseTrace(this, verbose, port);
 
   const optionsHeaders = options.headers;
   const headersArray = ArrayIsArray(optionsHeaders);
@@ -929,6 +1027,12 @@ function parserOnIncomingClient(this: $Node.HTTPParser, res: $Node.IncomingMessa
   }
   req.res = res;
 
+  if (req[kVerboseTrace] !== undefined) {
+    // For a socket that never said that it connected.
+    printTracedHead(req, socket);
+    traceClientResponse(res.statusCode!, res.statusMessage!, res.rawHeaders);
+  }
+
   // Skip body and treat as Upgrade.
   if (res.upgrade) return 2;
 
@@ -1244,6 +1348,8 @@ function onSocketNT(
     destroyRequestOnSocketNT(req, socket, err || req[kError]);
   } else {
     tickOnSocket(req, socket!);
+    const trace = req[kVerboseTrace];
+    if (trace !== undefined && trace.state === kHeadSent) printHeadOnceConnected(req, socket!);
     req._flush();
   }
 }

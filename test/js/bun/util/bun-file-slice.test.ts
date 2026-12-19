@@ -671,26 +671,45 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       ["its slice(0)", blob => blob.slice(0)],
       ["a slice() of its slice()", blob => blob.slice().slice()],
     ])("the Blob of a slice's body is the slice: %s", async (_, copy) => {
-      using dir = tempDir("bun-file-slice-body", { source: "0123456789" });
+      const content = Array.from({ length: 125 }, (_, i) => String(i).padStart(4)).join("");
+      using dir = tempDir("bun-file-slice-body", { source: content });
       const target = join(String(dir), "target");
-      const blobOfBody = async (...range: number[]) => {
-        const part = Bun.file(join(String(dir), "source")).slice(...range);
-        return copy(await new Response(new Response(part).body).blob());
+      const bodies: Record<string, (part: Blob) => Response> = {
+        "another Response": part => new Response(new Response(part).body),
+        "the same Response": part => {
+          const response = new Response(part);
+          expect(response.body).toBeInstanceOf(ReadableStream);
+          return response;
+        },
       };
-      for (const [range, expected] of [
-        [[5], "56789"],
-        [[2, 7], "23456"],
-        [[2, 100], "23456789"],
-      ] as const) {
-        await Bun.write(target, await blobOfBody(...range));
-        const { stdout } = Bun.spawnSync({ ...options, stdin: await blobOfBody(...range) });
-        const read = await new Response((await blobOfBody(...range)).stream()).text();
-        expect([readFileSync(target, "utf8"), Number(stdout.toString()), read]).toEqual([
-          expected,
-          expected.length,
-          expected,
-        ]);
+      const readers: Record<string, (blob: Blob) => Promise<string>> = {
+        "Bun.write()": async blob => {
+          await Bun.write(target, blob);
+          return readFileSync(target, "utf8");
+        },
+        "stream()": blob => new Response(blob.stream()).text(),
+        "the stdin of a child": async blob => {
+          const cat = "process.stdin.pipe(process.stdout)";
+          return Bun.spawnSync({ ...options, cmd: [bunExe(), "-e", cat], stdin: blob }).stdout.toString();
+        },
+        "Bun.Archive": async blob => {
+          const archive = new Bun.Archive(await new Bun.Archive({ entry: blob }).bytes());
+          return (await archive.files()).get("entry")!.text();
+        },
+      };
+      const actual: Record<string, string> = {};
+      const expected: Record<string, string> = {};
+      for (const range of [[10], [10, 20], [10, 1000]]) {
+        for (const [body, respond] of Object.entries(bodies)) {
+          for (const [reader, read] of Object.entries(readers)) {
+            const name = `slice(${range}), ${body}, ${reader}`;
+            const part = Bun.file(join(String(dir), "source")).slice(...range);
+            actual[name] = await read(copy(await respond(part).blob()));
+            expected[name] = content.slice(...range);
+          }
+        }
       }
+      expect(actual).toEqual(expected);
     });
 
     it("but a stream keeps its end if the destination is refused", async () => {

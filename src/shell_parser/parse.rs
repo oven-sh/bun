@@ -2542,6 +2542,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             let var_tok = self.eat_var();
 
                             match var_tok.len() {
+                                0 if self.at_braced_param() && self.eat_braced_param() => {}
                                 0 => {
                                     self.append_char_to_str_pool(u32::from(b'$'));
                                     self.break_word(AddDelimiter::No);
@@ -3332,6 +3333,48 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             }
         }
         TextRange { start, end: self.j }
+    }
+
+    /// After a `$` that no name follows: whether the source can start a `${NAME}`.
+    #[inline]
+    fn at_braced_param(&self) -> bool {
+        self.chars.src_bytes_at_cursor().first() == Some(&b'{')
+    }
+
+    /// At the `{` after a `$`: reads `{NAME}` or `{0}`..`{9}` and pushes the token of `$NAME` or `$0`..`$9`.
+    /// `false`: the source is neither and nothing was read, so the `$` is text.
+    #[cold]
+    #[inline(never)]
+    fn eat_braced_param(&mut self) -> bool {
+        let Some((b'{', after_brace)) = self.chars.src_bytes_at_cursor().split_first() else {
+            return false;
+        };
+        let name_len = match after_brace.first() {
+            Some(b'0'..=b'9') => 1,
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_') => after_brace
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                .count(),
+            _ => return false,
+        };
+        let (name, after_name) = after_brace.split_at(name_len);
+        if after_name.first() != Some(&b'}') {
+            return false;
+        }
+        if let [digit @ b'0'..=b'9'] = name {
+            self.tokens.push(Token::VarArgv(digit - b'0'));
+        } else {
+            let start = self.j;
+            self.strpool.extend_from_slice(name);
+            self.j += name_len as u32;
+            self.tokens
+                .push(Token::Var(TextRange { start, end: self.j }));
+        }
+        // The braces and the name are ASCII and hold no backslash, so each byte is one character.
+        for _ in 0..name_len + b"{}".len() {
+            let _ = self.eat();
+        }
+        true
     }
 
     fn eat(&mut self) -> Option<InputChar> {

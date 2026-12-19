@@ -1973,6 +1973,40 @@ int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int
     return 0;
 }
 
+#ifdef __APPLE__
+static int bsd_bind_error(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr_in6 *addr) {
+    return bind(fd, (const struct sockaddr *) addr, sizeof(*addr)) == 0 ? 0 : errno;
+}
+
+/* macOS picks a port for a dual-stack socket without a look at IPv4 sockets, and one that has the port already
+ * gets what is sent there over IPv4. The port that it picks for an IPv4 socket is free for both.
+ * Returns 0 or the error. */
+static int bsd_bind_dual_stack_to_free_port(LIBUS_SOCKET_DESCRIPTOR fd, struct sockaddr_in6 *addr) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        us_fd_t holder{bsd_create_socket(AF_INET, SOCK_DGRAM, 0, NULL)};
+        struct sockaddr_in picked = {};
+        picked.sin_len = sizeof(picked);
+        picked.sin_family = AF_INET;
+        socklen_t length = sizeof(picked);
+        if (!holder || bind(holder.get(), (struct sockaddr *) &picked, length) != 0
+            || getsockname(holder.get(), (struct sockaddr *) &picked, &length) != 0) {
+            break;
+        }
+        addr->sin6_port = picked.sin_port;
+        /* The holder keeps the port from other processes meanwhile. If it is in the way itself, it goes first. */
+        if (bsd_bind_error(fd, addr) == 0) {
+            return 0;
+        }
+        holder = {};
+        if (bsd_bind_error(fd, addr) == 0) {
+            return 0;
+        }
+    }
+    addr->sin6_port = 0;
+    return bsd_bind_error(fd, addr);
+}
+#endif
+
 us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *error, int *dns_error) {
     bsd_winsock_ensure();
     bsd_addrinfo_ptr result;
@@ -2020,6 +2054,17 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *erro
 #endif
 
     bsd_apply_udp_recv_options(listenFd.get(), listenAddr->ai_family, options);
+
+#ifdef __APPLE__
+    if (port == 0 && listenAddr->ai_family == AF_INET6 && !(options & LIBUS_SOCKET_IPV6_ONLY)
+        && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *) listenAddr->ai_addr)->sin6_addr)) {
+        if (int bind_error = bsd_bind_dual_stack_to_free_port(listenFd.get(), (struct sockaddr_in6 *) listenAddr->ai_addr)) {
+            *error = bind_error;
+            return {};
+        }
+        return listenFd;
+    }
+#endif
 
     /* We bind here as well */
     if (bind(listenFd.get(), listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen)) {

@@ -6235,6 +6235,11 @@ bool Process::holdRequestOfPrimary(JSValue message)
 {
     if (!m_holdsChannelEvents) [[likely]]
         return false;
+    // The one message of a primary that answers nothing the worker asked. It closes the channel, so it waits behind the messages that the program has not had yet.
+    auto* object = message.getObject();
+    JSValue act = object ? object->getDirect(vm(), Identifier::fromString(vm(), "act"_s)) : JSValue();
+    if (!act || !act.isString() || !WTF::equal(JSC::asString(act)->tryGetValue()->impl(), "disconnect"_s))
+        return false;
     Locker locker { cellLock() };
     m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
     m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, jsNull()) });

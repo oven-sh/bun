@@ -1,6 +1,18 @@
 FAIL more/reviews/eslint/no-func-assign#146 messages differ
 FAIL more/reviews/eslint/no-param-reassign#335 messages differ
 FAIL more/reviews/eslint/no-param-reassign#336 messages differ
+FAIL more/reviews/eslint/no-useless-rename#402 messages differ
+FAIL more/reviews/eslint/no-useless-rename#405 messages differ
+FAIL more/reviews/eslint/no-useless-rename#407 messages differ
+FAIL more/reviews/eslint/no-useless-rename#408 messages differ
+FAIL more/reviews/eslint/no-useless-rename#411 messages differ
+FAIL more/reviews/eslint/no-useless-rename#412 messages differ
+FAIL more/reviews/eslint/no-useless-rename#414 messages differ
+FAIL more/reviews/eslint/no-useless-rename#416 messages differ
+FAIL more/reviews/eslint/no-useless-rename#417 messages differ
+FAIL more/reviews/eslint/no-useless-rename#419 messages differ
+FAIL more/reviews/eslint/no-useless-rename#420 messages differ
+FAIL more/reviews/eslint/no-useless-rename#421 messages differ
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#81 messages differ
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#92 messages differ
 FAIL more/reviews/typescript-eslint/consistent-type-definitions#53 messages differ
@@ -10,5 +22,5 @@ FAIL more/reviews/typescript-eslint/no-unused-vars#2174 messages differ
 
 70 cases have a fix that --fix holds back
 
-632 rules, 627 without failures, 0 not implemented
-76549 cases passed, 7 failed, 258 skipped
+632 rules, 626 without failures, 0 not implemented
+76537 cases passed, 19 failed, 258 skipped

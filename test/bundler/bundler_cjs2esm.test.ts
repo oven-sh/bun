@@ -1845,6 +1845,51 @@ describe("bundler", () => {
     },
     run: { stdout: "undefined" },
   });
+  for (const [name, declaration, stdout] of [
+    ["Bare", `var module`, "lib.cjs"],
+    ["Or", `var module = module || {}`, "lib.cjs"],
+    ["Conditional", `var module = "undefined" != typeof module ? module : {}`, "lib.cjs"],
+    ["If", `if (typeof module === "undefined") var module = {}`, "lib.cjs"],
+    ["IfBlock", `if (!module) { var module = {} }`, "lib.cjs"],
+    ["IfTaken", `if (typeof module === "object") var module = { filename: "own" }`, "own"],
+    ["Assigned", `var module = module || {}; module = { filename: "own" }`, "own"],
+  ]) {
+    itBundled(`cjs2esm/FilenameOfVarModule${name}`, {
+      files: {
+        "/entry.js": `import { filename } from "./lib.cjs"; console.log(filename.match(/[\\w.]+$/)[0])`,
+        "/lib.cjs": `${declaration}; exports.filename = module.filename`,
+      },
+      run: { stdout },
+    });
+  }
+  for (const [name, declaration] of [
+    ["Or", `var module = module || {}`],
+    ["If", `if (typeof module === "undefined") var module = {}`],
+  ]) {
+    itBundled(`cjs2esm/VarModuleInTypeModulePackage${name}`, {
+      files: {
+        "/entry.js": `import "./script.js"; import "./lib.cjs"`,
+        "/package.json": `{ "type": "module" }`,
+        "/script.js": `${declaration}; if (module.exports) module.exports.a = 1; console.log("script")`,
+        "/lib.cjs": `${declaration}; console.log(module.require("./dep.cjs"))`,
+        "/dep.cjs": `module.exports = "dep"`,
+      },
+      run: { stdout: "script\ndep" },
+    });
+  }
+  for (const [name, declaration, stdout] of [
+    ["Assigned", `var module = module || {}; module = { require: () => "own" }`, "own"],
+    ["BareWithFallback", `var module; if (!module) module = {}`, "dep"],
+  ]) {
+    itBundled(`cjs2esm/RequireOfVarModule${name}`, {
+      files: {
+        "/entry.js": `import { value } from "./lib.cjs"; console.log(value)`,
+        "/lib.cjs": `${declaration}; exports.value = module.require("./dep.cjs")`,
+        "/dep.cjs": `module.exports = "dep"`,
+      },
+      run: { stdout },
+    });
+  }
   // "var module" is the parameter of the CommonJS wrapper again, so these files need no wrapper either.
   for (const minifySyntax of [false, true]) {
     const files = {

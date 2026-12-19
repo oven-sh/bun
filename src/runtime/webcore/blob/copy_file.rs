@@ -138,11 +138,16 @@ impl CopyFile {
         if bun_sys::S::ISDIR(stat.st_mode as u32) {
             return Err(unsupported_directory_error());
         }
+        // Before the destination is truncated.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.max_length > 0 {
+            self.syscall_for(&stat)?;
+        }
         let is_source = |other: Stat| {
             bun_sys::S::ISREG(stat.st_mode as u32)
                 && (other.st_dev, other.st_ino) == (stat.st_dev, stat.st_ino)
         };
-        let mut is_same_file = false;
+        let is_same_file;
         let destination = match destination_file {
             PathOrFileDescriptor::Fd(fd) => {
                 is_same_file = bun_sys::fstat(*fd).is_ok_and(is_source);
@@ -150,25 +155,26 @@ impl CopyFile {
             }
             PathOrFileDescriptor::Path(path) => {
                 let path = &Path::from(path.slice());
-                let mut opened = None;
-                // The source is not to be truncated before it is read.
-                if bun_sys::stat(path).is_ok_and(is_source) {
-                    let file = File::open(path, bun_sys::O::CLOEXEC | bun_sys::O::WRONLY, 0)?;
-                    // The path may lead to another file by now.
-                    is_same_file = bun_sys::fstat(file.fd()).is_ok_and(is_source);
-                    opened = is_same_file.then_some(file);
-                }
                 let mode = self.new_mode.unwrap_or(node_fs::DEFAULT_PERMISSION);
-                let open = || File::open(path, OPEN_DESTINATION_FLAGS, mode);
-                let file = match opened {
-                    Some(file) => file,
-                    None => creating_parents(&mut self.mkdirp, path.as_bytes(), open)?,
+                // `new/../source` leads to the source once `new` has been made, so each attempt looks again.
+                let open = || {
+                    // The source is not to be truncated before it is read.
+                    if bun_sys::stat(path).is_ok_and(is_source) {
+                        let file = File::open(path, bun_sys::O::CLOEXEC | bun_sys::O::WRONLY, 0)?;
+                        // The path may lead to another file by now.
+                        if bun_sys::fstat(file.fd()).is_ok_and(is_source) {
+                            return Ok((file, true));
+                        }
+                    }
+                    Ok((File::open(path, OPEN_DESTINATION_FLAGS, mode)?, false))
                 };
+                let (file, is_source_file) =
+                    creating_parents(&mut self.mkdirp, path.as_bytes(), open)?;
                 // Opening /dev/stdout gives the descriptor of the program, and stat() of that path has another st_dev.
                 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                {
-                    is_same_file = is_same_file || bun_sys::fstat(file.fd()).is_ok_and(is_source);
-                }
+                let is_source_file =
+                    is_source_file || bun_sys::fstat(file.fd()).is_ok_and(is_source);
+                is_same_file = is_source_file;
                 file.into()
             }
         };
@@ -283,23 +289,7 @@ impl CopyFile {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
-            let dest_mode = self.destination_cached_mode;
-            let syscall = if ISREG(mode)
-                && (ISREG(dest_mode) || dest_mode == 0)
-                && self.offset == 0
-                && bun_sys::copy_file::is_worth_cloning(stat)
-            {
-                // Bun.write(Bun.file("a"), Bun.file("b"))
-                TryWith::CopyFileRange
-            } else if ISFIFO(mode) && ISFIFO(dest_mode) {
-                // $ bun run foo.js | bun run bar.js
-                TryWith::Splice
-            } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {
-                TryWith::Sendfile
-            } else {
-                return Err(unsupported_non_regular_file_error());
-            };
+            let syscall = self.syscall_for(stat)?;
             let mut copied = 0;
             let result = self.start_of_slice(src, stat).and_then(|start| {
                 self.copy_in_kernel(syscall, src, dest, max_length, start, &mut copied)?;
@@ -307,7 +297,7 @@ impl CopyFile {
                 Ok(())
             });
             if is_preallocated && copied < max_length {
-                // It failed, or the source has become shorter.
+                // It failed, the source has become shorter, or its descriptor isn't at the start.
                 bun_sys::cut_to_written(dest, copied);
             }
             result?;
@@ -333,7 +323,12 @@ impl CopyFile {
 
             #[cfg(target_os = "macos")]
             {
-                let size = size_of_file(stat);
+                // It copies from where the source stands. A path has just been opened.
+                let start = match self.source.data.as_file().pathlike.is_fd() {
+                    true => bun_sys::lseek(src, 0, libc::SEEK_CUR).unwrap_or(0) as SizeType,
+                    false => 0,
+                };
+                let size = size_of_file(stat).saturating_sub(start);
                 let data = bun_sys::darwin::COPYFILE {
                     data: true,
                     ..Default::default()
@@ -367,6 +362,29 @@ impl CopyFile {
     fn leave_behind_slice(&self, src: Fd, start: Option<i64>, copied: SizeType) {
         if start.is_some() && self.source.data.as_file().pathlike.is_fd() {
             let _ = bun_sys::set_file_offset(src, self.offset + copied);
+        }
+    }
+
+    /// Fails if a source like this can't be copied.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn syscall_for(&self, stat: &Stat) -> Result<TryWith, Box<SystemError>> {
+        use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
+        let mode = stat.st_mode as Mode;
+        let dest_mode = self.destination_cached_mode;
+        if ISREG(mode)
+            && (ISREG(dest_mode) || dest_mode == 0)
+            && self.offset == 0
+            && bun_sys::copy_file::is_worth_cloning(stat)
+        {
+            // Bun.write(Bun.file("a"), Bun.file("b"))
+            Ok(TryWith::CopyFileRange)
+        } else if ISFIFO(mode) && ISFIFO(dest_mode) {
+            // $ bun run foo.js | bun run bar.js
+            Ok(TryWith::Splice)
+        } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {
+            Ok(TryWith::Sendfile)
+        } else {
+            Err(unsupported_non_regular_file_error())
         }
     }
 

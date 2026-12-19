@@ -176,6 +176,21 @@ impl<'a> Transpiler<'a> {
         unsafe { &mut *self.env }
     }
 
+    /// For a scan that inlines no environment variable, because no branch on one is dead:
+    /// ``require(`./config/${process.env.NODE_ENV}.js`)`` still has the path that a run loads.
+    pub fn define_node_env_in_specifiers(&mut self) {
+        let env = self.env_mut();
+        for name in [b"NODE_ENV".as_slice(), b"BUN_ENV"] {
+            let key = [b"process".as_slice(), b"env", name];
+            if let Some(value) = env.get(name)
+                && self.options.define.get(&key).is_none()
+            {
+                let data = defines::string_constant(value, self.arena);
+                std::sync::Arc::make_mut(&mut self.options.define).insert_in_specifiers(&key, data);
+            }
+        }
+    }
+
     /// Per-worker / client-transpiler constructor.
     ///
     /// The prior bitwise

@@ -2436,6 +2436,146 @@ module.exports = (function () {
   });
 });
 
+describe.concurrent("import/no-duplicates and modules that share a declaration file", () => {
+  const rules = { "import/no-duplicates": "error" };
+  const bunfig = { "bunfig.toml": '[lint.rules]\n"import/no-duplicates" = "error"\n' };
+  const eslint = {
+    "eslint.config.mjs": `export default [{
+      files: ["**/*.ts"],
+      plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+      settings: { "import/resolver": { typescript: true } },
+      rules: ${JSON.stringify(rules)},
+    }];\n`,
+  };
+  const kit = {
+    "node_modules/kit/package.json": JSON.stringify({
+      name: "kit",
+      type: "module",
+      exports: {
+        "./*": { types: "./all.d.ts", default: "./*.js" },
+        "./*.js": { types: "./all.d.ts", default: "./*.js" },
+      },
+    }),
+    "node_modules/kit/all.d.ts": "export declare const a: string, b: string, c: string;\n",
+    "node_modules/kit/a.js": 'export const a = "a", c = "c";\n',
+    "node_modules/kit/b.js": 'export const b = "b";\n',
+    // The declarations of a local file next to it.
+    "local.js": "export const d = 1, e = 2;\n",
+    "local.d.ts": "export declare const d: number, e: number;\n",
+  };
+  const different = 'import { a } from "kit/a";\nimport { b } from "kit/b";\nconsole.log(a, b);\n';
+  const same =
+    'import { a } from "kit/a";\nimport { b } from "kit/b";\nimport { c } from "kit/a.js";\nconsole.log(a, b, c);\n';
+  const sameFixed = 'import { a , c } from "kit/a";\nimport { b } from "kit/b";\nconsole.log(a, b, c);\n';
+  const code = {
+    "different.ts": different,
+    "same.ts": same,
+    "local.ts": 'import { d } from "./local";\nimport { e } from "./local.js";\nconsole.log(d, e);\n',
+  };
+  const names = Object.keys(code);
+  const duplicates = (reports: string[]) =>
+    reports.filter(it => it.endsWith(" import/no-duplicates")).map(it => it.slice(0, it.indexOf(" ")));
+
+  test("without a config, they aren't duplicates", async () => {
+    const files = { ...bunfig, ...kit, ...code };
+    const [found, fixed] = await Promise.all([lint(files, names), lint(files, ["--fix", ...names])]);
+    expect(duplicates(found.reports)).toEqual(["local.ts:1:19", "local.ts:2:19", "same.ts:1:19", "same.ts:3:19"]);
+    expect(duplicates(fixed.reports)).toEqual([]);
+    expect(fixed.texts).toEqual({
+      ...files,
+      "same.ts": sameFixed,
+      "local.ts": 'import { d , e } from "./local";\nconsole.log(d, e);\n',
+    });
+  });
+
+  test("considerQueryString", async () => {
+    const files = {
+      "bunfig.toml": '[lint.rules]\n"import/no-duplicates" = ["error", { considerQueryString = true }]\n',
+      ...kit,
+      "query.ts": 'import { a } from "kit/a?raw";\nimport { b } from "kit/b?raw";\nconsole.log(a, b);\n',
+    };
+    const { reports, texts } = await lint(files, ["--fix", "query.ts"]);
+    expect(duplicates(reports)).toEqual([]);
+    expect(texts).toEqual(files);
+  });
+
+  test("with an ESLint config, they're reported but not merged", async () => {
+    // A comment keeps the first two from being merged, but not the others.
+    const comment = 'import { a } from "kit/a";\nimport { c } from "kit/a"; // c\n\n';
+    const files = {
+      ...eslint,
+      ...kit,
+      "comment.ts": comment + 'import { b } from "kit/b";\nimport { b as d } from "kit/b";\nconsole.log(a, b, c, d);\n',
+      "different.ts": different,
+      "same.ts": same,
+    };
+    const { reports, texts } = await lint(files, ["--fix", "different.ts", "same.ts", "comment.ts"]);
+    expect(duplicates(reports).filter(it => !it.startsWith("comment.ts"))).toEqual([
+      "different.ts:1:19",
+      "different.ts:2:19",
+      "same.ts:1:23",
+      "same.ts:2:19",
+    ]);
+    expect(texts).toEqual({
+      ...files,
+      "comment.ts": comment + 'import { b , b as d } from "kit/b";\nconsole.log(a, b, c, d);\n',
+      "same.ts": sameFixed,
+    });
+  });
+});
+
+// ESLint's own fix leaves out the `type`, and then the program doesn't start.
+test.concurrent("--fix with no-useless-rename keeps the type of an import or export", async () => {
+  const renamed = {
+    "import.ts": [
+      'import { type User as User, id as id } from "./types";\nexport const user: User = { id };\n',
+      'import { type User, id } from "./types";\nexport const user: User = { id };\n',
+    ],
+    "import-string.ts": [
+      'import { type "User" as User } from "./types";\nexport const user: User = { id: 1 };\n',
+      'import { type User } from "./types";\nexport const user: User = { id: 1 };\n',
+    ],
+    "import-as.ts": [
+      'import { type as as as } from "./types";\nexport const one: as = 1;\n',
+      'import { type as } from "./types";\nexport const one: as = 1;\n',
+    ],
+    "export.ts": [
+      'import type { User } from "./types";\nexport { type User as User };\n',
+      'import type { User } from "./types";\nexport { type User };\n',
+    ],
+    "export-from.ts": [
+      'export { type User as User, id as id } from "./types";\n',
+      'export { type User, id } from "./types";\n',
+    ],
+    "export-string.ts": [
+      'export { type "User" as User } from "./types";\n',
+      'export { type "User" } from "./types";\n',
+    ],
+    "export-as.ts": ['export { type as as as } from "./types";\n', 'export { type as } from "./types";\n'],
+    "export-type.ts": ['export type { User as User } from "./types";\n', 'export type { User } from "./types";\n'],
+    "comment.ts": [
+      'export { type /* a */ User as User } from "./types";\n',
+      'export { type /* a */ User as User } from "./types";\n',
+    ],
+  };
+  const before = Object.fromEntries(Object.entries(renamed).map(([name, [text]]) => [name, text]));
+  const after = Object.fromEntries(Object.entries(renamed).map(([name, [, text]]) => [name, text]));
+  const files = {
+    "bunfig.toml": `[lint.rules]\n"no-useless-rename" = "error"\n`,
+    "types.ts": "export type User = { id: number };\ntype One = 1;\nexport type { One as as };\nexport const id = 1;\n",
+    "main.ts": `${Object.keys(renamed)
+      .map((name, i) => `import * as m${i} from "./${name}";`)
+      .join("\n")}\nconsole.log(${Object.keys(renamed).map((_, i) => `Object.keys(m${i}).join()`)});\n`,
+  };
+  const { texts } = await lint({ ...files, ...before }, ["--fix", ...Object.keys(renamed)]);
+  expect(texts).toEqual({ ...files, ...after });
+
+  using dir = tempDir("bun-lint-no-useless-rename", texts);
+  await using proc = spawn({ cmd: [bunExe(), "main.ts"], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "user user one  id    \n", stderr: "", exitCode: 0 });
+});
+
 // Each rule's original linter applies all of these fixes with --fix.
 describe.concurrent("--fix preserves behavior and comments", () => {
   type Case = {

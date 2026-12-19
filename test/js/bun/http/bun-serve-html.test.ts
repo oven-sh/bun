@@ -2754,6 +2754,129 @@ describe("import.meta.env in a page", () => {
     expect(script).toContain(`console.log(${env}.BUN_PUBLIC_NAMED, ${env}.NOT_SET, "named value")`);
   });
 
+  describe("a define keeps a variable out of the page", () => {
+    const hidden = "value of the server";
+    const app = `
+      import "./other";
+      console.log(import.meta.env.BUN_PUBLIC_HIDDEN, import.meta.env?.BUN_PUBLIC_HIDDEN);
+      console.log(import.meta.env["BUN_PUBLIC_HIDDEN"], import.meta["env"].BUN_PUBLIC_HIDDEN);
+      console.log(import.meta.env["BUN_PUBLIC_HIDDEN.WITH_DOT"]);
+      console.log(import.meta.env);
+    `;
+    const other = `
+      const { BUN_PUBLIC_HIDDEN } = import.meta.env ?? {};
+      console.log(BUN_PUBLIC_HIDDEN, import.meta.env.BUN_PUBLIC_HIDDEN);
+    `;
+
+    // The page, its scripts and their source maps
+    async function textOfPage(development: string, env: string, define: Record<string, string>, app: string) {
+      const defines = Object.entries(define).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`);
+      using dir = tempDir("html-define-hides-env", {
+        "index.html": `<!DOCTYPE html><html><body>
+          <script type="module" src="./app.ts"></script>
+          <script type="module" src="./second.ts"></script>
+        </body></html>`,
+        "app.ts": app,
+        "other.ts": other,
+        "second.ts": `console.log("second", import.meta.env.BUN_PUBLIC_HIDDEN);`,
+        "bunfig.toml": `[serve.static]\nenv = ${JSON.stringify(env)}\ndefine = { ${defines.join(", ")} }\n`,
+        "serve.ts": `
+          import index from "./index.html";
+          using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+          const html = await (await fetch(server.url)).text();
+          let scripts = "", maps = "";
+          for (const [, src] of html.matchAll(/src="([^"]+\\.js)"/g)) {
+            const url = new URL(src, server.url);
+            const script = await (await fetch(url)).text();
+            scripts += script;
+            for (const [, map] of script.matchAll(/^\\/\\/# sourceMappingURL=(\\S+)/gm)) {
+              maps += await (await fetch(new URL(map, url))).text();
+            }
+          }
+          process.stdout.write(JSON.stringify({ html, scripts, maps }));
+        `,
+      });
+      await using server = Bun.spawn({
+        cmd: [bunExe(), "serve.ts"],
+        env: {
+          ...bunEnv,
+          NODE_ENV: undefined,
+          BUN_PUBLIC_HIDDEN: hidden,
+          "BUN_PUBLIC_HIDDEN.WITH_DOT": hidden,
+          BUN_PUBLIC_NAMED: "named value",
+        },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([server.stdout.text(), server.exited]);
+      expect(exitCode).toBe(0);
+      const { html, scripts, maps } = JSON.parse(stdout);
+      expect(scripts).toContain("second");
+      if (development !== "false") expect(maps).toContain("BUN_PUBLIC_HIDDEN");
+      return html + scripts + maps;
+    }
+
+    const forOne = [
+      "process.env.BUN_PUBLIC_HIDDEN",
+      'process.env["BUN_PUBLIC_HIDDEN"]',
+      'process["env"].BUN_PUBLIC_HIDDEN',
+      "import.meta.env.BUN_PUBLIC_HIDDEN",
+      'import.meta.env["BUN_PUBLIC_HIDDEN"]',
+    ];
+    const forAll = ["process.env", 'process["env"]', "import.meta.env", 'import.meta["env"]', "import.meta"];
+    const readsNamed = "\nconsole.log(import.meta.env.BUN_PUBLIC_NAMED);";
+
+    describe.each(["false", "{ hmr: false }", "true"])("development: %s", development => {
+      test.concurrent.each(forOne)("%s", async key => {
+        const text = await textOfPage(development, "inline", { [key]: '"of the project"' }, app + readsNamed);
+        expect(text).not.toContain(hidden);
+        expect(text).toContain("named value");
+      });
+
+      test.concurrent.each(forAll)("%s", async key => {
+        const text = await textOfPage(development, "inline", { [key]: "globalThis.own" }, app + readsNamed);
+        expect(text).not.toContain(hidden);
+        expect(text).not.toContain("named value");
+      });
+
+      test.concurrent.each([
+        ["process.env.BUN_PUBLIC_HIDDEN", "undefined"],
+        ["process.env", "{}"],
+      ])("%s as %s, with a prefix", async (key, value) => {
+        expect(await textOfPage(development, "BUN_PUBLIC_*", { [key]: value }, app)).not.toContain(hidden);
+      });
+
+      test.concurrent("a variable with a dot in its name", async () => {
+        const app = `console.log(import.meta.env["BUN_PUBLIC_HIDDEN.WITH_DOT"], process.env.BUN_PUBLIC_HIDDEN.WITH_DOT);`;
+        const keys = ["process.env.BUN_PUBLIC_HIDDEN.WITH_DOT", 'process.env["BUN_PUBLIC_HIDDEN.WITH_DOT"]'];
+        const texts = keys.map(key =>
+          textOfPage(development, "inline", { [key]: '"of the project"', "process.env.BUN_PUBLIC_HIDDEN": "0" }, app),
+        );
+        for (const text of await Promise.all(texts)) expect(text).not.toContain(hidden);
+      });
+
+      test.concurrent("one for each name", async () => {
+        const app = `console.log(import.meta.env.BUN_PUBLIC_HIDDEN, process.env.BUN_PUBLIC_HIDDEN);`;
+        const define = {
+          "import.meta.env.BUN_PUBLIC_HIDDEN": '"own of import.meta"',
+          "process.env.BUN_PUBLIC_HIDDEN": '"own of process"',
+        };
+        const text = await textOfPage(development, "inline", define, app);
+        expect(text).not.toContain(hidden);
+        expect(text).toMatch(/"own of import\.meta", ?"own of process"/);
+      });
+
+      test.concurrent("the variable is there without one", async () => {
+        const app = `console.log(import.meta.env.BUN_PUBLIC_HIDDEN, process.env.BUN_PUBLIC_HIDDEN);`;
+        const define = { "process.env.BUN_PUBLIC_NAMED": '"of the project"' };
+        expect(await textOfPage(development, "inline", define, app)).toMatch(
+          /"value of the server", ?"value of the server"/,
+        );
+      });
+    });
+  });
+
   test.concurrent("development: true", async () => {
     const script = await read("true", "BUN_PUBLIC_*");
     expect(script).toContain('"named", "named value"');

@@ -1,14 +1,14 @@
-use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{intersection_constituents, union_constituents};
 use bun_lint::types::utils::{
     get_constrained_type_at_location, get_type_flags, is_type_flag_set,
 };
 use bun_lint::types::{Literal as LiteralValue, Type, TypeFlags};
+use bun_lint::utils::eslint_utils::{HasSideEffectOptions, has_side_effect};
 use bun_lint::utils::ts_scope::is_reference_to_global_function;
 use bun_lint::utils::ts_utils::{
-    FixOrSuggest, OperatorPrecedence, get_fix_or_suggest, get_operator_precedence,
-    get_operator_precedence_for_node, ts_operator_kind, ts_syntax_kind,
+    FixOrSuggest, OperatorPrecedence, get_operator_precedence,
+    for_each_child_estree, get_operator_precedence_for_node, ts_operator_kind, ts_syntax_kind,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -995,6 +995,10 @@ impl PreferOptionalChain {
             (true, true) => (left, right, None),
             (false, false) => return Operand::Invalid,
         };
+        // For tsgolint a call is such a side too: `a && a.b === f(a)` doesn't call `f` without an `a`.
+        if operand.file().language().is_oxlint() && comparison_value.tag() == ExprTag::Call {
+            return Operand::Invalid;
+        }
         Operand::Last(LastChainOperand {
             compared_name,
             comparison_type,
@@ -1196,6 +1200,19 @@ fn tsgolint_has_incomplete_nullish_check(chain: &[ValidOperand]) -> bool {
     }
 }
 
+/// tsgolint's `isUnsafeTrailingComparison` for an `&&` chain that ends with `a.b !== null`. If `a?.b` short-circuits,
+/// that's `true`, where `a !== null && a.b !== null` is `false`. It's only the end of the chain for tsgolint if it
+/// tests more than the operand before it does: `a.b !== null && a.b` also has the `a.b` in the chain.
+fn tsgolint_ends_with_unsafe_comparison(chain: &[ValidOperand]) -> bool {
+    matches!(
+        chain,
+        [.., previous, last]
+            if last.comparison_type == NullishComparisonType::NotStrictEqualNull
+                && !last.has_complementary_check
+                && chain_length(last.compared_name) > chain_length(previous.compared_name)
+    )
+}
+
 /// tsgolint's `compareNodes` doesn't extend a chain past `f()`, because each `f()` is a separate call.
 /// `shouldAllowCallChainExtension` allows it again where both operands are tested the same way: `f() && f().a`,
 /// `!f() || !f().a`, `f() == null || f().a == null`.
@@ -1330,9 +1347,32 @@ fn is_valid_last_chain_operand(operator: BinOp, comparison_value: Expr, comparis
     }
 }
 
+/// `canValidOperandEndChain`. When the optional chain short-circuits, its last operand tests `undefined`. That has to
+/// be falsy after `&&` and truthy after `||`, as the operand it replaces was.
+fn can_valid_operand_end_chain(operator: BinOp, comparison_type: NullishComparisonType) -> bool {
+    use NullishComparisonType as T;
+    match comparison_type {
+        T::Boolean | T::NotEqualNullOrUndefined | T::StrictEqualNull | T::NotStrictEqualUndefined => {
+            operator == BinOp::And
+        }
+        T::NotBoolean | T::EqualNullOrUndefined | T::NotStrictEqualNull | T::StrictEqualUndefined => {
+            operator == BinOp::Or
+        }
+        // A [`LastChainOperand`], which `is_valid_last_chain_operand` has accepted.
+        T::Other => true,
+    }
+}
+
 /// `analyzeAndChainOperand` and `analyzeOrChainOperand` for `chain[index]`. Returns how many operands, starting there,
-/// form one unit of the chain, or `None` if it can't be part of a chain.
-fn analyze_operand(comparer: &Comparer, operator: BinOp, index: usize, chain: &[ValidOperand]) -> Option<usize> {
+/// form one unit of the chain, or `None` if it can't be part of a chain. `is_last_chain_next` is true if a
+/// [`LastChainOperand`] follows `chain`.
+fn analyze_operand(
+    comparer: &Comparer,
+    operator: BinOp,
+    index: usize,
+    chain: &[ValidOperand],
+    is_last_chain_next: bool,
+) -> Option<usize> {
     use NullishComparisonType as T;
     let operand = chain.get(index)?;
     let next_operand = chain.get(index + 1);
@@ -1353,8 +1393,10 @@ fn analyze_operand(comparer: &Comparer, operator: BinOp, index: usize, chain: &[
         }
         (BinOp::And, T::NotStrictEqualNull) => match () {
             () if is_followed_by(T::NotStrictEqualUndefined) => Some(2),
+            // It can't end a chain, and nothing follows that could: whatever the type is, no chain has it.
+            () if next_operand.is_none() && !is_last_chain_next => None,
             // tsgolint checks this for the whole chain, in `tsgolint_has_incomplete_nullish_check`.
-            () if next_operand.is_some() && (is_oxlint || !includes_type(name, TypeFlags::UNDEFINED)) => Some(1),
+            () if is_oxlint || !includes_type(name, TypeFlags::UNDEFINED) => Some(1),
             () => None,
         },
         (BinOp::And, T::NotStrictEqualUndefined) => match () {
@@ -1598,11 +1640,17 @@ fn get_new_code<'a>(file: &'a File<'a>, chain: &[ValidOperand<'a>]) -> Option<Ve
                 tested_code.push(b' ');
             }
             tested_code.extend_from_slice(&new_code);
+            // Its parentheses aren't part of it: `a && a.b === (c || d)`
+            let mut other_code = other.text().to_vec();
+            if get_operator_precedence_for_node(other) <= OperatorPrecedence::Equality {
+                other_code.insert(0, b'(');
+                other_code.push(b')');
+            }
             let (left, right) = match compared_side {
-                Side::Left => (&tested_code[..], other.text()),
-                Side::Right => (other.text(), &tested_code[..]),
+                Side::Left => (&tested_code, &other_code),
+                Side::Right => (&other_code, &tested_code),
             };
-            Some([left, b" ", bin_op_text(op).as_bytes(), b" ", right].concat())
+            Some([&left[..], b" ", bin_op_text(op).as_bytes(), b" ", &right[..]].concat())
         }
         _ if last_operand.comparison_type == NullishComparisonType::NotBoolean => {
             new_code.insert(0, b'!');
@@ -1612,14 +1660,10 @@ fn get_new_code<'a>(file: &'a File<'a>, chain: &[ValidOperand<'a>]) -> Option<Ve
     }
 }
 
-/// Converts `offset` to an index into ESLint's text.
-fn index_of(file: &File, offset: u32) -> u32 {
-    let start = if file.has_bom() { 3 } else { 0 };
-    strings::wtf8_len_utf16(file.slice(Span::new(start, offset)))
-}
-
-/// Replaces `report_range`, which is inside `node`, with `new_code`.
-fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, new_code: Vec<u8>) -> Fix {
+/// Replaces `report_range`, which is inside `node`, with `new_code`. If the range opens parentheses that are closed after
+/// it, those closing parentheses go too. If it closes some that are opened before it, they stay:
+/// `(a && b) && b.c` becomes `(a && b?.c)`.
+fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, mut new_code: Vec<u8>) -> Fix {
     let file = fixer.file();
     let mut unclosed_parens = 0i32;
     for token in file.tokens_in(report_range) {
@@ -1629,36 +1673,49 @@ fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, new_code: Vec
             unclosed_parens -= 1;
         }
     }
+    if let Ok(closed_outside) = usize::try_from(-unclosed_parens) {
+        new_code.resize(new_code.len() + closed_outside, b')');
+    }
     if unclosed_parens <= 0 || report_range.end >= node.end {
         return fixer.replace(report_range, new_code);
     }
 
+    // Upstream uses indices into the whole text as indices into the node's text, and drops what the node has before the
+    // range. Where that makes a difference it loses code, so this doesn't.
+    let mut code = [file.slice(Span::new(node.start, report_range.start)), &new_code[..]].concat();
     let mut open_parens_outside_range = 0usize;
-    let mut unmatched_close_parens: SmallVec<[u32; 4]> = SmallVec::new();
+    let mut kept_from = report_range.end;
     for token in file.tokens_in(Span::new(report_range.end, node.end)) {
         if token.is_punctuator("(") {
             open_parens_outside_range += 1;
         } else if token.is_punctuator(")") {
-            match open_parens_outside_range.checked_sub(1) {
-                Some(rest) => open_parens_outside_range = rest,
-                None => unmatched_close_parens.push(token.start()),
+            if let Some(rest) = open_parens_outside_range.checked_sub(1) {
+                open_parens_outside_range = rest;
+            } else if unclosed_parens > 0 {
+                unclosed_parens -= 1;
+                code.extend_from_slice(file.slice(Span::new(kept_from, token.start())));
+                kept_from = token.end();
             }
         }
     }
-
-    // Like upstream, this uses indices into the whole text as indices into the node's text, and drops the part of the
-    // node before the range.
-    let mut left_code = file.slice(node).to_vec();
-    for &paren in unmatched_close_parens.iter().rev() {
-        let index = index_of(file, paren);
-        let from = strings::wtf8_offset_of_utf16_index(&left_code, index);
-        let to = strings::wtf8_offset_of_utf16_index(&left_code, index + 1);
-        left_code.drain(from..to);
-    }
-    let rest = strings::wtf8_offset_of_utf16_index(&left_code, index_of(file, report_range.end));
-    let mut code = new_code;
-    code.extend_from_slice(left_code.get(rest..).unwrap_or_default());
+    code.extend_from_slice(file.slice(Span::new(kept_from, node.end)));
     fixer.replace(node, code)
+}
+
+/// True if evaluating what `operand` compares the chain with can do something. The optional chain is also compared where
+/// it short-circuits: `a?.b === f(a)` calls `f` with a missing `a`, and `a !== null && a.b === f(a)` doesn't.
+fn compares_with_effect(operand: ValidOperand) -> bool {
+    let (ExprKind::Binary { left, right, .. }, Some(side)) = (operand.node.kind(), operand.compared_side) else {
+        return false;
+    };
+    let other = match side {
+        Side::Left => right,
+        Side::Right => left,
+    };
+    // eslint-utils doesn't count a tagged template, which is a call.
+    let is_tagged = |it: Node| matches!(it, Node::Expr(it) if it.tag() == ExprTag::TaggedTemplate).then_some(());
+    has_side_effect(other, HasSideEffectOptions { consider_getters: true, ..Default::default() })
+        || for_each_child_estree(other, is_tagged).is_some()
 }
 
 /// The operands that may become one optional chain.
@@ -1761,7 +1818,8 @@ impl PreferOptionalChain {
             {
                 return true;
             }
-            return !allows_unsafe_fixes && tsgolint_has_incomplete_nullish_check(chain);
+            return !allows_unsafe_fixes
+                && (tsgolint_ends_with_unsafe_comparison(chain) || tsgolint_has_incomplete_nullish_check(chain));
         }
         // `!a.f || a.f() == null`
         let negates_callee = chain.iter().enumerate().any(|(i, negated)| {
@@ -1941,15 +1999,20 @@ impl PreferOptionalChain {
         };
         let report_range = get_report_range(cx.file(), fixed, node.span());
         // oxlint reports the whole logical expression.
-        get_fix_or_suggest(
-            cx.report(if is_oxlint { node.span() } else { report_range }, PREFER_OPTIONAL_CHAIN),
-            fix_or_suggest,
-            OPTIONAL_CHAIN_SUGGEST,
-            |fixer| {
-                let new_code = get_new_code(fixer.file(), chain)?;
-                Some(fix_chain(fixer, node.span(), report_range, new_code))
-            },
-        );
+        let report = cx.report(if is_oxlint { node.span() } else { report_range }, PREFER_OPTIONAL_CHAIN);
+        let fix = |fixer: Fixer<'a>| {
+            let new_code = get_new_code(fixer.file(), chain)?;
+            Some(fix_chain(fixer, node.span(), report_range, new_code))
+        };
+        // `a === null || a.b === null` isn't `a?.b === null`. Only tsgolint has chains that end like this.
+        let keeps_answer = can_valid_operand_end_chain(operator, last_operand.comparison_type);
+        let is_safe = || keeps_answer && !(end == ChainEnd::LastChainOperand && compares_with_effect(*last_operand));
+        match fix_or_suggest {
+            FixOrSuggest::None => report,
+            FixOrSuggest::Fix => report.fix_where_safe(is_safe, fix),
+            FixOrSuggest::Suggest if is_safe() => report.suggest(OPTIONAL_CHAIN_SUGGEST, fix),
+            FixOrSuggest::Suggest => report.suggest_behavior_change(OPTIONAL_CHAIN_SUGGEST, &[], fix),
+        };
     }
 
     /// `new_chain_seed` is what the next chain starts with. Returns true if there was a chain of more than one operand.
@@ -1962,6 +2025,17 @@ impl PreferOptionalChain {
         new_chain_seed: &[ValidOperand<'a>],
     ) -> bool {
         let last_chain = sub_chain.last_chain.take();
+        // tsgolint decides in `tsgolint_skips_chain` what a chain can end with.
+        if last_chain.is_none() && !cx.language().is_oxlint() {
+            // `a && a.b && a.b.c !== null` has the chain `a && a.b`, and `a && a.b !== null` has none. Of a pair that
+            // can't end the chain upstream keeps the first operand, which is all that a pair is here.
+            while sub_chain.len > 1
+                && sub_chain.operands.last().is_some_and(|it| !can_valid_operand_end_chain(operator, it.comparison_type))
+            {
+                sub_chain.operands.pop();
+                sub_chain.len -= 1;
+            }
+        }
         let is_chain = sub_chain.len + usize::from(last_chain.is_some()) > 1;
         if is_chain {
             sub_chain.operands.extend(last_chain);
@@ -1994,6 +2068,9 @@ impl PreferOptionalChain {
         // tsgolint's `buildOrChains` builds one chain. Its `buildAndChains` stops at `shouldStopAtStrictNullishCheck`.
         let builds_one_chain = is_oxlint && operator == BinOp::Or;
         let stops_at_strict_checks = is_oxlint && operator == BinOp::And;
+        // tsgolint's `buildAndChains` also appends an operand that tests the same expression as the one before it.
+        // That's only done here where the chain would otherwise end with an unsafe comparison and not be reported.
+        let keeps_same_test = stops_at_strict_checks && stops_at_calls;
         let mut sub_chain = SubChain::default();
         let mut i = 0;
         while let Some(&operand) = chain.get(i) {
@@ -2006,7 +2083,7 @@ impl PreferOptionalChain {
                 self.maybe_report_then_reset(cx, node, operator, &mut sub_chain, &[]);
                 return true;
             }
-            let count = analyze_operand(&cx.state, operator, i, chain);
+            let count = analyze_operand(&cx.state, operator, i, chain, last_chain_operand.is_some());
             // tsgolint's `validateOrChainForReporting`: whether `a == null || a.b === null` is a chain depends on `a`'s
             // type.
             let count = match sub_chain.operands.first() {
@@ -2030,11 +2107,20 @@ impl PreferOptionalChain {
                 _ => count,
             };
             let Some(count) = count else {
-                let continues_chain = last_operand.is_some_and(|last_operand| {
-                    cx.state.compare_nodes(last_operand.compared_name, operand.compared_name) == Subset
-                        && !(stops_at_calls
-                            && tsgolint_stops_chain_after(operator, last_operand, operand.comparison_type))
-                });
+                let comparison = last_operand
+                    .map(|last_operand| cx.state.compare_nodes(last_operand.compared_name, operand.compared_name));
+                let continues_chain = comparison == Some(Subset)
+                    && !last_operand.is_some_and(|last_operand| {
+                        stops_at_calls && tsgolint_stops_chain_after(operator, last_operand, operand.comparison_type)
+                    });
+                // `a !== null && a.b !== null && a.b !== null`
+                if comparison == Some(Equal)
+                    && keeps_same_test
+                    && matches!(operand.comparison_type, T::NotStrictEqualNull | T::NotStrictEqualUndefined)
+                    && tsgolint_ends_with_unsafe_comparison(&sub_chain.operands)
+                {
+                    sub_chain.push(operand);
+                }
                 let first = sub_chain.operands.first().map_or(T::Other, |it| it.comparison_type);
                 // tsgolint's `validateOrChainNullishChecks` ends the chain at `a.b === null` where `a.b` can also be
                 // `undefined` and more of the chain follows: `!a || a.b === null || !a.b.c`.
@@ -2064,20 +2150,13 @@ impl PreferOptionalChain {
                     sub_chain = SubChain::default();
                 } else if continues_chain
                     && match (operator, operand.comparison_type) {
-                        // `a && a.b && typeof a.b.c === "undefined"`: tsgolint ends the chain before it.
-                        (BinOp::And, T::StrictEqualUndefined) | (BinOp::Or, T::NotStrictEqualUndefined) => {
-                            !cx.language().is_oxlint()
-                        }
                         // tsgolint accepts `a == null || a.b`. After more tests it leaves `a.b.c` unchanged.
-                        (BinOp::Or, T::Boolean) => {
-                            is_oxlint
-                                && first != T::NotBoolean
+                        (BinOp::Or, T::Boolean) if is_oxlint => {
+                            first != T::NotBoolean
                                 && sub_chain.operands.len() == 1
                                 && !last_operand.is_some_and(|it| it.has_complementary_check)
                         }
-                        (_, comparison_type) => {
-                            matches!(comparison_type, T::StrictEqualUndefined | T::NotStrictEqualUndefined)
-                        }
+                        (_, comparison_type) => can_valid_operand_end_chain(operator, comparison_type),
                     }
                 {
                     // `foo == null || foo.bar === undefined` isn't an operand of a chain, but it can end one.
@@ -2118,6 +2197,10 @@ impl PreferOptionalChain {
                     if was_chain && builds_one_chain {
                         return true;
                     }
+                }
+                // `a !== null && a.b !== null && a.b`
+                Equal if keeps_same_test && tsgolint_ends_with_unsafe_comparison(&sub_chain.operands) => {
+                    sub_chain.push(operand);
                 }
                 // `foo && foo`
                 Equal => {}

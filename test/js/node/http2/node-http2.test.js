@@ -11110,6 +11110,55 @@ describe.concurrent("RST_STREAM from the peer while the readable side is open", 
     });
   });
 
+  describe("rstCode of a stream that is destroyed with an error", () => {
+    async function rstCodeAfter(destroy) {
+      const server = http2.createServer();
+      server.on("stream", stream => {
+        stream.respond({ ":status": 200 });
+        stream.end("body");
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+      try {
+        const controller = new AbortController();
+        const req = client.request({ ":path": "/" }, { signal: controller.signal });
+        req.on("error", () => {});
+        const close = closed(req);
+        await destroy(req, controller, client);
+        await close;
+        return req.rstCode;
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    }
+
+    it("is INTERNAL_ERROR if its 'end' listener destroys it", async () => {
+      const code = await rstCodeAfter(req => {
+        req.resume();
+        req.on("end", () => req.destroy(new Error("enough")));
+      });
+      expect(code).toBe(http2.constants.NGHTTP2_INTERNAL_ERROR);
+    });
+
+    it("is CANCEL if its 'end' listener aborts its signal", async () => {
+      const code = await rstCodeAfter((req, controller) => {
+        req.resume();
+        req.on("end", () => controller.abort());
+      });
+      expect(code).toBe(NGHTTP2_CANCEL);
+    });
+
+    it("stays NO_ERROR if the response ended before and nobody has read it", async () => {
+      const code = await rstCodeAfter(async (req, _, client) => {
+        await once(req, "response");
+        await resetWasHandled(client);
+        req.destroy(new Error("enough"));
+      });
+      expect(code).toBe(NGHTTP2_NO_ERROR);
+    });
+  });
+
   // In Node the write() is an uncaught ERR_STREAM_WRITE_AFTER_END.
   it("without an 'error' listener, drops a write() after RST_STREAM(NO_ERROR) and still delivers the unread response", async () => {
     const requestArgs = [{ ":path": "/", ":method": "POST" }, { endStream: false }];

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 69143e8202e60e2659cf6005f2aa9eb646864affed9c5911455ae728050aa374.
+// Written against that file with the SHA-256 0a39cd80017a75dac9d69e17a6b7c4f306be5da5cd2c36b88d714982cbc3d836.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2156,6 +2156,8 @@ enum StreamState {
   EndedBeforeHeaders = 1 << 11,
   // One 'close' listener is not the program's: it lets go of the request's AbortSignal.
   HasSignal = 1 << 12,
+  // END_STREAM closed the stream, and 'end' follows within a few ticks. Node's stream is not closed until then.
+  EndsAtClose = 1 << 13,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -2797,7 +2799,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     let rstCode = this.rstCode;
     if (!rstCode) {
       // Like Node, a stream that already closed cleanly keeps its code.
-      if (err != null && !closedOnWire) {
+      if (err != null && (!closedOnWire || (this[bunHTTP2StreamStatus] & StreamState.EndsAtClose) !== 0)) {
         if (err.code === "ABORT_ERR") {
           // Enables using AbortController to cancel requests with RST code 8.
           rstCode = NGHTTP2_CANCEL;
@@ -4025,7 +4027,7 @@ function closeStreamResetWithNoError(session: Http2Session, stream: Http2Stream)
   // An 'aborted' listener or a close-channel subscriber can destroy the stream.
   if (stream.destroyed) return;
   endReadableAtClose(stream);
-  destroyClosedStream(session, stream);
+  destroyClosedStream(session, stream, true);
 }
 
 function emitStreamErrorNT(
@@ -5205,7 +5207,7 @@ function destroySelfIfErrored(this: Http2Stream) {
   if (this.errored != null) process.nextTick(destroyIfNotDestroyedNT, this);
 }
 // The native side fully closed the stream and freed it: streamEnd(7), or RST_STREAM(NO_ERROR) from the peer.
-function destroyClosedStream(session: Http2Session, stream: Http2Stream) {
+function destroyClosedStream(session: Http2Session, stream: Http2Stream, isReset = false) {
   if (stream.readable && !stream.rstCode && !session.destroyed) {
     // Like node's onStreamClose, wait for 'end' so a reader that attaches late still gets the buffered data.
     stream.once("end", destroySelfOnEndAndFinish);
@@ -5220,6 +5222,8 @@ function destroyClosedStream(session: Http2Session, stream: Http2Stream) {
         if (stream.listenerCount("close") > own) keepUntilClose.$call(stream, "close");
         else stream.on("newListener", keepUntilClose);
       }
+    } else if (!isReset) {
+      stream[bunHTTP2StreamStatus] |= StreamState.EndsAtClose;
     }
   } else if (!stream.writableFinished && !stream.destroyed && stream.errored == null) {
     // END_STREAM closed the stream from inside end(), or from respond() just before its end(). Destroying now would swallow 'finish'. An errored stream never emits it.

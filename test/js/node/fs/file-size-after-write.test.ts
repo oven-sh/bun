@@ -5,6 +5,7 @@ import {
   cpSync,
   promises,
   readFileSync,
+  rmSync,
   statSync,
   truncateSync,
   utimesSync,
@@ -117,21 +118,21 @@ describe.skipIf(!canFillDisk).concurrent("a copy that fills the disk leaves only
   });
 });
 
-describe.skipIf(!isLinux).concurrent("a copy that fails halfway leaves only what it has copied", () => {
-  test.each(copies)("%s", async way => {
-    using dir = tempDir("copy-fails-halfway", {
+describe.skipIf(!isLinux).concurrent("a write that fails halfway leaves only what it has written", () => {
+  test.each(Object.keys(ways))("%s", async way => {
+    using dir = tempDir("write-fails-halfway", {
       small: Buffer.alloc(4096, "new"),
       large: Buffer.alloc(1_000_000, "new"),
       "over-small": Buffer.alloc(10_000, "old"),
       "over-large": Buffer.alloc(2_000_000, "old"),
       "copy.mjs": `
-        import { copyFileSync, cpSync, promises, readFileSync } from "node:fs";
+        import { copyFileSync, cpSync, promises, readFileSync, writeFileSync } from "node:fs";
         for (const name of ["small", "large"]) {
           const source = readFileSync(name);
           for (const path of ["new-" + name, "over-" + name]) {
             let code;
             try {
-              await (${ways[way]})(path, "", name);
+              await (${ways[way]})(path, source.toString(), name);
             } catch (error) {
               code = error.code;
             }
@@ -158,6 +159,21 @@ describe.skipIf(!isLinux).concurrent("a copy that fails halfway leaves only what
   });
 });
 
+test.each([100, 4096, 10_000])("Bun.write() to a slice of %d bytes leaves nothing behind it", async length => {
+  using dir = tempDir("copy-to-slice", {});
+  const [source, target] = ["source", "target"].map(name => join(String(dir), name));
+  for (const before of [0, length, 4096, 10_000]) {
+    writeFileSync(source, Buffer.alloc(10_000, "new"));
+    writeFileSync(target, Buffer.alloc(before, "old"));
+    await Bun.write(Bun.file(target).slice(0, length), Bun.file(source));
+    expect(readFileSync(target).equals(Buffer.alloc(length, "new"))).toBe(true);
+  }
+  writeFileSync(source, Buffer.alloc(4096, "new"));
+  writeFileSync(target, Buffer.alloc(4096, "old"));
+  await Bun.write(Bun.file(target).slice(0, 50), Bun.file(source));
+  expect(readFileSync(target).equals(Buffer.alloc(50, "new"))).toBe(true);
+});
+
 test.skipIf(isWindows)("Bun.write() of a small new file to a named pipe and a device", async () => {
   using dir = tempDir("small-copy-to-pipe", { source: "new" });
   const [source, pipe] = ["source", "pipe"].map(name => join(String(dir), name));
@@ -166,6 +182,38 @@ test.skipIf(isWindows)("Bun.write() of a small new file to a named pipe and a de
   expect({ written, text }).toEqual({ written: 3, text: "new" });
   expect(await Bun.write("/dev/null", Bun.file(source))).toBe(3);
   expect(statSync("/dev/null").isCharacterDevice()).toBe(true);
+});
+
+describe.skipIf(isWindows).each([
+  [1000, 4096, 2000],
+  [4096, 1000, 2000],
+  [2000, 4096, 1000],
+])("writes of %d, %d and %d bytes to a new file at the same time", (first, second, third) => {
+  const texts = [first, second, third].map((length, i) => Buffer.alloc(length, "abc"[i]).toString());
+
+  const waysAtOnce: Record<string, (target: string, sources: string[]) => Promise<unknown>[]> = {
+    "fs.promises.writeFile()": target => texts.map(text => promises.writeFile(target, text)),
+    "fs.promises.copyFile()": (target, sources) => sources.map(source => promises.copyFile(source, target)),
+    "Bun.write() with two files and a string": (target, sources) => [
+      Bun.write(target, Bun.file(sources[0])),
+      Bun.write(target, Bun.file(sources[1])),
+      Bun.write(target, texts[2]),
+    ],
+  };
+  // The system copies files in its own way elsewhere.
+  const names = Object.keys(waysAtOnce).slice(0, isLinux ? undefined : 1);
+
+  // What is left may be a mixture of the texts.
+  test.each(names)("%s leave no zeros", async way => {
+    using dir = tempDir("writes-at-once", {});
+    const [target, ...sources] = ["target", "0", "1", "2"].map(name => join(String(dir), name));
+    sources.forEach((source, i) => writeFileSync(source, texts[i]));
+    for (let round = 0; round < 100; round++) {
+      rmSync(target, { force: true });
+      await Promise.all(waysAtOnce[way](target, sources));
+      expect(readFileSync(target).indexOf(0)).toBe(-1);
+    }
+  });
 });
 
 test.skipIf(isWindows)("Bun.write() of a file that gets shorter meanwhile leaves only what it has copied", async () => {

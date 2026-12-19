@@ -6282,19 +6282,17 @@ pub fn write_nowait(fd: Fd, buf: &[u8]) -> Maybe<Option<usize>> {
     }
 }
 
-/// For a file that was opened without `O_TRUNC` and written from its start: nothing of what it held stays behind `written`.
+/// For a file that was opened without `O_TRUNC` and is written from its start: nothing of what it held stays behind `length`.
 ///
-/// Not every file can be resized, so an error is ignored.
-pub fn cut_to_written(fd: Fd, written: u64) {
-    let size = (written & i64::MAX as u64) as i64;
-    // Most files have the size already. Resizing one that has grown keeps the caller waiting on XFS until its data is on
-    // the disk. Where nothing was written the call is made anyway: it sets the time of the change, as `O_TRUNC` does. A file that is
-    // shorter was cut by somebody else since, and would get zeros at its end.
-    #[cfg(unix)]
-    if size > 0 && fstat(fd).is_ok_and(|stat| stat.st_size <= size) {
+/// Before `length` bytes are written: if somebody else cuts the file meanwhile, this can make it longer, and the bytes take the place of
+/// the zeros. Afterwards only if fewer were written. Not every file can be resized, so an error is ignored.
+pub fn cut_to_length(fd: Fd, length: u64) {
+    // Most files are not longer, and a new one is not to be filled with zeros first. XFS keeps the caller waiting until what was written
+    // just before is on the disk. Where nothing is written the call is made anyway: it sets the time of the change, as `O_TRUNC` does.
+    if length > 0 && get_file_size(fd).is_ok_and(|size| size <= length) {
         return;
     }
-    let _ = ftruncate(fd, size);
+    let _ = ftruncate(fd, (length & i64::MAX as u64) as i64);
 }
 
 /// `fallocate(fd, 0, offset, len)` on Linux, result discarded; no-op elsewhere.

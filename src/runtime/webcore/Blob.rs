@@ -3921,8 +3921,16 @@ fn write_bytes_to_file_fast(
         }
     };
 
+    // we only truncate if it's a path
+    // if it's a file descriptor, we assume they want manual control over that behavior
+    let truncates = matches!(pathlike, PathOrFileDescriptor::Path(_));
+    if truncates {
+        bun_sys::cut_to_length(file.get(), bytes.len() as u64);
+    }
+
     let mut written: usize = 0;
     let mut is_full = false;
+    let mut error = None;
     while written < bytes.len() {
         match bun_sys::write(file.get(), &bytes[written..]) {
             Ok(0) => break,
@@ -3931,16 +3939,20 @@ fn write_bytes_to_file_fast(
                 is_full = true;
                 break;
             }
-            Err(err) => return rejected(err),
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
         }
     }
 
-    // we only truncate if it's a path
-    // if it's a file descriptor, we assume they want manual control over that behavior
-    if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-        bun_sys::cut_to_written(file.get(), written as u64);
+    if truncates && written < bytes.len() {
+        bun_sys::cut_to_length(file.get(), written as u64);
     }
 
+    if let Some(err) = error {
+        return rejected(err);
+    }
     if is_full {
         return ShortWrite::Unfinished(write_file::Unfinished {
             file,

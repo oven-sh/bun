@@ -4903,7 +4903,7 @@ impl NodeFS {
                         Ok(result) => sys::File::from_fd(result),
                         Err(err) => return Err(err.with_path(args.dest.slice())),
                     };
-                    let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                    let mut out = CopyDest::new(dest_file, &stat_);
 
                     return Self::copy_file_using_read_write_loop(
                         src,
@@ -5111,7 +5111,7 @@ impl NodeFS {
                 turn_cloning_off_unless_file_is_refused(rc);
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
@@ -6618,7 +6618,7 @@ impl NodeFS {
                 let path = p.slice_z(pathbuf);
                 // O_TRUNC is dropped on purpose: keeping the existing blocks
                 // allocated makes rewriting a large file cheaper, and the resize
-                // below sets the final size. O_APPEND writes at EOF, so it keeps it.
+                // below cuts a longer one. O_APPEND writes at EOF, so it keeps it.
                 let mut flags = args.flag.as_int();
                 if (flags & sys::O::APPEND) == 0 {
                     flags &= !sys::O::TRUNC;
@@ -6641,6 +6641,17 @@ impl NodeFS {
 
         let mut buf = args.data.slice();
         let mut written: usize = 0;
+
+        // https://github.com/oven-sh/bun/issues/2931
+        // https://github.com/oven-sh/bun/issues/10222
+        // Resize only when the flags asked to truncate (the open above dropped
+        // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
+        // descriptor it was handed.
+        let truncates = (args.flag.as_int() & sys::O::TRUNC) != 0
+            && matches!(args.file, PathOrFileDescriptor::Path(_));
+        if truncates {
+            sys::cut_to_length(file.fd(), buf.len() as u64);
+        }
 
         // Attempt to pre-allocate large files
         // Worthwhile after 6 MB at least on ext4 linux
@@ -6698,15 +6709,8 @@ impl NodeFS {
             }
         }
 
-        // https://github.com/oven-sh/bun/issues/2931
-        // https://github.com/oven-sh/bun/issues/10222
-        // Resize only when the flags asked to truncate (the open above dropped
-        // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
-        // descriptor it was handed.
-        if (args.flag.as_int() & sys::O::TRUNC) != 0
-            && matches!(args.file, PathOrFileDescriptor::Path(_))
-        {
-            sys::cut_to_written(file.fd(), written as u64);
+        if truncates && !buf.is_empty() {
+            sys::cut_to_length(file.fd(), written as u64);
         }
 
         if let Some(err) = write_err {
@@ -7600,7 +7604,7 @@ impl NodeFS {
 
                 let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
                 let dest_fd = dest_file.fd();
-                let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                let mut out = CopyDest::new(dest_file, &stat_);
 
                 return Self::copy_file_using_read_write_loop(
                     src,
@@ -7700,7 +7704,7 @@ impl NodeFS {
                 turn_cloning_off_unless_file_is_refused(rc);
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
@@ -7852,7 +7856,7 @@ impl NodeFS {
                 }
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let size: usize = stat_.st_size.max(0) as usize;
 
@@ -8545,21 +8549,32 @@ fn set_mode_of_copy(dest: FD, mode: Mode) {
     }
 }
 
-/// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends. Gets the mode of the source,
-/// if it is a regular file.
+/// A copy's destination, opened without `O_TRUNC`: cut to the size of the source before the copy, and to what was written if that ends
+/// early. Gets the mode of the source, if it is a regular file.
 #[cfg(unix)]
 struct CopyDest {
     file: sys::File,
+    is_regular: bool,
     mode: Mode,
+    /// 0 if it may be unknown, as in /proc.
+    source_size: u64,
     wrote: u64,
 }
 
 #[cfg(unix)]
 impl CopyDest {
-    fn new(file: sys::File, mode: Mode) -> Self {
+    fn new(file: sys::File, source: &sys::Stat) -> Self {
+        let source_size = source.st_size.max(0) as u64;
+        let size = size_of_regular_file(file.fd());
+        // See `sys::cut_to_length`.
+        if source_size > 0 && size.is_some_and(|size| size > source_size) {
+            let _ = sys::ftruncate(file.fd(), source.st_size);
+        }
         Self {
             file,
-            mode,
+            is_regular: size.is_some(),
+            mode: source.st_mode as Mode,
+            source_size,
             wrote: 0,
         }
     }
@@ -8568,13 +8583,12 @@ impl CopyDest {
 #[cfg(unix)]
 impl Drop for CopyDest {
     fn drop(&mut self) {
-        let dest = self.file.fd();
-        let Some(size) = size_of_regular_file(dest) else {
+        if !self.is_regular {
             return;
-        };
-        // As `sys::cut_to_written` does, which would ask for the size again.
-        if self.wrote == 0 || size > self.wrote {
-            let _ = sys::ftruncate(dest, (self.wrote & i64::MAX as u64) as i64);
+        }
+        let dest = self.file.fd();
+        if self.source_size == 0 || self.wrote < self.source_size {
+            sys::cut_to_length(dest, self.wrote);
         }
         let _ = sys::fchmod(dest, self.mode);
     }

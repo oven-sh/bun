@@ -169,6 +169,8 @@ impl CopyFile {
         if self.max_length > 0 {
             self.syscall = Some(self.syscall_for(&stat)?);
         }
+        // A slice as the destination gives the number of bytes.
+        let length = self.max_length.min(size_of_file(&stat));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let is_cut_afterwards = self.is_cut_afterwards(&stat);
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -199,7 +201,7 @@ impl CopyFile {
                     }
                     // The end of a longer file would be left behind what is copied if the process dies.
                     let flags = match replaced {
-                        Some(it) if is_cut_afterwards && it.st_size <= stat.st_size => {
+                        Some(it) if is_cut_afterwards && size_of_file(&it) <= length => {
                             OPEN_DESTINATION_FLAGS & !bun_sys::O::TRUNC
                         }
                         _ => OPEN_DESTINATION_FLAGS,
@@ -662,7 +664,7 @@ impl Transfer {
         if ((self.is_cut_afterwards || self.is_preallocated) && self.remain > 0)
             || (self.opens_destination && self.syscall.is_none())
         {
-            bun_sys::cut_to_written(self.destination.fd(), self.copied);
+            bun_sys::cut_to_length(self.destination.fd(), self.copied);
         }
     }
 }

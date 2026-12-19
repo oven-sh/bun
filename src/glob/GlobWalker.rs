@@ -1966,8 +1966,8 @@ fn dupe_matched<const SENTINEL: bool>(s: &[u8]) -> Box<[u8]> {
 /// `SENTINEL`), suitable for `e.with_path` and other `[]const u8` consumers.
 #[inline]
 fn matched_as_slice<const SENTINEL: bool>(p: &[u8]) -> &[u8] {
-    if SENTINEL && !p.is_empty() {
-        &p[..p.len() - 1]
+    if SENTINEL && let [rest @ .., _] = p {
+        rest
     } else {
         p
     }

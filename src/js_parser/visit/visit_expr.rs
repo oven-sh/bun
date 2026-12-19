@@ -1295,17 +1295,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn e_if(p: &mut Self, e: &mut Expr) {
         let mut e_ = e.data.e_if().expect("infallible: variant checked");
 
+        // See `Define::insert_in_specifiers`
+        let is_path = core::mem::take(&mut p.is_choice_of_path);
+        p.uses_specifier_defines &= !is_path;
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
         p.visit_expr(&mut e_.test);
         p.in_branch_condition = prev_in_branch;
+        p.uses_specifier_defines |= is_path;
         p.ignore_namespace_local_test_use(&e_.test);
 
         e_.test = SideEffects::simplify_boolean(p, e_.test);
 
         let Some(side_effects) = SideEffects::to_boolean(p, &e_.test.data) else {
-            p.visit_expr(&mut e_.yes);
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.yes, is_path);
+            p.visit_branch(&mut e_.no, is_path);
             if p.should_mangle() {
                 let mangled = simplify::mangle_if_expr(p, e.loc, e_.test, e_.yes, e_.no);
                 if !mangled.can_be_const_value() || p.may_uncover_constants() {
@@ -1318,9 +1322,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Mark the control flow as dead if the branch is never taken
         if side_effects.value {
             // "true ? live : dead"
-            p.visit_expr(&mut e_.yes);
+            p.visit_branch(&mut e_.yes, is_path);
             let was_dead = p.enter_dead_branch();
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.no, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
 
             if side_effects.could_have_side_effects {
@@ -1334,9 +1338,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             // "false ? dead : live"
             let was_dead = p.enter_dead_branch();
-            p.visit_expr(&mut e_.yes);
+            p.visit_branch(&mut e_.yes, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.no, is_path);
 
             // "(a, false) ? b : c" => "a, c"
             if side_effects.could_have_side_effects {
@@ -1532,9 +1536,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn visit_specifier(&mut self, specifier: &mut Expr) {
         let restructure = core::mem::take(&mut self.options.features.minify_restructure);
         let was_in_specifier = core::mem::replace(&mut self.is_in_specifier, true);
-        self.visit_expr(specifier);
+        let used_specifier_defines = core::mem::replace(
+            &mut self.uses_specifier_defines,
+            self.define.has_specifier_defines,
+        );
+        self.visit_branch(specifier, self.uses_specifier_defines);
+        self.uses_specifier_defines = used_specifier_defines;
         self.is_in_specifier = was_in_specifier;
         self.options.features.minify_restructure = restructure;
+    }
+
+    #[inline]
+    fn visit_branch(&mut self, branch: &mut Expr, is_path: bool) {
+        self.is_choice_of_path = is_path && matches!(branch.data, Data::EIf(_));
+        self.visit_expr(branch);
     }
 
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
@@ -1649,11 +1664,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let Some(items) = p.promise_all_import_items(&inner) else {
                 break 'promise_all_then;
             };
-            let args = e_.args.slice();
-            if args.is_empty() || args.len() > 2 {
+            let ([callback] | [callback, _]) = e_.args.slice() else {
                 break 'promise_all_then;
-            }
-            let Data::EArrow(arrow) = args[0].data else {
+            };
+            let Data::EArrow(arrow) = callback.data else {
                 break 'promise_all_then;
             };
             if arrow.has_rest_arg {
@@ -1700,13 +1714,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !im.namespace_ref.is_valid() {
                 break 'dyn_import_then;
             }
-            let args = e_.args.slice();
-            if args.is_empty() || args.len() > 2 {
+            let ([callback] | [callback, _]) = e_.args.slice() else {
                 break 'dyn_import_then;
-            }
+            };
             // Only arrows are safe: a `function(m){…}` body can reach the
             // namespace via `arguments[0]` without ever referencing `m`.
-            let Data::EArrow(arrow) = args[0].data else {
+            let Data::EArrow(arrow) = callback.data else {
                 break 'dyn_import_then;
             };
             // `(...ns) => …` binds `ns` to `[namespace]`, not the namespace.

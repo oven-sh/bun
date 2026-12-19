@@ -1230,15 +1230,8 @@ impl FetchTasklet {
 
         if let Some(signal) = self.abort_signal() {
             if let Some(reason) = signal.reason_if_aborted(&self.global_this) {
-                // `AbortReason::to_body_value_error` lives in bun_jsc but
-                // would forward-depend on bun_runtime; reconstruct the trivial
-                // mapping at the call site (per AbortSignal.rs note).
-                let out = match reason {
-                    jsc::AbortReason::Common(r) => BodyValueError::AbortReason(r),
-                    jsc::AbortReason::Js(v) => {
-                        BodyValueError::JSValue(StrongOptional::create(v, &self.global_this))
-                    }
-                };
+                let out =
+                    BodyValueError::JSValue(StrongOptional::create(reason, &self.global_this));
                 self.clear_abort_signal();
                 return Some(self.traced(progress, out));
             }

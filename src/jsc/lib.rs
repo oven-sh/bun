@@ -703,7 +703,7 @@ pub use script_execution_context::{
     AbortCause, AbortHandle, AbortHandleOf, AbortHandleOwner, ContextId,
     RefCountedAbortHandleOwner, ScriptExecutionContext, ScriptTimer, StopReason,
 };
-pub use webcore::{AbortReason, AbortSignal, AbortSignalRef, PendingAbortSignal};
+pub use webcore::{AbortSignal, AbortSignalRef, PendingAbortSignal};
 
 // `VM` / `JSGlobalObject` — opaque FFI handles to C++-owned objects. Defined
 // once in their dedicated port files (`VM.rs` / `JSGlobalObject.rs`) and

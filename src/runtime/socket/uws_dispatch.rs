@@ -273,6 +273,40 @@ us_dispatch_shims! {
         = vt.on_handshake(s, ok, err, core::ptr::null_mut()) or ();
 }
 
+/// Where the next read goes if not into the loop's buffer, or null.
+#[unsafe(no_mangle)]
+extern "C" fn us_dispatch_read_buffer(s: &us_socket_t, capacity: &mut c_int) -> *mut u8 {
+    if s.kind() != SocketKind::BunSocketTcp {
+        return core::ptr::null_mut();
+    }
+    let buffer = bun_removable_features::removable_body_behind_value!(Sockets, {
+        NewSocketHandler::<false>::from(s)
+            .ext::<SocketOwnerRef<TCPSocket, false>>()
+            // SAFETY: the kind says what the ext holds. `read_buffer` runs no script and closes nothing.
+            .and_then(|ext| unsafe { (*ext).with_owner(|owner| owner.read_buffer()) }?)
+    });
+    let Some(buffer) = buffer else {
+        return core::ptr::null_mut();
+    };
+    *capacity = c_int::try_from(buffer.byte_len).unwrap_or(c_int::MAX);
+    buffer.ptr
+}
+
+/// `len` bytes were read into what [`us_dispatch_read_buffer`] just answered.
+#[unsafe(no_mangle)]
+extern "C" fn us_dispatch_read_buffer_filled(
+    s: &SocketWithExt<SocketOwnerRef<TCPSocket, false>>,
+    len: core::ffi::c_uint,
+) -> *mut us_socket_t {
+    debug_assert!(s.kind() == SocketKind::BunSocketTcp);
+    bun_removable_features::removable_body_behind_value!(Sockets, {
+        if let Some(owner) = s.ext().cloned() {
+            crate::dispatch::fold(owner.on_read_buffer_filled(len));
+        }
+    });
+    s.as_mut_ptr()
+}
+
 /// Ciphertext tap for `socket.upgradeTLS()` — fires on the `[raw, _]` half of
 /// the returned pair before decryption. Only `bun_socket_tls` ever sets the
 /// `ssl_raw_tap` bit, so this isn't part of the per-kind vtable.

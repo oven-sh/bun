@@ -86,7 +86,8 @@ const receivedChunk = b.union(b.instance("Buffer"), b.instance("Uint8Array").exa
 // socket_body.rs: the error is one that native code makes of a number of the system or of TLS, what another handler has thrown (call_error_handler), or nothing.
 const socketHandlerArguments: Readonly<Record<string, readonly b.PlaceLike[]>> = {
   open: [socket],
-  data: [socket, receivedChunk],
+  // Only node:net's `onread` handler gets the number: how much was read into the buffer it returned. It then ignores the chunk.
+  data: [socket, receivedChunk, b.union(b.f64, b.undefined)],
   close: [socket, b.thrown],
   drain: [socket],
   error: [socket, b.thrown],

@@ -571,6 +571,87 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 }
 
+impl TCPSocket {
+    /// The buffer that node:net's `data` handler last returned, if the next read can go into it.
+    pub(super) fn read_buffer(&self) -> Option<jsc::ArrayBuffer> {
+        if !self.flags.get().contains(Flags::HAS_READ_BUFFER)
+            || self.socket.get().is_detached()
+            || self.h2().is_some()
+            // A reset drains a paused socket too, like one that `send(message, socket)` has taken from the buffer's owner.
+            || self.flags.get().contains(Flags::IS_PAUSED)
+            // An adopted descriptor can be a datagram socket, where a short read drops the rest of the message.
+            || matches!(self.connection.get(), Some(super::listener::UnixOrHost::Fd(_)))
+        {
+            return None;
+        }
+        let handlers = self.handlers.get().as_ref()?;
+        if handlers.was_reloaded.get() {
+            return None;
+        }
+        js_TCPSocket::read_buffer_get_cached(self.this_value.try_get()?)?
+            .as_array_buffer(&handlers.global_object)
+            // Detached or shrunk since. A read of no bytes would look like the peer's FIN.
+            .filter(|buffer| buffer.byte_len != 0)
+    }
+
+    /// Calls `data(socket, chunk, len)` with an empty chunk: compiled programs rely on it being a new buffer (socket-options.ts).
+    pub(super) fn on_read_buffer_filled(self: RefPtr<Self>, len: c_uint) -> JsResult<()> {
+        self.bytes_read.update(|read| read + u64::from(len));
+        let handlers = self.get_handlers();
+        let this_value = self.get_this_value(&handlers.global_object);
+        let buffer = match jsc::ArrayBuffer::create_buffer(&handlers.global_object, &[]) {
+            Ok(buffer) => buffer,
+            Err(err) => return self.handle_error(handlers.global_object.take_error(err)),
+        };
+        let len = JSValue::js_number(f64::from(len));
+        self.call_data_handler(&handlers, this_value, &[this_value, buffer, len])
+    }
+
+    /// [`Self::write_buffered`] for an array of buffers, without joining them. `None`: nothing was written, and the caller has to join them.
+    fn write_buffers(&self, global: &JSGlobalObject, array: JSValue) -> JsResult<Option<JSValue>> {
+        let mut values = array.array_iterator(global)?;
+        let Some(socket) = self.own_connected_socket() else {
+            return Ok(None);
+        };
+        if values.len > uws::us_socket_t::max_chunks_per_send() {
+            return Ok(None);
+        }
+        // A getter could free a buffer that came before it, or close the socket.
+        if !values.is_fast() || self.has_unsent_bytes() || !self.takes_writes() {
+            return Ok(None);
+        }
+        let mut buffers = Vec::with_capacity(usize::lossless_from(values.len));
+        while let Some(value) = values.next()? {
+            match value.as_array_buffer(global) {
+                Some(buffer) if !buffer.is_detached() => buffers.push(buffer),
+                _ => return Ok(None),
+            }
+        }
+        let chunks = buffers.iter().map(jsc::ArrayBuffer::byte_slice);
+        let iov: Vec<_> = chunks.clone().map(bun_uws_sys::UsIoVec::new).collect();
+        let Some((sent, fatal_errno)) = socket.raw_writev_check_error(&iov) else {
+            return Ok(None);
+        };
+        let total = chunks.clone().map(<[u8]>::len).sum();
+        let refused = |errno| JSValue::js_number_from_int32(uv_status(errno));
+        let (counted, status) = if fatal_errno != 0 {
+            (total, refused(send_errno(fatal_errno)))
+        } else if sent == total {
+            (total, JSValue::TRUE)
+        } else {
+            self.buffered_data_for_node_net.with_mut(|queue| {
+                if queue.append_unsent(chunks, sent).is_err() {
+                    return (sent, refused(sys::SystemErrno::ENOMEM));
+                }
+                queue.owe_completion();
+                (total, JSValue::FALSE)
+            })
+        };
+        self.count_written(counted);
+        Ok(Some(status))
+    }
+}
+
 impl TLSSocket {
     /// Who a tapped read goes to.
     pub(super) fn twin_consumer(
@@ -1819,6 +1900,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     /// the wrapper's visited slot. Fresh wrappers get it in
     /// [`get_this_value`](Self::get_this_value).
     pub(crate) fn set_handlers(&self, global: &JSGlobalObject, handlers: Option<Rc<Handlers>>) {
+        self.forget_read_buffer(global);
         self.handlers.set(handlers);
         if let (Some(handlers), Some(wrapper)) = (self.handlers.get(), self.this_value.try_get()) {
             Self::handlers_set_cached(wrapper, global, handlers.cell());
@@ -2394,15 +2476,44 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
         };
 
+        self.call_data_handler(&handlers, this_value, &[this_value, output_value])
+    }
+
+    fn forget_read_buffer(&self, global: &JSGlobalObject) {
+        if SSL || !self.flags.get().contains(Flags::HAS_READ_BUFFER) {
+            return;
+        }
+        self.update_flags(|f| f.remove(Flags::HAS_READ_BUFFER));
+        if let Some(this_value) = self.this_value.try_get() {
+            js_TCPSocket::read_buffer_set_cached(this_value, global, JSValue::UNDEFINED);
+        }
+    }
+
+    fn call_data_handler(
+        &self,
+        handlers: &Rc<Handlers>,
+        this_value: JSValue,
+        args: &[JSValue],
+    ) -> JsResult<()> {
         // the handlers must be kept alive for the duration of the function call
         // that way if we need to call the error handler, we can
         let _scope = ScopeExit {
-            socket: &self,
+            socket: self,
             scope: Some(handlers.enter()),
         };
 
-        // const encoding = handlers.encoding;
-        if let Err(err) = callback.call(&global, this_value, &[this_value, output_value]) {
+        let global = handlers.global_object;
+        let result = handlers.on_data().call(&global, this_value, args);
+        if !SSL && self.flags.get().contains(Flags::BELONGS_TO_NODE_NET) {
+            match result {
+                Ok(buffer) if buffer.is_cell() && self.handlers_are(handlers) => {
+                    js_TCPSocket::read_buffer_set_cached(this_value, &global, buffer);
+                    self.update_flags(|f| f.insert(Flags::HAS_READ_BUFFER));
+                }
+                _ => self.forget_read_buffer(&global),
+            }
+        }
+        if let Err(err) = result {
             handlers.call_error_handler(this_value, &[this_value, global.take_error(err)])?;
         }
         Ok(())
@@ -3597,6 +3708,8 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
+        /// node:net's `onread`: the last call of the `data` handler returned the buffer for the next read, which is in the wrapper's `readBuffer`.
+        const HAS_READ_BUFFER      = 1 << 21;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.
@@ -3917,6 +4030,18 @@ pub(crate) fn get_bytes_read(socket: SocketHandle<'_>) -> f64 {
         SocketHandle::Tls(this) => this.total_bytes_read() as f64,
         SocketHandle::Ignored(_) => 0.0,
     }
+}
+
+pub(crate) fn try_write_buffers(
+    cx: &mut JsScope<'_>,
+    socket: SocketHandle<'_>,
+    buffers: JsLocal<'_>,
+) -> JsResult<JSValue> {
+    let SocketHandle::Tcp(this) = socket else {
+        return Ok(JSValue::UNDEFINED);
+    };
+    let status = this.write_buffers(cx.global(), buffers.to_js())?;
+    Ok(status.unwrap_or(JSValue::UNDEFINED))
 }
 
 pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {

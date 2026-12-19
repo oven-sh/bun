@@ -25,7 +25,7 @@ use bun_uws_sys::udp::{Membership, SocketBuffer};
 use libc::sockaddr_storage;
 
 use crate::api::SocketAddress;
-use crate::generated_bindgen::udp_socket::js_UDPSocket as js;
+use crate::generated_bindgen::udp_socket::{ReceiveFlags, js_UDPSocket as js};
 
 bun_output::declare_scope!(UdpSocket, visible);
 
@@ -200,11 +200,14 @@ fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_
 
         let _entered = VirtualMachine::get().enter_event_loop_scope();
 
-        let flags = JSValue::create_empty_object(global_this, 2);
-        flags.put(global_this, b"truncated", JSValue::from(truncated));
-        // Per-packet: rinfo.family must reflect the packet's sockaddr, not the
-        // socket's constructor `type` (bind({fd}) can adopt the other family).
-        flags.put(global_this, b"ipv6", JSValue::from(is_ipv6));
+        let flags = ReceiveFlags {
+            truncated,
+            ipv6: is_ipv6,
+        };
+        let Ok(flags) = flags.into_js(JsHeap::from_global(global_this)) else {
+            this_value.ensure_still_alive();
+            return;
+        };
 
         let payload_js = match udp_socket
             .config
@@ -234,7 +237,7 @@ fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_
                 payload_js,
                 JSValue::js_number(port as f64),
                 hostname_js,
-                flags,
+                flags.to_js(),
             ],
         );
         if let Err(err) = result {
@@ -1300,15 +1303,14 @@ impl UDPSocket {
     ) -> JsResult<bool> {
         let _ = self;
         let str = address_val.to_bun_string(global_this)?;
-        let address = str.to_owned_slice_z();
+        let address = str.to_utf8();
 
-        let Some(ip) = ip_address::to_ip_address(address.as_bytes()) else {
+        let Some(ip) = ip_address::to_ip_address(&address) else {
             return Ok(false);
         };
         let mut addr = Address::from_ip(ip, port);
         if ip.is_ipv6() {
-            if let Some(percent) = bun_core::strings::index_of_char_usize(address.as_bytes(), b'%')
-            {
+            if let Some(percent) = bun_core::strings::index_of_char_usize(&address, b'%') {
                 if percent + 1 < address.len() {
                     let iface_id: u32 = 'blk: {
                         #[cfg(windows)]
@@ -1318,7 +1320,7 @@ impl UDPSocket {
                             // Same rules as WTF::parseIntegerAllowingTrailingJunk<int32_t>:
                             // skip leading ASCII whitespace, optional '-' (no '+'), parse leading
                             // decimal digits, ignore trailing junk; nullopt on no-digits/overflow.
-                            let zone = &address.as_bytes()[percent + 1..];
+                            let zone = &address[percent + 1..];
                             let mut i = 0usize;
                             while i < zone.len()
                                 && matches!(zone[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
@@ -1348,6 +1350,7 @@ impl UDPSocket {
                         }
                         #[cfg(not(windows))]
                         {
+                            let address = str.to_owned_slice_z();
                             let index =
                                 bun_sys::net::if_nametoindex(address.substring(percent + 1));
                             if index > 0 {

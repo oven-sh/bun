@@ -45,6 +45,24 @@ impl PendingWrites {
         self.bytes.try_write(bytes)
     }
 
+    /// Appends what follows the first `sent` bytes of `chunks`: all of it, or nothing.
+    pub(crate) fn append_unsent<'a>(
+        &mut self,
+        chunks: impl Iterator<Item = &'a [u8]> + Clone,
+        mut sent: usize,
+    ) -> Result<(), bun_alloc::AllocError> {
+        let total: usize = chunks.clone().map(<[u8]>::len).sum();
+        (self.bytes.list)
+            .try_reserve(total - sent)
+            .map_err(|_| bun_alloc::AllocError)?;
+        for chunk in chunks {
+            let skipped = sent.min(chunk.len());
+            sent -= skipped;
+            self.bytes.write_assume_capacity(&chunk[skipped..]);
+        }
+        Ok(())
+    }
+
     /// Drops the first `n` bytes, which the socket took. An emptied queue frees its allocation.
     #[inline]
     pub(crate) fn consume(&mut self, n: usize) {

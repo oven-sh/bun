@@ -23,6 +23,9 @@ const sourceSpecificMembership = {
   returns: b.bool,
 } as const;
 
+/** The last argument of the `data` handler. `ipv6` is the packet's family, which can differ from a dgram socket's `type` after `bind({ fd })`. */
+export const ReceiveFlags = b.dictionary({ truncated: b.bool, ipv6: b.bool }, { toJS: true });
+
 /** What `Bun.udpSocket()` resolves to. */
 export const UDPSocket = b.class({
   rustPath: "crate::socket::udp_socket::UDPSocket",

@@ -671,6 +671,10 @@ int us_socket_raw_write(us_socket_r s, const char *data, int length);
  * write instead of retrying forever. A TLS socket reports the failed send of
  * its ciphertext, or EPROTO for a failed SSL_write, once its handshake was reported. */
 int us_socket_write_check_error(us_socket_r s, const char *data, int length, int *fatal_write_error);
+/* How many chunks of a vectored write one system call takes. */
+extern const int us_max_chunks_per_send;
+/* us_socket_write_check_error for chunks of `length` bytes in all, on a socket without TLS. */
+int us_socket_raw_writev_check_error(us_socket_r s, const struct us_iovec_t *iov, int count, int length, int *fatal_write_error) nonnull_fn_decl;
 
 /* on_timeout fires once, at the first sweep after `seconds` have passed. Takes any number of seconds, and 0 disarms. */
 void us_socket_timeout(us_socket_r s, unsigned int seconds) nonnull_fn_decl;

@@ -68,7 +68,7 @@ function socket<SSL extends boolean>(ssl: SSL) {
     internalFields: [
       "handlers",
       "data",
-      ...(ssl ? ["duplexOrigin", "duplexOnData", "duplexOnEnd", "duplexOnClose"] : []),
+      ...(ssl ? ["duplexOrigin", "duplexOnData", "duplexOnEnd", "duplexOnClose"] : ["readBuffer"]),
     ],
     proto: {
       ...byName({
@@ -180,6 +180,13 @@ export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns:
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f64 });
+/** `$write` for an array of buffers, in one system call. Returns undefined, with nothing written, where that isn't possible. */
+export const tryWriteBuffers = b.fn({
+  ...js,
+  args: { socket: SocketHandle, buffers: b.any },
+  returns: b.any.returning("boolean", "number", "undefined"),
+  uses: { socket: table.inspected, buffers: table.retainedByNativeCode },
+});
 
 // `bun:internal-for-testing`
 export const createSocketPair = b.fn({ ...js, returns: b.array(b.i32) });

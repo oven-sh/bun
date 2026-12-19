@@ -166,6 +166,16 @@ int bsd_sendmmsg(LIBUS_SOCKET_DESCRIPTOR fd, struct udp_sendbuf* sendbuf, int fl
 
     return sendbuf->num;
 #else
+    /* sendto is cheaper: the kernel has no message header or iovec to copy in. */
+    if (sendbuf->num == 1) {
+        const struct msghdr *msg = &sendbuf->msgvec[0].msg_hdr;
+        while (1) {
+            if (sendto(fd, msg->msg_iov->iov_base, msg->msg_iov->iov_len, flags | MSG_NOSIGNAL,
+                       msg->msg_namelen ? (const struct sockaddr *) msg->msg_name : NULL, msg->msg_namelen) >= 0) return 1;
+            if (errno != EINTR) return -1;
+        }
+    }
+
     while (1) {
         int ret = sendmmsg(fd, sendbuf->msgvec, sendbuf->num, flags | MSG_NOSIGNAL);
         if (ret >= 0 || errno != EINTR) return ret;
@@ -1114,12 +1124,14 @@ ssize_t bsd_recvmsg(LIBUS_SOCKET_DESCRIPTOR fd, struct msghdr *msg, int flags) {
 #if !defined(_WIN32)
 #include <sys/uio.h>
 
+const int us_max_chunks_per_send = 1024;
+
 /* sendmsg, not writev: writev takes no flags, so a reset peer would raise SIGPIPE on Linux. */
 ssize_t bsd_writev(LIBUS_SOCKET_DESCRIPTOR fd, const struct us_iovec_t *iov, int count) {
     /* sendmsg fails with EMSGSIZE above IOV_MAX (1024 on Linux/macOS); cap and
      * let the caller's partial-write handling carry the remainder. */
-    if (count > 1024) {
-        count = 1024;
+    if (count > us_max_chunks_per_send) {
+        count = us_max_chunks_per_send;
     }
     struct msghdr msg = {0};
     msg.msg_iov = (struct iovec *)iov;
@@ -1127,7 +1139,7 @@ ssize_t bsd_writev(LIBUS_SOCKET_DESCRIPTOR fd, const struct us_iovec_t *iov, int
 
 #if defined(LIBUS_SOCKET_FAULT_INJECTION) && LIBUS_SOCKET_FAULT_INJECTION
     /* A "short" rule keeps the first `clamp` bytes of the list. */
-    struct iovec clamped[1024];
+    struct iovec clamped[us_max_chunks_per_send];
     ssize_t injected = 0; int clamp = INT_MAX;
     if (US_FAULT_CHECK(US_FAULT_WRITEV, fd, injected, clamp)) return injected;
     if (clamp != INT_MAX) {
@@ -1157,6 +1169,8 @@ ssize_t bsd_write2(LIBUS_SOCKET_DESCRIPTOR fd, const char *header, int header_le
     return bsd_writev(fd, chunks, 2);
 }
 #else
+const int us_max_chunks_per_send = 1;
+
 ssize_t bsd_writev(LIBUS_SOCKET_DESCRIPTOR fd, const struct us_iovec_t *iov, int count) {
     ssize_t total = 0;
     for (int i = 0; i < count; i++) {

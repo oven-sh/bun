@@ -210,7 +210,7 @@ to = ["us_dispatch_connecting_error"]
 
 [[mordant.foreign-calls]]
 from = ["us_socket_read_now", "us_socket_tls_feed"]
-to = ["us_dispatch_data", "us_dispatch_end", "us_dispatch_close", "us_dispatch_handshake"]
+to = ["us_dispatch_data", "us_dispatch_read_buffer_filled", "us_dispatch_end", "us_dispatch_close", "us_dispatch_handshake"]
 
 [[mordant.foreign-calls]]
 from = ["us_socket_start_tls_handshake"]

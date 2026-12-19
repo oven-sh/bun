@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2f751da71afcd1462435d8fee033d34bdf942d5b727f17ed0bc4d4bb40b28872.
+// Written against that file with the SHA-256 a7af987cb42275c5aac506c2e52ec0905cc2196e79eb4ee7b58c65be1851aa64.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -324,7 +324,7 @@ declare global {
       [kOnreadBuffer]?: Uint8Array | true;
       [kOnreadPendingEnd]?: boolean;
       [kOnreadReadRequested]?: boolean;
-      [kOnreadDeliver]?: (buffer: Uint8Array) => void;
+      [kOnreadDeliver]?: (buffer: Uint8Array, nread?: number) => void;
       [kPerfHooksNetConnectContext]?: unknown;
       [kAttach](socket: SocketHandle<Socket>): void;
       [kCloseRawConnection](): void;
@@ -653,6 +653,7 @@ const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "isNamedPipeSocket",
 );
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
+const tryWriteBuffers = $bindgen("socket_body.bind.ts", "tryWriteBuffers");
 
 const bunTlsSymbol: typeof netSymbols.bunTlsSymbol = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::buntls::") as typeof netSymbols.bunTlsSymbol)
@@ -1973,20 +1974,27 @@ function serverHandlersFor(server) {
   return server._ALPNCallback ? AcceptedHandlersALPN : AcceptedHandlers;
 }
 
+// For a smaller `onread` buffer, a system call for each fill costs more than copying from one large read.
+const MIN_DIRECT_READ_SIZE = 8 * 1024;
+
 // The `onread` option: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L177-L185
 const OnreadHandlers = {
   ...SocketHandlers,
-  data(socket, buffer) {
+  // Returns the buffer that the handle may read into next. If it did, `nread` says how much.
+  data(socket, buffer, nread?: number) {
     const self = socket.data;
     if (!self || isOfEarlierConnection(self, socket)) return;
     self._unrefTimer();
     if (socket[kAdoptedTLSRaw]) return;
     const tail = self[kOnreadTail];
     if (tail !== undefined) {
+      $assert(nread === undefined);
       self[kOnreadTail] = Buffer.concat([tail, buffer]);
       return;
     }
-    self[kOnreadDeliver](buffer);
+    self[kOnreadDeliver](buffer, nread);
+    const next = self[kOnreadBuffer];
+    if (self[kOnreadTail] === undefined && next !== true && next.length >= MIN_DIRECT_READ_SIZE) return next;
   },
 };
 
@@ -2272,9 +2280,9 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
     // a swallowed uncaughtException loses no bytes; bun slices one larger
     // native read in this loop, so the catch is per-slice.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/stream_base_commons.js#L179
-    this[kOnreadDeliver] = function deliver(buffer) {
+    this[kOnreadDeliver] = function deliver(buffer, nread?: number) {
       let offset = 0;
-      const total = buffer.length;
+      const total = nread ?? buffer.length;
       while (offset < total) {
         const dest = self[kOnreadBuffer]!;
         if (dest === true) {
@@ -2306,8 +2314,8 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
           self.destroy(err);
           return;
         }
-        const n = MathMin(dest.length, total - offset);
-        dest.set(buffer.subarray(offset, offset + n));
+        const n = nread ?? MathMin(dest.length, total - offset);
+        if (nread === undefined) dest.set(buffer.subarray(offset, offset + n));
         offset += n;
         let ret;
         try {
@@ -2323,8 +2331,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
         }
         if (self.destroyed) return;
         if (ret === false || self.isPaused()) {
-          const rest = buffer.subarray(offset);
-          self[kOnreadTail] = rest.length !== 0 ? rest : kOnreadEmptyTail;
+          self[kOnreadTail] = offset < total ? buffer.subarray(offset) : kOnreadEmptyTail;
           readStop(self, self._handle);
           return;
         }
@@ -3140,7 +3147,11 @@ Socket.prototype._write = function _write(
   return this._writeGeneric(false, chunk, encoding, callback);
 };
 
-function joinChunks(data): { chunk: Chunk; encoding: any } {
+// For smaller chunks, the kernel's work for each one costs more than joining them.
+const MIN_AVERAGE_WRITEV_CHUNK_SIZE = 1024;
+
+// Returns undefined if `data`, by then an array of buffers, is better written as it is.
+function joinChunks(data): { chunk: Chunk; encoding: any } | undefined {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
@@ -3148,10 +3159,14 @@ function joinChunks(data): { chunk: Chunk; encoding: any } {
     if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
   }
   if (count === 1 && typeof only.chunk === "string") return only;
+  let total = 0;
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
-    data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    data[i] = buffer;
+    total += buffer.length;
   }
+  if (total > 0 && total >= data.length * MIN_AVERAGE_WRITEV_CHUNK_SIZE) return undefined;
   return { chunk: Buffer.concat(data), encoding: "buffer" };
 }
 
@@ -3165,7 +3180,12 @@ Socket.prototype._writeGeneric = function _writeGeneric(
 ) {
   $debug("Socket.prototype._writeGeneric");
   let chunk: Chunk = data;
-  if (writev) ({ chunk, encoding } = joinChunks(data));
+  let joined = writev ? joinChunks(data) : undefined;
+  // A write that waits for its handle is kept as one chunk.
+  if (writev && joined === undefined && (this.connecting || !this._handle)) {
+    joined = { chunk: Buffer.concat(data), encoding: "buffer" };
+  }
+  if (joined !== undefined) ({ chunk, encoding } = joined);
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while
   // waiting for this one to be done.
@@ -3205,7 +3225,10 @@ Socket.prototype._writeGeneric = function _writeGeneric(
   }
   this._unrefTimer();
   if (this.secureConnecting) this[kPreHandshakeWrite] = true;
-  const status = socket.$write(chunk, encoding);
+  const status =
+    writev && joined === undefined
+      ? (tryWriteBuffers(socket, data) ?? socket.$write(Buffer.concat(data), "buffer"))
+      : socket.$write(chunk, encoding);
   if (status === false) {
     this[kWriteReq] = { writeHandle: socket, writeCallback: callback, writeFrame: AsyncContextFrame.current() };
     // Like in Node, a write that waits for the handshake puts the timeout off once.

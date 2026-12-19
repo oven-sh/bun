@@ -1,4 +1,5 @@
 import { Socket as _BunSocket, TCPSocketListener } from "bun";
+import { dlopen } from "bun:ffi";
 import { heapStats } from "bun:jsc";
 import { describe, expect, it, jest } from "bun:test";
 import {
@@ -13,6 +14,7 @@ import {
   isLinux,
   isMusl,
   isWindows,
+  libcPathForDlopen,
   tempDir,
   tls as tlsCert,
   tmpdirSync,
@@ -47,6 +49,7 @@ import { Duplex, duplexPair } from "node:stream";
 import { createServer as createTLSServer, connect as tlsConnect, TLSSocket } from "node:tls";
 import { getSystemErrorMap } from "node:util";
 import { reservedPort } from "../../../_util/reserved-port";
+import { patterned } from "./unsent-bytes-helpers";
 
 const socket_domain = tmpdirSync();
 
@@ -3157,6 +3160,230 @@ describe("net.Socket onread with a zero-length buffer", () => {
       server.close();
     }
   });
+});
+
+describe.each(isWindows ? ["tcp"] : ["tcp", "unix"])("large reads and writes over %s", transport => {
+  const size = 16 * 1024;
+  // Several times what one read into the event loop's own buffer takes.
+  const payload = patterned(2 * 1024 * 1024 + 123);
+
+  async function pair(onread?: { buffer: Uint8Array | (() => Uint8Array); callback(n: number, buffer: any): any }) {
+    using stack = new DisposableStack();
+    const dir = stack.use(tempDir("net-large", {}));
+    const server = stack.adopt(createServer(), server => server.close());
+    const address = transport === "tcp" ? { host: "127.0.0.1", port: 0 } : { path: join(String(dir), "s") };
+    await once(server.listen(address), "listening");
+    if (transport === "tcp") address.port = (server.address() as AddressInfo).port;
+    const client = stack.adopt(connect({ ...address, onread } as any), client => client.destroy());
+    const [[peer]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+    stack.defer(() => peer.destroy());
+    return Object.assign(stack.move(), { server, address, client, peer: peer as Socket });
+  }
+
+  // The first read is the one that is always copied into the onread buffer.
+  async function pairAfterFirstRead(onFirstRead?: (client: Socket) => void) {
+    const first = Promise.withResolvers<void>();
+    const buffer = Buffer.alloc(size);
+    const reads: string[] = [];
+    const p = await pair({
+      buffer,
+      callback(n) {
+        if (reads.push(buffer.toString("latin1", 0, n)) === 1) onFirstRead?.(p.client);
+        first.resolve();
+      },
+    });
+    p.client.once("error", first.reject);
+    p.peer.write("first");
+    await first.promise.catch(error => {
+      p.dispose();
+      throw error;
+    });
+    return Object.assign(p, { buffer, reads });
+  }
+
+  it.skipIf(transport !== "tcp" || !isLinux)("onread gets what Linux has queued ahead of a reset", async () => {
+    using p = await pairAfterFirstRead();
+    const rest = payload.toString("latin1", 0, size + 1);
+    p.peer.setNoDelay().write(rest, "latin1");
+    p.peer.resetAndDestroy();
+    const [error] = await once(p.client, "error");
+    expect(p.reads.join("")).toBe("first" + rest);
+    expect(error.code).toBe("ECONNRESET");
+  });
+
+  it("onread goes on after a reconnect", async () => {
+    using p = await pairAfterFirstRead();
+    p.peer.on("error", () => {});
+    p.server.once("connection", peer => peer.end(payload));
+    await once(p.client.connect(p.address as any), "close");
+    expect(Buffer.from(p.reads.slice(1).join(""), "latin1").equals(payload)).toBe(true);
+  });
+
+  it.skipIf(transport !== "tcp" || !isLinux)("the onread buffer gets nothing once send() took the socket", async () => {
+    using p = await pairAfterFirstRead();
+    // It never acknowledges the handle, which so stays open here.
+    const child = spawn(bunExe(), ["-e", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)"], {
+      env: bunEnv,
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+    });
+    p.defer(() => void child.kill("SIGKILL"));
+    const handle = (p.client as any)._handle;
+    child.send("socket", p.client);
+    p.peer.setNoDelay().write("later");
+    p.peer.resetAndDestroy();
+    while (handle.readyState > 0) await new Promise(resolve => setImmediate(resolve));
+    expect(p.buffer.toString("latin1", 0, 5)).toBe("first");
+  });
+
+  it("the onread buffer gets nothing after a TLS upgrade in the callback", async () => {
+    let secure!: TLSSocket;
+    using p = await pairAfterFirstRead(socket => {
+      secure = tlsConnect({ socket, rejectUnauthorized: false });
+    });
+    p.defer(() => secure.destroy());
+    new TLSSocket(p.peer, { isServer: true, ...tlsCert }).end("secret");
+    expect((await secure.toArray()).join("")).toBe("secret");
+    expect([p.reads, p.buffer.toString("latin1", 0, 6)]).toEqual([["first"], "first\0"]);
+  });
+
+  it("a data handler from _handle.reload() gets chunks of its own, whatever it returns", async () => {
+    using p = await pairAfterFirstRead();
+    const chunks: Buffer[] = [];
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    function data(_: unknown, chunk: Buffer) {
+      if (chunks.push(chunk) === 1) p.peer.write("ab");
+      else resolve();
+      return chunk;
+    }
+    (p.client as any)._handle.reload({ socket: { data, error: reject, close: reject } });
+    p.peer.write("hello");
+    await promise;
+    expect(chunks.map(String)).toEqual(["hello", "ab"]);
+  });
+
+  it("onread fills its buffer one read at a time, and nothing around it", async () => {
+    const memory = Buffer.alloc(size + 2, 0xff);
+    const chunks: Buffer[] = [];
+    let pendingTicks = 0;
+    let lateCallbacksWithoutTick = 0;
+    using p = await pair({
+      buffer: memory.subarray(1, -1),
+      callback(n, buffer) {
+        chunks.push(Buffer.from(buffer.subarray(0, n)));
+        // Ticks run between reads, and not between the slices of one read.
+        if (pendingTicks++ > 0 && p.client.bytesRead > payload.length / 2) lateCallbacksWithoutTick++;
+        process.nextTick(() => pendingTicks--);
+      },
+    });
+    p.peer.end(payload);
+    await once(p.client, "close");
+    expect({
+      intact: Buffer.concat(chunks).equals(payload),
+      bytesRead: p.client.bytesRead,
+      around: [memory[0], memory.at(-1)],
+      lateCallbacksWithoutTick,
+    }).toEqual({ intact: true, bytesRead: payload.length, around: [0xff, 0xff], lateCallbacksWithoutTick: 0 });
+  });
+
+  it("onread doesn't write to a buffer that its factory has replaced", async () => {
+    const sizes = [size, size, 3 * size, size, size, size, size, size, 100];
+    const chunks: Buffer[] = [];
+    using p = await pair({
+      buffer: () => Buffer.alloc(sizes[chunks.length % sizes.length]),
+      callback: (n, buffer) => chunks.push(buffer.subarray(0, n)),
+    });
+    p.peer.end(payload);
+    await once(p.client, "close");
+    expect(Buffer.concat(chunks).equals(payload)).toBe(true);
+  });
+
+  it.each(["false", "pause()"])("onread leaves its buffer alone between %s and resume()", async how => {
+    const chunks: Buffer[] = [];
+    using p = await pair({
+      buffer: Buffer.alloc(size),
+      callback(n, buffer) {
+        const take = () => chunks.push(Buffer.from(buffer.subarray(0, n)));
+        if (chunks.length % 50 !== 49) return take();
+        // The loop polls between the two.
+        setImmediate(setImmediate, () => {
+          take();
+          p.client.resume();
+        });
+        return how === "false" ? false : p.client.pause();
+      },
+    });
+    p.peer.end(payload);
+    await once(p.client, "close");
+    expect(Buffer.concat(chunks).equals(payload)).toBe(true);
+  });
+
+  it.each(["transfer", "resize"] as const)("onread fails with ENOBUFS after %s(0) between reads", async method => {
+    const memory = new ArrayBuffer(size, { maxByteLength: size });
+    const first = Promise.withResolvers<number>();
+    using p = await pair({ buffer: new Uint8Array(memory), callback: first.resolve });
+    p.client.on("error", first.reject);
+    p.peer.write("a");
+    expect(await first.promise).toBe(1);
+    memory[method](0);
+    p.peer.write("b");
+    const [error] = await once(p.client, "error");
+    expect(error.code).toBe("ENOBUFS");
+  });
+
+  it("onread stops at a destroy() in its callback", async () => {
+    let received = 0;
+    let afterDestroy = 0;
+    using p = await pair({
+      buffer: Buffer.alloc(size),
+      callback(n) {
+        if (p.client.destroyed) afterDestroy++;
+        if ((received += n) > payload.length / 2) p.client.destroy();
+      },
+    });
+    p.peer.on("error", () => {}).end(payload);
+    await once(p.client, "close");
+    expect({ afterDestroy, stoppedEarly: received < payload.length }).toEqual({ afterDestroy: 0, stoppedEarly: true });
+  });
+
+  // One writev() takes 1024 chunks at most.
+  it.each([2, 1024, 1025])("%d corked chunks arrive in order, ahead of the next write", async count => {
+    using p = await pair();
+    const chunks: Buffer[] = [];
+    p.client.on("data", chunk => chunks.push(chunk as Buffer));
+    const length = Math.floor(payload.length / count) - 1;
+    const written = jest.fn();
+    p.peer.cork();
+    for (let i = 0; i < count; i++) {
+      const chunk = payload.subarray(i * length, (i + 1) * length);
+      if (i === 1) p.peer.write(chunk.toString("latin1"), "latin1", written);
+      else p.peer.write(chunk, written);
+    }
+    p.peer.uncork();
+    p.peer.end(payload.subarray(count * length));
+    await once(p.client, "close");
+    expect({
+      intact: Buffer.concat(chunks).equals(payload),
+      bytesWritten: p.peer.bytesWritten,
+      callbacks: written.mock.calls.length,
+    }).toEqual({ intact: true, bytesWritten: payload.length, callbacks: count });
+  });
+});
+
+it.skipIf(!isLinux)("onread: a SOCK_SEQPACKET message that is longer than the buffer arrives whole", async () => {
+  const libc = dlopen(libcPathForDlopen(), { socketpair: { args: ["i32", "i32", "i32", "ptr"], returns: "i32" } });
+  using stack = new DisposableStack();
+  stack.defer(() => libc.close());
+  const [AF_UNIX, SOCK_SEQPACKET] = [1, 5];
+  const fds = new Int32Array(2);
+  expect(libc.symbols.socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds)).toBe(0);
+  fs.writeSync(fds[1], Buffer.alloc(20_000));
+  fs.writeSync(fds[1], Buffer.alloc(20_000));
+  fs.closeSync(fds[1]);
+  let received = 0;
+  const onread = { buffer: Buffer.alloc(8192), callback: (n: number) => (received += n) };
+  const socket = stack.adopt(new Socket({ fd: fds[0], onread } as any), socket => socket.destroy());
+  await once(socket.resume(), "end");
+  expect(received).toBe(40_000);
 });
 
 it("onread: nothing is delivered between a false return and resume()", async () => {

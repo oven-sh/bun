@@ -58,6 +58,7 @@ const {
 } = require("internal/validators");
 
 const { isIP } = require("internal/net/isIP");
+const { TypedArrayPrototypeGetByteLength } = require("internal/primordials");
 
 const EventEmitter = require("node:events");
 
@@ -371,6 +372,13 @@ function newHandle(type: string, lookup: LookupFunction | undefined) {
   return handle;
 }
 
+// Reading `buffer` makes a typed array allocate its ArrayBuffer, so only a DataView's is read.
+function toTypedArray(view: SendData): Uint8Array {
+  if ($isTypedArrayView(view)) return view as Uint8Array;
+  const { buffer, byteOffset, byteLength } = view as DataView<ArrayBuffer>;
+  return new $Buffer(buffer, byteOffset, byteLength);
+}
+
 // Mirrors the libuv UDP wrap's send(): sentBytes + 1 on synchronous success,
 // 0 when queued for the next writable event (callback fires on drain), or a
 // negative uv errno / native error. Connected form omits port/address.
@@ -393,13 +401,8 @@ function handleSend(
     return UV_EBADF;
   }
 
-  let data;
-  if (count === 1) {
-    const { buffer, byteOffset, byteLength } = list[0];
-    data = new $Buffer(buffer).slice(byteOffset).slice(0, byteLength);
-  } else {
-    data = Buffer.concat(list as Uint8Array[]);
-  }
+  const data = count === 1 ? toTypedArray(list[0]) : Buffer.concat(list as Uint8Array[]);
+  const length = TypedArrayPrototypeGetByteLength(data);
 
   // Don't jump the queue: if earlier requests are still waiting for the kernel
   // to accept them, this one goes behind them (libuv's uv_udp_send order).
@@ -428,15 +431,15 @@ function handleSend(
     // counted until its callback runs on the next turn. On Windows a
     // synchronously-completed WSASend contributes 0 queued bytes.
     this.queueCount += 1;
-    if (process.platform !== "win32") this.queueSize += data.byteLength;
-    process.nextTick(completeNoTrySend, this, req, data.byteLength);
+    if (process.platform !== "win32") this.queueSize += length;
+    process.nextTick(completeNoTrySend, this, req, length);
     return 0;
   }
 
   // uv_udp_try_send fast path: the kernel accepted the datagram and Node's
   // wrap returns bytes+1 without ever creating a uv_udp_send_t, so the queue
   // counters stay untouched.
-  return data.byteLength + 1;
+  return length + 1;
 }
 
 function completeNoTrySend(handle: UDPHandle, req: SendRequest, sent: number) {
@@ -456,9 +459,11 @@ function handleQueueSend(
   // and a detach between enqueue and completion would report byteLength 0,
   // stranding bytes in getSendQueueSize(). libuv captures uv_buf_t.len the
   // same way.
-  const length = data.byteLength;
+  const length = TypedArrayPrototypeGetByteLength(data);
+  // The caller's view can track the length of a resizable ArrayBuffer.
+  const fixed = length === 0 ? new $Buffer(0) : new $Buffer(data.buffer as ArrayBuffer, data.byteOffset, length);
   handle.sendQueue ??= [];
-  handle.sendQueue.push({ data, length, port, address, req });
+  handle.sendQueue.push({ data: fixed, length, port, address, req });
   handle.queueCount += 1;
   handle.queueSize += length;
   return 0;

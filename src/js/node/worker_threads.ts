@@ -180,23 +180,12 @@ function setupWorkerStdio(stdio) {
   void process.stdin;
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
-  const { Console, profile, profileEnd, timeStamp, takeHeapSnapshot, record, recordEnd, screenshot } = console as any;
+  const { Console, profile, profileEnd, timeStamp } = console;
   const namespace: any = new Console(stdoutStream, stderrStream);
   namespace.profile = profile;
   namespace.profileEnd = profileEnd;
   // The console of a test run has none.
   if (timeStamp) namespace.timeStamp = timeStamp;
-  namespace.takeHeapSnapshot = takeHeapSnapshot;
-  namespace.record = record;
-  namespace.recordEnd = recordEnd;
-  namespace.screenshot = screenshot;
-  namespace[Symbol.asyncIterator] = console[Symbol.asyncIterator];
-  const writeToStream: Function = stdoutStream.write;
-  namespace.write = function write(...chunks: (string | ArrayBufferView | ArrayBuffer)[]) {
-    const bytes = Buffer.concat(chunks.map(toBytes));
-    writeToStream.$call(stdoutStream, bytes);
-    return bytes.length;
-  };
   namespace.Console = Console;
   if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
     // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.
@@ -208,15 +197,16 @@ function setupWorkerStdio(stdio) {
     for (const name of ["assert", "dir", "table"]) {
       Object.defineProperty(namespace[name], "length", { __proto__: null, value: 0 });
     }
+    const { takeHeapSnapshot, record, recordEnd, screenshot, write } = console as any;
+    Object.assign(namespace, { takeHeapSnapshot, record, recordEnd, screenshot, write });
+    namespace[Symbol.asyncIterator] = console[Symbol.asyncIterator];
+  } else {
+    // As `bun` it stays the native console, whose output is not lost at terminate().
+    require("node:console");
   }
   (globalThis as { console: unknown }).console = namespace;
   // It exports the global that it finds, which user code can replace.
   require("node:console");
-}
-
-function toBytes(chunk: string | ArrayBufferView | ArrayBuffer): Uint8Array {
-  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  return Buffer.from(chunk as string);
 }
 
 const BUN_WORKER_BOOTSTRAP_KEY = "@@bunWorkerThreadsBootstrap";

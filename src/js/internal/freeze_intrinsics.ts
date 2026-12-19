@@ -108,7 +108,7 @@ for (const namespace of namespaces) {
     if (prototype) enableDerivedOverrides(prototype);
   }
 }
-// A preload can have replaced the global console.
+// A Worker has a global console of its own.
 const nodeConsole = require("node:console");
 enableDerivedOverrides(nodeConsole.Console.prototype);
 

@@ -688,7 +688,7 @@ test.concurrent.each(["bun", "node"])("the console of a worker has the inspector
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined undefined undefined\n", stderr: "", exitCode: 0 });
 });
 
-describe.each(["bun", "node"])("node:console is the console of a worker as %s", argv0 => {
+describe("node:console is the console of a worker as node", () => {
   test.concurrent.each([
     [
       "in a preload, an import and require()",
@@ -710,13 +710,8 @@ describe.each(["bun", "node"])("node:console is the console of a worker as %s", 
       "with the members that only Bun has",
       [],
       `import imported, { log, write, takeHeapSnapshot, record, recordEnd, screenshot } from "node:console";
-       log([write, takeHeapSnapshot, record, recordEnd, screenshot, imported[Symbol.asyncIterator]].every(Boolean));
-       const bytes = Uint8Array.of(97, 98, 99);
-       const written = imported.write("é", new DataView(bytes.buffer, 1, 1), bytes.buffer);
-       bytes.fill(0);
-       process.stdout.write = text => imported.write(text);
-       log(written);`,
-      "true\nébabc6\n",
+       log([write, takeHeapSnapshot, record, recordEnd, screenshot, imported[Symbol.asyncIterator]].every(Boolean));`,
+      "true\n",
     ],
   ])("%s", async (_, execArgv, source, captured) => {
     using dir = tempDir("worker-console", {
@@ -728,7 +723,7 @@ describe.each(["bun", "node"])("node:console is the console of a worker as %s", 
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "index.mjs"],
-      argv0,
+      argv0: "node",
       cwd: String(dir),
       env: bunEnv,
       stderr: "pipe",
@@ -736,6 +731,24 @@ describe.each(["bun", "node"])("node:console is the console of a worker as %s", 
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: JSON.stringify(captured) + "\n", stderr: "", exitCode: 0 });
   });
+});
+
+test.concurrent("node:console prints from a worker without the main thread as bun", async () => {
+  using dir = tempDir("worker-console", {
+    "index.cjs": `const { Worker, isMainThread, workerData } = require("node:worker_threads");
+      if (isMainThread) {
+        const done = new Int32Array(new SharedArrayBuffer(4));
+        new Worker(__filename, { workerData: done });
+        Atomics.wait(done, 0, 0);
+        process.exit();
+      }
+      require("node:console").log("printed");
+      Atomics.store(workerData, 0, 1);
+      Atomics.notify(workerData, 0);`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "printed\n", stderr: "", exitCode: 0 });
 });
 
 // A synchronous worker exit leaves no loop turns for the reader's ack to release

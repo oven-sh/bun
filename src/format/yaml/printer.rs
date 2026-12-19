@@ -1115,6 +1115,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         }
         if !node.end_comments.is_empty() {
             self.out.hard_line();
+            // In oxfmt, the comments before the closing bracket are one per line, whatever is between them.
+            if self.flavor == Flavor::Oxfmt {
+                for comment in tree.items(node.end_comments) {
+                    self.suppress_next_empty_line(comment);
+                }
+            }
             self.print_comments(node.end_comments);
         }
         self.out.end_indent();

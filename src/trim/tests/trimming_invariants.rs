@@ -665,6 +665,7 @@ fn check_plan(
     }
     if used.has_cause(UnseenCodeCause::ProgramNotCompiled) {
         seed.insert(Feature::Jit);
+        seed.insert(Feature::Decimal);
     }
     if used.names(Feature::ShadowRealm) {
         seed.insert(Feature::RuntimeTranspiler);
@@ -700,6 +701,7 @@ fn check_plan(
             || used.can_start_worker_from_unseen_code();
         if !request.is_template {
             entered_by_programs.subtract(&Feature::all_entered_from(EnteredFrom::CompiledCode));
+            entered_by_programs.subtract(&FeatureSet::from_features(&[Feature::Decimal]));
             if !can_enter_test_runner {
                 entered_by_programs.subtract(&FeatureSet::from_features(&[Feature::Test]));
             }
@@ -710,6 +712,11 @@ fn check_plan(
     let mut retained = close_over_followed_edges(table, seed, removed);
     if retained.contains(Feature::AotCompiler) && !removed.contains(&Feature::AotCompiler) {
         retained.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
+        retained = close_over_followed_edges(table, retained, removed);
+    }
+    let stays = |feature| retained.contains(feature) && !removed.contains(&feature);
+    if stays(Feature::Tools) || stays(Feature::Jit) {
+        retained.insert(Feature::Decimal);
         retained = close_over_followed_edges(table, retained, removed);
     }
     for feature in Feature::ALL.iter().copied() {

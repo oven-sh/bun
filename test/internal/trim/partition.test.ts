@@ -348,6 +348,7 @@ describe("the partition", () => {
     };
     expect(groupsOf(abc)).toEqual([[Tools], [A], [B], [B, Tools]]);
     expect(groupsOf(named(B, "JIT"))).toEqual([[Tools], [B], [B, Tools], [A]]);
+    expect(groupsOf(named(B, "Decimal"))).toEqual([[Tools], [B], [B, Tools], [A]]);
   });
 
   test("a set without movable bytes gets no group and stays a set", () => {

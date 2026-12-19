@@ -245,3 +245,7 @@ feature JSONParse "JSON.parse"
 
 # The functions in property tables that no other feature guards. The link divides it: each goes alone, or with its class.
 feature BuiltinFunctions "built-in functions"
+
+feature Decimal "what BUN_JSC_useDecimal adds: the global Decimal"
+  entered-from startup
+  minimum 20000 elf

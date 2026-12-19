@@ -16,6 +16,8 @@ bitflags::bitflags! {
         const REPLACED_BY_PARSER = 1 << 7;
         /// Part of the value of a `--define`. Its id can be higher than its parent's.
         const WRITTEN_FOR_DEFINE = 1 << 8;
+        /// The `-` of `-1.5m`.
+        const SIGN_OF_DECIMAL_LITERAL = 1 << 9;
     }
 }
 

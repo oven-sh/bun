@@ -232,7 +232,9 @@ function countDependents(model: FeatureModel, edges: FeatureEdge[]): Uint32Array
 
 function rankFeatures(model: FeatureModel, edges: FeatureEdge[]): Uint16Array {
   const dependents = countDependents(model, edges);
-  const decisionRank = (feature: Feature) => (isOutsideCompiledPrograms(feature) ? 0 : 1);
+  // Nearly every compiled program leaves out Decimal too. Alone it is too small for a cut where pages are large.
+  const decisionRank = (feature: Feature) =>
+    isOutsideCompiledPrograms(feature) ? 0 : feature.name === "Decimal" ? 1 : 2;
   const ordered = [...model.features].sort(
     (a, b) => decisionRank(a) - decisionRank(b) || dependents[a.index]! - dependents[b.index]! || a.index - b.index,
   );

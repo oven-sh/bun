@@ -44,6 +44,7 @@ pub fn to_null_or_undefined_with_side_effects(
         | ExprData::ENumber(_)
         | ExprData::EString(_)
         | ExprData::ERegExp(_)
+        | ExprData::EDecimal(_)
         | ExprData::EFunction(_)
         | ExprData::EArrow(_)
         | ExprData::EBigInt(_) => Known::constant(false),
@@ -85,9 +86,10 @@ pub fn to_boolean_with_side_effects(data: &ExprData, stack_check: StackCheck) ->
         ExprData::ENumber(e) => Known::constant(e.value() != 0.0 && !e.value().is_nan()),
         ExprData::EBigInt(e) => Known::constant(!E::BigInt::check_equality(&e.value, b"0")?),
         ExprData::EString(e) => Known::constant(e.is_present()),
-        ExprData::EFunction(_) | ExprData::EArrow(_) | ExprData::ERegExp(_) => {
-            Known::constant(true)
-        }
+        ExprData::EFunction(_)
+        | ExprData::EArrow(_)
+        | ExprData::ERegExp(_)
+        | ExprData::EDecimal(_) => Known::constant(true),
         ExprData::EObject(_) | ExprData::EArray(_) | ExprData::EClass(_) => {
             Known::with_side_effects(true)
         }

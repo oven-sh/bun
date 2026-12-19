@@ -87,6 +87,9 @@ struct Bridge {
   HashCountedSet<P> shared;
   WTF::Vector<P> released_bytes;
   std::atomic<B> has_released_bytes { false };
+  // See anchor_wrapper.
+  HashMap<u64, JSC::Strong<JSObject>> anchored;
+  WTF::Vector<u64> loosened;
 };
 static Bridge* the_bridge;
 RARE void make_bridge(void) { the_bridge = new Bridge; }
@@ -142,6 +145,12 @@ static JSObject* hold_wrapper(Bridge::Wrapper& entry) {
   JSObject* o = entry.object.get();
   if (o && std::exchange(entry.round, BRIDGE.round) != BRIDGE.round) BRIDGE.recently_sent.constructAndAppend(BRIDGE.realm->vm(), o);
   return o;
+}
+// An addon has tied something to it, and would free that with it. So it stays until `mirror` finds that its object has no other owner.
+static void anchor_wrapper(JSObject* o) {
+  JSValue id = static_id(o);
+  if (!id.isNumber()) return;
+  if (auto found = BRIDGE.wrappers.find(table_key(id.asNumber())); found != BRIDGE.wrappers.end() && found->value.object.get() == o) BRIDGE.anchored.set(found->key, JSC::Strong<JSObject>(o->vm(), o));
 }
 static u64 engine_size(void) {
   auto& heap = BRIDGE.realm->vm().heap;
@@ -746,6 +755,13 @@ BINDING(fulfill) { return downcast<JSC::JSPromise>(ARGUMENT(0))->fulfill(realm->
 // Likewise, `then` would read the promise's `constructor`.
 BINDING(handle) { return downcast<JSC::JSPromise>(ARGUMENT(0))->performPromiseThen(realm->vm(), realm, ARGUMENT(1), ARGUMENT(1), JSC::jsUndefined()), JSC::jsUndefined(); }
 BINDING(weight) { return JSC::jsNumber(BRIDGE.weight); }
+// The next collection may take the wrapper of this id although it is anchored. Returns whether it is.
+BINDING(loosen) {
+  u64 key = table_key(ARGUMENT(0).asNumber());
+  B is_anchored = BRIDGE.anchored.contains(key);
+  if (is_anchored) BRIDGE.loosened.append(key);
+  return JSC::jsBoolean(is_anchored);
+}
 // The next collection may take this object although it has a handle. Also takes whether that is isolated.
 BINDING(weaken) {
   if (u32 id = ARGUMENT(0).asNumber(); BRIDGE.hosts[id]) BRIDGE.weakened.append({ id, ARGUMENT(1).isTrue(), nullptr, {} });
@@ -757,10 +773,13 @@ BINDING(collect) {
   if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
   auto weakened = std::exchange(BRIDGE.weakened, {});
   for (auto& [id, is_isolated, address, object] : weakened) object = JSC::Weak(address = BRIDGE.hosts[id].get()), BRIDGE.hosts[id].clear();
+  auto loosened = std::exchange(BRIDGE.loosened, {});
+  for (u64 key : loosened) BRIDGE.anchored.remove(key);
   // A native object lets go of what it holds when it is swept.
   ARGUMENT(0).isTrue() ? vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full) : vm.heap.collectSync();
   u64 left_out = 0;
   for (auto& [id, is_isolated, address, object] : weakened) object ? left_out += is_isolated, BRIDGE.hosts[id].set(vm, address) : forget_host(address, id);
+  for (u64 key : loosened) if (auto found = BRIDGE.wrappers.find(key); found != BRIDGE.wrappers.end() && found->value.object) anchor_wrapper(found->value.object.get());
   if (BRIDGE.keeps_wrappers) hold_all();
   find_collected();
   // Those take time to trace too, though they have no nodes.
@@ -773,7 +792,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(isNested) X(fulfill) X(weight) X(weaken) X(collect)
-  X(turns) X(followLater) X(blankError) X(lend) X(ageTickQueue)
+  X(turns) X(followLater) X(blankError) X(lend) X(ageTickQueue) X(loosen)
   X(apply) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting)
 #undef X
   return binding;

@@ -13,6 +13,9 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::En
 // Has to come before another realm is made, or a script is run that may be stopped. May throw.
 extern "C" void Bun__StaticTier__expectRealms();
 
+// Has to come before something is tied to the identity or the life of a value. If that stands for an object of the static tier, it then lives as long as that does.
+extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue);
+
 namespace Bun {
 
 // For code that reads an object's internals: a shallow copy of an object of the static tier, and any other value itself. May throw.

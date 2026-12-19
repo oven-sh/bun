@@ -356,6 +356,12 @@ extern "C" void Bun__StaticTier__expectRealms()
         OF_RUNTIME(expect_realms)();
 }
 
+extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
+{
+    if (auto value = JSC::JSValue::decode(encoded); likenessOf && value && value.isObject())
+        OF_RUNTIME(anchor_wrapper)(JSC::asObject(value));
+}
+
 extern "C" bool Bun__StaticTier__isRunning()
 {
     return arguments;
@@ -532,6 +538,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*,
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms() {}
+extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return 0; }
 extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }

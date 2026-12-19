@@ -1,6 +1,7 @@
 #include "BunProcess.h"
 #include "headers.h"
 #include "BunClientData.h"
+#include "BunStaticTierLikeness.h"
 #include "BunString.h"
 #include "node_api.h"
 #include "root.h"
@@ -857,6 +858,7 @@ extern "C" napi_status napi_wrap(napi_env env,
     // if this is nonnull then the object has already been wrapped
     NapiRef* existing_wrap = getWrapContentsIfExists(vm, globalObject, jsc_object);
     NAPI_RETURN_EARLY_IF_FALSE(env, existing_wrap == nullptr, napi_invalid_arg);
+    Bun__StaticTier__anchor(JSValue::encode(jsc_object));
 
     // create a new weak reference (refcount 0)
     auto* ref = new NapiRef(*env, 0, Bun::NapiFinalizer { finalize_cb, finalize_hint });
@@ -1116,6 +1118,8 @@ extern "C" napi_status napi_create_reference(napi_env env, napi_value value,
         can_be_weak = false;
     }
 
+    if (!initial_refcount)
+        Bun__StaticTier__anchor(JSValue::encode(val));
     auto* ref = new NapiRef(*env, initial_refcount, Bun::NapiFinalizer {});
     ref->setValueInitial(val, can_be_weak);
 
@@ -1150,6 +1154,7 @@ extern "C" napi_status napi_add_finalizer(napi_env env, napi_value js_object,
     JSC::JSValue objectValue = toJS(js_object);
     JSC::JSObject* object = objectValue.getObject();
     NAPI_RETURN_EARLY_IF_FALSE(env, object, napi_invalid_arg);
+    Bun__StaticTier__anchor(JSValue::encode(object));
 
     if (result) {
         // If they're expecting a Ref, use the ref.
@@ -1192,6 +1197,8 @@ extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
         return napi_set_last_error(env, napi_generic_failure);
     }
 
+    if (napiRef->refCount == 1)
+        Bun__StaticTier__anchor(JSValue::encode(napiRef->strongRef.get()));
     napiRef->unref();
     if (result) [[likely]] {
         *result = napiRef->refCount;
@@ -3285,6 +3292,7 @@ extern "C" napi_status napi_type_tag_object(napi_env env, napi_value value, cons
     auto* existing_tag = dynamicDowncast<Bun::NapiTypeTag>(napiTypeTagValue);
     // cannot tag an object that is already tagged
     NAPI_RETURN_EARLY_IF_FALSE(env, existing_tag == nullptr, napi_invalid_arg);
+    Bun__StaticTier__anchor(JSValue::encode(js_object));
 
     auto& vm = JSC::getVM(globalObject);
     auto* new_tag = Bun::NapiTypeTag::create(vm, globalObject->NapiTypeTagStructure(), *type_tag);

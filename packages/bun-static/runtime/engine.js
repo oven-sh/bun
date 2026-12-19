@@ -311,6 +311,7 @@ function bridge(roots, units, open) {
       const address = words[addresses + n];
       const id = words[2 + n];
       if (n >= exposed && address) binding.weaken(id, address === ISOLATED);
+      const isAnchored = n < exposed && address && binding.loosen(id);
       if (address === ISOLATED) continue;
       const isHeld = !address;
       const o = n < exposed ? (hasRealms || !isHeld) && wrapperAt(id) : !isHeld && hostAt(id);
@@ -320,7 +321,7 @@ function bridge(roots, units, open) {
       const handler = !isHeld && n < exposed && node.length && binding.handlerOf(o);
       if (handler) ((handler.edges = node), linked.push(id));
       else if (!isHeld && node.length) edges.set(o, node);
-      if (hasRealms || n >= exposed) node.push(o);
+      if (hasRealms || isAnchored || n >= exposed) node.push(o);
     }
     (edges.set(edges, nodes.get(0)), nodes.clear());
     return 64 * words[addresses - 1];

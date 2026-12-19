@@ -10,13 +10,6 @@ use bun_core::strings;
 use crate::defines::Define;
 use crate::p::P;
 
-/// Which of "exports.a" and "module.exports" the file has outside of functions with such a name of their own.
-#[derive(Clone, Copy, Default)]
-struct CommonJsNames {
-    exports: bool,
-    module: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
@@ -24,7 +17,6 @@ pub(crate) struct Reassignments<'a> {
     gives_var_require_value: bool,
     /// For "var require = require || fn", which is `fn` where the file is no CommonJS module.
     pub(crate) has_var_require_with_fallback: bool,
-    commonjs_names: CommonJsNames,
     names: Vec<&'a [u8]>,
     /// `may_assign` moves `names` here. Most files never call it.
     unique_names: HashMap<&'a [u8], ()>,
@@ -102,40 +94,6 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 _ => self.note_assignment_to(&target),
             }
         }
-    }
-
-    /// Of "exports.a" and "module.exports"
-    #[inline]
-    pub(crate) fn note_property(&mut self, target: &Expr, property: &[u8]) {
-        if let ExprData::EIdentifier(id) = target.data {
-            let name = self.load_name_from_ref(id.ref_);
-            if name == b"exports" || (name == b"module" && property == b"exports") {
-                self.note_commonjs_name(name);
-            }
-        }
-    }
-
-    #[cold]
-    fn note_commonjs_name(&mut self, name: &[u8]) {
-        let is_local = (self.open_scopes().take(self.outer_scopes.len()))
-            .any(|scope| scope.members.get(name).is_some());
-        let names = &mut self.reassignments.commonjs_names;
-        match name {
-            b"exports" => names.exports |= !is_local,
-            _ => names.module |= !is_local,
-        }
-    }
-
-    /// Whether the file has "exports.a" or "module.exports" of the CommonJS wrapper. The symbols are hoisted already.
-    pub(crate) fn uses_commonjs_names(&self) -> bool {
-        // "var module" is the parameter, "const module" is not.
-        let is_parameter = |name: &[u8]| {
-            (self.module_scope().members.get(name)).is_none_or(|member| {
-                self.symbols[member.ref_.inner_index() as usize].kind == symbol::Kind::Hoisted
-            })
-        };
-        let names = self.reassignments.commonjs_names;
-        (names.exports && is_parameter(b"exports")) || (names.module && is_parameter(b"module"))
     }
 
     pub(crate) fn note_var_with_value(&mut self, binding: &Binding, value: Expr) {

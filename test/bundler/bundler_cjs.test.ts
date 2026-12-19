@@ -2011,6 +2011,7 @@ describe("a fallback for require in a .js file", () => {
   for (const [name, source] of [
     ["", call],
     ["WithComment", `${call} /* exports.a */ typeof module;`],
+    ["WithDeadExports", `if (process.env.NODE_ENV === "test") module.exports = 1; ${call}`],
     ["WithParameters", `(function (module, exports) { exports.a = module; })({}, {}); ${call}`],
     ["WithConst", `const module = { exports: 1 }; module.exports; ${call}`],
     ["WithFunction", `function exports() {} exports.a = 1; ${call}`],
@@ -2028,21 +2029,35 @@ describe("a fallback for require in a .js file", () => {
     },
     run: { stdout: "dep" },
   });
-  itBundled("cjs/RequireWithFallbackAndExports", {
-    files: {
-      "/src/entry.js": `${declaration} exports.dep = require("./dep.js"); console.log(exports.dep);`,
-      "/src/dep.js": `module.exports = "dep";`,
-    },
-    run: { stdout: "dep" },
-  });
+  // As ESM it has no wrapper, so its `require` is the fallback.
+  for (const [format, expected] of [
+    ["esm", "own ./dep.js own inner"],
+    ["cjs", "dep undefined"],
+    ["iife", "dep undefined"],
+  ] as const) {
+    itBundled(`cjs/RequireWithFallbackAndExports-${format}`, {
+      files: {
+        "/src/entry.js": `
+          ${declaration}
+          exports.dep = require("./dep.js");
+          let inner;
+          try { inner = require("inner"); } catch {}
+          console.log(exports.dep, inner);
+        `,
+        "/src/dep.js": `module.exports = "dep";`,
+      },
+      format,
+      run: { stdout: expected },
+    });
+  }
   itBundled("cjs/RequireWithFallbackOfMissingFile", {
     files: {
       "/src/entry.js": `
         ${declaration}
-        exports.dep = require("./dep.js");
+        module.exports = { dep: require("./dep.js") };
         if (typeof window !== "undefined") console.log(require("inner"), require.resolve("./inner"));
         try { require("./missing"); } catch { console.log("caught"); }
-        console.log(exports.dep, (() => { try { return require.resolve("./missing"); } catch { return "caught"; } })());
+        console.log(module.exports.dep, (() => { try { return require.resolve("./missing"); } catch { return "caught"; } })());
         require("./missing");
       `,
       "/src/dep.js": `module.exports = "dep";`,

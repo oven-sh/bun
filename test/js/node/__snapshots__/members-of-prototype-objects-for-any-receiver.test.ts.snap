@@ -4416,9 +4416,11 @@ node:fs.WriteStream.prototype _write("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype _writev()
-  throws TypeError: undefined is not an object <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype _writev("a", 1)
-  throws TypeError: undefined is not an object <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:fs.WriteStream.prototype _destroy()
   throws TypeError: what is called is not a function <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined

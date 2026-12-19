@@ -5,6 +5,7 @@ Small programs on which `bun fmt` once differed from Prettier, and which no test
 - `cases/**/<name>.input`: the input. `<name>` says what language it is. `.input` keeps everything else from taking it for code.
 - `<name>.prettier.snap`: what Prettier prints, which is what `bun fmt` has to print.
 - `<name>.snap`: what oxfmt prints, which is what it has to print for whoever has an `.oxfmtrc.json`. Where it does not yet, the file is called `<name>.snap.todo` and is not compared.
+- Four `.snap` are oxfmt 0.75.0's, not 0.72's: `calls/short-regular-expression-that-is-not-ascii.ts`, `calls/short-name-that-is-not-ascii.ts`, `names/short-argument-that-is-wide.ts` and `jsdoc/type-that-is-not-ascii.js`. oxfmt counted bytes there up to 0.74 and counts columns since (oxc-project/oxc#28098), and so does `bun fmt`. Run `sync.ts` with 0.75.0 or later for these.
 - `options.json`: the sets of options for the inputs of a directory. Each is run at `printWidth` 80 and 100 too.
 - `comment-owners.txt`: the node that Prettier attaches each comment of the JavaScript and TypeScript inputs to. `comment-owners.ts` writes it, and `../conformance.test.ts` compares it with `bun fmt --debug-comments`.
 

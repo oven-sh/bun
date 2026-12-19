@@ -1,0 +1,20 @@
+/**
+ * @param {"ééééééééééééééé"
+ *   | "ééééééééééééééé"
+ *   | "ééééééééééééééé"} a the thing
+ */
+function f(a) {}
+
+/**
+ * @param {"eeeeeeeeeeeeeee"
+ *   | "eeeeeeeeeeeeeee"
+ *   | "eeeeeeeeeeeeeee"} a the thing
+ */
+function g(a) {}
+
+/**
+ * @param {"漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"
+ *   | "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"
+ *   | "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"} a the thing
+ */
+function h(a) {}

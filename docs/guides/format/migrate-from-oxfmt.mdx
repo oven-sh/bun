@@ -103,6 +103,7 @@ Keep `oxfmt` if your editor's oxc extension uses it. `bun fmt` has no language s
 If `bun fmt` and oxfmt 0.72 print different code, that's a bug. [Open an issue](https://github.com/oven-sh/bun/issues). These differences are intentional:
 
 - **The output is oxfmt 0.72's**, whatever version you had installed.
+- **A short name, regular expression or argument is measured in columns.** That decides whether a chain of calls stays on one line, and where a long assignment breaks. oxfmt 0.72 counts bytes there, so `/[à-ÿ]/` is longer to it than `/[a-z]/`. Bun counts columns, as oxfmt 0.75 and later do.
 - **No `--lsp` or `--migrate`.**
 - **Errors and warnings are worded differently.**
 - **`sortTailwindcss` uses your project's `tailwindcss`.** If it isn't installed, Bun leaves the classes as they are. oxfmt sorts them with a Tailwind CSS of its own.

@@ -1,0 +1,41 @@
+-------------------------------
+{ jsdoc: true, printWidth: 80 }
+-------------------------------
+/**
+ * @param {"ééééééééééééééé" | "ééééééééééééééé" | "ééééééééééééééé"} a The
+ *   thing
+ */
+function f(a) {}
+
+/**
+ * @param {"eeeeeeeeeeeeeee" | "eeeeeeeeeeeeeee" | "eeeeeeeeeeeeeee"} a The
+ *   thing
+ */
+function g(a) {}
+
+/**
+ * @param {"漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"
+ *   | "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"
+ *   | "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"} a
+ *   the thing
+ */
+function h(a) {}
+
+--------------------------------
+{ jsdoc: true, printWidth: 100 }
+--------------------------------
+/** @param {"ééééééééééééééé" | "ééééééééééééééé" | "ééééééééééééééé"} a The thing */
+function f(a) {}
+
+/** @param {"eeeeeeeeeeeeeee" | "eeeeeeeeeeeeeee" | "eeeeeeeeeeeeeee"} a The thing */
+function g(a) {}
+
+/**
+ * @param {"漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"
+ *   | "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"
+ *   | "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"} a
+ *   the thing
+ */
+function h(a) {}
+
+===================== End =====================

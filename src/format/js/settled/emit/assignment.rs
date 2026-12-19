@@ -1,6 +1,7 @@
 use super::function::{ArrowOptions, ExprOptions};
 use super::*;
 use crate::js::utils::assignment_like::is_text_on_one_line;
+use crate::js::utils::is_short_text;
 use crate::js::utils::string::{is_name_without_quotes, is_simple_number};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -524,28 +525,28 @@ impl<'t> Emitter<'_, 't> {
         while self.kind(id) == K::Unary {
             id = self.node(id).a;
         }
-        let len = |text: &[u8]| match self.flavor {
-            Flavor::Oxfmt => text.len(),
-            Flavor::Prettier => strings::wtf8_len_utf16(text) as usize,
-        };
+        let is_short = |text: &[u8], budget: usize| is_short_text(text, budget, self.flavor);
         let (node, text) = (self.node(id), self.text_of(id));
         match node.kind {
-            K::Ident => text.len() <= threshold,
+            K::Ident => is_short(text, threshold),
             K::Regex => {
                 let end = strings::last_index_of_char(text, b'/').unwrap_or(0);
-                len(text.get(1..end).unwrap_or_default()) <= threshold
+                is_short(text.get(1..end).unwrap_or_default(), threshold)
             }
             K::Str if self.flavor == Flavor::Oxfmt => {
                 crate::ir::width::string_width(text) as usize <= threshold
             }
-            K::Str => len(text) <= threshold,
+            K::Str => is_short(text, threshold),
             K::Template => {
-                node.len == 1 && len(text) <= threshold + 2 && !node.has(flag::MULTILINE)
+                let raw = text.get(1..text.len().saturating_sub(1));
+                node.len == 1
+                    && !node.has(flag::MULTILINE)
+                    && is_short(raw.unwrap_or_default(), threshold)
             }
             K::Call => {
                 self.args(id).is_empty()
                     && self.kind(node.a) == K::Ident
-                    && self.text_of(node.a).len() <= threshold.saturating_sub(2)
+                    && is_short(self.text_of(node.a), threshold.saturating_sub(2))
                     && !self.is_chain_root(id)
             }
             K::This | K::Null | K::BigInt | K::Bool | K::Num => true,

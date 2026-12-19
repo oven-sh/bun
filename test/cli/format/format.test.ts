@@ -1617,6 +1617,38 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  // oxfmt counted these in bytes up to 0.74 and counts columns since 0.75 (oxc-project/oxc#28098). Prettier never
+  // counted bytes. Here the oxfmt flavor follows 0.75, not 0.72.
+  test("with an oxfmt config, a short name, pattern or argument is measured in columns", async () => {
+    const target = "someVeryLongVariableNameForTheAssignmentTarget.someProperty";
+    // The statement as oxfmt 0.75.0 prints it, and as oxfmt 0.72.0 prints it.
+    const rows = [
+      [
+        'const s = (t: string) => t.trim().toLowerCase().replace(/[à-ÿ]/g, "");\n',
+        'const s = (t: string) =>\n  t\n    .trim()\n    .toLowerCase()\n    .replace(/[à-ÿ]/g, "");\n',
+      ],
+      [
+        `const q = text.replace(/[“”]/g, '"').replace(/\\s+/g, " ").trim();\n`,
+        `const q = text\n  .replace(/[“”]/g, '"')\n  .replace(/\\s+/g, " ")\n  .trim();\n`,
+      ],
+      [
+        "古.object({ aaaaaaaaaaaa: 1 })\n  .bbbbbbbbbbbbbbbbbb()\n  .cccccccccccccccccccc()\n  .ddddddddddddddddd();\n",
+        "古\n  .object({ aaaaaaaaaaaa: 1 })\n  .bbbbbbbbbbbbbbbbbb()\n  .cccccccccccccccccccc()\n  .ddddddddddddddddd();\n",
+      ],
+      ...["漢字漢字漢字漢字", "/漢字漢字漢字漢字/", "`漢字漢字漢字漢字`", "漢字漢字漢字漢字()"].map(argument => [
+        `${target} =\n  translateTheThing(${argument});\n`,
+        `${target} = translateTheThing(\n  ${argument},\n);\n`,
+      ]),
+    ];
+    const config = { ".oxfmtrc.json": `{ "printWidth": 80 }` };
+    const [columns, bytes] = [0, 1].map(version => ({ "a.ts": rows.map(row => row[version]).join("") }));
+    const result = await format({ ...config, ...bytes }, [], { reads: ["a.ts"] });
+    expect(result.files).toEqual(columns);
+    expect(result.exitCode).toBe(0);
+    // And what it prints is taken for formatted.
+    expect((await format({ ...config, ...columns }, ["--check", "a.ts"])).exitCode).toBe(0);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [

@@ -280,7 +280,10 @@ impl JsdocFormatter<'_> {
                         if was_multiline
                             && input_has_line_break
                             && !strings::contains_char(&formatted, b'\n')
-                            && tag_prefix_len + 3 + formatted.len() > self.wrap_width =>
+                            && tag_prefix_len
+                                + 3
+                                + strings::element_length_utf8_into_utf16(&formatted)
+                                > self.wrap_width =>
                     {
                         normalized_type = Cow::Owned(formatter_input);
                     }

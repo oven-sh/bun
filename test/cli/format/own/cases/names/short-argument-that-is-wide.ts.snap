@@ -1,0 +1,54 @@
+------------------
+{ printWidth: 80 }
+------------------
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(漢字漢字漢字漢字);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(/漢字漢字漢字漢字/);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(`漢字漢字漢字漢字`);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(漢字漢字漢字漢字());
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(!漢字漢字漢字漢字);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢字漢字漢字漢字漢字漢字漢字,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  /漢字漢字漢字漢字漢字漢字漢字/,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  `漢字漢字漢字漢字漢字漢字漢字`,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢字漢字漢字漢字漢字漢字漢字(),
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  !漢字漢字漢字漢字漢字漢字漢字,
+);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(漢字漢字漢字漢字);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(/漢字漢字漢字漢字/);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(`漢字漢字漢字漢字`);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(漢字漢字漢字漢字());
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(!漢字漢字漢字漢字);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢字漢字漢字漢字漢字漢字漢字,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  /漢字漢字漢字漢字漢字漢字漢字/,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  `漢字漢字漢字漢字漢字漢字漢字`,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢字漢字漢字漢字漢字漢字漢字(),
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  !漢字漢字漢字漢字漢字漢字漢字,
+);
+
+===================== End =====================

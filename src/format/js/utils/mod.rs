@@ -19,7 +19,20 @@ pub(crate) mod tailwindcss;
 pub(crate) mod typecast;
 pub(crate) mod typescript;
 
+use crate::options::Flavor;
 use crate::prelude::*;
+
+/// True if `text`, which has no line break, is at most `budget` long: a name that is shorter than the indentation, an
+/// argument that is short for the line. Prettier compares the `length` of a JavaScript string, oxfmt the width in
+/// columns. It counted bytes up to 0.74.
+pub(crate) fn is_short_text(text: &[u8], budget: usize, flavor: Flavor) -> bool {
+    // Neither measure is more than the byte length.
+    text.len() <= budget
+        || match flavor {
+            Flavor::Oxfmt => crate::ir::width::string_width_as(text, flavor) as usize <= budget,
+            Flavor::Prettier => bun_core::strings::wtf8_len_utf16(text) as usize <= budget,
+        }
+}
 
 /// `connect(a, b, c)(d)`: `call` is the callee of a call that has fewer arguments, but at least one.
 #[inline]

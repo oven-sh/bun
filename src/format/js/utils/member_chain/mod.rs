@@ -11,8 +11,8 @@ use self::chain_member::{CallExpressionPosition, ChainMember};
 use self::groups::{FormatMemberChainGroup, should_insert_empty_line_after};
 use self::simple_argument::SimpleArgument;
 use super::call_expression::{is_call_expression, is_member_expression};
-use super::is_long_curried_call;
 use super::typecast::is_cast_target;
+use super::{is_long_curried_call, is_short_text};
 use crate::js::parentheses::expression::expression_needs_parentheses;
 use crate::prelude::*;
 use crate::{best_fitting, write};
@@ -148,8 +148,12 @@ impl<'a, 'b> MemberChain<'a, 'b> {
                     has_computed_property
                         || is_factory(name)
                         // A name that's shorter than the indentation: the `.` wouldn't even be to the right of it.
-                        || (name.len() <= f.options().indent_width.value() as usize
-                            && matches!(self.root.parent(), Node::Stmt(statement) if statement.tag() == StmtTag::Expr)
+                        || (matches!(self.root.parent(), Node::Stmt(statement) if statement.tag() == StmtTag::Expr)
+                            && is_short_text(
+                                name,
+                                f.options().indent_width.value() as usize,
+                                f.options().flavor,
+                            )
                             && !is_whole_expression_in_html(f))
                 }
                 ExprTag::This => true,

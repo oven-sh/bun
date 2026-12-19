@@ -124,8 +124,26 @@ jobs:
       - name: cargo test
         # `lol_html` is a path dependency, not a workspace member (it carries
         # dev-dependencies the Bun workspace does not), so run it in place.
-        working-directory: vendor/lolhtml
-        run: cargo test
+        # Plain `cargo test` compiles the integration tests out: they need a
+        # cargo feature, and most of their inputs are a git submodule, which
+        # the fetched archive has as an empty folder. The feature and the
+        # commit of the submodule are read from the pinned commit, so a move
+        # of the pin changes nothing here.
+        run: |
+          set -euo pipefail
+          pin=$(sed -nE 's/^const LOLHTML_COMMIT = "([0-9a-f]{40})";$/\1/p' scripts/build/deps/lolhtml.ts)
+          cd vendor/lolhtml
+          # The index of the pinned commit has the commit of each submodule.
+          git init --quiet
+          git fetch --quiet --depth 1 --filter=blob:none https://github.com/oven-sh/lol-html "${pin:?}"
+          git read-tree FETCH_HEAD
+          git submodule update --init --depth 1
+          feature=$(sed -nE 's/^#!\[cfg\(feature = "(.+)"\)\]$/\1/p' tests/*.rs)
+          cargo test --features="${feature:?}" 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          if grep -q '^running 0 tests' "$RUNNER_TEMP/cargo-test.log"; then
+            echo "::error::a test program of lol-html ran no test"
+            exit 1
+          fi
 
   mordant:
     name: mordant

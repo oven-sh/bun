@@ -268,6 +268,80 @@ console.log(new Function("a", "b", "return a " + (process.argv.length > 90 ? "-"
   );
 
   test(
+    "a call through a namespace keeps the other exports only where the function can see the namespace",
+    () =>
+      slot(async () => {
+        const unused = (name: string) => `
+export function ${name}Function() { return "${name}Text"; }
+export const ${name}Object = { ${name}Key: "${name}Value" };
+`;
+        using dir = tempDir("aot-obfuscate-namespace-calls", {
+          "app.ts": `import * as passes from "./passes";
+import * as another from "./another";
+import * as chosen from "./chosen";
+import * as memoized from "./memoized";
+import * as reads from "./reads";
+import * as replaced from "./replaced";
+const later = await import("./later");
+console.log(passes.call(1), another.call(2), chosen.call(3), memoized.call(4), memoized.call(4), later.call(5));
+console.log(reads.call(), reads.handsOn(), replaced.call());
+`,
+          "passes.ts": `const wrap = (f: any) => function (...given: any[]) { return f(...given); };
+export const call = wrap((n: number) => "passes " + n);
+${unused("secretOfPasses")}`,
+          "another.ts": `function first(n: number) { return "another " + n; }
+export const call = first;
+${unused("secretOfAnother")}`,
+          "chosen.ts": `const pick = <T>(value: T) => value;
+export const call = process.argv.length > 90 ? (n: number) => n : pick((n: number) => "chosen " + n);
+${unused("secretOfChosen")}`,
+          "memoized.ts": `import memoize from "./memoize";
+let runs = 0;
+export const call = memoize((n: number) => "memoized " + n + " in run " + ++runs);
+${unused("secretOfMemoized")}`,
+          "memoize.ts": `export default function memoize(compute: any, resolve?: any): any {
+  const memoized: any = function (...given: any[]) {
+    const key = resolve ? resolve(...given) : given[0];
+    if (memoized.cache.has(key)) return memoized.cache.get(key);
+    const result = compute(...given);
+    memoized.cache.set(key, result);
+    return result;
+  };
+  memoized.cache = new Map();
+  return memoized;
+}`,
+          "later.ts": `const wrap = (f: any) => (n: number) => f(n);
+export const call = wrap((n: number) => "later " + n);
+${unused("secretOfLater")}`,
+          "reads.ts": `const wrap = (f: any) => function (this: any) { return f.call(this); };
+export const call = wrap(function (this: any) { return Object.keys(this).join(); });
+export function handsOn(this: any) { return [this].map(it => it.shownByName).join(); }
+export const shownByName = "shown";
+`,
+          "replaced.ts": `const wrap = (f: any) => function (this: any) { return f.call(this); };
+const hidden: any = () => "not called";
+for (const key of ["call"]) hidden[key] = (self: any) => Object.keys(self).join();
+export const call = wrap(hidden);
+export const alsoShown = "shown";
+`,
+        });
+        const folder = String(dir);
+        const stdout =
+          "passes 1 another 2 chosen 3 memoized 4 in run 1 memoized 4 in run 1 later 5\n" +
+          "call,handsOn,shownByName shown alsoShown,call\n";
+        const executable = await compile(folder, "obfuscated", buildFlags.obfuscate);
+        expect({ ...(await spawned([executable], folder, env)) }).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+
+        const bytes = bytesAndStoredStrings(executable);
+        const names = ["Passes", "Another", "Chosen", "Memoized", "Later"].flatMap(module =>
+          ["Function", "Text", "Object", "Key", "Value"].map(kind => `secretOf${module}${kind}`),
+        );
+        expect(names.filter(name => bytes.includes(name))).toEqual([]);
+      }),
+    buildLimit,
+  );
+
+  test(
     "a name that only a type spells is not in the executable",
     () =>
       slot(async () => {

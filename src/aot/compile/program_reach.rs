@@ -9,17 +9,17 @@ use std::sync::OnceLock;
 use bun_core::strings::{last_index_of, split};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingInitializer, Bound, ClassOwner, Decl, FnOwner, FunctionFlags, Parent,
-    PatParent, PrivateNameId, SymbolId,
+    Binding, BindingInitializer, Bound, ClassOwner, Decl, FnOwner, Parent, PatParent,
+    PrivateNameId, SymbolId,
 };
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::fold::Decision;
 use bun_sema::hir::{
-    self, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, MemberKind,
+    self, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, IdList, MemberKey, MemberKind,
     ModifierKind, NodeData, PatId, PatKind, PropKey, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier, is_site_of_handed_url};
-use bun_sema::module_format::{ThisPositions, evaluates_own_this};
+use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{CodeAnswer, FileId, Files, Sym, writes_out_options_without_type};
 use bun_sema::resolve::DeclaredSideEffects;
 use bun_sema::util::{ShardedMap, SharedSort};
@@ -57,6 +57,7 @@ mod elements;
 mod function_tests;
 mod functions;
 mod loaded_objects;
+mod receivers;
 #[cfg(test)]
 mod tests;
 
@@ -2865,107 +2866,6 @@ impl<'a, 's> Walk<'a, 's> {
         })
     }
 
-    fn reads_this(&self, file: FileId, function: FnId) -> bool {
-        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
-        if hir.runtime_function_kind(function) == FnKind::Arrow {
-            return false;
-        }
-        bound.fns[function.idx()].contains_this
-            || bound
-                .function_flags(function)
-                .contains(FunctionFlags::HAS_DIRECT_EVAL)
-            || match &self.files[file.idx()] {
-                Some(units) => {
-                    let jsx_takes_this = || self.input.files.analysis(file).jsx_takes_this();
-                    let positions = &units.this_positions;
-                    let positions =
-                        positions.get_or_init(|| ThisPositions::of(hir, jsx_takes_this()));
-                    positions.evaluates_own_this(hir, function)
-                }
-                None => {
-                    let jsx_takes_this = self.input.files.analysis(file).jsx_takes_this();
-                    evaluates_own_this(hir, function, jsx_takes_this)
-                }
-            }
-    }
-
-    fn can_read_this(&self, defined: Sym) -> bool {
-        let Sym { file, id } = defined;
-        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
-        if !bound.is_stable_binding(id) {
-            return true;
-        }
-        match bound.binding_initializer(hir, id) {
-            BindingInitializer::Function(function) => self.reads_this(file, function),
-            BindingInitializer::Expression(initializer) => {
-                match hir[hir.skip_type_assertions(initializer)].kind {
-                    ExprKind::Fn(function) => self.reads_this(file, function),
-                    ExprKind::Class(_) => false,
-                    ExprKind::Call(call) => self.can_result_read_this(file, hir[call].callee),
-                    _ => true,
-                }
-            }
-            BindingInitializer::Class(_)
-            | BindingInitializer::Namespace(_)
-            | BindingInitializer::Enum(_) => false,
-            _ => true,
-        }
-    }
-
-    /// `export const load = make_load(..)`: whether a function that `callee` returns reads its own `this`.
-    fn can_result_read_this(&self, file: FileId, callee: ExprId) -> bool {
-        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
-        let callee = hir.skip_type_assertions(callee);
-        let Binding::Symbol(symbol) = bound.binding(callee) else {
-            return true;
-        };
-        if !matches!(hir[callee].kind, ExprKind::Ident(_)) {
-            return true;
-        }
-        let maker = match self.input.graph.import_binding(file, symbol) {
-            ImportBinding::Local => Sym { file, id: symbol },
-            ImportBinding::Variable(defined) if !self.input.mocks_any_module => defined,
-            _ => return true,
-        };
-        let (hir, bound) = (
-            self.input.files.hir(maker.file),
-            self.input.files.bound(maker.file),
-        );
-        let Some(function) = find_stable_function(hir, bound, maker.id) else {
-            return true;
-        };
-        if hir[function]
-            .flags
-            .intersects(Flags::ASYNC | Flags::GENERATOR | Flags::AMBIENT | Flags::REPLACED_BODY)
-        {
-            return true;
-        }
-        let can_read_this = |returned: ExprId| {
-            let returned = hir.skip_type_assertions(returned);
-            match hir[returned].kind {
-                ExprKind::Fn(function) => self.reads_this(maker.file, function),
-                ExprKind::Ident(_) => match bound.binding(returned) {
-                    Binding::Symbol(symbol) => find_stable_function(hir, bound, symbol)
-                        .is_none_or(|function| self.reads_this(maker.file, function)),
-                    _ => true,
-                },
-                _ => true,
-            }
-        };
-        match hir[function].body {
-            FnBody::None => true,
-            FnBody::Expr(returned) => can_read_this(returned),
-            FnBody::Block(_) => {
-                bound
-                    .ids(bound.fns[function.idx()].returns)
-                    .any(|statement: StmtId| match hir[statement].kind {
-                        StmtKind::Return(returned) => returned.some().is_some_and(can_read_this),
-                        _ => true,
-                    })
-            }
-        }
-    }
-
     fn is_body_reached(&self, found: (FileId, usize)) -> bool {
         let units = self.scanned_units(found.0);
         is_marked(&units.is_region_reached[units.modules[found.1].body as usize])
@@ -3634,7 +3534,7 @@ impl Reacher<'_, '_, '_> {
         if let Some(fill) = fill {
             self.run_region(file, fill + 1);
         }
-        walk.can_read_this(defined)
+        walk.may_see_namespace(defined)
     }
 
     fn reach_tested_binding(&mut self, defined: Sym) {

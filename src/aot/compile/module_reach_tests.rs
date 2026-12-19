@@ -257,6 +257,117 @@ fn function_that_may_read_this_makes_the_object_a_value() {
     assert_eq!(describe(&files), ["main.cjs: value []", "a.cjs: value []"]);
 }
 
+fn keeps_the_other_export_of(called: &str) -> bool {
+    let main = "import * as ns from './a.mjs'; console.log(ns.f(1));";
+    let library = format!("{called}\nclass Unused {{}}\nexport {{ Unused }};");
+    let lines = describe(&[("main.mjs", main), ("a.mjs", &library)]);
+    assert!(lines[1].starts_with("a.mjs: ES ["), "{lines:?}");
+    !lines[1].contains("class Unused {}")
+}
+
+#[test]
+fn function_called_off_a_namespace_that_cannot_see_it_keeps_no_other_export() {
+    for called in [
+        "export function f() { return 1; }",
+        "function g() { return 1; } export const f = g;",
+        "const g = () => 1; export { g as f };",
+        "export const f = typeof missing === 'string' ? () => 1 : function () { return 2; };",
+        "const same = it => it; export const f = same(() => 1);",
+        "const same = (a, it) => it; const g = () => 1; export const f = same(0, g);",
+        "const wrap = g => function () { return g(); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g(...arguments); }; export const f = wrap(wrap(() => 1));",
+        "const wrap = g => { if (!g) return null; return () => g(); }; export const f = wrap(() => 1);",
+        "export const f = Object.assign(() => 1, { n: 1 });",
+        "export let f; f = () => 1;",
+        "export let f = () => 1; globalThis.start = () => { f = () => 2; };",
+        "const make = () => ({ g: () => 1, f: () => 2 }); export const { f } = make();",
+        "function make() { const g = () => 1; return { f: g, n: 1 }; } const { f } = make(); export { f };",
+    ] {
+        assert!(!keeps_the_other_export_of(called), "{called}");
+    }
+}
+
+#[test]
+fn function_called_off_a_namespace_that_may_see_it_keeps_every_export() {
+    let wrap = "const wrap = (g, h) => function () { return g.call(this, h); };";
+    for called in [
+        "export function f() { return this; }",
+        "function g() { return this; } export const f = g;",
+        "export const f = typeof missing === 'string' ? () => 1 : function () { return this; };",
+        "export const f = (() => function () { return [this]; })();",
+        "const same = it => it; export const f = same(function () { return this; });",
+        "export const f = globalThis.f;",
+        "export let f = () => 1; globalThis.change = g => { f = g; };",
+        "export let f = () => 1; f = function () { return this; };",
+        "export let f = () => 1; [f] = [globalThis.f];",
+        "const make = () => ({ f() { return this; } }); export const { f } = make();",
+        "const make = () => ({ f: () => 1, ...globalThis.g }); export const { f } = make();",
+        "const make = () => ({ get f() { return globalThis.f; } }); export const { f } = make();",
+        "const make = () => ({}); export const { toString: f } = make();",
+        "export const f = Object.assign(function () { return this; }, { n: 1 });",
+        "const wrap = g => function () { return g(this); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(0, this); }; export const f = wrap(() => 1);",
+        "const wrap = g => { g = globalThis.g; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = (g = globalThis.g) => function () { return g.call(this); }; export const f = wrap();",
+        "const wrap = (...g) => function () { return g[0].call(this); }; export const f = wrap(() => 1);",
+        "const wrap = (a, g) => function () { return g.call(this); }; export const f = wrap(...[0, globalThis.g]);",
+    ] {
+        assert!(keeps_the_other_export_of(called), "{called}");
+    }
+    for (beside, called) in [
+        ("", "wrap(() => 1)"),
+        (
+            "const g = () => 1; for (const key of ['call']) g[key] = globalThis.g;",
+            "wrap(g)",
+        ),
+        ("", "wrap(function () { return this; })"),
+        ("", "wrap(globalThis.g)"),
+        ("Function.prototype.call = globalThis.g;", "wrap(() => 1)"),
+        ("const g = () => 1; g.call = globalThis.g;", "wrap(g)"),
+        (
+            "Object.defineProperty(Function.prototype, 'call', globalThis.g);",
+            "wrap(() => 1)",
+        ),
+        (
+            "const g = () => 1; Object.assign(g, { call: globalThis.g });",
+            "wrap(g)",
+        ),
+        (
+            "const g = () => 1; globalThis.copy(g, { call: globalThis.g });",
+            "wrap(g)",
+        ),
+        (
+            "const g = () => 1; const own = { call: globalThis.g }; globalThis.copy(g, own);",
+            "wrap(g)",
+        ),
+        (
+            "const g = () => 1; globalThis.define(g, 'call', globalThis.g);",
+            "wrap(g)",
+        ),
+        ("", "wrap({ call: globalThis.g })"),
+        (
+            "const g = () => 1; globalThis.load(module => { module.exports = g; module.exports.call = globalThis.g; });",
+            "wrap(g)",
+        ),
+        (
+            "globalThis.load(module => { module.exports = globalThis.g; module.exports.call = globalThis.h; });",
+            "wrap(() => 1)",
+        ),
+        ("class G { static call() {} }", "wrap(G)"),
+        (
+            "const g = () => 1; g.init = function () { this.call = globalThis.g; }; g.init();",
+            "wrap(g)",
+        ),
+        (
+            "const make = () => { const g = {}; g.call = globalThis.g; return g; };",
+            "wrap(make())",
+        ),
+    ] {
+        let called = format!("{wrap} {beside} export const f = {called};");
+        assert!(keeps_the_other_export_of(&called), "{called}");
+    }
+}
+
 #[test]
 fn file_that_only_a_function_requires_that_nothing_calls_is_left_out() {
     let files = [

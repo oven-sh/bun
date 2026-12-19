@@ -317,6 +317,13 @@ pub(crate) fn channel_ignore_one_disconnect_event_listener() {
         .set(true);
 }
 
+/// Node sets every worker up at startup, which adds a 'message' and a 'disconnect' listener.
+// HOST_EXPORT(Bun__isClusterWorkerYetToBeSetUp, c)
+pub(crate) fn is_cluster_worker_yet_to_be_set_up(global: &JSGlobalObject) -> bool {
+    !should_ignore_one_disconnect_event_listener(global)
+        && bun_core::getenv_z(bun_core::zstr!("NODE_UNIQUE_ID")).is_some()
+}
+
 // HOST_EXPORT(Bun__shouldIgnoreOneDisconnectEventListener, c)
 pub(crate) fn should_ignore_one_disconnect_event_listener(global: &JSGlobalObject) -> bool {
     let vm = global.bun_vm();

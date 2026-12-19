@@ -131,6 +131,10 @@ class Process : public WebCore::JSEventEmitter {
     WTF::Deque<HeldChannelValue> m_heldChannelMessages;
     bool m_holdsChannelEvents = false;
     bool m_heldDisconnect = false;
+    // Pairs that found no 'message' listener: a message, and its handle or undefined. Node.js's kPendingMessages.
+    WTF::Deque<HeldChannelValue> m_pendingMessages;
+    // Held messages are flushed with the pending ones, but one a task. Counts those tasks and the one after them.
+    size_t m_tasksLeftInFlush = 0;
 
     // process.stdout (0) and process.stderr (1) with the `write` each had when built, and the cached own slot.
     WriteBarrier<JSObject> m_stdioWriteStream[2];
@@ -215,6 +219,10 @@ public:
     bool m_isDisconnectingForParent = false;
     bool holdDisconnect() { return m_heldDisconnect = m_holdsChannelEvents; }
     void releaseChannelEvents();
+    void addPendingMessage(Zig::GlobalObject*, JSValue message, JSValue handle);
+    void schedulePendingMessages(Zig::GlobalObject*);
+    void flushPendingMessages(Zig::GlobalObject*);
+    void dropPendingMessages();
 
     void reallyExit(Zig::GlobalObject*, uint8_t exitCode);
 

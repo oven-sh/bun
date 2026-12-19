@@ -1207,6 +1207,8 @@ class ChildProcess extends EventEmitter {
   #isHandleClosed = false;
   #closesNeeded = 1;
   #closesGot = 0;
+  // Pairs of a message and its handle that found no listener. Undefined without a channel.
+  #pendingMessages: unknown[] | undefined;
 
   declare send?: (message, handle?, options?, callback?) => boolean;
   declare disconnect?: () => void;
@@ -1234,6 +1236,8 @@ class ChildProcess extends EventEmitter {
 
   #handleOnExit(exitCode, signalCode, err) {
     if (this.#isHandleClosed) return;
+    // Node has read the EOF of the channel by now.
+    if (this.#pendingMessages) this.#pendingMessages = [];
     if (typeof signalCode === "string") {
       this.signalCode = signalCode;
     } else {
@@ -1665,6 +1669,10 @@ class ChildProcess extends EventEmitter {
             this.channel = value;
           },
         });
+        this.#pendingMessages = [];
+        this.on("newListener", event => {
+          if (event === "message" && this.#pendingMessages?.length) process.nextTick(() => this.#emitPendingMessages());
+        });
         if (options[kFromNode]) this.#closesNeeded += 1;
       }
 
@@ -1789,8 +1797,29 @@ class ChildProcess extends EventEmitter {
 
   #emitIpcMessage(message, _, handle) {
     if (handle) require("internal/socket_list").didReceive(this, handle);
+    if (isInternalIpcMessage(message)) {
+      this.#emitMessage("internalMessage", message, handle);
+    } else if (this.listenerCount("message") > 0) {
+      this.#emitMessage("message", message, handle);
+    } else if (this.#pendingMessages && this.listenerCount("newListener") > 0) {
+      $arrayPush(this.#pendingMessages, message);
+      $arrayPush(this.#pendingMessages, handle);
+    }
+  }
+
+  // All of them, even past a once() listener: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L772-L788
+  #emitPendingMessages() {
+    const pending = this.#pendingMessages;
+    if (!pending || !this.channel || this.listenerCount("message") === 0) return;
+    // The last messages of a process that has exited are read with `connected` false.
+    if (!this.connected && !this.#handle!.killed) return;
+    this.#pendingMessages = [];
+    for (let i = 0; i < pending.length; i += 2) this.#emitMessage("message", pending[i], pending[i + 1]);
+  }
+
+  #emitMessage(event: string, message: unknown, handle: unknown) {
     try {
-      this.emit(isInternalIpcMessage(message) ? "internalMessage" : "message", message, handle);
+      this.emit(event, message, handle);
     } catch (err) {
       reportUncaughtException(err);
     }
@@ -1852,6 +1881,7 @@ class ChildProcess extends EventEmitter {
       return;
     }
     $assert(!this.connected);
+    this.#pendingMessages = undefined;
     process.nextTick(() => this.emit("disconnect"));
     process.nextTick(() => this.#maybeClose());
   }

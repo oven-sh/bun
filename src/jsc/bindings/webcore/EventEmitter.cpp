@@ -87,6 +87,7 @@ void EventEmitter::removeAllListenersForBindings(const Identifier& eventType)
 
 bool EventEmitter::removeAllListeners()
 {
+    didRemoveAllNewListeners = true;
     auto* data = eventTargetData();
     if (!data)
         return false;
@@ -110,6 +111,8 @@ bool EventEmitter::removeAllListeners()
 
 bool EventEmitter::removeAllListeners(const Identifier& eventType)
 {
+    if (eventType == "newListener"_s)
+        didRemoveAllNewListeners = true;
     auto* data = eventTargetData();
     if (!data)
         return false;

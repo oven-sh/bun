@@ -1906,6 +1906,7 @@ extern "C" bool Bun__emitHandledPromiseEvent(JSC::JSGlobalObject* lexicalGlobalO
 extern "C" void Bun__refChannelUnlessOverridden(JSC::JSGlobalObject* globalObject);
 extern "C" void Bun__unrefChannelUnlessOverridden(JSC::JSGlobalObject* globalObject);
 extern "C" bool Bun__shouldIgnoreOneDisconnectEventListener(JSC::JSGlobalObject* globalObject);
+extern "C" bool Bun__isClusterWorkerYetToBeSetUp(JSC::JSGlobalObject* globalObject);
 
 extern "C" void Bun__ensureSignalHandler();
 extern "C" bool Bun__isMainThreadVM();
@@ -2091,6 +2092,8 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                     Bun__refChannelUnlessOverridden(global);
                     global->processObject()->releaseChannelEvents();
                 }
+                if (eventName == vm.propertyNames->message)
+                    global->processObject()->schedulePendingMessages(global);
             } else {
                 if (Bun__GlobalObject__hasIPC(global)
                     && totalListenerCount == 0) {
@@ -5979,6 +5982,8 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         Locker locker { thisObject->cellLock() };
         for (auto& held : thisObject->m_heldChannelMessages)
             visitor.append(held.value);
+        for (auto& pending : thisObject->m_pendingMessages)
+            visitor.append(pending.value);
         if (thisObject->m_asyncContextsOfSignals) {
             for (auto& asyncContext : *thisObject->m_asyncContextsOfSignals)
                 visitor.append(asyncContext);
@@ -7558,12 +7563,15 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
         args.append(message);
         args.append(JSValue::decode(handle));
         process->wrapped().emit(ident, args);
+    } else if (ident == vm.propertyNames->message) {
+        process->addPendingMessage(global, message, JSValue::decode(handle));
     }
 }
 
 extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
 {
     auto* process = global->processObject();
+    process->dropPendingMessages();
     if (process->holdDisconnect())
         return;
     auto& vm = JSC::getVM(global);
@@ -7584,6 +7592,62 @@ extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
         JSC::MarkedArgumentBuffer args;
         process->wrapped().emit(ident, args);
     }
+}
+
+static bool isConnectedToParent(Zig::GlobalObject* global)
+{
+    return JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__GlobalObject__connectedIPC>(global);
+}
+
+void Process::addPendingMessage(Zig::GlobalObject* global, JSValue message, JSValue handle)
+{
+    if (m_tasksLeftInFlush || wrapped().didRemoveAllNewListeners || !isConnectedToParent(global) || Bun__isClusterWorkerYetToBeSetUp(global))
+        return;
+    Locker locker { cellLock() };
+    m_pendingMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
+    m_pendingMessages.append({ WriteBarrier<Unknown>(vm(), this, handle) });
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionFlushPendingMessages, (JSGlobalObject * globalObject, CallFrame*))
+{
+    auto* global = defaultGlobalObject(globalObject);
+    global->processObject()->flushPendingMessages(global);
+    return JSValue::encode(jsUndefined());
+}
+
+// Node.js does this from a 'newListener' listener: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L772-L788
+void Process::schedulePendingMessages(Zig::GlobalObject* global)
+{
+    if ((m_pendingMessages.isEmpty() && m_heldChannelMessages.isEmpty()) || wrapped().didRemoveAllNewListeners)
+        return;
+    queueNextTick(global, JSFunction::create(vm(), global, 0, String(), jsFunctionFlushPendingMessages, ImplementationVisibility::Private), JSValue());
+}
+
+// All of them, even past a once() listener.
+void Process::flushPendingMessages(Zig::GlobalObject* global)
+{
+    auto& vm = JSC::getVM(global);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (!wrapped().hasEventListeners(vm.propertyNames->message) || !isConnectedToParent(global))
+        return;
+    if (!m_heldChannelMessages.isEmpty())
+        m_tasksLeftInFlush = m_heldChannelMessages.size() / 2 + 1;
+    while (!m_pendingMessages.isEmpty()) {
+        MarkedArgumentBuffer args;
+        {
+            Locker locker { cellLock() };
+            args.append(m_pendingMessages.takeFirst().value.get());
+            args.append(m_pendingMessages.takeFirst().value.get());
+        }
+        wrapped().emit(vm.propertyNames->message, args);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+}
+
+void Process::dropPendingMessages()
+{
+    Locker locker { cellLock() };
+    m_pendingMessages.clear();
 }
 
 void Process::openChannelToParent(Zig::GlobalObject* global)
@@ -7621,6 +7685,8 @@ void Process::releaseChannelEvents()
     wrapped().scriptExecutionContext()->postTask([](ScriptExecutionContext& context) {
         auto* global = defaultGlobalObject(context.globalObject());
         auto* process = global->processObject();
+        if (process->m_tasksLeftInFlush)
+            process->m_tasksLeftInFlush--;
         if (process->m_heldChannelMessages.isEmpty()) {
             process->m_holdsChannelEvents = false;
             if (std::exchange(process->m_heldDisconnect, false))

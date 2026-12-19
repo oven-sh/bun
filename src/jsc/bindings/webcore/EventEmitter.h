@@ -70,6 +70,9 @@ public:
 
     WTF::Function<void(EventEmitter&, const Identifier& eventName, bool isAdded)> onDidChangeListener = WTF::Function<void(EventEmitter&, const Identifier& eventName, bool isAdded)>(nullptr);
 
+    // In Node.js, that also removes the 'newListener' listeners that the runtime has added.
+    bool didRemoveAllNewListeners = false;
+
     unsigned getMaxListeners() const { return m_maxListeners; };
 
     void setMaxListeners(unsigned count);

@@ -12,7 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "fs";
-import { bunEnv, bunExe, bunRun, isWindows, MAX_PATH_BYTES, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, bunRun, fakeNodeRun, isWindows, MAX_PATH_BYTES, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
 
@@ -76,6 +76,25 @@ describe("transpiler cache", () => {
     expect(newCacheCount()).toBe(1);
     expect(await bunRun(join(temp_dir, "a.js"), env)).toSpawn("a");
     expect(newCacheCount()).toBe(0);
+  });
+  test.each([
+    ["bun", "node"],
+    ["bun", "a worker of node"],
+    ["node", "a worker of node"],
+  ] as const)("the entry of %s is not overwritten by %s", async (first, second) => {
+    writeFileSync(join(temp_dir, "a.js"), dummyFile(50 * 1024, "1", "a"));
+    writeFileSync(join(temp_dir, "b.js"), `new Worker("./a.js");`);
+    const run = {
+      "bun": () => bunRun(join(temp_dir, "a.js"), env),
+      "node": () => fakeNodeRun(temp_dir, "a.js", env),
+      "a worker of node": () => fakeNodeRun(temp_dir, "b.js", env),
+    };
+    expect((await run[first]()).stdout).toBe("a");
+    expect(newCacheCount()).toBe(1);
+    const entry = join(cache_dir, readdirSync(cache_dir)[0]);
+    const contents = readFileSync(entry);
+    expect((await run[second]()).stdout).toBe("a");
+    expect(readFileSync(entry)).toEqual(contents);
   });
   test("works with empty files", async () => {
     writeFileSync(join(temp_dir, "a.js"), "//" + "a".repeat(50 * 1024 * 1.5));

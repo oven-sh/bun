@@ -20,7 +20,10 @@ int32_t Int32::Value() const
 
 uint32_t Uint32::Value() const
 {
-    return JSC::toUInt32(localToJSValue().asNumber());
+    JSC::JSValue value = localToJSValue();
+    if (value.isInt32()) [[likely]]
+        return static_cast<uint32_t>(value.asInt32());
+    return JSC::toUInt32(value.asNumber());
 }
 
 Local<Integer> Integer::New(Isolate* isolate, int32_t value)

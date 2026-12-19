@@ -235,8 +235,9 @@ JSC::JSValue FunctionTemplate::invokeCallback(JSC::JSGlobalObject* globalObject,
     slot(Info::kReceiverIndex) = thisObject.tagged();
 
     for (size_t i = 0; i < argc; i++) {
-        Local<Value> argValue = handles->createLocal<Value>(vm, args.at(i));
-        slot(Info::kFirstJSArgumentIndex + i) = argValue.tagged();
+        JSValue arg = args.at(i);
+        // A Smi points at nothing, so it needs no handle.
+        slot(Info::kFirstJSArgumentIndex + i) = arg.isInt32() ? TaggedPointer(arg.asInt32()) : handles->createLocal<Value>(vm, arg).tagged();
     }
 
     // The FunctionCallbackInfo object is a view located at the argc slot

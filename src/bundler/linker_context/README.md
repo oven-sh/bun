@@ -447,7 +447,7 @@ This function is the foundation of Bun's module compatibility system, ensuring t
 
 #### `wrapSharedCommonJS.rs`
 
-**Purpose**: With code splitting, gives a lifted CommonJS file an `__esm` wrapper when its shared chunk would run it ahead of an entry point's earlier imports. The file is still tree-shaken. It gets no wrapper where that would put it behind shared code that the source runs after it.
+**Purpose**: With code splitting, gives a lifted CommonJS file an `__esm` wrapper when its shared chunk would run it ahead of an entry point's earlier imports. The file is still tree-shaken. It gets no wrapper where that would put it behind shared code that the source runs after it, or behind a top-level await.
 
 #### `doStep5.rs`
 

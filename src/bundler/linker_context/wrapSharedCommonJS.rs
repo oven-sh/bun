@@ -26,6 +26,8 @@ enum Step {
     Own,
     /// Code that runs ahead of that chunk.
     Shared,
+    /// A top-level await. The imports below it do not wait for it, but the call of a wrapper would.
+    Await,
 }
 
 pub(crate) fn wrap_shared_commonjs(c: &mut LinkerContext) {
@@ -99,11 +101,11 @@ fn files_to_wrap(c: &LinkerContext) -> FxHashSet<IndexInt> {
         })
         .collect();
 
-    // The candidates behind own code and those ahead of shared code, and the neighbors of each in some entry point.
+    // The candidates behind own code and those that a wrapper would run too late, and the neighbors of each in some entry point.
     let (mut too_early, mut must_stay) = (Vec::new(), Vec::new());
     let (mut next, mut previous) = (Neighbors::default(), Neighbors::default());
     for entry_point in entry_points {
-        let (mut own_code_ran, mut last) = (false, None);
+        let (mut own_code_ran, mut has_awaited, mut last) = (false, false, None);
         let mut visited: FxHashSet<IndexInt> = FxHashSet::default();
         let mut stack = vec![Step::Enter {
             file: entry_point,
@@ -114,6 +116,10 @@ fn files_to_wrap(c: &LinkerContext) -> FxHashSet<IndexInt> {
                 Step::Enter { file, importer } => (file, importer),
                 Step::Own => {
                     own_code_ran = true;
+                    continue;
+                }
+                Step::Await => {
+                    has_awaited = true;
                     continue;
                 }
                 Step::Shared => {
@@ -134,6 +140,7 @@ fn files_to_wrap(c: &LinkerContext) -> FxHashSet<IndexInt> {
             }
             if candidates.contains(&file) {
                 too_early.extend(own_code_ran.then_some(file));
+                must_stay.extend(has_awaited.then_some(file));
                 if let Some(last) = last.replace(file) {
                     next.entry(last).or_default().push(file);
                     previous.entry(file).or_default().push(last);
@@ -141,6 +148,9 @@ fn files_to_wrap(c: &LinkerContext) -> FxHashSet<IndexInt> {
                 continue;
             }
 
+            if c.graph.meta.items_flags()[file as usize].is_async_or_has_async_dependency {
+                stack.push(Step::Await);
+            }
             let parts = &all_parts[file as usize];
             // JSON, CSS and the like run no code.
             let is_data =

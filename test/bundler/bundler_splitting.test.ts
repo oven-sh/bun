@@ -272,6 +272,33 @@ describe("bundler", () => {
     run: { file: "/out/a.js", stdout: "own\nundefined\ntrue" },
   });
 
+  // Each of these prints "other", which the source runs after "lib".
+  for (const [name, imports] of Object.entries({
+    TopLevelAwait: `import "./wait.js"; import "./lib.cjs";`,
+    ExternalModule: `import "./lib.cjs"; import "ext";`,
+    SharedImporter: `import "./lib.cjs"; import "./importer.js"; console.log("other");`,
+  })) {
+    itBundled(`splitting/SharedLiftedCommonJSHasNoWrapperWith${name}`, {
+      files: {
+        "/a.js": `import "./setup.js"; ${imports}`,
+        "/b.js": name === "SharedImporter" ? imports : `import "./lib.cjs";`,
+        "/setup.js": `globalThis.config = 1;`,
+        "/wait.js": `await 0; console.log("other");`,
+        "/importer.js": `import "./lib.cjs";`,
+        "/lib.cjs": `console.log("lib"); exports.value = 1;`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      external: ["ext"],
+      splitting: true,
+      outdir: "/out",
+      runtimeFiles: { "/node_modules/ext/index.js": `console.log("other"); export {};` },
+      onAfterBundle(api) {
+        for (const file of readdirSync(api.outdir)) api.expectFile(`/out/${file}`).not.toContain("init_lib");
+      },
+      run: { file: "/out/a.js", stdout: "lib\nother" },
+    });
+  }
+
   // Each entry point imports these files, and `runsInOrder` runs them in that order.
   for (const [name, { a, b, runsInOrder, isWrapped }] of Object.entries({
     RunsAfterWrappedFile: { a: "wrapped.cjs one.cjs", b: "one.cjs", runsInOrder: "ab", isWrapped: true },

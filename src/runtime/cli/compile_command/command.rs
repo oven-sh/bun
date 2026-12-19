@@ -85,6 +85,7 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
         ctx,
         configuration,
         &event_loop,
+        None,
         CompileProduct::Executable {
             outfile: &location.outfile,
         },
@@ -133,6 +134,8 @@ pub(crate) fn compile_from_context(
         ctx,
         configuration,
         &event_loop,
+        // `bun check --aot`, `bun run --aot` and `bun test --aot` do not read the list of bunfig.toml.
+        None,
         product,
         Fd::cwd(),
         RequestOrigin::BuildFlag,

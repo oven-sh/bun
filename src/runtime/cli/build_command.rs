@@ -758,6 +758,7 @@ impl BuildCommand {
                 this_transpiler,
                 arena,
                 &event_loop,
+                None,
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,

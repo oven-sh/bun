@@ -11,6 +11,7 @@ use crate::cli::build_command::{name_of_program_file, refuse_fast_refresh_in_pro
 use crate::cli::command::Context;
 use crate::cli::run_compiled;
 use bun_aot::report::build_rows::write_note_row;
+use bun_bundler::aot::PluginSetup;
 use bun_bundler::aot::expand_entry_points;
 use bun_bundler::options;
 use bun_bundler::transpiler::Transpiler;
@@ -620,6 +621,7 @@ pub(super) fn request_from_context<'r, 'a>(
     ctx: &'r mut ContextData,
     configuration: Configuration<'a>,
     event_loop: &'a AnyEventLoop,
+    plugins: Option<PluginSetup<'a>>,
     product: CompileProduct<'r>,
     root_dir: Fd,
     origin: RequestOrigin,
@@ -648,7 +650,7 @@ pub(super) fn request_from_context<'r, 'a>(
             arena,
             event_loop,
             worker_pool: None,
-            plugins: None,
+            plugins,
             file_map: run_compiled::files_in_memory(),
         }),
         executable: ExecutableSettings {

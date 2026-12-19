@@ -427,9 +427,9 @@ public:
     }
 
     /* The GOAWAY that says where we stopped. At most one goes out. */
-    inline void writeGoaway(http2::ErrorCode code);
+    NEVER_INLINE void writeGoaway(http2::ErrorCode code);
     /* The first GOAWAY of a graceful stop. The ACK of its PING tells us the peer has seen it. */
-    inline void writeGoawayNotice();
+    NEVER_INLINE void writeGoawayNotice();
 
     inline uint32_t maxHeaderListSize();
     inline void writeHeaderBlock(Http2Response *stream, bool endStream);
@@ -1548,8 +1548,10 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
         return streamError(streamId, nullptr, http2::ERR_REFUSED_STREAM);
     }
     lastProcessedStreamId = streamId;
-    /* Adopted after the stop: this is its one stream. A connection in Notice keeps taking streams. */
-    if (ctx->stopping && goaway == Goaway::None) writeGoaway(http2::ERR_NO_ERROR);
+    if (ctx->stopping) [[unlikely]] {
+        /* Adopted after the stop: this is its one stream. A connection in Notice keeps taking streams. */
+        if (goaway == Goaway::None) writeGoaway(http2::ERR_NO_ERROR);
+    }
     if (tooLarge) {
         Http2Response *stream = openStream(streamId);
         stream->remoteClosed = endStream;

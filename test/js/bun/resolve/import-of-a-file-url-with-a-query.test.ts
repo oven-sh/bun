@@ -43,6 +43,29 @@ async function run(
   return JSON.parse(stdout.replaceAll(root, "<root>"));
 }
 
+// TODO: remove. On Windows 2019 the first import() of a run took more than 5 s three times, and this shows what it waited for.
+const timing = `
+  import { afterAll } from "bun:test";
+  import { freemem } from "os";
+  const steps = [];
+  const step = name => {
+    const { userCPUTime, systemCPUTime, majorPageFault, minorPageFault, fsRead } = process.resourceUsage();
+    steps.push({
+      name,
+      ms: Math.round(performance.now()),
+      cpu: Math.round((userCPUTime + systemCPUTime) / 1000),
+      pageFaults: majorPageFault + minorPageFault,
+      fsRead,
+      freeMB: Math.round(freemem() / 2 ** 20),
+    });
+  };
+  step("file");
+  afterAll(() => {
+    step("end");
+    if (steps.at(-1).ms - steps[0].ms > 2000) for (const entry of steps) console.error(JSON.stringify(entry));
+  });
+`;
+
 // A Bun built with --hardened=on only runs compiled code that is part of an executable, and no code from disk beside it.
 const flagsOfTestRuns: string[][] = isHardened ? [[]] : [[], ["--aot"]];
 const eachTestRun = test.each(flagsOfTestRuns.map(flags => [flags]));
@@ -387,13 +410,19 @@ describe.concurrent("import of a file URL with a query", () => {
       "mock.test.mjs": `
         import { expect, mock, test } from "bun:test";
         import { pathToFileURL } from "url";
+        ${timing}
         mock.module("./gone.svg", () => ({ default: "gone" }));
         mock.module("./module.mjs", () => ({ default: "module" }));
         mock.module("./gone.svg?raw", () => ({ default: "raw" }));
         test.each(["gone.svg", "module.mjs"])("%s", async file => {
           const path = import.meta.dirname + "/" + file;
           const url = pathToFileURL(path).href;
-          const load = async specifier => (await import(specifier)).default;
+          const load = async specifier => {
+            const { default: value } = await import(specifier);
+            step(specifier.slice(-20));
+            return value;
+          };
+          step("test");
           const name = file.split(".")[0];
           for (const specifier of ["./" + file, path, url]) {
             expect([await load(specifier), await load(specifier + "?react")]).toEqual([name, name]);
@@ -426,6 +455,7 @@ describe.concurrent("import of a file URL with a query", () => {
       "mock.test.mjs": `
         import { expect, mock, test } from "bun:test";
         import { join } from "path";
+        ${timing}
         const slash = file => import.meta.dirname + "/" + file;
         const joined = file => join(import.meta.dirname, file);
         mock.module("./gone.svg", () => ({ default: "gone" }));
@@ -433,7 +463,12 @@ describe.concurrent("import of a file URL with a query", () => {
         mock.module(slash("slash.svg"), () => ({ default: "slash" }));
         mock.module(joined("joined.svg"), () => ({ default: "joined" }));
         test.each(["gone.svg", "module.mjs", "slash.svg", "joined.svg"])("%s", async file => {
-          const load = async specifier => (await import(specifier)).default;
+          const load = async specifier => {
+            const { default: value } = await import(specifier);
+            step(specifier.slice(-20));
+            return value;
+          };
+          step("test");
           const name = file.split(".")[0];
           for (const path of [slash(file), joined(file)]) {
             expect([await load(path), await load(path + "?react"), await load(path + "?a/b")]).toEqual([name, name, name]);

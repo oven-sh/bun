@@ -5,6 +5,7 @@ ARG BUN_VERSION=latest
 
 # The signing key is inlined so that a keyserver outage cannot fail the build.
 # --assert-signer fails if --output is the signature's name without ".asc", hence ".verified.txt".
+# --http1.1 makes curl retry on a new connection. Over HTTP/2, curl 8.14 sends the retry into the connection that stalled.
 RUN apk --no-cache add ca-certificates curl gpg gpg-agent unzip \
     && arch="$(apk --print-arch)" \
     && case "${arch##*-}" in \
@@ -25,6 +26,7 @@ RUN apk --no-cache add ca-certificates curl gpg gpg-agent unzip \
     && curl "https://github.com/oven-sh/bun/releases/$release/bun-linux-$build.zip" \
       -fsSLO \
       --compressed \
+      --http1.1 \
       --connect-timeout 10 \
       --speed-limit 1 \
       --speed-time 30 \
@@ -48,6 +50,7 @@ RUN apk --no-cache add ca-certificates curl gpg gpg-agent unzip \
     && curl "https://github.com/oven-sh/bun/releases/$release/SHASUMS256.txt.asc" \
       -fsSLO \
       --compressed \
+      --http1.1 \
       --connect-timeout 10 \
       --speed-limit 1 \
       --speed-time 30 \

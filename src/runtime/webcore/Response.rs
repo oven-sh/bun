@@ -955,10 +955,10 @@ impl Response {
             if body.is_undefined_or_null() {
                 break 'brk Body::new(BodyValue::Null);
             }
-            Body::new(BodyValue::extract(global_this, body, &mut extracted)?)
+            super::body::extract(global_this, body, &mut extracted)?
         };
         // Nothing sends the body of a null body status, so it has no type.
-        if HTTPStatusText::is_null_body(init.status_code) {
+        if extracted != ExtractedType::None && HTTPStatusText::is_null_body(init.status_code) {
             extracted = ExtractedType::None;
         }
 

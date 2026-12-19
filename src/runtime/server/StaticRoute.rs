@@ -207,7 +207,7 @@ impl StaticRoute {
             // Consuming the body left a plain `Blob` behind, which no longer implies
             // the `text/plain` a string body carried. Record it on the response's own
             // headers so re-registering the same `Response` serves the same type.
-            // A route sends `MimeType::TEXT` for a string. The header list takes that spelling, and not the one it was still to take.
+            // It replaces the type that the headers were still to take: a route sends `MimeType::TEXT`.
             let owed = response.take_owed_content_type();
             if was_string || owed != ExtractedType::None {
                 let text_mime = bun_http_types::MimeType::TEXT;

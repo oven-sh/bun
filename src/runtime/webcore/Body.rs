@@ -1298,8 +1298,13 @@ impl Value {
 // ────────────────────────────────────────────────────────────────────────────
 
 // https://github.com/WebKit/webkit/blob/main/Source/WebCore/Modules/fetch/FetchBody.cpp#L45
-pub(crate) fn extract(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Body> {
-    let body_value = Value::from_js(global_this, value)?;
+/// As [`Value::extract`].
+pub(crate) fn extract(
+    global_this: &JSGlobalObject,
+    value: JSValue,
+    extracted: &mut ExtractedType,
+) -> JsResult<Body> {
+    let body_value = Value::extract(global_this, value, extracted)?;
     Ok(Body::new(body_value))
 }
 

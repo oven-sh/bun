@@ -256,7 +256,8 @@ impl HTMLRewriter {
                 status_code: 200,
                 ..Default::default()
             },
-            webcore::body::extract(cx.global(), input)?,
+            // The result is a string or bytes, which has no header list.
+            webcore::body::extract(cx.global(), input, &mut Default::default())?,
             BunString::EMPTY,
             false,
         ));

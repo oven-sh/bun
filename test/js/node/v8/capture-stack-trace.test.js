@@ -24,6 +24,208 @@ test("Regular .stack", () => {
   expect(err.stack).toMatch(/at new Foo/);
 });
 
+// https://github.com/oven-sh/bun/issues/4323
+// None of these methods ends in a call: a strict tail call has no frame.
+test("Error.stack names the class that declares a method", async () => {
+  function stackHere() {
+    const { stack } = new Error("here");
+    return stack;
+  }
+  const frame = line => line.trim().replace(/ \(.*$/, "");
+  // The frame that called stackHere().
+  const caller = stack => frame(stack.split("\n")[2]);
+
+  class Page {
+    method() {
+      const stack = stackHere();
+      return stack;
+    }
+    static make() {
+      const stack = stackHere();
+      return stack;
+    }
+    #secret() {
+      const stack = stackHere();
+      return stack;
+    }
+    callSecret() {
+      const stack = this.#secret();
+      return stack;
+    }
+    PageAction() {
+      const stack = stackHere();
+      return stack;
+    }
+    Page() {
+      const stack = stackHere();
+      return stack;
+    }
+    "Page.dotted"() {
+      const stack = stackHere();
+      return stack;
+    }
+    async goto() {
+      return await stackHere();
+    }
+    async afterAwait() {
+      await 1;
+      const stack = stackHere();
+      return stack;
+    }
+    async awaiting() {
+      const stack = await this.afterAwait();
+      return stack;
+    }
+    *generate() {
+      yield stackHere();
+    }
+    async *generateAsync() {
+      yield stackHere();
+    }
+    nested() {
+      function inner() {
+        const stack = stackHere();
+        return stack;
+      }
+      const stack = inner();
+      return stack;
+    }
+  }
+  const Assigned = class {
+    method() {
+      const stack = stackHere();
+      return stack;
+    }
+  };
+
+  expect({
+    method: caller(new Page().method()),
+    static: caller(Page.make()),
+    private: caller(new Page().callSecret()),
+    startsWithClassName: caller(new Page().PageAction()),
+    sameAsClassName: caller(new Page().Page()),
+    notAnIdentifier: caller(new Page()["Page.dotted"]()),
+    async: caller(await new Page().goto()),
+    afterAwait: caller(await new Page().afterAwait()),
+    awaiting: (await new Page().awaiting()).split("\n").slice(2, 4).map(frame),
+    generator: caller(new Page().generate().next().value),
+    asyncGenerator: caller((await new Page().generateAsync().next()).value),
+    nested: new Page().nested().split("\n").slice(2, 4).map(frame),
+    assigned: caller(new Assigned().method()),
+  }).toEqual({
+    method: "at Page.method",
+    static: "at Page.make",
+    // As in Node.js: the class is there when the function's name is an identifier other than the class's name.
+    private: "at #secret",
+    startsWithClassName: "at Page.PageAction",
+    sameAsClassName: "at Page",
+    notAnIdentifier: "at Page.dotted",
+    async: "at Page.goto",
+    afterAwait: "at Page.afterAwait",
+    awaiting: ["at Page.afterAwait", "at async Page.awaiting"],
+    generator: "at Page.generate",
+    asyncGenerator: "at Page.generateAsync",
+    // A function inside a method is not a method.
+    nested: ["at inner", "at Page.nested"],
+    assigned: "at Assigned.method",
+  });
+});
+
+test("CallSite names the class that declares a method", () => {
+  class Page {
+    goto() {
+      Error.prepareStackTrace = (error, callSites) => callSites;
+      const callSites = new Error("here").stack;
+      Error.prepareStackTrace = origPrepareStackTrace;
+      return callSites;
+    }
+    PageAction() {
+      const callSites = this.goto();
+      return callSites;
+    }
+    Page() {
+      const callSites = this.goto();
+      return callSites;
+    }
+  }
+  const summary = callSite => ({
+    typeName: callSite.getTypeName(),
+    functionName: callSite.getFunctionName(),
+    string: callSite.toString().replace(/ \(.*$/, ""),
+  });
+  expect({
+    goto: summary(new Page().goto()[0]),
+    startsWithClassName: summary(new Page().PageAction()[1]),
+    sameAsClassName: summary(new Page().Page()[1]),
+  }).toEqual({
+    goto: { typeName: "Page", functionName: "goto", string: "Page.goto" },
+    startsWithClassName: { typeName: "Page", functionName: "PageAction", string: "Page.PageAction" },
+    sameAsClassName: { typeName: "Page", functionName: "Page", string: "Page" },
+  });
+});
+
+test.concurrent("Error.stack names the class of a method that comes from the compile cache", async () => {
+  using dir = tempDir("stack-class-name-compile-cache", {
+    "main.js": `
+      function stackHere() {
+        const { stack } = new Error("here");
+        return stack;
+      }
+      const frame = line => line.trim().replace(/ \\(.*$/, "");
+      class Page {
+        method() {
+          const stack = stackHere();
+          return stack;
+        }
+        async goto() {
+          return await stackHere();
+        }
+        async afterAwait() {
+          await 1;
+          const stack = stackHere();
+          return stack;
+        }
+        async awaiting() {
+          const stack = await this.afterAwait();
+          return stack;
+        }
+      }
+      (async () => {
+        const page = new Page();
+        // [0] is the message and [1] is stackHere().
+        const frames = stack => stack.split("\\n").map(frame);
+        console.log(
+          JSON.stringify({
+            method: frames(page.method())[2],
+            async: frames(await page.goto())[2],
+            awaiting: frames(await page.awaiting()).slice(2, 4),
+          }),
+        );
+      })();
+    `,
+  });
+  const env = { ...bunEnv, NODE_COMPILE_CACHE: String(dir) + "/cache", NODE_DEBUG_NATIVE: "COMPILE_CACHE" };
+  const expected = {
+    method: "at Page.method",
+    async: "at Page.goto",
+    awaiting: ["at Page.afterAwait", "at async Page.awaiting"],
+  };
+  {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(JSON.parse(stdout), stderr).toEqual(expected);
+    expect(exitCode).toBe(0);
+  }
+  {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(JSON.parse(stdout), stderr).toEqual(expected);
+    // This run read main.js out of the cache instead of parsing it.
+    expect(stderr).toContain("was accepted");
+    expect(exitCode).toBe(0);
+  }
+});
+
 test("throw inside Error.prepareStackTrace doesnt crash", () => {
   Error.prepareStackTrace = function (err, stack) {
     Error.prepareStackTrace = null;
@@ -1986,7 +2188,7 @@ test.concurrent("a stack that a collection materializes reads the same as one ma
     "created in a function whose name is a getter": row("Error: boom", ["at original"]),
     "created in a bound function": row("Error: boom", ["at target"]),
     "created in a method": row("Error: boom", ["at method"]),
-    "created in a static method": row("Error: boom", ["at make"]),
+    "created in a static method": row("Error: boom", ["at Factory.make"]),
     "created in an arrow function": row("Error: boom", ["at arrow"]),
   };
   expect(JSON.parse(stdout)).toEqual(expectedRows);

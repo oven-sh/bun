@@ -454,6 +454,10 @@ WTF::String formatStackTrace(
             if (frame.isAsyncFrame()) {
                 sb.append("async "_s);
             }
+            if (WTF::String className = Zig::declaringClassName(frame); Zig::printsDeclaringClassName(className, functionName)) {
+                sb.append(className);
+                sb.append('.');
+            }
             sb.append(functionName);
             sb.append(" ("_s);
         }

@@ -86,6 +86,8 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     }
 
     m_functionName.set(vm, this, stackFrame.functionName());
+    if (WTF::String className = Zig::declaringClassName(frame); !className.isEmpty())
+        m_typeName.set(vm, this, JSC::jsString(vm, className));
     m_sourceURL.set(vm, this, stackFrame.sourceURL());
     m_sourceID = stackFrame.sourceID();
 #if ENABLE(AOT)
@@ -123,6 +125,7 @@ void CallSite::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisCallSite->m_function);
     visitor.append(thisCallSite->m_functionName);
     visitor.append(thisCallSite->m_sourceURL);
+    visitor.append(thisCallSite->m_typeName);
 }
 JSC_DEFINE_HOST_FUNCTION(nativeFrameForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
@@ -139,10 +142,6 @@ JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject)
 void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue thisValue = jsUndefined();
-    if (m_thisValue) {
-        thisValue = m_thisValue.get();
-    }
 
     JSString* myFunctionName = functionName().toStringOrNull(globalObject);
     RETURN_IF_EXCEPTION(scope, );
@@ -166,14 +165,10 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
             sb.append("new "_s);
         }
 
-        if (auto* object = thisValue.getObject()) {
-            auto topExceptionScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-            auto className = object->calculatedClassName(object);
-            if (topExceptionScope.exception()) {
-                (void)topExceptionScope.tryClearException();
-            }
-
-            if (className.length() > 0) {
+        if (JSString* myTypeName = typeName()) {
+            String className = myTypeName->getString(globalObject);
+            RETURN_IF_EXCEPTION(scope, );
+            if (Zig::printsDeclaringClassName(className, functionName)) {
                 sb.append(className);
                 sb.append('.');
             }

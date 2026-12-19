@@ -37,6 +37,8 @@ private:
     JSC::WriteBarrier<JSC::Unknown> m_function;
     JSC::WriteBarrier<JSC::Unknown> m_functionName;
     JSC::WriteBarrier<JSC::Unknown> m_sourceURL;
+    // Zig::declaringClassName() of the frame, or null.
+    JSC::WriteBarrier<JSC::JSString> m_typeName;
     OrdinalNumber m_lineNumber;
     OrdinalNumber m_columnNumber;
     intptr_t m_sourceID;
@@ -74,6 +76,7 @@ public:
     JSC::JSValue thisValue() const { return m_thisValue.get(); }
     JSC::JSValue function() const { return m_function.get(); }
     JSC::JSValue functionName() const { return m_functionName.get(); }
+    JSC::JSString* typeName() const { return m_typeName.get(); }
     JSC::JSValue sourceURL() const { return m_sourceURL.get(); }
     OrdinalNumber lineNumber() const { return m_lineNumber; }
     OrdinalNumber columnNumber() const { return m_columnNumber; }

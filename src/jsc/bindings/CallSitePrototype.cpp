@@ -101,10 +101,12 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetThis, (JSGlobalObject * globalObjec
     return JSC::JSValue::encode(callSite->thisValue());
 }
 
-// TODO: doesn't get class name
+// A frame has no receiver: the class of a method is the one that declares it, and any other frame's type is that of `undefined`.
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetTypeName, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
+    if (JSC::JSString* typeName = callSite->typeName())
+        return JSC::JSValue::encode(typeName);
     return JSC::JSValue::encode(JSC::jsTypeStringForValue(globalObject, callSite->thisValue()));
 }
 

@@ -300,10 +300,10 @@ let runs = 0;
 export const call = memoize((n: number) => "memoized " + n + " in run " + ++runs);
 ${unused("secretOfMemoized")}`,
           "memoize.ts": `export default function memoize(compute: any, resolve?: any): any {
-  const memoized: any = function (...given: any[]) {
-    const key = resolve ? resolve(...given) : given[0];
+  const memoized: any = function (this: any, ...given: any[]) {
+    const key = resolve ? resolve.apply(this, given) : given[0];
     if (memoized.cache.has(key)) return memoized.cache.get(key);
-    const result = compute(...given);
+    const result = compute.apply(this, given);
     memoized.cache.set(key, result);
     return result;
   };

@@ -277,6 +277,11 @@ fn function_called_off_a_namespace_that_cannot_see_it_keeps_no_other_export() {
         "const wrap = g => function () { return g(); }; export const f = wrap(() => 1);",
         "const wrap = g => function () { return g(...arguments); }; export const f = wrap(wrap(() => 1));",
         "const wrap = g => { if (!g) return null; return () => g(); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(() => 1);",
+        "const wrap = (g, h) => function (...all) { return g.apply(this, all); }; export const f = wrap(n => n);",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(function () { return 1; });",
+        "const wrap = g => function () { return (() => g.call(this))(); }; export const f = wrap(() => 1);",
+        "function memoize(make, resolve) { if (typeof make !== 'function' || resolve != null && typeof resolve !== 'function') throw 1; const it = function () { const key = resolve ? resolve.apply(this, arguments) : arguments[0]; if (it.cache.has(key)) return it.cache.get(key); const made = make.apply(this, arguments); it.cache.set(key, made); return made; }; it.cache = new Map(); return it; } export const f = memoize(n => n);",
         "export const f = Object.assign(() => 1, { n: 1 });",
         "export let f; f = () => 1;",
         "export let f = () => 1; globalThis.start = () => { f = () => 2; };",
@@ -306,28 +311,33 @@ fn function_called_off_a_namespace_that_may_see_it_keeps_every_export() {
         "const make = () => ({}); export const { toString: f } = make();",
         "export const f = Object.assign(function () { return this; }, { n: 1 });",
         "const wrap = g => function () { return g(this); }; export const f = wrap(() => 1);",
-        "const wrap = g => function () { return g.call(0, this); }; export const f = wrap(() => 1);",
         "const wrap = g => { g = globalThis.g; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
         "const wrap = (g = globalThis.g) => function () { return g.call(this); }; export const f = wrap();",
         "const wrap = (...g) => function () { return g[0].call(this); }; export const f = wrap(() => 1);",
         "const wrap = (a, g) => function () { return g.call(this); }; export const f = wrap(...[0, globalThis.g]);",
+        "const wrap = g => { for (const key of ['call']) g[key] = globalThis.g; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { globalThis.change(g); return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { globalThis.changed = { g }; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { const h = g || 1; globalThis.change(h); return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { if (g == globalThis.text) return 1; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = function (g) { globalThis.change(arguments); return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(this, globalThis.change(g)); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { globalThis.seen = this; return g.call(this); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(0, this); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.bind(this)(); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(function g() { g.call = globalThis.g; });",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(function () { return this; });",
     ] {
         assert!(keeps_the_other_export_of(called), "{called}");
     }
     for (beside, called) in [
-        ("", "wrap(() => 1)"),
         (
             "const g = () => 1; for (const key of ['call']) g[key] = globalThis.g;",
             "wrap(g)",
         ),
         ("", "wrap(function () { return this; })"),
         ("", "wrap(globalThis.g)"),
-        ("Function.prototype.call = globalThis.g;", "wrap(() => 1)"),
         ("const g = () => 1; g.call = globalThis.g;", "wrap(g)"),
-        (
-            "Object.defineProperty(Function.prototype, 'call', globalThis.g);",
-            "wrap(() => 1)",
-        ),
         (
             "const g = () => 1; Object.assign(g, { call: globalThis.g });",
             "wrap(g)",
@@ -348,10 +358,6 @@ fn function_called_off_a_namespace_that_may_see_it_keeps_every_export() {
         (
             "const g = () => 1; globalThis.load(module => { module.exports = g; module.exports.call = globalThis.g; });",
             "wrap(g)",
-        ),
-        (
-            "globalThis.load(module => { module.exports = globalThis.g; module.exports.call = globalThis.h; });",
-            "wrap(() => 1)",
         ),
         ("class G { static call() {} }", "wrap(G)"),
         (

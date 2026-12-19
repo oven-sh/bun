@@ -506,6 +506,12 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     reason: "an export of `node:module`: the module that the name is read off is asked next",
   },
   {
+    paths: /^src\/aot\/compile\/program_reach\/receivers\.rs$/,
+    lines: /^Some\(\(function, MemberKey::Name\(known::call \| known::apply\)\)\) => Some\(function\),$/,
+    reason:
+      "a member of a function in hand: it is written in the call of the wrapper, and nothing but the wrapper gets hold of it, so `call` and `apply` are the language's",
+  },
+  {
     paths: /^src\/aot\/load\/contents\/held_requires\.rs$/,
     lines:
       /^let Some\(\(object, MemberKey::Name\(known::require\)\)\) = |obj == value && name == known::bind =>|^Some\(\(function, MemberKey::Name\(known::call\)\)\) => \{$|properties\.any\(\|it\| matches!\(it\.key, PropKey::Name\(known::createRequire\)\)\)$/,

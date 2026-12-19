@@ -3,16 +3,17 @@
 
 use core::cell::Cell;
 
-use bun_sema::atom::Atom;
+use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
     Binding, BindingInitializer, BindingKind, BindingStability, Bound, Decl, FunctionFlags, Parent,
     PatParent, SymbolId, SymbolStore,
 };
+use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
-    BinOp, CallId, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind, IdList, PatKind, PropKey,
-    PropKind, StmtId, StmtKind,
+    BinOp, CallId, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind, IdList, MemberKey, PatKind,
+    PropKey, PropKind, StmtId, StmtKind, UnOp,
 };
-use bun_sema::module_format::{ThisPositions, evaluates_own_this};
+use bun_sema::module_format::{ThisPositions, evaluates_own_this, list_own_this};
 use bun_sema::program::{FileId, Sym};
 
 use super::{Walk, find_stable_function};
@@ -52,6 +53,90 @@ fn has_no_initializer(hir: &File<'_>, bound: &Bound<'_>, variable: SymbolId) -> 
     }
 }
 
+/// The `f` of `f.call` and `f.apply`.
+fn find_function_called_through(hir: &File<'_>, method: ExprId) -> Option<ExprId> {
+    match hir.member_key(method) {
+        Some((function, MemberKey::Name(known::call | known::apply))) => Some(function),
+        _ => None,
+    }
+}
+
+/// The `f` of `f.call(this, ..)` and `f.apply(this, ..)`.
+fn find_function_given_this(hir: &File<'_>, bound: &Bound<'_>, this: ExprId) -> Option<ExprId> {
+    let passed = bound.outermost_type_assertion(hir, this);
+    let Parent::Expr(around) = bound.parent_of_expr(passed) else {
+        return None;
+    };
+    let ExprKind::Call(call) = hir[around].kind else {
+        return None;
+    };
+    if hir.ids(hir[call].args).next() != Some(passed) {
+        return None;
+    }
+    let method = hir.skip_type_assertions(hir[call].callee);
+    find_function_called_through(hir, method).map(|function| hir.skip_type_assertions(function))
+}
+
+/// Whether `function` does nothing with the value of `parameter` but call it and test it, so that nothing else gets
+/// hold of the value and stores a `call` on it.
+fn is_only_called(hir: &File<'_>, bound: &Bound<'_>, function: FnId, parameter: SymbolId) -> bool {
+    let mut stack = vec![TreeNode::Function(function)];
+    while let Some(node) = stack.pop() {
+        match node {
+            TreeNode::Function(inner) => {
+                let flags = bound.function_flags(inner);
+                if hir[inner].flags.contains(Flags::REPLACED_BODY)
+                    || flags.contains(FunctionFlags::HAS_DIRECT_EVAL)
+                    || inner == function && flags.contains(FunctionFlags::USES_ARGUMENTS)
+                {
+                    return false;
+                }
+            }
+            TreeNode::Expr(name)
+                if matches!(hir[name].kind, ExprKind::Ident(_))
+                    && bound.binding(name) == Binding::Symbol(parameter)
+                    && !is_called_or_tested(hir, bound, name) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        push_children(hir, node, &mut stack);
+    }
+    true
+}
+
+fn is_called_or_tested(hir: &File<'_>, bound: &Bound<'_>, name: ExprId) -> bool {
+    let value = bound.outermost_type_assertion(hir, name);
+    let around = match bound.parent_of_expr(value) {
+        Parent::Expr(around) => around,
+        Parent::Stmt(statement) => {
+            return matches!(hir[statement].kind, StmtKind::If { test, .. } if test == value);
+        }
+        _ => return false,
+    };
+    match hir[around].kind {
+        ExprKind::Call(call) => hir[call].callee == value,
+        ExprKind::Unary { op, .. } => matches!(op, UnOp::Typeof | UnOp::Not),
+        ExprKind::Cond { test, .. } => test == value,
+        ExprKind::Binary { op, left, right } => {
+            let other = if left == value { right } else { left };
+            match op {
+                BinOp::EqEqEq | BinOp::NotEqEq => true,
+                BinOp::EqEq | BinOp::NotEq => matches!(hir[other].kind, ExprKind::Null),
+                BinOp::And => left == value,
+                _ => false,
+            }
+        }
+        _ => {
+            let method = bound.outermost_type_assertion(hir, around);
+            find_function_called_through(hir, around) == Some(value)
+                && matches!(bound.parent_of_expr(method), Parent::Expr(outer)
+                    if matches!(hir[outer].kind, ExprKind::Call(call) if hir[call].callee == method))
+        }
+    }
+}
+
 impl Walk<'_, '_> {
     fn reads_this(&self, file: FileId, function: FnId) -> bool {
         let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
@@ -75,6 +160,69 @@ impl Walk<'_, '_> {
                     evaluates_own_this(hir, function, jsx_takes_this)
                 }
             }
+    }
+
+    /// `memoize(() => 1)` with `const memoize = f => function () { return f.call(this); }`: the function that is
+    /// returned passes its `this` to `f` alone, and `f` doesn't read it.
+    fn function_may_see_namespace(&self, place: Place<'_>, function: FnId) -> bool {
+        if !self.reads_this(place.file, function) {
+            return false;
+        }
+        let (hir, bound) = (
+            self.input.files.hir(place.file),
+            self.input.files.bound(place.file),
+        );
+        let flags = bound.function_flags(function);
+        // A test may replace `Function.prototype.call`.
+        if !self.input.makes_executable
+            || place.made_by.is_none()
+            || flags.contains(FunctionFlags::HAS_DIRECT_EVAL)
+            || self.input.files.analysis(place.file).jsx_takes_this()
+        {
+            return true;
+        }
+        let this = list_own_this(hir, function);
+        this.is_empty()
+            || this
+                .into_iter()
+                .any(|this| !self.is_passed_to_function_without_this(place, this))
+    }
+
+    fn is_passed_to_function_without_this(&self, place: Place<'_>, this: ExprId) -> bool {
+        let (hir, bound) = (
+            self.input.files.hir(place.file),
+            self.input.files.bound(place.file),
+        );
+        let Some(receiver) = find_function_given_this(hir, bound, this) else {
+            return false;
+        };
+        let Binding::Symbol(parameter) = bound.binding(receiver) else {
+            return false;
+        };
+        let Some((call, argument)) = self.find_argument(place, parameter) else {
+            return false;
+        };
+        match argument {
+            // `undefined` has no `call`.
+            Argument::LeftOut => true,
+            Argument::Given(value) => {
+                is_only_called(hir, bound, call.function, parameter)
+                    && self.is_new_function_without_this(call.written_at.file, value)
+            }
+            Argument::Unknown => false,
+        }
+    }
+
+    /// A function that is written in `value` itself, and that can't name itself.
+    fn is_new_function_without_this(&self, file: FileId, value: ExprId) -> bool {
+        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
+        let ExprKind::Fn(function) = hir[hir.skip_type_assertions(value)].kind else {
+            return false;
+        };
+        let names_itself = FunctionFlags::MENTIONS_OWN_NAME | FunctionFlags::USES_ARGUMENTS;
+        let is_arrow = hir.runtime_function_kind(function) == FnKind::Arrow;
+        (is_arrow || !bound.function_flags(function).intersects(names_itself))
+            && !self.reads_this(file, function)
     }
 
     pub(super) fn may_see_namespace(&self, called: Sym) -> bool {
@@ -113,7 +261,9 @@ impl Walk<'_, '_> {
             _ => return true,
         }
         match bound.binding_initializer(hir, variable) {
-            BindingInitializer::Function(function) => self.reads_this(place.file, function),
+            BindingInitializer::Function(function) => {
+                self.function_may_see_namespace(place, function)
+            }
             BindingInitializer::Expression(value) => {
                 self.value_may_see_namespace(place, value, steps)
             }
@@ -200,7 +350,7 @@ impl Walk<'_, '_> {
         let hir = self.input.files.hir(place.file);
         let value = hir.skip_type_assertions(value);
         match hir[value].kind {
-            ExprKind::Fn(function) => self.reads_this(place.file, function),
+            ExprKind::Fn(function) => self.function_may_see_namespace(place, function),
             ExprKind::Ident(_) => self.identifier_may_see_namespace(place, value, steps),
             ExprKind::Call(call) => self.result_may_see_namespace(place, call, steps),
             ExprKind::Cond { branches, .. } => {

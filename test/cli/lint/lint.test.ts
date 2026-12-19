@@ -8686,6 +8686,82 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       expect(positions).toEqual(rows.map(row => row[1]));
     });
 
+    describe("keeps a fix apart from the code around it", () => {
+      const configs = (rule: string, options?: string): [string, Record<string, string>][] => {
+        const level = options ? ["error", options] : "error";
+        const oxlintrc = { plugins: ["typescript"], categories: { correctness: "off" }, rules: { [rule]: level } };
+        return [
+          ["a bunfig.toml", { "bunfig.toml": `[lint.rules]\n"${rule}" = ${JSON.stringify(level)}\n` }],
+          ["an .oxlintrc.json", { ".oxlintrc.json": JSON.stringify(oxlintrc) }],
+        ];
+      };
+      const fix = async (config: Record<string, string>, rows: string[][]) => {
+        const file = (at: 0 | 1) => `${rows.map(it => it[at]).join("\n")}\nexport {}\n`;
+        const result = await lint({ ...config, "a.ts": file(0) }, ["--fix", "a.ts"], { reads: ["a.ts"] });
+        expect(result.files["a.ts"]).toBe(file(1));
+      };
+
+      // ESLint's fix writes `returna != b`. oxlint's starts with a `!`.
+      test.each(configs("no-unneeded-ternary").slice(0, 1))("no-unneeded-ternary, with %s", async (_, config) => {
+        await fix(config, [
+          ["function f1() { return(a == b) ? false : true }", "function f1() { return a != b }"],
+          ["function f2() { throw(a === b) ? false : true }", "function f2() { throw a !== b }"],
+          ["function* f3() { yield(a == b) ? false : true }", "function* f3() { yield a != b }"],
+          ["if (a) f(); else(a == b) ? false : true", "if (a) f(); else a != b"],
+          ["switch (a) { case(a == b) ? false : true: f() }", "switch (a) { case a != b: f() }"],
+          ["function f4() { return(a) ? false : true }", "function f4() { return!(a) }"],
+          ["function f5() { return (a == b) ? false : true }", "function f5() { return a != b }"],
+          ["const x1 = () => ({}.p == b) ? false : true", "const x1 = () => ({}.p != b)"],
+          ["const x2 = ({}.p == b) ? false : true", "const x2 = {}.p != b"],
+        ]);
+      });
+
+      // ESLint's and oxlint's fixes call, index or continue the line before.
+      test.each(configs("yoda"))("yoda, with %s", async (_, config) => {
+        await fix(config, [
+          ["const x1 = a\n0 === (b) && f()", "const x1 = a\n;(b) === 0 && f()"],
+          ["f()\nnull === [b][0] && f()", "f()\n;[b][0] === null && f()"],
+          ["f()\n0 === `${b}`.length && f()", "f()\n;`${b}`.length === 0 && f()"],
+          ["f()\n0 < -b && f()", "f()\n;-b > 0 && f()"],
+          ["f()\n0 === /b/.lastIndex && f()", "f()\n;/b/.lastIndex === 0 && f()"],
+          ["f();\n0 === (b) && f()", "f();\n(b) === 0 && f()"],
+          ["if (a)\n0 === (b) && f()", "if (a)\n(b) === 0 && f()"],
+          ["{ f() }\n0 === (b) && f()", "{ f() }\n(b) === 0 && f()"],
+          // It would start with a block.
+          ["f()\n0 === {}[a] && f()", "f()\n0 === {}[a] && f()"],
+          ["const x2 = () => 0 === {}[a] && f()", "const x2 = () => 0 === {}[a] && f()"],
+        ]);
+      });
+
+      // typescript-eslint's and oxlint's fixes put the arguments into the comment.
+      test.each(configs("typescript/consistent-generic-constructors"))(
+        "consistent-generic-constructors, with %s",
+        async (_, config) => {
+          await fix(config, [
+            ["const x1: // b\n  Map<string, B> = new Map(a)", "const x1 = new Map// b\n<string, B>(a)"],
+            ["const x2: /* b */ Map<string, B> = new Map(a)", "const x2 = new Map/* b */<string, B>(a)"],
+            ["const x3: Map<string, B> = new Map", "const x3 = new Map<string, B>()"],
+          ]);
+        },
+      );
+
+      test.each(configs("typescript/consistent-generic-constructors", "type-annotation"))(
+        "consistent-generic-constructors with type annotations, with %s",
+        async (_, config) => {
+          await fix(config, [
+            ["class C1 { p? = new Map<string, B>(a) }", "class C1 { p?: Map<string, B> = new Map(a) }"],
+            [
+              'class C2 { static "p"? = new Map<string, B>(a) }',
+              'class C2 { static "p"?: Map<string, B> = new Map(a) }',
+            ],
+            ["class C3 { [a]? = new Map<string, B>(a) }", "class C3 { [a]?: Map<string, B> = new Map(a) }"],
+            ["class C4 { [(a)] = new Map<string, B>(a) }", "class C4 { [(a)]: Map<string, B> = new Map(a) }"],
+            ["class C5 { p = new Map<string, B>(a) }", "class C5 { p: Map<string, B> = new Map(a) }"],
+          ]);
+        },
+      );
+    });
+
     describe("doesn't write fixes that cause a syntax error", () => {
       const warning = (rules: string, file: string) =>
         `warn: Fixes from ${rules} were not applied to ${file} because they would cause a syntax error`;

@@ -1,5 +1,9 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
+use bun_lint::utils::ast_utils::{continues_statement, is_start_of_expression_statement};
+use bun_lint::utils::ts_utils::{
+    is_start_of_arrow_function_body_needing_parentheses, is_start_of_expression_statement_needing_parentheses,
+};
 use bun_lint_oxlint::ast_util::get_inner_expression;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -210,6 +214,7 @@ fn oxlint_needs_spaces(source: &[u8], whole: Span, left: Expr, right: Expr) -> (
 }
 
 /// ESLint's `getFlippedString`: returns the text of the comparison `e` with its sides swapped and its operator flipped.
+/// Unlike ESLint's, it doesn't continue the statement before it. `None` if it would start with a block or a declaration.
 fn flipped_text<'a>(
     file: &'a File<'a>,
     e: Expr<'a>,
@@ -220,6 +225,14 @@ fn flipped_text<'a>(
     let (whole, operator) = (e.span(), e.operator_span()?);
     let (left_side, right_side) = (left, right);
     let (left, right) = (left.outer_span(), right.outer_span());
+    let first = file.first_token(right)?;
+    if is_start_of_expression_statement_needing_parentheses(e, &first)
+        || is_start_of_arrow_function_body_needing_parentheses(e, &first)
+    {
+        return None;
+    }
+    let needs_semicolon = is_start_of_expression_statement(e)
+        && file.token_before(e).is_some_and(|before| continues_statement(file, before, first));
     let needs_space_before = || {
         file.token_before(e).is_some_and(|before| {
             before.end() == whole.start
@@ -239,7 +252,7 @@ fn flipped_text<'a>(
     let space = |is_needed: bool| -> &'static [u8] { if is_needed { b" " } else { b"" } };
     Some(
         [
-            space(needs_space_before),
+            if needs_semicolon { b";" } else { space(needs_space_before) },
             file.slice(Span::new(right.start, whole.end)),
             file.slice(left.between(operator)),
             bin_op_text(flipped).as_bytes(),

@@ -11,8 +11,9 @@ use bun_lint::types::utils::{
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
 use bun_lint::utils::ast_utils::{
-    TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
-    is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon, semicolon_in_place_of_type,
+    UNARY_PRECEDENCE, get_binary_operator_precedence, get_precedence,
+    is_member_expression, is_start_of_expression_statement, joins_token_before, needs_preceding_semicolon,
+    semicolon_in_place_of_type,
 };
 use bun_lint::utils::estree_compat::get_node_by_range_index;
 use bun_lint::utils::ts_utils::{
@@ -1136,12 +1137,6 @@ fn parentheses_are_needed(node: Expr, operand: Expr) -> bool {
         || would_compare_type_arguments(node, operand)
         || starts_with_operand_of_as(operand) && get_binary_operator_precedence(BinOp::Lt) <= highest
         || ends_with_type(operand) && matches!(node.parent(), Node::Expr(it) if it.tag() == ExprTag::Binary)
-}
-
-/// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
-fn joins_token_before<'a>(node: Expr<'a>, first: impl Into<TokenOrText<'a>>) -> bool {
-    let before = node.file().token_before(node);
-    before.is_some_and(|it| it.end() == node.span().start && !can_tokens_be_adjacent(it, first))
 }
 
 /// What to write before the operand of `node` to put it in parentheses.

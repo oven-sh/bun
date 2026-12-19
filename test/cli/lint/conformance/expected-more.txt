@@ -13,6 +13,14 @@ FAIL more/reviews/eslint/no-useless-rename#417 messages differ
 FAIL more/reviews/eslint/no-useless-rename#419 messages differ
 FAIL more/reviews/eslint/no-useless-rename#420 messages differ
 FAIL more/reviews/eslint/no-useless-rename#421 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#4 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#8 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#20 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#93 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#109 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#304 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#310 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#328 messages differ
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#81 messages differ
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#92 messages differ
 FAIL more/reviews/typescript-eslint/consistent-type-definitions#53 messages differ
@@ -22,5 +30,5 @@ FAIL more/reviews/typescript-eslint/no-unused-vars#2174 messages differ
 
 70 cases have a fix that --fix holds back
 
-632 rules, 626 without failures, 0 not implemented
-76537 cases passed, 19 failed, 258 skipped
+632 rules, 625 without failures, 0 not implemented
+76529 cases passed, 27 failed, 258 skipped

@@ -14,7 +14,7 @@ test("v8.getHeapStatistics follows the heap and its contexts", async () => {
     contexts.length = 0;
     Bun.gc(true);
     console.log(stats().number_of_native_contexts < 10);`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: { ...bunEnv, NODE_OPTIONS: undefined } });
   expect(await proc.stdout.text()).toBe("true 1\ntrue 21\ntrue\n");
   expect(await proc.exited).toBe(0);
 });
@@ -27,7 +27,11 @@ test("v8.getHeapStatistics keeps the peak memory of a worker that has exited", a
     let high;
     new (require("worker_threads").Worker)(source, { eval: true })
       .on("message", rss => (high = rss))
-      .on("exit", () => console.log(require("v8").getHeapStatistics().total_physical_size > high - size / 4));`;
+      .on("exit", async () => {
+        const deadline = Date.now() + 2000;
+        while (process.memoryUsage.rss() > high - size / 2 && Date.now() < deadline) await Bun.sleep(5);
+        console.log(require("v8").getHeapStatistics().total_physical_size > high - size / 4);
+      });`;
   expect(await bunRun(["-e", script])).toSpawn("true");
 });
 
@@ -40,8 +44,10 @@ test.concurrent.each([0, 4000])("each heap statistic has its own source, with a 
     const stats = v8.getHeapStatistics();
     const spaces = Object.fromEntries(v8.getHeapSpaceStatistics().map(space => [space.space_name, space]));
     console.log(JSON.stringify({ stats, spaces, peak: require("bun:jsc").memoryUsage().peak }));`;
-  const { stdout, exitCode } = await bunRun([...(limit ? [`--max-old-space-size=${limit}`] : []), "-e", script]);
-  const { stats, spaces, peak } = JSON.parse(stdout);
+  const flags = limit ? [`--max-old-space-size=${limit}`] : [];
+  const result = await bunRun([...flags, "-e", script], { NODE_OPTIONS: undefined });
+  expect(result).toSpawn();
+  const { stats, spaces, peak } = JSON.parse(result.stdout);
   const { old_space: old, new_space: young } = spaces;
   expect(stats.number_of_native_contexts).toBe(1);
   expect(stats.total_physical_size / peak).toBeWithin(0.75, 1.25);
@@ -54,7 +60,6 @@ test.concurrent.each([0, 4000])("each heap statistic has its own source, with a 
     expect(young.space_size).toBe(0);
     expect(old.space_size).toBeGreaterThan(old.space_used_size);
   }
-  expect(exitCode).toBe(0);
 });
 
 describe("v8.isStringOneByteRepresentation", () => {

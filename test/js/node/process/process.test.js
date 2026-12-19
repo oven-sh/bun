@@ -4576,7 +4576,8 @@ describe.concurrent("active resources", () => {
     });
   });
 
-  it.each([10, 100])("lists %d handles in the order they were made, without Array.prototype.sort", async count => {
+  // 53 and 54 leave 47 and 48 active, on either side of minRadixSortLength.
+  it.each([10, 53, 54, 100])("lists %d handles in creation order, without Array.prototype.sort", async count => {
     const script = `
       Array.prototype.sort = () => { throw new Error("sort") };
       const sockets = Array.from({ length: ${count} }, () => require("dgram").createSocket("udp4"));

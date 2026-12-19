@@ -38,6 +38,8 @@ function hasHandle(owner: { _handle?: unknown }) {
   return owner._handle != null;
 }
 
+const minRadixSortLength = 48;
+
 function insertionSortByOrder(indices: number[], entries: Handle[]) {
   for (let i = 1; i < indices.length; i++) {
     const index = indices[i];
@@ -76,7 +78,8 @@ function listActiveHandles<T>(list: T[], describe: (owner: object, handle: Handl
     const handle: Handle = entries[i];
     if (handle.hasRef && handle.isOpen(entries[i - 1])) $arrayPush(active, i);
   }
-  const sorted = active.length < 48 ? insertionSortByOrder(active, entries) : radixSortByOrder(active, entries);
+  const sorted =
+    active.length < minRadixSortLength ? insertionSortByOrder(active, entries) : radixSortByOrder(active, entries);
   for (let i = 0; i < sorted.length; i++) $arrayPush(list, describe(entries[sorted[i] - 1], entries[sorted[i]]));
   return list;
 }

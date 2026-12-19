@@ -238,9 +238,9 @@ pub(super) struct FlowMemo {
     pub(super) type_predicates_in_progress: FxHashMap<(FileId, FnId), usize>,
     /// `flowNodePostSuper`
     flow_node_post_super: FxHashMap<(FileId, FlowId), bool>,
-    /// The shared nodes that `is_reachable_worker` found unreachable with the labels that are reduced right now.
-    /// Without it, each `if` in a `finally` block after a call that never returns doubles the paths to walk.
-    unreachable_with_reduced_labels: crate::util::FxHashSet<FlowId>,
+    /// The shared nodes that the call of `is_reachable` in progress found unreachable with the labels that are reduced right
+    /// now, unless they're in `Program::flow_node_reachable`.
+    unreachable_in_this_walk: crate::util::FxHashSet<FlowId>,
     /// `finalArrayType` of an evolving array type whose element type is a union.
     final_array_types: FxHashMap<TypeId, TypeId>,
     /// Not in tsgo. Keyed by a flow node, which is an array mutation or shared, and the `root_key`
@@ -11699,7 +11699,9 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isReachableFlowNode`
     pub(super) fn is_reachable(&mut self, file: FileId, flow: FlowId) -> bool {
+        let outer = std::mem::take(&mut self.flow_memo.unreachable_in_this_walk);
         let reachable = self.is_reachable_worker(file, flow, &mut Vec::new());
+        self.flow_memo.unreachable_in_this_walk = outer;
         self.last_flow_node = (file, flow, reachable);
         reachable
     }
@@ -11715,8 +11717,7 @@ impl<'p, 's> Checker<'p, 's> {
         // TypeScript calls itself at a shared node and stores the result. A function with 30,000
         // statements has that many in a row, so here these invocations wait in a list, outermost
         // first.
-        let mut shared: SmallVec<[(FlowId, Memoizable); 2]> = SmallVec::new();
-        let mut shared_with_reduced_labels: SmallVec<[FlowId; 2]> = SmallVec::new();
+        let mut shared: SmallVec<[(FlowId, Option<Memoizable>); 2]> = SmallVec::new();
         // FOR SPEED. Assignments, conditions and idle calls are as reachable as the node before
         // them. `lastFlowNode` only ends the walk for a statement at the statement before it until
         // a reference in between asks about its declaration. To keep n statements from taking
@@ -11762,12 +11763,15 @@ impl<'p, 's> Checker<'p, 's> {
                 {
                     break cached_reachable;
                 }
-                shared.push((flow, self.begin_memoizable()));
-            } else if bound.is_shared(flow) {
-                if (self.flow_memo.unreachable_with_reduced_labels).contains(&flow) {
+                if self.flow_memo.unreachable_in_this_walk.contains(&flow) {
                     break false;
                 }
-                shared_with_reduced_labels.push(flow);
+                shared.push((flow, Some(self.begin_memoizable())));
+            } else if bound.is_shared(flow) {
+                if self.flow_memo.unreachable_in_this_walk.contains(&flow) {
+                    break false;
+                }
+                shared.push((flow, None));
             }
             match bound.flow[flow.idx()] {
                 Flow::Unreachable => break false,
@@ -11810,9 +11814,9 @@ impl<'p, 's> Checker<'p, 's> {
                     // "Cache is unreliable once we start adjusting labels"
                     self.last_flow_node.1 = FlowId::NONE;
                     reduced.push((label, instead));
-                    let outer = std::mem::take(&mut self.flow_memo.unreachable_with_reduced_labels);
+                    let outer = std::mem::take(&mut self.flow_memo.unreachable_in_this_walk);
                     let reachable = self.is_reachable_worker(file, before, reduced);
-                    self.flow_memo.unreachable_with_reduced_labels = outer;
+                    self.flow_memo.unreachable_in_this_walk = outer;
                     reduced.pop();
                     break reachable;
                 }
@@ -11834,12 +11838,11 @@ impl<'p, 's> Checker<'p, 's> {
         };
         self.note_reachable_like(file, &mut row, flow);
         while let Some((flow, begun)) = shared.pop() {
-            if self.end_memoizable(begun).is_some() {
+            if begun.is_some_and(|begun| self.end_memoizable(begun).is_some()) {
                 (self.p.flow_node_reachable).rewrite(&mut self.task, (file, flow), reachable);
+            } else if !reachable {
+                self.flow_memo.unreachable_in_this_walk.insert(flow);
             }
-        }
-        if !reachable {
-            (self.flow_memo.unreachable_with_reduced_labels).extend(shared_with_reduced_labels);
         }
         reachable
     }

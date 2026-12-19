@@ -4469,16 +4469,20 @@ pub(crate) fn resolve_embedded_file(
     if let Some(path) = bun_standalone_graph::find_written_code(input_path) {
         return Ok(Some(bun_paths::Path::from(&path)));
     }
-    let graph = bun_standalone_graph::Graph::get_ref();
-    let Some(file) = graph.and_then(|graph| graph.find_library(input_path)) else {
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return Ok(None);
+    };
+    let Some(file) = graph.find_library(input_path) else {
         return Ok(None);
     };
     let contents = file.contents();
+    let content_hash = graph.content_hash(contents);
     // 0600: the file persists, only the owning euid ever dlopens it, and the
     // embedded bytes may come from a binary that is not world-readable.
-    let written = write_embedded_file(contents, extname, 0o600);
+    let written = write_embedded_file(contents, content_hash, extname, 0o600);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let written = written.or_else(|err| copy_embedded_library_to_memory(contents).ok_or(err));
+    let written =
+        written.or_else(|err| copy_embedded_library_to_memory(contents, content_hash).ok_or(err));
     written.map(Some)
 }
 
@@ -4496,18 +4500,23 @@ pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
 /// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
 /// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
 pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
-    let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
-    let file = graph.and_then(|graph| graph.find_library(path));
+    let Some(graph) =
+        bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path))
+    else {
+        return Ok(None);
+    };
+    let file = graph.find_library(path);
     // The code of the executable itself, as in `process.argv[1]`, is no program.
     let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
         return Ok(None);
     };
+    let contents = file.contents();
     let extension = bun_paths::extension(path);
     let extname = match cfg!(windows) {
         true => extension.strip_prefix(b".").unwrap_or(extension),
         false => b"exe",
     };
-    write_embedded_file(file.contents(), extname, 0o700)
+    write_embedded_file(contents, graph.content_hash(contents), extname, 0o700)
         .map(Some)
         .map_err(|err| err.with_path_dest(path, &err.path))
 }
@@ -4528,7 +4537,7 @@ pub(crate) fn describe_unwritten_program(err: &bun_sys::Error) -> bun_jsc::Syste
 /// of the program's may be run, so nothing goes around that.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[cold]
-fn copy_embedded_library_to_memory(contents: &[u8]) -> Option<bun_paths::Path> {
+fn copy_embedded_library_to_memory(contents: &[u8], hash: u64) -> Option<bun_paths::Path> {
     // One file for a library, which the loader then loads only once.
     static COPIES: bun_threading::Guarded<Vec<(u64, bun_sys::Fd)>> =
         bun_threading::Guarded::new(Vec::new());
@@ -4536,7 +4545,6 @@ fn copy_embedded_library_to_memory(contents: &[u8]) -> Option<bun_paths::Path> {
     if is_tmpdir_mounted_noexec() || !bun_sys::exists(b"/proc/self/fd") {
         return None;
     }
-    let hash = bun_wyhash::hash(contents);
     let mut copies = COPIES.lock();
     let known = copies.iter().find(|copy| copy.0 == hash);
     let descriptor = match known.map(|copy| copy.1) {
@@ -4632,15 +4640,16 @@ fn write_beside_others(
     }
 }
 
+/// `content_hash`: `Graph::content_hash` of `file_contents`.
 #[cfg(unix)]
 fn write_embedded_file(
     file_contents: &[u8],
+    content_hash: u64,
     extname: &[u8],
     mode: bun_sys::Mode,
 ) -> bun_sys::Result<bun_paths::Path> {
-    // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
+    // `.bun-{uid}-{content_hash}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
-    let content_hash = bun_wyhash::hash(file_contents);
     let uid = extract_owner_uid();
     let extname = bstr::BStr::new(extname);
     let canonical_name =
@@ -4708,13 +4717,14 @@ fn write_embedded_file(
 #[cfg(windows)]
 fn write_embedded_file(
     file_contents: &[u8],
+    content_hash: u64,
     extname: &[u8],
     mode: bun_sys::Mode,
 ) -> bun_sys::Result<bun_paths::Path> {
     let folder = make_or_find_folder_for_embedded_files()?;
     let extname = bstr::BStr::new(extname);
     let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
-    let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
+    let path = in_folder(format!("{content_hash:x}.{extname}"));
     let is_whole = || {
         bun_sys::lstat(&path).is_ok_and(|it| {
             bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
@@ -4802,9 +4812,9 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     if files.is_empty() {
         return None;
     }
-    let mut hash = bun_wyhash::hash(addon.contents());
+    let mut hash = graph.content_hash(addon.contents());
     for (path, contents) in &files {
-        hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
+        hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ graph.content_hash(contents);
     }
     files.push((addon.name, addon.contents()));
 

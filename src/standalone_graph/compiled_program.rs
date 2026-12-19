@@ -2646,8 +2646,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::StandaloneModuleGraph::{
-        BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX, CompileTarget, Flags, GraphRequest, Offsets,
-        RuntimeOptions, normalize_windows_key, to_bytes, to_graph_bytes, with_graph_slices,
+        BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX, CONTENT_HASH_ENTRY_SIZE, CompileTarget, Flags,
+        GraphRequest, Offsets, RuntimeOptions, content_hash, normalize_windows_key, to_bytes,
+        to_graph_bytes, with_graph_slices,
     };
     use crate::executable_request::graph_bytes;
 
@@ -3436,18 +3437,39 @@ pub(crate) mod tests {
         entry_point_indices: [Option<u32>; 2],
         use_request: impl FnOnce(&GraphRequest<'_>) -> R,
     ) -> R {
-        let names = ["main.js", "plugins/a.js", "data/note.txt", "lib/libx.so.1"];
-        let [main, plugin, note, library] = names.map(|name| folder.join(name));
+        let assets: [(&str, &[u8]); 2] = [
+            ("data/note.txt", b"a note"),
+            ("lib/libx.so.1", b"a library"),
+        ];
+        with_assets(
+            folder,
+            preserves_source_paths,
+            entry_point_indices,
+            &assets,
+            use_request,
+        )
+    }
+
+    /// `with_entry_point_indices`, with these assets in the place of its two.
+    fn with_assets<R>(
+        folder: &TemporaryFolder,
+        preserves_source_paths: bool,
+        entry_point_indices: [Option<u32>; 2],
+        assets: &[(&str, &[u8])],
+        use_request: impl FnOnce(&GraphRequest<'_>) -> R,
+    ) -> R {
+        let [main, plugin] = ["main.js", "plugins/a.js"].map(|name| folder.join(name));
         let (skipped, module_prefix) = match preserves_source_paths {
             true => (0, Vec::new()),
             false => (folder.0.len() + 1, in_virtual_root("")),
         };
-        let output_files = [
+        let mut output_files = vec![
             entry_point_file(&main[skipped..], entry_point_indices[0]),
             entry_point_file(&plugin[skipped..], entry_point_indices[1]),
-            asset(&note[skipped..], b"a note"),
-            asset(&library[skipped..], b"a library"),
         ];
+        for (name, contents) in assets {
+            output_files.push(asset(&folder.join(name)[skipped..], contents));
+        }
         let entry_points = [entry_point(1, &main), entry_point(2, &plugin)];
         let program = program(&IMAGE, ALIGNMENT, &entry_points, preserves_source_paths);
         use_request(&GraphRequest {
@@ -3463,9 +3485,18 @@ pub(crate) mod tests {
     }
 
     fn read_graph(request: &GraphRequest<'_>) -> StandaloneModuleGraph {
+        read_graph_changed(request, |_, _| {})
+    }
+
+    /// `change` gets the bytes and the offsets that `to_bytes` wrote.
+    fn read_graph_changed(
+        request: &GraphRequest<'_>,
+        change: impl FnOnce(&mut [u8], &mut Offsets),
+    ) -> StandaloneModuleGraph {
         let bytes: &'static mut [u8] = graph_bytes(request).unwrap().bytes.leak();
         let offsets_at = bytes.len() - b"\n---- Bun! ----\n".len() - size_of::<Offsets>();
-        let offsets: Offsets = read_prefix(&bytes[offsets_at..]).unwrap();
+        let mut offsets: Offsets = read_prefix(&bytes[offsets_at..]).unwrap();
+        change(bytes, &mut offsets);
         let (base, length) = (bytes.as_mut_ptr(), bytes.len());
         StandaloneModuleGraph::from_bytes(base, length, offsets, None).unwrap()
     }
@@ -3836,6 +3867,109 @@ pub(crate) mod tests {
         assert!(graph.source_path_kind(&plugins).is_none());
         assert!(graph.source_path_stat(&plugins).is_none());
         assert_eq!(find_module_id(&graph, "plugins/a.js"), None);
+    }
+
+    /// A library over `private_copy::MIN_MAPPED_BYTES`, a copy of it under another name, a note and an empty file.
+    fn with_library_and_copy<R>(
+        folder: &TemporaryFolder,
+        library: &[u8],
+        use_request: impl FnOnce(&GraphRequest<'_>) -> R,
+    ) -> R {
+        let assets: [(&str, &[u8]); 4] = [
+            ("lib/libx.so.1", library),
+            ("data/note.txt", b"a note"),
+            ("lib/libx.so.1.2.3", library),
+            ("data/empty.txt", b""),
+        ];
+        with_assets(folder, false, [Some(0), Some(1)], &assets, use_request)
+    }
+
+    fn contents_of(graph: &StandaloneModuleGraph, relative: &str) -> &'static [u8] {
+        graph
+            .files
+            .get(&in_virtual_root(relative))
+            .unwrap()
+            .contents()
+    }
+
+    #[test]
+    fn files_of_the_same_bytes_share_one_region() {
+        let folder = TemporaryFolder::create("same-bytes");
+        let library = vec![0x5A; bun_sys::private_copy::MIN_MAPPED_BYTES + 1];
+        let graph = with_library_and_copy(&folder, &library, read_graph);
+        let [first, copy, note, empty] = [
+            "lib/libx.so.1",
+            "lib/libx.so.1.2.3",
+            "data/note.txt",
+            "data/empty.txt",
+        ]
+        .map(|name| contents_of(&graph, name));
+        assert!(first == &library[..] && core::ptr::eq(first, copy));
+        assert_eq!((note, empty), (&b"a note"[..], &b""[..]));
+        // What `private_copy::map` asks of a file that it maps: the graph lies 8 bytes behind the start of a page.
+        let offset = first.as_ptr().addr() - graph.bytes.cast::<u8>().addr();
+        assert_eq!((offset + 8) % bun_sys::private_copy::ALIGNMENT, 0);
+
+        assert!(graph.flags.contains(Flags::HAS_CONTENT_HASHES));
+        assert_eq!(graph.content_hashes.len(), 2 * CONTENT_HASH_ENTRY_SIZE);
+        for contents in [first, note] {
+            let hash = content_hash(contents);
+            assert_eq!(graph.recorded_content_hash(contents), Some(hash));
+            assert_eq!(graph.content_hash(contents), hash);
+        }
+        // Only the whole contents of a file have a recorded hash. Other bytes are hashed.
+        for other in [&first[..first.len() - 1], &library[..], empty] {
+            assert_eq!(graph.recorded_content_hash(other), None);
+            assert_eq!(graph.content_hash(other), content_hash(other));
+        }
+
+        let with_copy = with_library_and_copy(&folder, &library, |request| {
+            graph_bytes(request).unwrap().bytes.len()
+        });
+        let assets: [(&str, &[u8]); 1] = [("lib/libx.so.1", &library)];
+        let alone = with_assets(&folder, false, [Some(0), Some(1)], &assets, |request| {
+            graph_bytes(request).unwrap().bytes.len()
+        });
+        assert!(with_copy - alone < 1024, "{with_copy} {alone}");
+    }
+
+    #[test]
+    fn a_graph_without_binary_contents_has_no_record_of_hashes() {
+        let folder = TemporaryFolder::create("no-binary-contents");
+        let graph = with_assets(&folder, false, [Some(0), Some(1)], &[], read_graph);
+        assert!(!graph.flags.contains(Flags::HAS_CONTENT_HASHES));
+        assert!(graph.content_hashes.is_empty());
+    }
+
+    #[test]
+    fn a_graph_without_a_record_of_hashes_hashes_the_contents() {
+        let folder = TemporaryFolder::create("no-record");
+        let library = vec![0x5A; 4096];
+        // As an older Bun wrote it, and with a count that an edit has put past the end of the graph.
+        let without_flag = |_: &mut [u8], offsets: &mut Offsets| {
+            offsets.flags.remove(Flags::HAS_CONTENT_HASHES);
+        };
+        let with_long_count = |bytes: &mut [u8], offsets: &mut Offsets| {
+            let count_at = offsets.compile_exec_argv_ptr.offset as usize
+                - 2 * CONTENT_HASH_ENTRY_SIZE
+                - size_of::<u32>();
+            assert_eq!(bytes[count_at..][..4], 2u32.to_le_bytes());
+            patch(bytes, count_at, u32::MAX);
+        };
+        let graphs = [
+            with_library_and_copy(&folder, &library, |it| read_graph_changed(it, without_flag)),
+            with_library_and_copy(&folder, &library, |it| {
+                read_graph_changed(it, with_long_count)
+            }),
+        ];
+        for graph in graphs {
+            assert!(graph.content_hashes.is_empty());
+            for name in ["lib/libx.so.1", "lib/libx.so.1.2.3", "data/note.txt"] {
+                let contents = contents_of(&graph, name);
+                assert_eq!(graph.recorded_content_hash(contents), None);
+                assert_eq!(graph.content_hash(contents), content_hash(contents));
+            }
+        }
     }
 
     #[test]

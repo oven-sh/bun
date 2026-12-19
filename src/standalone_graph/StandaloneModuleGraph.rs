@@ -87,6 +87,8 @@ pub struct StandaloneModuleGraph {
     pub startup_module_count: u32,
     pub runtime_options: RuntimeOptions,
     pub compiled_program: Option<CompiledProgram>,
+    /// The entries of the `Flags::HAS_CONTENT_HASHES` record; empty when there is none.
+    pub(crate) content_hashes: &'static [u8],
     pub(crate) sources_on_disk: bun_threading::Guarded<StringArrayHashMap<Option<Box<[u8]>>>>,
 }
 
@@ -1226,7 +1228,12 @@ bitflags::bitflags! {
         const HAS_LINKED_BYTECODE_PAYLOAD   = 1 << 13;
         /// After the linked-payload record: the record of the program compiled ahead of time (`compiled_program.rs`).
         const HAS_COMPILED_PROGRAM          = 1 << 14;
-        // _padding: u17
+        /// After the compiled-program record: `u32 count`, then `count` × `{ StringPointer contents, u64 hash }`
+        /// by ascending offset: `content_hash` of each region of binary contents. Files of the same bytes share
+        /// one region. The file that is written to the disk before it is loaded is named by this hash, so no page
+        /// of it is read to find the file that an earlier run wrote.
+        const HAS_CONTENT_HASHES            = 1 << 15;
+        // _padding: u16
     }
 }
 
@@ -1266,6 +1273,7 @@ impl StandaloneModuleGraph {
                 startup_module_count: 0,
                 runtime_options: RuntimeOptions::default(),
                 compiled_program: None,
+                content_hashes: &[],
                 sources_on_disk: bun_threading::Guarded::default(),
             });
         }
@@ -1459,6 +1467,22 @@ impl StandaloneModuleGraph {
         } else {
             None
         };
+        let mut content_hashes: &'static [u8] = &[];
+        if offsets.flags.contains(Flags::HAS_CONTENT_HASHES)
+            && record_at + size_of::<u32>() <= raw_len
+        {
+            let entries_at = record_at + size_of::<u32>();
+            let length = (read_u32(record_at) as usize).saturating_mul(CONTENT_HASH_ENTRY_SIZE);
+            if length <= raw_len - entries_at {
+                let entries = StringPointer {
+                    offset: entries_at as u32,
+                    length: length as u32,
+                };
+                // SAFETY: bounds checked above; read-only subrange placed by `to_bytes`, disjoint from the writable regions.
+                content_hashes = unsafe { slice_to(raw_const, raw_len, entries) };
+                record_at = entries_at + length;
+            }
+        }
         if linked_bytecode_payload.length != 0 {
             // Like a module's `bytecode`, an internal module's runs from its cache entry to the end of the payload.
             builtin_bytecode.retain_mut(|(_, bytes, entry_offset)| {
@@ -1630,8 +1654,27 @@ impl StandaloneModuleGraph {
             startup_module_count: startup_module_count.min(module_count as u32),
             runtime_options,
             compiled_program,
+            content_hashes,
             sources_on_disk: bun_threading::Guarded::default(),
         })
+    }
+
+    /// `content_hash(contents)`. For the contents of a file of this graph it is what `to_bytes` recorded, so the
+    /// bytes are not read. Other bytes, and a file of a graph without the record, are hashed.
+    pub fn content_hash(&self, contents: &[u8]) -> u64 {
+        self.recorded_content_hash(contents)
+            .unwrap_or_else(|| content_hash(contents))
+    }
+
+    pub(crate) fn recorded_content_hash(&self, contents: &[u8]) -> Option<u64> {
+        let offset = (contents.as_ptr().addr()).checked_sub(self.bytes.cast::<u8>().addr())?;
+        let offset = u32::try_from(offset).ok()?;
+        let entries = self.content_hashes.as_chunks::<CONTENT_HASH_ENTRY_SIZE>().0;
+        let offset_of =
+            |entry: &[u8; CONTENT_HASH_ENTRY_SIZE]| u32::from_le_bytes(bytes_at(entry, 0));
+        let entry = &entries[entries.binary_search_by_key(&offset, offset_of).ok()?];
+        let length = u32::from_le_bytes(bytes_at(entry, 4)) as usize;
+        (length == contents.len()).then(|| u64::from_le_bytes(bytes_at(entry, 8)))
     }
 
     /// Ahead-of-time bytecode for internal module `id`, if the executable carries it.
@@ -1686,6 +1729,52 @@ unsafe fn slice_to_z(base: *const u8, len: usize, ptr: StringPointer) -> &'stati
     debug_assert!(off.checked_add(n).is_some_and(|end| end < len));
     // SAFETY: caller contract — `[off, off+n]` is in-bounds with a NUL terminator at `base[off+n]`.
     unsafe { ZStr::from_raw(base.add(off), n) }
+}
+
+/// Names the file that an embedded file is written to before it is loaded or run. `to_bytes` records it for
+/// binary contents (`Flags::HAS_CONTENT_HASHES`) and `Graph::content_hash` reads that record.
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    bun_wyhash::hash(bytes)
+}
+
+/// `{ u32 offset, u32 length, u64 hash }`, little-endian.
+pub(crate) const CONTENT_HASH_ENTRY_SIZE: usize = size_of::<StringPointer>() + size_of::<u64>();
+
+/// The regions of binary contents that `to_bytes` has written, each with its `content_hash`.
+#[derive(Default)]
+struct BinaryContents {
+    /// The entries of the `Flags::HAS_CONTENT_HASHES` record. Regions are appended, so the offsets ascend.
+    entries: Vec<u8>,
+    by_hash: bun_collections::HashMap<u64, StringPointer, bun_collections::IdentityContext<u64>>,
+}
+
+impl BinaryContents {
+    /// Writes `bytes`, or returns the region that already holds the same bytes.
+    fn append(
+        &mut self,
+        string_builder: &mut bun_core::StringBuilder,
+        bytes: &[u8],
+    ) -> StringPointer {
+        if bytes.is_empty() {
+            return string_builder.append_count_z(bytes);
+        }
+        let hash = content_hash(bytes);
+        if let Some(&region) = self.by_hash.get(&hash) {
+            let start = region.offset as usize;
+            if string_builder.written_slice()[start..][..region.length as usize] == *bytes {
+                return region;
+            }
+        }
+        if bytes.len() >= bun_sys::private_copy::MIN_MAPPED_BYTES {
+            align_next_append(string_builder, bun_sys::private_copy::ALIGNMENT);
+        }
+        let region = string_builder.append_count_z(bytes);
+        self.by_hash.entry(hash).or_insert(region);
+        self.entries.extend_from_slice(&region.offset.to_le_bytes());
+        self.entries.extend_from_slice(&region.length.to_le_bytes());
+        self.entries.extend_from_slice(&hash.to_le_bytes());
+        region
+    }
 }
 
 /// A text import the bundler emitted as an asset (`Loader::Text` arm of
@@ -1852,6 +1941,7 @@ pub(crate) fn to_bytes(
 
     string_builder.cap +=
         (size_of::<CompiledModuleGraphFile>() + size_of::<u32>()) * output_files.len();
+    string_builder.cap += size_of::<u32>() + CONTENT_HASH_ENTRY_SIZE * output_files.len();
     string_builder.cap += TRAILER.len();
     string_builder.cap += 16 + 4 * size_of::<u32>();
     string_builder.cap += (2 + bun_bundler::bytecode_order::REGION_COUNT) * size_of::<u32>();
@@ -2145,17 +2235,15 @@ pub(crate) fn to_bytes(
     }
 
     let mut source_hashes: Vec<u8> = Vec::with_capacity(modules.len() * size_of::<u32>());
+    let mut binary_contents = BinaryContents::default();
     for (module, output_file) in modules.iter_mut().zip(&module_files) {
         let mut hash = 0u32;
         if is_stored_as_string(output_file) {
             (module.contents, module.encoding, hash) =
                 encode_text_module(&mut string_builder, output_file.value.as_slice());
         } else {
-            let bytes = output_file.value.as_slice();
-            if bytes.len() >= bun_sys::private_copy::MIN_MAPPED_BYTES {
-                align_next_append(&mut string_builder, bun_sys::private_copy::ALIGNMENT);
-            }
-            module.contents = string_builder.append_count_z(bytes);
+            module.contents =
+                binary_contents.append(&mut string_builder, output_file.value.as_slice());
         }
         // `Flags::HAS_SOURCE_HASHES`: JSC's SourceCodeKey hash, so a launch from bytecode never reads the source text.
         if !output_file.loader.is_javascript_like() {
@@ -2255,6 +2343,12 @@ pub(crate) fn to_bytes(
         )?;
         flags |= Flags::HAS_COMPILED_PROGRAM;
     }
+    if !binary_contents.entries.is_empty() {
+        let count = (binary_contents.entries.len() / CONTENT_HASH_ENTRY_SIZE) as u32;
+        let _ = string_builder.append_count(&count.to_le_bytes());
+        let _ = string_builder.append_count(&binary_contents.entries);
+        flags |= Flags::HAS_CONTENT_HASHES;
+    }
     if !target.is_host_platform()
         && output_files
             .iter()
@@ -2295,6 +2389,14 @@ pub(crate) fn to_bytes(
         )?;
         debug_assert_eq!(graph.files.count(), modules.len());
         debug_assert_eq!(graph.compiled_program.is_some(), program.is_some());
+        for (file, output_file) in graph.files.values().iter().zip(&module_files) {
+            let contents = file.contents();
+            debug_assert_eq!(graph.content_hash(contents), content_hash(contents));
+            debug_assert_eq!(
+                graph.recorded_content_hash(contents).is_some(),
+                !is_stored_as_string(output_file) && !contents.is_empty()
+            );
+        }
         graph.files.unlock_pointers();
         graph.dirs.unlock_pointers();
 

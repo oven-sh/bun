@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
-import { chmodSync, cpSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { chmodSync, cpSync, mkdirSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { cCompiler, without } from "./harness/capabilities";
 import { bothWays, run, warnings } from "./harness/embedded-files";
 import { describe, test } from "./supported";
@@ -25,6 +25,35 @@ async function compileC(folder: string, output: string, ...args: string[]) {
 }
 
 const manifest = (name: string) => JSON.stringify({ name, main: "lib/index.js" });
+
+// For a program that has `fs`, on Linux: the kilobytes in memory of the part of the executable that is mapped around the
+// byte at $EMBEDDED_AT of its file. A page is among them once it is read.
+const mapped = `const mapped = () => {
+  let [at, around, kilobytes] = [Number(process.env.EMBEDDED_AT), false, NaN];
+  for (const line of fs.readFileSync("/proc/self/smaps", "utf8").split("\\n")) {
+    const [range, value, offset, , , file] = line.split(/ +/);
+    const [start, end] = range.split("-").map(it => parseInt(it, 16));
+    if (end) around = file === process.execPath && parseInt(offset, 16) <= at && at < parseInt(offset, 16) + end - start;
+    else if (around && range === "Rss:") kilobytes = Number(value);
+  }
+  return kilobytes;
+};`;
+
+/** Where `text` begins in `file`. */
+async function offsetsIn(file: string, text: string) {
+  const [needle, step, size] = [Buffer.from(text), 64 << 20, statSync(file).size];
+  const offsets: number[] = [];
+  for (let at = 0; at < size; at += step) {
+    const part = Buffer.from(
+      await Bun.file(file)
+        .slice(at, Math.min(size, at + step + needle.length - 1))
+        .arrayBuffer(),
+    );
+    for (let found = part.indexOf(needle); found !== -1; found = part.indexOf(needle, found + 1))
+      offsets.push(at + found);
+  }
+  return offsets;
+}
 
 // A package leaves it to another one to find its addon when the program runs: by a list of paths, or by what a folder holds.
 const loaders = {
@@ -191,6 +220,65 @@ console.log(numbers.add(40, 2), createRequire(import.meta.url)("./beside.node").
     120_000,
   );
 
+  test.skipIf(!!without("C compiler") || !isLinux)(
+    "a library beside an addon and a copy of it are stored once, and a later run reads neither",
+    async () => {
+      const tableSize = 16 << 20;
+      using dir = tempDir("aot-library-and-copy", {
+        "library.c": `const char table_of_library[${tableSize}] = "the table of libnumber";\nint number_of_library(void) { return 2; }\n`,
+        "app/main.cjs": `console.log(JSON.stringify(require("numbers")));\n`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+${mapped}
+const before = mapped();
+const { add } = require("../build/numbers.node");
+const grew = mapped() - before;
+const sizes = ["libnumber.so.1", "libnumber.so.1.0.0"].map(name => fs.statSync(path.join(__dirname, "../build", name)).size);
+module.exports = { sum: add(40, 2), sizes, grew };
+`,
+      });
+      const [app, outfile, tmp] = ["app", "built.exe", "tmp"].map(name => join(String(dir), name));
+      const folder = join(app, "node_modules/numbers/build");
+      mkdirSync(folder);
+      mkdirSync(tmp);
+      const library = join(folder, "libnumber.so.1");
+      await compileC(String(dir), library, "-Wl,-soname,libnumber.so.1", "library.c");
+      // As in a package of npm, where a link to a library is a second file.
+      cpSync(library, library + ".0.0");
+      const librarySize = statSync(library).size;
+      const link = ["-Wl,--no-as-needed", library, "-Wl,-rpath,$ORIGIN"];
+      await compileC(String(dir), join(folder, "numbers.node"), addonSource, ...link);
+      const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", outfile]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      renameSync(app, join(String(dir), "moved-away"));
+
+      const stored = await offsetsIn(outfile, "the table of libnumber");
+      const env = { ...bunEnv, BUN_TMPDIR: tmp, EMBEDDED_AT: String(stored[0]), BUN_JSC_crashIfInterpreterIsUsed: "1" };
+      // The first run writes the addon and the libraries to `tmp`. A later one finds them there.
+      const runs = [await run(String(dir), [outfile], env), await run(String(dir), [outfile], env)];
+      const [, later] = runs.map(({ stdout, stderr, exitCode }) => ({
+        ...JSON.parse(stdout || "{}"),
+        stderr,
+        exitCode,
+      }));
+      const whole = { sum: 42, sizes: [librarySize, librarySize], stderr: "", exitCode: 0 };
+      // To hash the addon and the libraries reads every page of them.
+      const read = later.grew < tableSize / 1024 / 2 ? "little" : later.grew;
+      expect({ ...later, grew: read, stored: stored.length }).toEqual({ ...whole, grew: "little", stored: 1 });
+      const written = (readdirSync(tmp, { recursive: true }) as string[])
+        .filter(name => basename(name).startsWith("libnumber"))
+        .map(name => [basename(name), statSync(join(tmp, name)).size]);
+      expect(written.sort()).toEqual([
+        ["libnumber.so.1", librarySize],
+        ["libnumber.so.1.0.0", librarySize],
+      ]);
+    },
+    120_000,
+  );
+
   test("a program that a package starts", async () => {
     const program = (says: string) => `#!/bin/sh\necho ${says} $1\n`;
     const files = {
@@ -236,6 +324,47 @@ console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
     const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: String(dir) });
     expect(ran).toEqual({ stdout: "tool 1\n", stderr: "", exitCode: 0 });
   }, 120_000);
+
+  test.skipIf(!isLinux)(
+    "a program under two names in an executable that isn't compiled ahead of time is stored once, and a later run does not read it",
+    async () => {
+      const paddingSize = 16 << 20;
+      const tool = "#!/bin/sh\necho tool $1\nexit 0\n# the padding of the tool\n" + Buffer.alloc(paddingSize, "#");
+      using dir = tempDir("program-stored-once", {
+        "main.ts": `import fs from "node:fs";
+import tool from "./tool.sh" with { type: "file" };
+import copy from "./copy.sh" with { type: "file" };
+${mapped}
+const before = mapped();
+const printed = [tool, copy].map(it => Bun.spawnSync([it, "1"]).stdout.toString().trim());
+console.log(JSON.stringify({ printed, grew: mapped() - before }));
+`,
+        "tool.sh": tool,
+        "copy.sh": tool,
+      });
+      const [outfile, tmp] = ["built", "tmp"].map(name => join(String(dir), name));
+      mkdirSync(tmp);
+      const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const stored = await offsetsIn(outfile, "# the padding of the tool");
+      const env = { ...bunEnv, BUN_TMPDIR: tmp, EMBEDDED_AT: String(stored[0]) };
+      const runs = [await run(String(dir), [outfile], env), await run(String(dir), [outfile], env)];
+      const [, later] = runs.map(({ stdout, stderr, exitCode }) => ({
+        ...JSON.parse(stdout || "{}"),
+        stderr,
+        exitCode,
+      }));
+      const whole = { printed: ["tool 1", "tool 1"], stderr: "", exitCode: 0 };
+      const read = later.grew < paddingSize / 1024 / 2 ? "little" : later.grew;
+      expect({ ...later, grew: read, stored: stored.length }).toEqual({ ...whole, grew: "little", stored: 1 });
+      // One file for both names, as before: it is named by the hash of what it holds.
+      expect(readdirSync(tmp).map(name => statSync(join(tmp, name)).size)).toEqual([tool.length]);
+    },
+    120_000,
+  );
 
   test.each([["ahead of time", "--aot"], ["as a bundle"]])(
     "the code of an executable that is compiled %s is no program, and a script that it embeds is one",

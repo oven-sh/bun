@@ -108,15 +108,12 @@ export function loadAndResolvePluginsForServe(
       for (const warning of messages) console.warn(warning);
     }
     if (buildConfig !== undefined) {
-      const disposeEarlier = bundlerPlugin.dispose;
-      const disposed = new Promise<void>(resolve => {
-        bundlerPlugin.dispose = (running = bundlerPlugin.promises ?? []) => {
-          disposeEarlier?.(running);
-          Promise.allSettled(running).$then(() => setTimeout(resolve, 0));
-        };
-      });
       // In an array, because an async function that returns a promise adopts it.
-      return [disposed];
+      return [
+        new Promise<void>(resolve => {
+          bundlerPlugin.disposed = resolve;
+        }),
+      ];
     }
   })(plugins, bunfig_folder, runSetupFn, bundlerPlugin);
 
@@ -165,6 +162,9 @@ export function runOnEndCallbacks(
   }
 
   this.dispose?.(promises);
+  // Armed here and not by a step of `dispose`: a plugin can call `onDispose` until now.
+  const { disposed } = this;
+  if (disposed) Promise.allSettled(promises).$then(() => setTimeout(disposed, 0));
 
   if (promises.length > 0 || hasNewErrors) {
     // we return the promise here because the native bundler detects whether the

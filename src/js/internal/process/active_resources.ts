@@ -38,23 +38,22 @@ function hasHandle(owner: { _handle?: unknown }) {
   return owner._handle != null;
 }
 
-const minRadixSortLength = 48;
-
-function insertionSortByOrder(indices: number[], entries: Handle[]) {
-  for (let i = 1; i < indices.length; i++) {
-    const index = indices[i];
-    const order = entries[index].order;
-    let to = i;
-    for (; to > 0 && entries[indices[to - 1]].order > order; to--) indices[to] = indices[to - 1];
-    indices[to] = index;
-  }
-  return indices;
-}
-
-// Metrics libraries list the handles of servers that have thousands.
-function radixSortByOrder(indices: number[], entries: Handle[]) {
-  const radix = 64;
+function sortByOrder(indices: number[], entries: Handle[]) {
+  const minRadixSortLength = 48;
   const length = indices.length;
+  if (length < minRadixSortLength) {
+    for (let i = 1; i < length; i++) {
+      const index = indices[i];
+      const order = entries[index].order;
+      let to = i;
+      for (; to > 0 && entries[indices[to - 1]].order > order; to--) indices[to] = indices[to - 1];
+      indices[to] = index;
+    }
+    return indices;
+  }
+
+  // Metrics libraries list the handles of servers that have thousands.
+  const radix = 64;
   const ends = $newArrayWithSize<number>(radix);
   let sorted = $newArrayWithSize<number>(length);
   for (let scale = 1; nextHandleOrder * scale > 1; scale /= radix) {
@@ -78,8 +77,7 @@ function listActiveHandles<T>(list: T[], describe: (owner: object, handle: Handl
     const handle: Handle = entries[i];
     if (handle.hasRef && handle.isOpen(entries[i - 1])) $arrayPush(active, i);
   }
-  const sorted =
-    active.length < minRadixSortLength ? insertionSortByOrder(active, entries) : radixSortByOrder(active, entries);
+  const sorted = sortByOrder(active, entries);
   for (let i = 0; i < sorted.length; i++) $arrayPush(list, describe(entries[sorted[i] - 1], entries[sorted[i]]));
   return list;
 }

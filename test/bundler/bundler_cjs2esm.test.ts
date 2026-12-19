@@ -395,6 +395,36 @@ describe("bundler", () => {
     target: "node",
     run: { stdout: "2 2" },
   });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMHasItsSideEffects", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import unusedListed from "lib";
+        import unusedPure from "./to-unused.cjs";
+        import used from "./to-used.cjs";
+        console.log(used.a);
+      `,
+      "/to-unused.cjs": `module.exports = require("lib/unused.mjs");`,
+      "/to-used.cjs": `module.exports = require("lib/used.mjs");`,
+      "/node_modules/lib/package.json": `{ "name": "lib", "sideEffects": ["./listed.mjs"] }`,
+      "/node_modules/lib/index.js": `module.exports = require("./listed.mjs");`,
+      "/node_modules/lib/listed.mjs": `console.log("listed"); export default 2;`,
+      "/node_modules/lib/unused.mjs": `console.log("REMOVE"); export default 2;`,
+      "/node_modules/lib/used.mjs": requiresESModule["/esm.mjs"],
+    },
+    target: "node",
+    dce: true,
+    run: { stdout: "listed\n1" },
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMAsModuleField", {
+    files: {
+      "/entry.mjs": `import value from "lib"; console.log(value);`,
+      "/node_modules/lib/package.json": `{ "main": "main.js", "module": "module.js" }`,
+      "/node_modules/lib/main.js": `module.exports = "main";`,
+      "/node_modules/lib/module.js": `module.exports = require("./esm.mjs");`,
+      "/node_modules/lib/esm.mjs": `export default "module";`,
+    },
+    run: { stdout: "module" },
+  });
   itBundled("cjs2esm/ModuleExportsEqualsRequireOfModuleField", {
     files: {
       "/entry.mjs": `import value from "lib"; console.log(value, require("lib").a);`,

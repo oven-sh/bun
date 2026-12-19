@@ -2169,7 +2169,8 @@ pub mod bv2_impl {
             }
 
             // The "browser" and "module" settings of a package can put an ES module in place of CommonJS.
-            let mut may_replace_commonjs = false;
+            let is_module_field = !self.graph.input_files.items_secondary_path()[file].is_empty();
+            let mut may_replace_commonjs = is_module_field;
             let redirects = ast.items_redirect_import_record_index();
             for next in redirect_chain(redirects, ast.items_import_records(), record.source_index) {
                 // An unwrapped `require()` is an import already.
@@ -2246,6 +2247,20 @@ pub mod bv2_impl {
                 }
             }
             stops
+        }
+
+        /// A redirect only runs the file it leads to, so the "sideEffects" of that file decide if it is needed.
+        fn copy_side_effects_to_redirects(&mut self, stops: &[(usize, usize)]) {
+            let redirects = self.graph.ast.items_redirect_import_record_index();
+            let import_records = self.graph.ast.items_import_records();
+            let side_effects = self.graph.input_files.items_side_effects_mut();
+            for &(importer, i) in stops {
+                let file = import_records[importer][i].source_index;
+                if let Some(last) = redirect_chain(redirects, import_records, file).last() {
+                    side_effects[file.get() as usize] =
+                        side_effects[last.source_index.get() as usize];
+                }
+            }
         }
 
         /// Chooses what each `require.resolve()` of a bundled file prints: the path that it resolved
@@ -2335,6 +2350,7 @@ pub mod bv2_impl {
 
             self.choose_require_resolve_specifiers()?;
             let stops_at_redirect = self.imports_that_stop_at_redirects();
+            self.copy_side_effects_to_redirects(&stops_at_redirect);
 
             // Create a quick index for server-component boundaries.
             // We need to mark the generated files as reachable, or else many files will appear missing.

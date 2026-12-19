@@ -1435,3 +1435,30 @@ test.concurrent.skipIf(!canPreload || isMusl)(
     expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   },
 );
+
+test.skipIf(!isLinux)("the monitor seldom wakes while a Thread computes and none waits", async () => {
+  const script = `
+    import { readdirSync, readFileSync } from "node:fs";
+    const state = { done: 0 };
+    const thread = new Thread(() => { while (!Atomics.load(state, "done")); });
+    function countSleeps() {
+      for (const task of readdirSync("/proc/self/task")) {
+        let status = "";
+        try { status = readFileSync("/proc/self/task/" + task + "/status", "utf8"); }
+        catch (error) { if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error; }
+        if (status.includes("JS Monitor")) return Number(/^voluntary_ctxt_switches:(.*)/m.exec(status)[1]);
+      }
+    }
+    // Once in each time slice would be 100 times.
+    let sleeps;
+    for (let tries = 0; tries < 15 && !(sleeps < 10); tries++) {
+      const before = countSleeps();
+      await Bun.sleep(200);
+      sleeps = countSleeps() - before;
+    }
+    new Thread(() => Atomics.store(state, "done", 1));
+    await thread.asyncJoin();
+    console.log(sleeps < 10 ? "seldom" : sleeps);`;
+  const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script]);
+  expect(result).toEqual({ stdout: "seldom\n", stderr: "", exitCode: 0 });
+});

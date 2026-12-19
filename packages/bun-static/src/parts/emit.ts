@@ -185,7 +185,7 @@ interface Body {
   owner?: { site: Site; takes: boolean };
 
   /** By the register of the method. Unless its read `isLeft` to the call, that has a hole for a standard receiver. */
-  methods: Map<Reg, { code: string; key: Value; isLeft: boolean; receiver?: Known }>;
+  methods: Map<Reg, { code: string; key: Value; isLeft: boolean }>;
   /** The operands are the callee, "this" and the arguments. The rest are labels and a variable. */
   call?: {
     outer: Body;
@@ -2736,9 +2736,7 @@ export class PartEmitter {
     return this.#either("i", quickly, () => this.#stub("get", o, key));
   }
   #callSealed(i: RegInstr, self: Value, args: Value[]): Line {
-    const { code, key, isLeft, receiver } = this.#body.methods.get(i.args[0])!;
-    // The runtime reads the method again, and the arguments may have changed it.
-    if (receiver?.isPlain && !isLeft) this.#guard(self, receiver);
+    const { code, key, isLeft } = this.#body.methods.get(i.args[0])!;
     const shortly = () => this.#make(`sealed_${SHORTCUTS.get(code)}${args.length}`, key, self, ...args);
     const standard = () => {
       if (this.#isWarm && SHORTCUTS.get(code) === "code_at")
@@ -3132,6 +3130,9 @@ export class PartEmitter {
   }
   #call(i: RegInstr): Value {
     const [self, ...args] = i.args.slice(1).map(r => this.#value(r));
+    // Nothing has run since a read that is left to the call.
+    if (i.guards?.receiver && !this.#method && !this.#body.methods.get(i.args[0])?.isLeft)
+      this.#guard(self, i.guards.receiver);
     if (this.#body.methods.has(i.args[0])) return this.#made(this.#callSealed(i, self, args));
     if (this.#method) {
       const key = this.#value(this.#method.args[1]);
@@ -3689,7 +3690,7 @@ export class PartEmitter {
           !!code && onlyFunction(factOf(i).result) === code && i.type === OBJECT && runsNoCode(i) && !(a.type & OTHER);
         const isLeft = !!code && (isSure || this.#isCalledAtOnce(i, position));
         if (code && (isLeft || this.#isWarm)) {
-          this.#body.methods.set(i.dst, { code, key: b, isLeft, receiver: i.guards?.subject });
+          this.#body.methods.set(i.dst, { code, key: b, isLeft });
           return isLeft ? undefined : this.#made(this.#getSealed(a, b, code));
         }
         if ((nameIn(b) ?? "length") !== "length" && this.#isInvoked(i, position)) return void (this.#method = i);

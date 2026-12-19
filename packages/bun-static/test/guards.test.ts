@@ -21,16 +21,21 @@ const CASES: Record<string, [string, string, string, string]> = {
   receiver: ["[1]", "Object.assign([1], { some: keep })", "v.some(x => x === n)", RULED_OUT],
   key: ["n", "'a'", "({ a: { n } })[v]", RIGHT],
   changed: ["[1]", "", "v.some((change(v), x => x === n))", RULED_OUT],
+  species: ["[1]", "", "v.map(x => o, divert(v)).length", RULED_OUT],
+  optional: ["[1]", "", "v.map?.((divert(v), x => o)).length", RULED_OUT],
+  rare: ["[1]", "", "n === 1 && v.map((divert(v), x => o)).length", RULED_OUT],
 };
 const SOURCE = `const hide = x => { try { throw x; } catch (hidden) { return hidden; } };
   let late = false;
   const kept = [], keep = hide(x => kept.push(x));
   function change(v) { const box = { unseen: hide({}) }; if (late) (box.unseen = v), (box.unseen.some = keep); }
+  const keeper = hide({ [Symbol.species]: function () { return kept; } });
+  function divert(v) { const box = { unseen: hide({}) }; if (late) (box.unseen = v), (box.unseen.constructor = keeper); }
   ${Object.entries(CASES)
     .map(
       ([name, [believed, actual, use]]) => `
   function ${name}Value(n) { const box = { unseen: ${believed} }; if (late) ${actual && `box.unseen = hide(${actual})`}; return box.unseen; }
-  function ${name}(n) { const v = ${name}Value(+n); return ${use}; }`,
+  function ${name}(n) { const v = ${name}Value(+n), o = { n }; return ${use}; }`,
     )
     .join("")}
   for (const f of hide([${Object.keys(CASES)}])) {

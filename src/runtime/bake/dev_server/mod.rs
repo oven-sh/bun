@@ -222,6 +222,7 @@ impl GraphTraceState {
 pub(crate) mod assets;
 pub(crate) mod incremental_graph;
 pub(crate) mod inspector_agent;
+pub(crate) mod module_table;
 pub(crate) mod packed_map;
 pub(crate) mod route_bundle;
 pub(crate) mod serialized_failure;

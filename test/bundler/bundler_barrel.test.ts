@@ -2272,4 +2272,44 @@ describe("bundler", () => {
     expect(a).toContain("used value");
     expect(a).toBe(b);
   });
+
+  // A package.json that leads to a file speaks for it too: "./lib/shelf" finds side effects in a file of "lib", which says
+  // that it has none. The file keeps them whichever of its imports comes first.
+  describe.each(["early.js", "late.js"])("a file found with side effects, %s parsed last", last => {
+    const build = async (files: Record<string, string>) => {
+      const pad = "// " + Buffer.alloc(4_000_000, "x").toString() + "\n";
+      using dir = tempDir("side-effects-order", {
+        "package.json": JSON.stringify({ name: "app" }),
+        "lib/package.json": JSON.stringify({ name: "lib", sideEffects: false }),
+        "lib/shelf/package.json": JSON.stringify({ name: "shelf", main: "../dist/index.js" }),
+        ...files,
+        [last]: pad + files[last],
+      });
+      const out = await Bun.build({ entrypoints: [join(String(dir), "entry.js")] });
+      return await out.outputs[0].text();
+    };
+
+    test("keeps them", async () => {
+      const text = await build({
+        "entry.js": `import "./early.js";\nimport "./late.js";\n`,
+        "early.js": `import "./lib/dist/index.js";\nconsole.log("early");\n`,
+        "late.js": `import "./lib/shelf";\nconsole.log("late");\n`,
+        "lib/dist/index.js": `console.log("THE_SIDE_EFFECT_RAN");\n`,
+      });
+      expect(text).toContain("THE_SIDE_EFFECT_RAN");
+    });
+
+    test("loads what it re-exports", async () => {
+      const text = await build({
+        "entry.js": `import { one } from "./early.js";\nimport "./late.js";\nconsole.log(one);\n`,
+        "early.js": `export { one } from "./lib/dist/index.js";\n`,
+        "late.js": `import "./lib/shelf";\nconsole.log("late");\n`,
+        "lib/dist/index.js": `export { one } from "./one.js";\nexport { two } from "./two/index.js";\n`,
+        "lib/dist/one.js": `export const one = "one";\n`,
+        "lib/dist/two/package.json": JSON.stringify({ name: "two" }),
+        "lib/dist/two/index.js": `console.log("THE_SIDE_EFFECT_RAN");\nexport const two = "two";\n`,
+      });
+      expect(text).toContain("THE_SIDE_EFFECT_RAN");
+    });
+  });
 });

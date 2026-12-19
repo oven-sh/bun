@@ -135,6 +135,8 @@ pub struct BundleV2<'a> {
     /// dense and this is probed once per import in `on_parse_task_complete`
     /// (the main-thread parse-phase throughput limiter).
     pub(crate) requested_exports: Vec<Option<RequestedExports>>,
+    /// Barrels with deferred re-exports, which a later import found to have side effects.
+    pub(crate) barrels_with_side_effects: Vec<IndexInt>,
 }
 
 /// For the files whose target is not the one of `BundleV2::transpiler`.
@@ -2945,6 +2947,7 @@ pub mod bv2_impl {
                 has_any_top_level_await_modules: false,
                 runtime_extent: RuntimeExtent::WithoutLoweredSyntax,
                 requested_exports: Vec::new(),
+                barrels_with_side_effects: Vec::new(),
             });
             if let Some(bo) = bake_options {
                 debug_assert_eq!(
@@ -6792,6 +6795,7 @@ pub mod bv2_impl {
                     .path_to_source_index_map(target)
                     .get_keyed(path, key_loader)
                 {
+                    self.merge_side_effects(id, resolve_result.primary_side_effects_data);
                     if self.dev_server.is_some() && loader != Loader::Html {
                         import_record.path =
                             self.graph.input_files.items_source()[id as usize].path;
@@ -6817,6 +6821,8 @@ pub mod bv2_impl {
 
                 let entry = match resolve_queue.entry_ref_keyed(path, key_loader) {
                     EntryRef::Occupied(task) => {
+                        task.side_effects = (task.side_effects)
+                            .merged_with(resolve_result.primary_side_effects_data);
                         import_record.path = task.path;
                         continue;
                     }
@@ -6874,6 +6880,22 @@ pub mod bv2_impl {
             }
 
             last_error
+        }
+
+        /// An import found the module of another import, whose answer about side effects can differ.
+        fn merge_side_effects(&mut self, source_index: IndexInt, found: bun_ast::SideEffects) {
+            let row = source_index as usize;
+            let known = &mut self.graph.input_files.items_side_effects_mut()[row];
+            let merged = known.merged_with(found);
+            if merged == *known {
+                return;
+            }
+            *known = merged;
+            let flags = &mut self.graph.input_files.items_flags_mut()[row];
+            if flags.contains(crate::Graph::InputFileFlags::HAS_DEFERRED_REEXPORTS) {
+                flags.remove(crate::Graph::InputFileFlags::HAS_DEFERRED_REEXPORTS);
+                self.barrels_with_side_effects.push(source_index);
+            }
         }
 
         /// Process a resolve queue: create input file slots and schedule parse tasks.

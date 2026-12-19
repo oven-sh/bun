@@ -1,12 +1,16 @@
 // Writes expected.json, which has what oxlint and ESLint report for the inputs of ../../react-compiler.test.ts.
 //
 //   bun expected.ts --oxlint=<path to oxlint> [--cases=<oxc>/crates/oxc_linter/src/rules/react]
+//   bun expected.ts --later=<path to a later oxlint>
 //   bun expected.ts --modules=<node_modules>
 //   bun expected.ts --compare="<command>"
 //
 // Run it after a new oxlint release, with `--cases` pointing at that release's sources. oxlint's own test cases are
 // stored in expected.json, and are read from there without `--cases`. The compiler fixtures listed below are copied
 // into it too (`--fixtures=<directory>` reads them from another directory). The other inputs are in inputs.ts.
+//
+// Run it with `--later` after a change to `later` in inputs.ts. Those are the inputs for which `bun lint` follows a
+// later oxlint. ESLint's reports for them are recorded with `--modules`.
 //
 // Run it with `--modules` after a new eslint-plugin-react-hooks release. <node_modules> needs the plugin, eslint and
 // @typescript-eslint/parser. The parts of expected.json that a run doesn't record are kept.
@@ -30,6 +34,7 @@ import {
   eslintConfig,
   eslintSmall,
   type Files,
+  later,
   rc,
   small,
 } from "./inputs.ts";
@@ -92,6 +97,8 @@ export type Expected = {
   fixtures: Files;
   /** oxlint's report for each directory of inputs. Only files with diagnostics are listed. */
   reports: Record<string, Report>;
+  /** The later oxlint's version, and its reports for the directories of `later`. */
+  later: { oxlint: string; reports: Record<string, Report> };
   eslint: {
     /** The versions of ESLint and the plugin. */
     eslint: string;
@@ -101,6 +108,8 @@ export type Expected = {
     /** Each message's rule, location and first line. Only files with messages are listed. */
     cases: Record<string, string[]>;
     fixtures: Record<string, string[]>;
+    /** For each directory of `later`. */
+    later: Record<string, Record<string, string[]>>;
     /** The complete messages. */
     small: ReturnType<typeof byEslintFile>;
   };
@@ -109,15 +118,17 @@ export type Expected = {
 const { flags } = options(process.argv.slice(2));
 const path = join(import.meta.dir, "expected.json");
 const compare = flags.get("compare");
-if (compare === undefined && !flags.has("oxlint") && !flags.has("modules")) {
-  throw new Error("--oxlint=<path to oxlint>, --modules=<node_modules> or --compare=<command>");
+if (compare === undefined && !flags.has("oxlint") && !flags.has("later") && !flags.has("modules")) {
+  throw new Error(
+    "--oxlint=<path to oxlint>, --later=<path to oxlint>, --modules=<node_modules> or --compare=<command>",
+  );
 }
 const before = (): Expected => JSON.parse(readFileSync(path, "utf8"));
 const command = (compare ?? resolve(flags.get("oxlint") ?? "")).split(" ");
 
-const spawn = (args: string[], cwd: string) =>
+const spawn = (args: string[], cwd: string, cmd = command) =>
   Bun.spawnSync({
-    cmd: [...command, ...args],
+    cmd: [...cmd, ...args],
     cwd,
     stdout: "pipe",
     stderr: "pipe",
@@ -125,14 +136,18 @@ const spawn = (args: string[], cwd: string) =>
   });
 
 /** Runs the command with `-f json` in a temporary directory with `files`, and passes its output to `then`. */
-function inDirectory<T>(files: Files, then: (stdout: string, exit: number, directory: string) => T | null): T {
+function inDirectory<T>(
+  files: Files,
+  then: (stdout: string, exit: number, directory: string) => T | null,
+  cmd = command,
+): T {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "react-compiler-")));
   try {
     for (const [name, text] of Object.entries(files)) {
       mkdirSync(dirname(join(directory, name)), { recursive: true });
       writeFileSync(join(directory, name), text);
     }
-    const result = spawn(["-f", "json"], directory);
+    const result = spawn(["-f", "json"], directory, cmd);
     const found = then(result.stdout.toString(), result.exitCode ?? -1, directory);
     if (found === null)
       throw new Error(`No report (exit ${result.exitCode}): ${result.stderr.toString().slice(0, 1000)}`);
@@ -142,15 +157,19 @@ function inDirectory<T>(files: Files, then: (stdout: string, exit: number, direc
   }
 }
 
-const likeOxlint = (files: Files): Report =>
-  inDirectory(files, (stdout, exit) => {
-    for (const document of jsonDocuments(stdout)) {
-      const report = document as { diagnostics?: []; number_of_files?: number };
-      if (report.diagnostics === undefined || report.number_of_files === undefined) continue;
-      return { exit, files: report.number_of_files, diagnostics: byFile({ diagnostics: report.diagnostics }) };
-    }
-    return null;
-  });
+const likeOxlint = (files: Files, cmd = command): Report =>
+  inDirectory(
+    files,
+    (stdout, exit) => {
+      for (const document of jsonDocuments(stdout)) {
+        const report = document as { diagnostics?: []; number_of_files?: number };
+        if (report.diagnostics === undefined || report.number_of_files === undefined) continue;
+        return { exit, files: report.number_of_files, diagnostics: byFile({ diagnostics: report.diagnostics }) };
+      }
+      return null;
+    },
+    cmd,
+  );
 
 const likeEslint = (files: Files) =>
   inDirectory({ "eslint.config.js": eslintConfig, ...files }, (stdout, _, directory) =>
@@ -200,11 +219,16 @@ function reportsOf(): Expected["reports"] {
   return reports;
 }
 
+const laterReportsOf = (cmd = command): Expected["later"]["reports"] =>
+  Object.fromEntries(
+    Object.entries(later).map(([name, files]) => [name, likeOxlint({ ".oxlintrc.json": rc(), ...files }, cmd)]),
+  );
+
 const total = (files: Record<string, unknown[]>) => Object.values(files).reduce((sum, found) => sum + found.length, 0);
 
 if (compare === undefined) {
   const expected: Partial<Expected> = {
-    ...(flags.has("oxlint") && flags.has("modules") && flags.has("cases") ? {} : before()),
+    ...(flags.has("oxlint") && flags.has("later") && flags.has("modules") && flags.has("cases") ? {} : before()),
   };
   Object.assign(expected, { cases, fixtures });
   if (flags.has("oxlint")) {
@@ -213,6 +237,16 @@ if (compare === undefined) {
     for (const [name, report] of Object.entries(expected.reports)) {
       console.log(
         `oxlint, ${name}: ${report.files} files, ${total(report.diagnostics)} diagnostics, exit ${report.exit}`,
+      );
+    }
+  }
+  if (flags.has("later")) {
+    const cmd = [resolve(flags.get("later")!)];
+    const version = /\d+\.\d+\.\d+/.exec(spawn(["--version"], import.meta.dir, cmd).stdout.toString())?.[0] ?? "";
+    expected.later = { oxlint: version, reports: laterReportsOf(cmd) };
+    for (const [name, report] of Object.entries(expected.later.reports)) {
+      console.log(
+        `oxlint ${version}, ${name}: ${report.files} files, ${total(report.diagnostics)} diagnostics, exit ${report.exit}`,
       );
     }
   }
@@ -225,16 +259,21 @@ if (compare === undefined) {
       without: [...NOT_WITH_ESLINT],
       cases: briefly(eslint(modules, withEslint(cases))),
       fixtures: briefly(eslint(modules, withEslint(fixtures))),
+      later: Object.fromEntries(Object.entries(later).map(([name, files]) => [name, briefly(eslint(modules, files))])),
       small: eslint(modules, eslintSmall),
     };
     console.log(`ESLint, cases: ${total(expected.eslint.cases)} messages`);
     console.log(`ESLint, fixtures: ${total(expected.eslint.fixtures)} messages`);
     console.log(`ESLint, small: ${total(briefly(expected.eslint.small))} messages`);
   }
-  const { oxlint, reports, eslint: eslintReports } = expected as Expected;
+  const { oxlint, reports, later: laterReports, eslint: eslintReports } = expected as Expected;
   writeFileSync(
     path,
-    JSON.stringify({ oxlint, cases, fixtures, reports, eslint: eslintReports } satisfies Expected, null, 1) + "\n",
+    JSON.stringify(
+      { oxlint, cases, fixtures, reports, later: laterReports, eslint: eslintReports } satisfies Expected,
+      null,
+      1,
+    ) + "\n",
   );
 } else {
   const expected = before();
@@ -253,8 +292,17 @@ if (compare === undefined) {
     if (theirs.files !== report.files) console.log(`${name}: ${report.files} files, not ${theirs.files}`);
     each(`oxlint, ${name}`, theirs.diagnostics, report.diagnostics);
   }
+  for (const [name, report] of Object.entries(laterReportsOf())) {
+    const theirs = expected.later.reports[name];
+    if (theirs.exit !== report.exit) console.log(`${name}: exit ${report.exit}, not ${theirs.exit}`);
+    if (theirs.files !== report.files) console.log(`${name}: ${report.files} files, not ${theirs.files}`);
+    each(`oxlint ${expected.later.oxlint}, ${name}`, theirs.diagnostics, report.diagnostics);
+  }
   each("ESLint, cases", expected.eslint.cases, briefly(likeEslint(withEslint(cases))));
   each("ESLint, fixtures", expected.eslint.fixtures, briefly(likeEslint(withEslint(fixtures))));
+  for (const [name, files] of Object.entries(later)) {
+    each(`ESLint, ${name}`, expected.eslint.later[name], briefly(likeEslint(files)));
+  }
   each("ESLint, small", expected.eslint.small, likeEslint(eslintSmall));
   console.log(`${different} files differ`);
   process.exitCode = different === 0 ? 0 : 1;

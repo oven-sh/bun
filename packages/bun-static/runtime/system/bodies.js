@@ -18,6 +18,7 @@ function streamOfContent(content) {
   const { Source, streamOf } = require("./readable");
   const source = new Source(undefined, async () => {}, 0);
   if (content.length) source.enqueue(joinBytes([content]));
+  if (decodedBlobs) source.decoded = decodedBlobs.get(content.buffer);
   return (source.close(), streamOf(source));
 }
 /** Unlike a body, it heeds the mark of UTF-16. */
@@ -112,6 +113,7 @@ const noteDecoded = (bytes, { source }) => (
   source?.decoded && (decodedBlobs ??= new WeakMap()).set(bytes.buffer, source.decoded),
   bytes
 );
+const codingIn = value => value.toLowerCase().replace(/\bidentity\b|\bx-|[\s,]/g, "");
 const alreadyUsed = message => codedTypeError("ERR_BODY_ALREADY_USED", message);
 class Body {
   isTaken = false;
@@ -134,7 +136,7 @@ class Body {
   describedBy(pairs) {
     const coding = this.source?.decoded ?? decodedBlobs?.get(this.content?.buffer);
     const isDecoded =
-      coding && pairs.some(([name, value]) => /^content-encoding$/i.test(name) && value.toLowerCase().includes(coding));
+      coding && pairs.some(([name, value]) => /^content-encoding$/i.test(name) && codingIn(value) === coding);
     return isDecoded ? pairs.filter(([name]) => !/^content-(encoding|length)$/i.test(name)) : pairs;
   }
   asStream() {

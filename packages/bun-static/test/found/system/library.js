@@ -274,5 +274,18 @@ const CASES = {
     const blob = await new Response(form, { headers: { "content-type": "multipart/form-data; boundary=Ab" } }).blob();
     log(new Response(blob).headers.get("content-type"), await outcome(async () => [...(await blob.formData())]));
   },
+  async passedOnDecoded() {
+    const encoded = (body, coding) => new Response(body, { headers: { "content-encoding": coding } });
+    using first = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => encoded(Bun.gzipSync("abc"), "gzip") });
+    const blob = await (await fetch(first.url)).blob();
+    for (const response of [
+      encoded(blob.stream(), "gzip"),
+      encoded(blob, "br, gzip"),
+      encoded(blob, "identity, X-gzip"),
+    ]) {
+      using second = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => response });
+      log((await fetch(second.url, { decompress: false })).headers.get("content-encoding"));
+    }
+  },
 };
 process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

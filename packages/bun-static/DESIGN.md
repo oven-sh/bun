@@ -819,7 +819,11 @@ A recording notes for the shape of each finished literal or instance the types o
 
 - **Proofs replace checks** (`proven.ts`): types, slots, absent keys, callees and dead branches. A value from memory stays boxed until it is computed with.
 - **A check is made once** (`optimize.ts`). It numbers values, keeps their ranges, and copies short blocks so that a slow path rejoins only behind the last use of what was checked.
-- **A loop that counts is emitted twice** (`loops.ts`), first for counters that start as integers.
+- **Code that mostly computes has hunches** (`numbers.ts`, `--without hunches`). The uses of a register suggest a number, or an integer of so many bits. `optimize.ts` tests that at the head of a loop, and the rounds that pass keep their numbers without boxes. A round in which a check fails ends in a second copy, and goes back to the tests, which can take 1.6 times as long as without hunches. So there is none about what may be optional, or what a profile has seen otherwise. Sums and products are of integers where their bounds show that a double is exact.
+- **Any other loop that counts is emitted twice** (`loops.ts`), first for counters that start as integers.
+- **Elements of typed arrays are read and stored in line.** Without a profile, an access has ways for the kinds that the source nearby makes. A NaN that is read takes the slow path, since its box could be a reference.
+- **A switch over integers is a table**, or with a profile a search by weight, since `split.ts` cannot move the targets of a table.
+- **A comparator that only subtracts is not called** for an array of numbers without NaN and -0 (`direction.ts`).
 - **A closure or a literal in the frame is filled where its address is needed**, if nothing writes to it. Inlined code reads its parts from registers.
 - **A literal that is only taken apart is never made** (`scalars.ts`), also as the result of an inlined function or of `filter` before `length`. Its fields are variables, and a flag says whether the register has a real value instead.
 - **The profile orders the blocks of the prelude too** (`leanings.ts`, `--without leanings`). A branch that the processor has forgotten is expected to fall through. The prelude's calls to the runtime have to stay indirect: a sealed build shuts out the world through that table.

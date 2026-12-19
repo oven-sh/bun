@@ -1,5 +1,6 @@
 // Whole-program type inference. Starts from "nothing runs" and grows until no type changes.
 
+import { directionOf } from "./direction";
 import { types } from "node:util";
 import { admits, ANY_KEY, isFinite, isNumeric, keysOf, type Keys } from "./keys";
 import {
@@ -289,16 +290,6 @@ function isCounter(position: Instr) {
     )
       return false;
   return true;
-}
-/** 1 for `(a, b) => a - b`, -1 for `b - a`, and 0 for any other function. */
-function directionOf(f: Instr["node"]) {
-  const first = f?.body?.body?.[0];
-  const result = first?.type === "ReturnStatement" ? first.argument : f?.body;
-  if (result?.operator !== "-" || !result.left || f.async || f.generator || f.params?.length !== 2) return 0;
-  const [left, right] = [result.left, result.right].map(n =>
-    f.params.findIndex((p: typeof f) => p.v && p.v === n.v && !p.v.reassigned),
-  );
-  return left + right === 1 ? right - left : 0;
 }
 export const mayStray = (c: Class, key: Type) =>
   !!(c.kind === "typed"

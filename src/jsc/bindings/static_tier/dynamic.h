@@ -44,7 +44,8 @@ enum { OF_LITERAL = 1, FIRST_STRUCT };
 // `room` is capacity << 1, plus 1 if the slots are an allocation. A new function has no room, and the slots of its FunctionKind.
 typedef struct Body { R shape, proto, slots; u32 room; } Body;
 // What the functions of parts have in common with many others.
-struct FunctionKind { R shape, proto, slots; u32 entry, constructs; };
+// Only theirs has a "direction", which src/direction.ts explains.
+struct FunctionKind { R shape, proto, slots; u32 entry, constructs; i32 direction; };
 // INFO of src/open/image.ts has the offsets. One of a part only has "from" if the build keeps the source or has doubts.
 struct FunctionInfo {
   u32 direct, captures, to;

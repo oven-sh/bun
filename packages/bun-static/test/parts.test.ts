@@ -74,6 +74,7 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
 
   const guessed = [
     "loops",
+    "numbers",
     "inlined",
     "limits",
     "scalars",

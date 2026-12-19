@@ -5,15 +5,18 @@ import { expect, test } from "bun:test";
 // Only a Bun with the tier can load these.
 const hasTier = await import("../src/runtime").then(Boolean, () => false);
 const { CONTENTS, LAYOUTS, optimize }: any = hasTier && (await import("../src/parts/optimize"));
+const { Hints }: any = hasTier && (await import("../src/parts/graph"));
 const { IMAGE = 0, HEAP = 0 }: any = hasTier && (await import("../src/runtime")).RUNTIME;
 
 const view = new DataView(new ArrayBuffer(8));
 const bitsOf = (x: number) => (x !== x ? 0x7ff8n << 48n : (view.setFloat64(0, x), view.getBigUint64(0)));
 const doubleOf = (bits: bigint) => (view.setBigUint64(0, bits), view.getFloat64(0));
 const INTEGERS = [0, 1, 2, 3, 4, 5, 16, IMAGE, HEAP, 2 ** 32 - 1, 2 ** 32, 2 ** 32 + 4, 2 ** 52, -1];
-const DOUBLES = [0, -0, 1, -1, 3, 0.5, 2 ** 31, NaN];
+const DOUBLES = [0, -0, 1, -1, 3, 0.5, 2 ** 31 - 1, 2 ** 31, -(2 ** 32), 2 ** 39 - 1, 2 ** 53 - 1, NaN];
 const VALUES = [...INTEGERS.map(n => BigInt.asUintN(64, BigInt(n))), ...DOUBLES.map(x => bitsOf(x) + 2n ** 32n)];
 const [KEEPS, CHANGES] = [1, 2];
+/** Variables with integers that have no box. */
+const [INT, COUNTER] = [6, 7];
 
 /** Its first calls and stores, and its result. */
 function run(texts: string[], seed: number) {
@@ -64,6 +67,7 @@ function run(texts: string[], seed: number) {
       else if (op === "DToI") give("i", Math.abs(x) < 2 ** 63 ? BigInt(Math.trunc(x)) : 1n << 63n);
       else if (op === "BitwiseCast") give(kind === "d" ? "i" : "d", a);
       else if (op === "BitAnd" || op === "ZShr") give(kind, op === "ZShr" ? a >> b : a & b);
+      else if (op === "Shl" || op === "SShr") give(kind, op === "Shl" ? a << b : x >> b);
       else give(op === "Trunc" ? "w" : "i", op === "SExt32" ? x : a);
     }
   }
@@ -78,15 +82,18 @@ function generate(seed: number) {
   const line = (...words: unknown[]) => lines.push(words.join(" ")) - 1;
   const [int, word] = ["i", "w"].map(kind => (n: unknown) => line("Const", kind, n));
   const [count, variables] = [2 + below(10), 1 + below(3)];
-  let [nextBlock, nextVariable, earlier] = [count + 1, 6, [line("Get i 5")]];
+  let [nextBlock, nextVariable, earlier] = [count + 1, COUNTER + 1, [line("Get i 5")]];
+  const hints = Object.assign(new Hints(), { ints: new Set([INT]), counters: new Set([COUNTER]) });
   const simple = () => (below(3) ? line("Get i", below(variables)) : pick(...earlier));
-  const integer = () => line(pick("ZExt32", "SExt32"), line("Trunc", simple()));
+  const narrowed = (n: number) => (below(2) ? n : line(pick("BitAnd", "Shl", "SShr", "ZShr"), n, word(below(32))));
+  const integer = () => line(pick("ZExt32", "SExt32"), narrowed(line("Trunc", simple())));
   const double = (): number =>
     pick(
       () => line("IToD", integer()),
+      () => line("IToD", line("Get i", pick(INT, COUNTER))),
       () => line("Const d", bitsOf(pick(...DOUBLES))),
       () => line("BitwiseCast", line("Sub", simple(), int(2 ** 32))),
-      () => line(pick("Add", "Sub"), double(), double()),
+      () => line(pick("Add", "Sub", "Mul"), double(), double()),
     )();
   const signed = () => pick("Equal", "LessThan", "LessEqual", "GreaterThan", "GreaterEqual");
   const condition = (): number =>
@@ -115,9 +122,26 @@ function generate(seed: number) {
     (line("Set", pick(call, value)(), result), line("Jump", done), line("Block", done));
     return line("Get i", result);
   }
+  /** Both sides give the same. */
+  function extra() {
+    const [v, test, result] = [simple(), condition(), nextVariable++];
+    const [start, first, second, done] = [nextBlock++, nextBlock++, nextBlock++, nextBlock++];
+    (line("Jump", start), line("Block", start), line("Branch", test, first, -second), hints.extras.push(start));
+    for (const label of [first, second]) (line("Block", label), line("Set", v, result), line("Jump", done));
+    return (line("Block", done), line("Get i", result));
+  }
+  function setIntegers() {
+    line("Set", integer(), INT);
+    line(
+      "Set",
+      line("Add", below(2) ? line("Get i", COUNTER) : int(2 ** 32 - 1), below(2) ? integer() : int(1)),
+      COUNTER,
+    );
+  }
   const value = (): number =>
     pick(
       simple,
+      () => (below(3) ? line("Get i", pick(INT, COUNTER)) : extra()),
       either,
       () => int(pick(...INTEGERS)),
       () => line("Load i", simple(), 8, 0),
@@ -126,31 +150,38 @@ function generate(seed: number) {
       () =>
         line(
           "Add",
-          line("BitwiseCast", below(2) ? line("IToD", integer()) : line("Sub", double(), double())),
+          line("BitwiseCast", below(2) ? line("IToD", integer()) : line(pick("Add", "Sub", "Mul"), double(), double())),
           int(2 ** 32),
         ),
       () => line("DToI", double()),
     )();
-  line("Jump 1");
+  (setIntegers(), line("Jump 1"));
   for (let b = 1; b <= count; b++) {
     (line("Block", b), (earlier.length = 1));
     for (let n = below(4); n--;)
       if (below(6)) line("Set", earlier[earlier.push(pick(either, value)()) - 1], below(variables));
       else line("Store", simple(), simple(), 0, pick(0, CONTENTS));
+    if (!below(3)) setIntegers();
     const later = () => b + 1 + below(Math.min(count - b, 3));
     if (b === count) line("Return", simple());
     else if (!below(4)) line("Jump", later());
     else if (!below(5)) (call(), line("Branch", condition(), 1 + below(b), later()));
     else line("Branch", condition(), ...pick([later(), later()], [-later(), later()], [later(), -later()]));
   }
-  return lines;
+  // Any of these may be wrong.
+  for (let b = 1; b <= count && seed % 3; b++) {
+    const all = Array.from({ length: variables }, (_, variable) => [variable, pick(-1, 0, 32, 33, 40)]);
+    for (const map of [hints.hunches, hints.rounds])
+      if (below(2)) map.set(b, [...all.slice(below(variables)), [COUNTER, 32]]);
+  }
+  return { lines, hints };
 }
 
 test.skipIf(!hasTier)("random functions", () => {
   const [from, to] = (process.env.SEEDS ?? "0-300").split("-").map(Number);
   for (let seed = from; seed < to; seed++) {
-    const lines = generate(seed);
-    const optimized = optimize(lines, new Set([KEEPS]), seed % 100);
+    const { lines, hints } = generate(seed);
+    const optimized = optimize(lines, new Set([KEEPS]), seed % 100, undefined, hints);
     for (let n = 0; n < 12; n++) expect(run(optimized, n), `function ${seed}, input ${n}`).toEqual(run(lines, n));
   }
 });

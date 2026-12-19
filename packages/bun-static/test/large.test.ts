@@ -182,6 +182,15 @@ describe.concurrent.skipIf(!hasTier)("large programs", () => {
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
   });
 
+  test("what is computed in line needs no second prelude", async () => {
+    using cwd = tempDir("bun-static-large", {
+      "main.mjs": `// @bun
+function f(n) { let s = 0; for (let i = 0; i < n; i++) s += Math.fround(i / 3) + Math.round(i / 7) + Math.sqrt(i); return s; }
+console.log(f(process.argv.length * 50));`,
+    });
+    expect((await build(cwd)).startsAgain).toBeUndefined();
+  });
+
   test("a key that the text does not show", async () => {
     using cwd = tempDir("bun-static-large", {
       "main.mjs": '// @bun\nconsole.log(new Set()["\\x69sDisjointFrom"](new Set()), -5n);',

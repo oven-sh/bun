@@ -3,6 +3,7 @@
 // Unlike optimize.test.ts, this has all operations and a memory with aliases. A function takes its constants and inputs from around a few bounds,
 // and repeats its expressions with small changes, so that one test bears on the next.
 
+import { Hints, type Hunch } from "../../../src/parts/graph";
 import { CARDS, CONTENTS, LAYOUTS, optimize } from "../../../src/parts/optimize";
 import { backward, forward, Value, Values, type Range } from "../../../src/parts/values";
 import { RUNTIME } from "../../../src/runtime";
@@ -72,8 +73,9 @@ const OPERATIONS: Record<string, (x: any, y: any, a: bigint, b: bigint, width: b
   IToD: x => Number(x),
   DToI: x => (Math.abs(x) < 2 ** 63 ? BigInt(Math.trunc(x)) : 1n << 63n),
   SExt32: x => x,
+  Floor: x => Math.floor(x),
 };
-const KINDS: Record<string, string> = { Trunc: "w", ZExt32: "i", SExt32: "i", DToI: "i", IToD: "d" };
+const KINDS: Record<string, string> = { Trunc: "w", ZExt32: "i", SExt32: "i", DToI: "i", IToD: "d", Floor: "d" };
 function compute(op: string, kind: string, a: bigint, b: bigint): [kind: string, bits: bigint] {
   const width = kind === "w" ? 32 : 64;
   const [x, y] = [a, b].map(n => (kind === "d" ? doubleOf(n) : BigInt.asIntN(width, n)));
@@ -280,7 +282,16 @@ function generate(random: Random) {
         line("Branch", check(), 1 + below(b), later()));
     else line("Branch", check(), ...pick([later(), later()], [-later(), later()], [later(), -later()]));
   }
-  return { lines, inputs };
+  // Any of them may be wrong.
+  const [hints, share] = [new Hints(), random.pick([0, 0.3, 1])];
+  for (let b = 1; b < nextBlock; b++) {
+    const all = Array.from({ length: variables }, (_, n): Hunch => [n, random.pick([-1, 0, 0, 32, 33, 40])]);
+    for (const map of [hints.hunches, hints.rounds])
+      if (random.chance(b > count ? share / 8 : share)) map.set(b, all.slice(random.below(variables)));
+    if (random.chance(share / 8)) hints.detours.push(b);
+  }
+  if (random.chance(share)) hints.dense.push([2, lines.length]);
+  return { lines, hints, inputs: inputs.map(input => (random.chance(share / 2) ? cut("i", boxed()) : input)) };
 }
 
 const random = randomOf(+process.argv[2]);
@@ -317,6 +328,7 @@ const OF_INTEGERS = [...BINARY, ..."Shl SShr ZShr Trunc ZExt32 SExt32".split(" "
 /** What values.ts rewrites, with the operation in front. The same letter is the same value. */
 const REWRITTEN =
   `DToI Mul D d-1, Mul D d, Mul Mul D d d, Add D E, Sub Mul D d Mul E d, LessThan D E, Equal D d, DToI D, BitwiseCast BitwiseCast D
+  Mul D E, Add Mul D E D, Sub Mul D E Mul E E, DToI Add Mul D E d, Floor Mul D E, DToI Div D d8, Floor Div D d2, Floor Div Sub D E d1073741824, Mod I i7, Trunc Mul I J, Add N N
   Add Sub I J J, Sub Add W V V, GreaterEqual BitXor I Add I I i0, GreaterEqual BitXor W Add W W w0, Trunc ZExt32 W, Below I I, Equal D D, Equal Div D D Div D D
   Equal Add BitwiseCast D i4294967296 box, Equal ZExt32 Add C w2 i3, BitAnd Trunc ZExt32 Add C w2 w1, Below Add C w w, BitAnd ZExt32 C i1, NotEqual C w1`.split(
     /[,\n] */,
@@ -343,8 +355,24 @@ function checkRewrite({ pick, below }: Random) {
   const meanings: Record<string, string[]> = {
     C: ["Below ?w ?w"],
     W: ["?w"],
+    N: [
+      "BitAnd ?w w",
+      "SShr ?w w",
+      "ZShr ?w w",
+      "Shl ZShr ?w w w",
+      "BitXor ZShr ?w w BitAnd ?w w",
+      "SShr SShr ?w w ?w",
+    ],
     I: ["?i", "ZExt32 ?w", "SExt32 ?w", "Mul SExt32 ?w i", "Add ZExt32 ?w ?i", "Mul ZExt32 ?w ZExt32 ?w"],
-    D: ["IToD ZExt32 ?w", "IToD SExt32 ?w", "IToD ?w", "IToD ?exact", "Mul IToD SExt32 ?w d"],
+    D: [
+      "IToD ZExt32 ?w",
+      "IToD SExt32 ?w",
+      "IToD ?w",
+      "IToD ?exact",
+      "Mul IToD SExt32 ?w d",
+      "IToD SExt32 N",
+      "IToD ZExt32 N",
+    ],
   };
   function next(from: string[]): Value {
     const word = from.shift()!;
@@ -364,11 +392,24 @@ function checkRewrite({ pick, below }: Random) {
     }
     const a = next(from);
     const b = word in KINDS || word === "BitwiseCast" ? undefined : next(from);
-    const takes = { Trunc: "i", ZExt32: "w", SExt32: "w", DToI: "d", IToD: "iw", BitwiseCast: "id", Div: "d" }[word];
+    const takes = {
+      Trunc: "i",
+      ZExt32: "w",
+      SExt32: "w",
+      DToI: "d",
+      Floor: "d",
+      IToD: "iw",
+      BitwiseCast: "id",
+      Div: "d",
+    }[word];
     if ((b && a.kind !== b.kind) || !(takes ?? (/^B/.test(word) ? "iw" : "iwd")).includes(a.kind)) return a;
+    if (word === "Mod" && !bitsIn(b!)) return a;
     const [[kind, bits], made] = [compute(word, a.kind, bitsIn(a), bitsIn(b ?? a)), values.make(word, a, b)];
     if (made.kind !== kind || bitsIn(made) !== bits || (kind !== "d" && isOutside(bits, made)))
       throw new Error(`a wrong rewrite of ${word} in ${words.join(" ")}: ${text.join(" ")}`);
+    const signed = BigInt.asIntN(kind === "w" ? 32 : 64, made.integer ? bitsIn(made.integer) : bits);
+    if (made.integer ? signed !== BigInt(doubleOf(bits)) : signed < made.low || signed > made.high)
+      throw new Error(`wrong bounds of ${word} in ${words.join(" ")}: ${text.join(" ")}`);
     return made;
   }
   next([...words]);
@@ -377,10 +418,10 @@ while (performance.now() < 300 * +process.argv[3]) (checkRanges(random), checkRa
 
 let count = 0;
 for (; performance.now() < 1000 * +process.argv[3]; count++) {
-  const { lines, inputs } = generate(random);
+  const { lines, hints, inputs } = generate(random);
   let optimized: string[] = [];
   try {
-    optimized = optimize(lines, new Set([KEEPS]), random.pick([12, 60, 200]));
+    optimized = optimize(lines, new Set([KEEPS]), random.pick([12, 60, 200]), undefined, hints);
     const both = [lines, optimized].map(all => all.map(text => text.split(" ")));
     for (let n = 0; n < 16; n++) {
       const [expected, actual] = both.map(all => run(all, inputs, n));

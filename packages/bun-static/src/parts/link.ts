@@ -333,8 +333,8 @@ export class Linker {
     if (record) (writeFileSync(mismatchesBeside(record), ""), clearOrders(record));
 
     const bodies = new Map<number, number[]>();
-    function bodyOf({ length, variant, constructs, hasPrototype }: Description) {
-      const key = 32 * length + 16 * +hasPrototype + 4 * variant + constructs;
+    function bodyOf({ length, variant, constructs, hasPrototype, direction = 0 }: Description) {
+      const key = 128 * length + 32 * (direction & 3) + 16 * +hasPrototype + 4 * variant + constructs;
       if (bodies.has(key)) return bodies.get(key)!;
       const keys: [Key, number][] = [
         ["length", UNLISTED | READ_ONLY],
@@ -381,12 +381,12 @@ export class Linker {
     /** By the number of an "f" or "i" link. A saved profile may name what is no function any more. */
     const described: (Linked | undefined)[] = [];
     const functionKinds = new Map<number[], number>();
-    const newKind = (body: number[], constructs: number) => {
-      const kind = image.array([...body, 0, constructs]);
+    const newKind = (body: number[], constructs: number, direction = 0) => {
+      const kind = image.array([...body, 0, constructs, direction >>> 0]);
       return (this.#codeAddresses.push([kind + KIND.entry, numberOf("enter")]), kind);
     };
     const kindOf = (d: Description) =>
-      functionKinds.getOrInsertComputed(bodyOf(d), body => newKind(body, d.constructs));
+      functionKinds.getOrInsertComputed(bodyOf(d), body => newKind(body, d.constructs, d.direction));
     // A profile, a doubt and a guard know a function by its id.
     const [hasIds, hasSource] = [record || DOUBTS || !this.front.trusts, !this.front.options.noFunctionSource];
     function infoOf(d: Linked) {

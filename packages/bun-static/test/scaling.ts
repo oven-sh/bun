@@ -37,6 +37,11 @@ return through({ x: o.x, k${n & -2}: ${n} }, r => r.x + r.k${n & -2}); }`,
   appends: (n, size) => `function f${n}(o) { let s = "", t = "";
 ${each(n ? 1 : size >> 2, k => `let u${k} = ""; for (let i = 0; i < 2; i++) (s += o.x), (u${k} += "a"); if (o.x === ${k}) t = s + u${k};`)}
 return s.length + t.length; }`,
+  // One long round of a loop, with many ways out of its lane.
+  rounds: (n, size) => `function f${n}(o) { const bytes = new Int8Array(2000); let x = o.x, y = 0;
+for (let i = 0; i < ${n ? 1 : 900}; i++) { x &= 255;
+${each(n ? 1 : size >> 2, k => `x += bytes[i + ${k % 1000}] * ${k + 2}; y = (y + (x >>> 3)) | 0;`)}
+} return x + y; }`,
   modules: n => `var t${n};
 var init${n} = __esm(() => { init${n >> 1}(); t${n} = Object.fromEntries([["k${n}", new Base], ["up", t${n >> 1}]]); });
 function f${n}(o) { init${n}(); return o.x + Object.keys(t${n}).length; }`,

@@ -59,10 +59,12 @@ import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
 import { replacesWith, spreadOf, testOf } from "./idioms";
 import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
 import type { IrInstr } from "./ir";
+import { ANY_NUMBER, Hints, REFERENCE, type Hunch } from "./graph";
 import { flagsOf, IS_ASYNC, IS_ROOT } from "./ir";
 import type { Scan } from "./loops";
 import { CAPTURES, HOLE, idOf, Link } from "./lower";
 import { SEVERAL, type Member } from "./members";
+import { casesFrom, INDEX, mathCalledBy, nameOfArray, numbersOf, SHORT, type Views } from "./numbers";
 import { CARDS, CONTENTS, LAYOUTS, optimize, RECHECK } from "./optimize";
 import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, RESUME, type Callee } from "./outline";
 import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
@@ -144,6 +146,7 @@ export interface Surroundings {
   planOf(id: number, depth: Depth): Plan;
   /** The id of a copy that makes its result in the region, or the same one. */
   variantOf(id: number, depth: Depth): number;
+  viewsNear(position: number): Views;
   /** Without a profile, whether all of it is taken to be hot. */
   isHot: boolean;
   /** Count how often each block runs. */
@@ -259,10 +262,19 @@ const OPERATORS = table(
     "<< shl Shl, >> sar SShr, >>> shr ZShr, lt lt LessThan, le le LessEqual, gt gt GreaterThan, ge ge GreaterEqual, leq leq Equal",
 );
 /** By the tags of dynamic.h. */
-const INTEGER_ARRAYS = table(
-  "23 Load8Z 0 ZExt32, 26 Load16Z 1 ZExt32, 27 Load 2 SExt32, 28 Load 2 ZExt32, 31 Load8Z 0 ZExt32",
+const VIEWS = table(
+  "22 Load8S 0 SExt32, 23 Load8Z 0 ZExt32, 24 Load8Z 0 ZExt32, 25 Load16S 1 SExt32, 26 Load16Z 1 ZExt32, 27 w 2 SExt32, " +
+    "28 w 2 ZExt32, 29 f 2, 30 d 3, 31 Load8Z 0 ZExt32",
 );
-const BUFFER = 31;
+const [FIRST_VIEW, CLAMPED, BUFFER] = [22, 24, 31];
+/** Without a profile, the kinds of arrays that one access has ways for, and the ways of all accesses in a function. */
+const [MAX_TAGS, MAX_WAYS] = [6, 256];
+/** The functions of Math that are one operation. */
+const MATH = table(
+  "floor Floor, ceil Ceil, trunc FTrunc, abs Abs, sqrt Sqrt, fround DoubleToFloat FloatToDouble, round Ceil",
+);
+/** From so many on, the cases of a switch are not tried in turn. */
+const MIN_CASES = 6;
 /** The shortcut that a method of this name is taken for, if no profile knows better. */
 const USUAL_CALLEES = table(
   "charCodeAt code_at, codePointAt code_at, push array_push, pop array_pop, isArray is_array",
@@ -387,6 +399,7 @@ export class PartEmitter {
   calls = [0];
   claims = AUDITS ? new Claims() : undefined;
   ledger = new Ledger();
+  #hints = new Hints();
   #census?: Census;
   #nextBlock = 1;
   #nextVariable = 6;
@@ -483,9 +496,11 @@ export class PartEmitter {
   }
   /** The lines for the back end. */
   finish() {
-    const pays = 4 * this.#warmLines > this.lines.length && !this.around.without.includes("versions");
+    const pays =
+      (4 * this.#warmLines > this.lines.length || this.#hints.hunches.size + this.#hints.rounds.size > 0) &&
+      !this.around.without.includes("versions");
     const comparer = RECHECK ? `Invoke i ${STUBS.get("doubt_same")!.id} ${this.notes.length - 1}` : undefined;
-    return pays ? optimize(this.lines, KEEP_LAYOUTS, BUDGETS[+this.#hasHot], comparer) : this.lines;
+    return pays ? optimize(this.lines, KEEP_LAYOUTS, BUDGETS[+this.#hasHot], comparer, this.#hints) : this.lines;
   }
   get flow() {
     return this.#body.flow;
@@ -544,10 +559,12 @@ export class PartEmitter {
     const { call, labels } = this.#body;
     if (call && !labels.has(b.scan?.blocks[0] ?? b)) return;
     const [scan, first] = [b.scan, this.lines.length];
-    const isVersioned = !!scan && !this.around.records && !this.around.without.includes("loops");
+    const isVersioned =
+      !!scan && !this.around.records && !this.around.without.includes("loops") && !this.#roundsOf(scan.blocks[0]);
     if (!isVersioned && call && !labels.has(b)) return;
     if (!isVersioned || scan.blocks[0].isRemoved) this.#emitInstructions(b, this.#heat(b));
     else if (b === scan.blocks[0]) this.#emitScan(scan);
+    if (this.#usesIn(b)?.dense.has(b)) this.#hints.dense.push([first, this.lines.length]);
     if (!this.#body.call && (this.#count >= WARM || b.isTight || this.around.isHot))
       this.#warmLines += (this.lines.length - first) * (this.#heat(b) ? 4 : 1);
   }
@@ -637,6 +654,7 @@ export class PartEmitter {
   #emitInstructions(b: Block, isHot: boolean) {
     this.#begin(b, isHot);
     if (b.isRemoved) return this.#trap();
+    this.#guessRounds(b);
     if (this.around.records && (!b.id || b.instrs.at(-1)!.op !== "unreachable")) this.#countRun(b);
     const { storage } = this.#body;
     // The test below may throw.
@@ -1203,7 +1221,10 @@ export class PartEmitter {
     return { type: op === "word" ? WORD : typeOf(x), rep: "V", constant: x };
   }
   #variable(r: Reg) {
-    return this.#body.variables.get(r) ?? (this.#body.variables.set(r, this.#nextVariable), this.#nextVariable++);
+    const { variables, flow } = this.#body;
+    if (variables.has(r)) return variables.get(r)!;
+    if (flow.types[r] === INT && this.#repIn(r) === "I") this.#hints.ints.add(this.#nextVariable);
+    return (variables.set(r, this.#nextVariable), this.#nextVariable++);
   }
   #value(r: Reg): Value {
     const v = this.#contents(r);
@@ -1539,13 +1560,136 @@ export class PartEmitter {
     if (seems(a, ~SEEN.number))
       return need => (need(this.#not(this.#isNumber(a))), this.#or(same(), () => this.#test("seq", x, y)));
   }
+
+  // Numbers
+
+  /** Unless the block is hot for no better reason than its shape. Then the function may not be optimized. */
+  #usesIn(b: Block) {
+    const { isHot, without, viewsNear } = this.around;
+    const pays = (isHot || this.#body.counts?.[b.id]! >= WARM) && !without.includes("hunches") && this.#heat(b);
+    return pays ? numbersOf(this.flow, viewsNear) : undefined;
+  }
+  /** If the current block mostly computes. */
+  get #numbers() {
+    const numbers = this.#usesIn(this.#block);
+    return numbers?.dense.has(this.#block) ? numbers : undefined;
+  }
+  #roundsOf(head: Block) {
+    return isLoopHead(head) ? this.#usesIn(head)?.loops.get(head) : undefined;
+  }
+  #guessRounds(head: Block) {
+    const regs = this.#roundsOf(head);
+    if (!regs) return;
+    const isCounter = (r: Reg) => this.#repIn(r) === "I" && within(this.flow.types[r], INTEGER);
+    const pays = ([r, bits]: Hunch) => this.#repIn(r) === "V" || (bits > 0 && (this.#repIn(r) === "D" || isCounter(r)));
+    for (const r of regs.keys()) if (isCounter(r)) this.#hints.counters.add(this.#variable(r));
+    const [{ profile }, operands] = [this.around, this.#usesIn(head)!.operands.get(head)!];
+    const wasSo = ([r, bits]: Hunch) =>
+      operands.get(r)!.every(([b, i, operand]) => {
+        const kinds =
+          this.#body.counts?.[b.id] && i.node?.quote && profile!.factsOf(i, keyOfOperand(b, i, operand))?.kinds;
+        return !kinds || within(commonKinds(kinds), bits === REFERENCE ? SEEN.reference : SEEN.number);
+      });
+    const hunches = [...regs].filter(hunch => pays(hunch) && wasSo(hunch));
+    this.#hints.rounds.set(
+      this.#label(head),
+      hunches.map(([r, bits]) => [this.#variable(r), bits]),
+    );
+  }
+  /** The same value. Where it fits the bits of a `Hunch`, optimize.ts goes on without its box. */
+  #hunch(v: Value, bits: number): Value {
+    if (v.line === undefined || v.unmade || !(v.type & NUMBER) || (v.rep !== "V" && (!bits || v.type === INT)))
+      return v;
+    if (this.#count && v.seen! & ~SEEN.number && !v.known) return v;
+    const [rep, variable, label] = [v.rep === "V" ? "V" : "D", this.#nextVariable++, this.#nextBlock++] as const;
+    this.lines.push(`Set ${this.#as(v, rep)} ${variable}`, `Jump ${label}`, `Block ${label}`);
+    this.#hints.hunches.set(label, [[variable, bits]]);
+    return { ...v, rep, line: this.#line(`Get ${KINDS[rep]} ${variable}`) };
+  }
+  get #currentLabel() {
+    return +this.lines.findLast(line => line.startsWith("Block"))!.slice("Block".length);
+  }
+  #operand(i: RegInstr, n: number, v: Value) {
+    return this.#numbers?.wantsInteger(i, i.args[n]) ? this.#hunch(v, this.#numbers.bitsOf(i.args[n])) : v;
+  }
+  /** A call of a function of Math that has a short form for numbers. */
+  #ofMath(name: string, args: Value[]): ((need: Need) => Line) | undefined {
+    const [a, b, c] = args;
+    if (/^(min|max)$/.test(name) && args.length === 3 && args.every(v => v.type & NUMBER))
+      return need =>
+        this.#shortcut(name, [{ type: NUMBER, rep: "V", line: this.#shortcut(name, [a, b])!(need) }, c])!(need);
+    const isSquare = name === "pow" && b?.constant === 2;
+    const steps = isSquare ? [] : MATH.get(name);
+    if (!steps) return /^(imul|clz32|min|max)$/.test(name) ? this.#shortcut(name, args) : undefined;
+    if (args.length !== 1 + +isSquare || !(a.type & NUMBER)) return;
+    return need => {
+      if (!within(a.type, NUMBER)) need(this.#isNumber(a));
+      const x = this.#as(a, "D");
+      const y = isSquare ? this.#op("Mul", x, x) : steps.reduce((line, step) => this.#op(step, line), x);
+      const less = (by: number) => this.#op("Sub", y, this.#as(constantOf(by), "D"));
+      const isTooHigh = () => this.#op("IToD", this.#op("ZExt32", this.#op("GreaterThan", less(0.5), x)));
+      return this.#as({ type: NUMBER, rep: "D", line: name === "round" ? this.#op("Sub", y, isTooHigh()) : y }, "V");
+    };
+  }
+  /** Ends the block, if it has the first of many cases. */
+  #switch() {
+    const [first, { storage, totals }] = [this.#block, this.#body];
+    if (!this.#isWarm || this.around.records || first.instrs.at(-2)?.op !== "seq") return false;
+    const isReached = (i: RegInstr) => i.fact?.isReached !== false && !i.guards;
+    const isPlain = (b: Block) =>
+      !b.isRemoved &&
+      b.scan === first.scan &&
+      b.instrs.every(isReached) &&
+      !(storage?.opens.has(b) || storage?.closes.has(b) || storage?.drops.get(b.id)) &&
+      !b.succs.some(to => storage?.loops.has(to)) &&
+      !b.instrs.some(i => this.#body.appends?.shares.has(i));
+    if (this.#skipped.delete(first)) return false;
+    const { subject, cases, otherwise } = casesFrom(this.flow, first, isPlain);
+    // A case that the profile has mostly seen comes first.
+    if (cases.size < MIN_CASES || (totals?.[first.id] && this.#shares()[0] > 0.4)) return false;
+    for (const b of cases.values()) if (b !== first) this.#skipped.add(b);
+    const [v, other] = [this.#value(subject), this.#label(otherwise)];
+    if (!(v.type & NUMBER)) return false;
+    const n = this.#op("Trunc", this.#as(v, "I"));
+    const isInteger = this.#op("Equal", this.#op("IToD", this.#op("SExt32", n)), this.#as(v, "D"));
+    this.lines.push(`Branch ${isInteger} ${this.#nextBlock} ${other}`, `Block ${this.#nextBlock++}`);
+    const all = Array.from(cases, ([value, b]) => ({
+      value,
+      label: this.#label(b.succs[0]),
+      runs: totals ? Math.min(totals[b.id], totals[b.succs[0].id] / b.succs[0].preds.length) : 0,
+    })).sort((a, b) => a.value - b.value);
+    // split.ts cannot move the targets of a table.
+    if (!this.#isWeighed)
+      return !!this.#line(`Switch ${n} ${other} ${all.map(c => `${c.value} ${c.label}`).join(" ")}`);
+    const missed = (totals ? Math.min(totals[otherwise.id], totals[[...cases.values()].at(-1)!.id]) : 0) / all.length;
+    const search = (some: typeof all): void => {
+      if (some.length === 1) {
+        const [{ value, label, runs }] = some;
+        const share = runs && runs / (runs + missed);
+        return this.#branch(this.#op("Equal", n, this.#word(value)), [label, other], [share, 1 - share]);
+      }
+      let [sum, half] = [0, 1];
+      const sums = some.map(c => (sum += c.runs + missed + 1 / 64));
+      while (half + 1 < some.length && sums[half] + sums[half - 1] < sum) half++;
+      const [sides, share] = [[this.#nextBlock++, this.#nextBlock++], sums[half - 1] / sum];
+      this.#branch(this.#op("LessThan", n, this.#word(some[half].value)), sides, [share, 1 - share]);
+      (this.#line(`Block ${sides[0]}`), search(some.slice(0, half)));
+      (this.#line(`Block ${sides[1]}`), search(some.slice(half)));
+    };
+    return (search(all), true);
+  }
+  /** The blocks of later cases, which nothing leads to. */
+  #skipped = new Set<Block>();
   /** As a word, if it is an integer of 31 bits and not -0. */
   #natural(v: Value, need: Need) {
+    return this.#op("Trunc", this.#unsigned(v, need, 2n ** 31n - 1n));
+  }
+  #unsigned(v: Value, need: Need, limit: bigint) {
     const isInteger = within(v.type, INTEGER);
     const n = isInteger ? this.#as(v, "I") : this.#op("DToI", this.#as(v, "D"));
-    need(this.#op("Below", n, this.#int(2 ** 31 - 1)));
+    need(this.#op("Below", n, this.#int(limit)));
     if (!isInteger) need(this.#op("Equal", this.#as({ type: INT, rep: "I", line: n }, "V"), this.#as(v, "V")));
-    return this.#op("Trunc", n);
+    return n;
   }
   /** The low 32 of a number. */
   #bitsOf(v: Value, need: Need) {
@@ -1556,7 +1700,8 @@ export class PartEmitter {
     return this.#op("Trunc", n);
   }
   #arithmetic(i: RegInstr, a: Value, b: Value): Value {
-    const [binary, operation, unary] = OPERATORS.get(i.x ?? i.op)!;
+    const isSquare = i.x === "**" && b.constant === 2;
+    const [binary, operation = isSquare ? "Mul" : "", unary] = OPERATORS.get(i.x ?? i.op)!;
     const [isTest, isBitwise, type] = [i.op !== "binary", BITWISE.has(i.x), this.flow.resultOf(i) || ANY];
     const slowly = () =>
       isTest
@@ -1569,10 +1714,18 @@ export class PartEmitter {
       ? !seems(a, ~SEEN.number) && !seems(b, ~SEEN.number)
       : this.#isWarm && seems(a, SEEN.number) && seems(b, SEEN.number);
     if (i.x === "%" && pays && a.type & NUMBER && b.type & NUMBER) {
+      const isMask = b.constant >= 1 && b.constant <= 2 ** 32 && b.constant === 2 ** Math.round(Math.log2(b.constant));
+      // Some processors take far longer to divide 64 bits.
+      const isLong = isMask || b.constant > 2 ** 24 || this.#usesIn(this.#block)?.mayBeLong(i.args[0]);
       const quickly = (need: Need) => {
-        const [x, y] = [a, b].map(v => this.#natural(v, need));
-        need(y);
-        return this.#as({ type: INT, rep: "I", line: this.#op("ZExt32", this.#op("Mod", x, y)) }, rep);
+        const x = isLong ? this.#unsigned(a, need, 2n ** 62n) : this.#natural(a, need);
+        const y = isLong ? this.#unsigned(b, need, 2n ** 32n + 1n) : this.#natural(b, need);
+        need(isLong ? this.#not(this.#is(y, 0)) : y);
+        const rest = isMask ? this.#op("BitAnd", x, this.#int(b.constant - 1)) : this.#op("Mod", x, y);
+        return this.#as(
+          { type: INT, rep: "I", line: this.#op("ZExt32", isLong ? this.#op("Trunc", rest) : rest) },
+          rep,
+        );
       };
       const rep = this.#repOf(type);
       return this.#made(
@@ -1581,21 +1734,30 @@ export class PartEmitter {
       );
     }
     if (!operation || !(a.type & NUMBER && b.type & NUMBER) || !(pays || areIntegers)) return slowly();
+    if (i.op === "binary" && !within(type, INTEGER)) [a, b] = [this.#operand(i, 0, a), this.#operand(i, 1, b)];
     const quickly = (need: (condition: Line) => void): Value => {
       for (const v of [a, b])
         if (!within(v.type, NUMBER) && !(isBitwise && process.arch === "x64")) need(this.#isNumber(v));
       const rep = areIntegers && (isTest || within(type, INTEGER)) ? "I" : "D";
+      if (isSquare) return this.#made(this.#op(operation, this.#as(a, "D"), this.#as(a, "D")), "D");
       if (!isBitwise) return this.#made(this.#op(operation, this.#as(a, rep), this.#as(b, rep)), isTest ? "B" : rep);
       const [x, y] = [a, b].map(v => this.#bitsOf(v, need));
       return this.#made(this.#op(i.x === ">>>" ? "ZExt32" : "SExt32", this.#op(operation, x, y)), "I");
     };
     if (areIntegers || (!isBitwise && within(a.type | b.type, NUMBER))) return quickly(() => {});
     const rep = this.#repOf(type);
+    // This changes nothing, but shows how small the result is on both ways.
+    const narrowed = (line: Line) => {
+      if (rep !== "I" || !isBitwise || !this.#usesIn(this.#block)?.dense.size) return line;
+      const [x, y] = [this.#op("Trunc", line), typeof b.constant === "number" && this.#word(b.constant | 0)];
+      const same = !y || !/[&>]/.test(i.x) ? x : this.#op(operation, i.x === "&" ? x : this.#op("Shl", x, y), y);
+      return this.#op(i.x === ">>>" ? "ZExt32" : "SExt32", same);
+    };
     return this.#made(
       this.#either(
         KINDS[rep],
         need => this.#as(quickly(need), rep),
-        () => this.#as(slowly(), rep),
+        () => narrowed(this.#as(slowly(), rep)),
       ),
       rep,
     );
@@ -1966,29 +2128,92 @@ export class PartEmitter {
     if ((tag | 8) !== BUFFER) return this.#hasTag(o, [tag, tag]);
     return this.#op("Equal", this.#op("BitOr", this.#tag(o), this.#word(8)), this.#word(BUFFER));
   }
+  /** The tags that an access has ways for if there is no profile. "r" has the element. */
+  #likelyTags(i: RegInstr, r: Reg, index: Value) {
+    const numbers = this.#usesIn(this.#block);
+    if (!numbers) return;
+    const isIndex = within(index.type, NUMBER) || numbers.isNumber(i.args[1]);
+    const tagOf = (kind: number) => (((FIRST_VIEW + kind) | 8) === BUFFER ? BUFFER : FIRST_VIEW + kind);
+    const name = numbers.isOther(r) || !numbers.views.named.size ? "" : (nameOfArray(i.node) ?? "");
+    const named = Array.from(numbers.views.named.get(name) ?? [], tagOf);
+    const isOfView = numbers.views.kinds.length > 0 && (numbers.isNumber(r) || within(this.flow.types[r], NUMBER));
+    // A shorter name may be that of anything.
+    if (named.length && name.length > 2) return [...named, TAG.array];
+    if (!isIndex && !isOfView) return;
+    if (numbers.isOther(r) || !(this.#numbers || isOfView || this.#block.isTight)) return [TAG.array];
+    const views = numbers.views.kinds.map(tagOf).filter(tag => VIEWS.get(`${tag}`)![2] || !numbers.isInteger(r));
+    // Bytes may come from anywhere.
+    const hasBytes = this.#block.isTight || numbers.isInteger(r) || within(this.flow.types[r], INTEGER);
+    const most = Math.min(Math.max(MAX_WAYS / numbers.accesses, 1), MAX_TAGS);
+    const tags = [...new Set([TAG.array, ...views, ...(hasBytes ? [BUFFER] : [])])].slice(0, most);
+    const first = named[0] ?? (isOfView && tags.includes(BUFFER) ? BUFFER : TAG.array);
+    return [...new Set([first, TAG.array, ...tags])];
+  }
+  #asIndex(i: RegInstr, index: Value) {
+    return index.rep !== "I" && this.#numbers?.isInteger(i.args[1]) ? this.#hunch(index, INDEX) : index;
+  }
+  /** "use" gets the address of the element, for each tag. */
+  #byTag(
+    kind: string,
+    object: Value,
+    index: Value,
+    tags: number[],
+    need: Need,
+    use: (tag: number, at: Line) => Line | void,
+  ) {
+    const o = this.#as(object, "V");
+    this.#needReference(object, need);
+    const [n, data] = [this.#index(o, index, need), this.#field(o, 8)];
+    const from = (k: number): Line | void => {
+      if (k === 2) (this.#hints.extras.push(this.#currentLabel), need(this.#word(1)));
+      const readsList = kind !== "v" && tags[k] === TAG.array;
+      const isIt = readsList ? this.#hasTag(o, TAGS["%list"]) : this.#isLike(o, tags[k]);
+      const shift = +(VIEWS.get(`${tags[k]}`)?.[1] ?? 3);
+      const way = () => use(tags[k], this.#op("Add", data, this.#op("Shl", n, this.#word(shift))));
+      return k + 1 < tags.length ? this.#choose(kind, isIt, way, () => from(k + 1)) : (need(isIt), way());
+    };
+    return from(0);
+  }
+  #loadFromView(tag: number, at: Line, need: Need) {
+    const [load, , extend] = VIEWS.get(`${tag}`)!;
+    const raw = load[1] ? this.#line(`${load} ${at} 0 0`) : this.#load(at, 0, load);
+    if (extend) return this.#as({ type: INT, rep: "I", line: this.#op(extend, raw) }, "V");
+    const line = load === "f" ? this.#op("FloatToDouble", raw) : raw;
+    // The box of some NaNs would be a reference.
+    return (need(this.#op("Equal", line, line)), this.#as({ type: NUMBER, rep: "D", line }, "V"));
+  }
+  #storeToView(tag: number, at: Line, v: Value, need: Need) {
+    const [load, shift, isInteger] = VIEWS.get(`${tag}`)!;
+    if (!within(v.type, NUMBER)) need(this.#isNumber(v));
+    const line = !isInteger ? this.#as(v, "D") : tag === CLAMPED ? this.#natural(v, need) : this.#bitsOf(v, need);
+    if (tag === CLAMPED) need(this.#op("Below", line, this.#word(256)));
+    const raw = load === "f" ? this.#op("DoubleToFloat", line) : line;
+    this.#line(`${["Store8", "Store16"][+shift] ?? "Store"} ${raw} ${at} 0 ${CONTENTS}`);
+  }
   #setComputed(i: RegInstr, object: Value, index: Value, v: Value, verb: string) {
     const slowly = () => this.#stub(`${verb}_computed`, object, index, v);
-    const tag =
-      this.#isWarm &&
-      index.type & NUMBER &&
-      (this.around.profile?.factsOf(i, "")?.position ?? (this.#block.isTight && BUFFER));
-    const [load, shift] = INTEGER_ARRAYS.get(`${tag}`) ?? [];
-    if (!tag || (tag !== TAG.array && !(load && v.type & NUMBER))) return slowly();
-    if (this.around.profile?.factsOf(i, "")?.kinds) this.#mayFail = i;
-    const quickly = (need: (condition: Line) => void) => {
-      const o = this.#as(object, "V");
-      this.#needReference(object, need);
-      need(this.#isLike(o, tag));
-      const offset = this.#op("Shl", this.#index(o, index, need), this.#word(load ? +shift : 3));
-      const at = this.#op("Add", this.#field(o, 8), offset);
-      if (!load) need(this.#not(this.#load(this.#state("list_flags"), 0, "w")));
-      if (!load) return (need(this.#not(this.#load(this.#field(o, 16), 0, "w"))), this.#replace(at, 0, v));
-      const isInteger = within(v.type, INTEGER);
-      const n = this.#op("Trunc", isInteger ? this.#as(v, "I") : this.#op("DToI", this.#as(v, "D")));
-      if (!isInteger) need(this.#op("Equal", this.#op("IToD", this.#op("SExt32", n)), this.#as(v, "D")));
-      this.#line(`${["Store8", "Store16", "Store"][+shift]} ${n} ${at} 0 0`);
+    if (!this.#isWarm || !(index.type & NUMBER)) return slowly();
+    const facts = this.around.profile?.factsOf(i, "");
+    const guessed = () => this.#likelyTags(i, i.args[2], index) ?? (this.#block.isTight ? [TAG.array, BUFFER] : []);
+    const tags = (facts?.position === undefined ? guessed() : [facts.position]).filter(
+      tag => tag === TAG.array || (VIEWS.has(`${tag}`) && v.type & NUMBER),
+    );
+    if (!tags.length) return slowly();
+    if (facts?.kinds) this.#mayFail = i;
+    index = this.#asIndex(i, index);
+    const toList = (at: Line, need: Need) => {
+      need(this.#not(this.#load(this.#state("list_flags"), 0, "w")));
+      need(this.#not(this.#load(this.#field(this.#as(object, "V"), 16), 0, "w")));
+      if (v.rep !== "V" || !(v.type & NUMBER) || !this.#numbers?.isNumber(i.args[2])) return this.#replace(at, 0, v);
+      (need(this.#isNumber(v)), this.#store(this.#as(v, "V"), at, 0, CONTENTS));
     };
-    this.#either("v", quickly, slowly);
+    const quickly = (need: Need) =>
+      this.#byTag("v", object, index, tags, need, (tag, at) =>
+        tag === TAG.array ? toList(at, need) : this.#storeToView(tag, at, v, need),
+      );
+    // It may add an element.
+    const mayGrow = facts ? this.#numbers && facts.kinds : this.#numbers?.fills.has(i);
+    this.#either("v", quickly, () => (mayGrow && this.#hints.detours.push(this.#currentLabel), slowly()));
   }
 
   // Facts that are not trusted. See guards.ts.
@@ -2272,13 +2497,18 @@ export class PartEmitter {
     const facts = this.around.profile?.factsOf(i, "");
     const tag = facts?.position;
     if (facts?.kinds) this.#mayFail = i;
-    const ofIntegers = (tag: number, need: Need) => {
-      const [load, shift, extend] = INTEGER_ARRAYS.get(`${tag}`)!;
-      const offset = this.#op("Shl", this.#index(o, index, need), this.#word(+shift));
-      const at = this.#op("Add", this.#field(o, 8), offset);
-      const line = this.#op(extend, load === "Load" ? this.#load(at, 0, "w") : this.#line(`${load} ${at} 0 0`));
-      return this.#as({ type: INT, rep: "I", line }, "V");
-    };
+    index = this.#asIndex(i, index);
+    const ofTags = (tags: number[], need: Need) =>
+      this.#byTag("i", object, index, tags, need, (tag, at) => {
+        if (tag !== TAG.array) return this.#loadFromView(tag, at, need);
+        const [numbers, line] = [this.#numbers, this.#load(at, 0)];
+        need(this.#not(this.#is(line, 4)));
+        // It meets the elements of typed arrays, which have no box.
+        const meets = tags.length > 1 && numbers?.isNumber(i.dst);
+        return meets
+          ? this.#hunch({ type: ANY, rep: "V", line }, numbers!.isInteger(i.dst) ? SHORT : ANY_NUMBER).line
+          : line;
+      }) as Line;
     const ofList = (need: Need) => this.#element(o, this.#index(o, index, need), need);
 
     const ofString = (need: Need) => {
@@ -2291,7 +2521,24 @@ export class PartEmitter {
     };
     const isList = tag === TAG.array || tag === TAG.arguments;
     if (tag === STRING_TAG) return this.#either("i", ofString, slowly);
-    if (tag !== undefined && !isList && !INTEGER_ARRAYS.has(`${tag}`)) return slowly();
+    const tags = VIEWS.has(`${tag}`) ? [tag!] : tag === undefined && this.#likelyTags(i, i.dst, index);
+    const mayBeText = tag === undefined && this.#block.isTight && !this.#numbers?.isNumber(i.dst);
+    if (tags && tags.some(tag => tag !== TAG.array)) {
+      const quickly = (need: Need) => {
+        if (!mayBeText) return ofTags(tags, need);
+        this.#needReference(object, need);
+        return this.#choose(
+          "i",
+          this.#hasTag(o, TAGS.string),
+          () => ofString(need),
+          () => ofTags(tags, need),
+        );
+      };
+      // A digit is used as a number too.
+      const mayBeDigit = tag === undefined && this.#block.isTight && !mayBeText && !this.#numbers?.isInteger(i.dst);
+      return this.#either("i", quickly, mayBeDigit ? () => this.#either("i", ofString, slowly) : slowly);
+    }
+    if (tag !== undefined && !isList) return slowly();
     const quickly = (need: Need) => {
       this.#needReference(object, need);
       if (tag === undefined) {
@@ -2303,11 +2550,10 @@ export class PartEmitter {
             () => ofString(need),
           );
         if (this.#block.isTight)
-          return this.#choose("i", this.#isLike(o, BUFFER), () => ofIntegers(BUFFER, need), ofOther);
+          return this.#choose("i", this.#isLike(o, BUFFER), () => ofTags([BUFFER], need), ofOther);
         return (need(this.#hasTag(o, TAGS["%list"])), ofList(need));
       }
-      if (isList) return (this.#needTag(object, need, [tag, tag]), ofList(need));
-      return (need(this.#isLike(o, tag)), ofIntegers(tag, need));
+      return (this.#needTag(object, need, [tag, tag]), ofList(need));
     };
     return this.#either("i", quickly, slowly);
   }
@@ -2375,7 +2621,10 @@ export class PartEmitter {
                   : this.#choose("i", isList(), ofList, ofString);
           return this.#as({ type: INT, rep: "I", line }, "V");
         },
-        slowly,
+        () => {
+          const isUsual = facts ? this.#numbers && facts.kinds & OF_OTHER : this.#numbers?.plainLengths.has(i);
+          return (isUsual && this.#hints.detours.push(this.#currentLabel), slowly());
+        },
       );
     const isMethodOf = (C: Function) =>
       i.node.type === "CallExpression" && key !== "toString" && Object.hasOwn(C.prototype, key);
@@ -2968,6 +3217,12 @@ export class PartEmitter {
       };
       return this.#made(this.#either("i", quickly, slowly));
     }
+    const math = code ? /^Math\.(\w+)$/.exec(code)?.[1] : facts?.callee! >= FIRST_FUNCTION ? "" : mathCalledBy(i);
+    const compute = math && this.#ofMath(math, args);
+    if (compute) {
+      const isIt = () => this.#op("Equal", this.#as(f, "V"), this.#address(`pMath.${math}`));
+      return this.#made(this.#either("i", need => (code || need(isIt()), compute(need)), slowly));
+    }
     if (helper) {
       const lends =
         helper === "keys" &&
@@ -3280,7 +3535,8 @@ export class PartEmitter {
         const [from, other] = this.#block.preds;
         const test = !position && a.type === BOOL && !other ? from?.instrs.at(-1) : undefined;
         const isTested = test && test.op === "br" && test.args[0] === i.args[0] && from.succs.includes(this.#block);
-        return isTested ? constantOf(from.succs[0] === this.#block) : a;
+        const bits = a.rep === "V" ? this.#numbers?.carried.get(this.#block)?.get(i.dst) : undefined;
+        return isTested ? constantOf(from.succs[0] === this.#block) : bits ? this.#hunch(a, bits) : a;
       }
       case "doubt": {
         const [name, ...rest] = i.x as Doubt;
@@ -3324,6 +3580,7 @@ export class PartEmitter {
         if (typeof a.constant === "boolean") return void this.#line(`Jump ${this.#label(succs[+!a.constant])}`);
         const dead = succs.findIndex(to => to.instrs[0].fact?.isReached === false);
         if (dead >= 0) return void this.#line(`Jump ${this.#label(succs[1 - dead])}`);
+        if (this.#switch()) return;
         if (counts?.[id]) {
           const [shares, rare] = [this.#shares(), Math.min(1, counts[0] / counts[id]) / 8];
           const targets = succs.map(to => this.#label(to));
@@ -3566,6 +3823,7 @@ export class PartEmitter {
       case "tonumber": {
         if (within(a.type, NUMBER)) return a;
         if (a.type === BOOL) return this.#made(this.#op("ZExt32", this.#as(a, "B")), "I");
+        a = this.#operand(i, 0, a);
         const slowly = () => this.#stub(i.node.type === "UpdateExpression" ? "tonumeric" : "tonumber", a);
         const itself = (line = this.#as(a, "V")) => (this.ledger.numbers.add(this.lines.length), line);
         return this.#made(

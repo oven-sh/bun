@@ -16,7 +16,7 @@
 #define FIELD(v, n) SLOT(BODY(v), n)
 
 // The shapes of the prelude's MODELS, or that its own stores lead to. The first four are by TableKind.
-static struct { R tables[4], cursor, generator, promise, async_generator, regexp, match, index, data_view, view, array_buffer; } shapes;
+static struct { R tables[4], cursor, generator, promise, async_generator, regexp, match, index, data_view, view, array_buffer, text_steps; } shapes;
 INLINE B has_shape(V v, R shape) { return check_alive(v), V_is_ref(v) && BODY(v)->shape == shape; }
 INLINE V set_field(V o, u64 n, V value) { return part_store(BODY(o)->slots + 8 * n, value); }
 INLINE V boolean(B x) { return 2 + x; }
@@ -158,6 +158,10 @@ SHORTCUT(floor) { NEED(V_is_number(a)); return f64_V(floor(V_f64(a))); }
 SHORTCUT(ceil) { NEED(V_is_number(a)); return f64_V(ceil(V_f64(a))); }
 SHORTCUT(round) { NEED(V_is_number(a)); return f64_V(ceil(V_f64(a)) - (ceil(V_f64(a)) - 0.5 > V_f64(a))); }
 SHORTCUT(abs) { NEED(V_is_number(a)); return f64_V(fabs(V_f64(a))); }
+#define X(name) SHORTCUT(name) { NEED(V_is_number(a)); return f64_V(name(V_f64(a))); }
+X(sqrt) X(trunc) X(sin) X(cos) X(exp) X(log)
+#undef X
+SHORTCUT(raise) { NEED(V_is_number(a) && V_is_number(b)); return f64_V(f64_pow(V_f64(a), V_f64(b))); }
 SHORTCUT(is_integer) { return boolean(V_f64(a) - trunc(V_f64(a)) == 0); }
 SHORTCUT(is_nan) { return boolean(V_is_number(a) && V_f64(a) != V_f64(a)); }
 SHORTCUT(is_no_number) { NEED(V_is_number(a)); return boolean(V_f64(a) != V_f64(a)); }
@@ -217,7 +221,26 @@ MAKER(array_concat) {
     else note_stores(memcpy(DATA(out) + 8 * LEN(out), DATA(v), 8 * LEN(v)), 8 * LEN(v)), LEN(out) += LEN(v);
   return out;
 }
+// By a comparator that only subtracts, which is not called. Without NaN and -0, numbers that tie cannot be told apart.
+OUTLINE V sort_numbers(SIX) {
+  u64 count = LEN(self), flipped = INFO(a)->kind()->direction < 0 ? ~0ul : 0, sign = 1ul << 63;
+  for (u64 n = 0; n < count; n++) NEED(V_f64(ELEMENT(self, n)) == V_f64(ELEMENT(self, n)) && ELEMENT(self, n) != f64_V(-0.0));
+  u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count);
+  for (u64 n = 0; n < count; n++) if (u64 x = std::bit_cast<u64>(V_f64(ELEMENT(self, n))); true) keys[n] = (x & sign ? -x : x | sign) ^ flipped;
+  // The first run is often most of the array.
+  u64* end = keys + count;
+  std::reverse(keys, std::is_sorted_until(keys, end, std::greater {}));
+  u64* rest = std::is_sorted_until(keys, end);
+  (u64)(end - rest) < std::size(few) ? std::sort(rest, end) : sort_many(rest, end - rest);
+  for (u64 n = 0, *first = keys, *second = rest; n < count; n++) {
+    u64 x = (second == end || (first < rest && *first <= *second) ? *first++ : *second++) ^ flipped;
+    UNTYPED(V, DATA(self) + 8 * n) = f64_V(from_bits(x & sign ? x ^ sign : -x));
+  }
+  if (keys != few) dealloc((P)keys);
+  return self;
+}
 SHORTCUT(array_sort) {
+  if (is_changeable(self) && is_tagged(a, FUNCTION_TAG, FUNCTION_TAG) && is_in_part(INFO(a)->direct + 1) && INFO(a)->kind()->direction && LEN(self) - 2 < 1u << 24) TAIL sort_numbers(f, self, a, b, c, d);
   NEED(is_changeable(self) && (a ? is_callable(a) && LEN(self) < 2 : LEN(self) < 256));
   for (u32 n = 0; LEN(self) > 1 && n < LEN(self); n++) NEED(is_text(ELEMENT(self, n)));
   if (LEN(self) < 2) return self;
@@ -1096,7 +1119,7 @@ static void start_builtins(void) {
   };
   shapes = { { reached(parts.map_keys), reached(parts.set_keys), reached(parts.weak_map_keys), reached(parts.weak_set_keys) },
     reached(parts.cursor_keys), parts.generator_keys, parts.promise_keys, reached(parts.async_generator_keys), reached(parts.regexp_keys), reached(parts.match_keys),
-    reached(parts.index_keys), reached(parts.data_view_keys), reached(parts.view_keys), reached(parts.array_buffer_keys) };
+    reached(parts.index_keys), reached(parts.data_view_keys), reached(parts.view_keys), reached(parts.array_buffer_keys), reached(parts.text_steps_keys) };
   environment_handler = parts.environment_handler;
   keys_of_object_prototype = shape_of(R_P(object_prototype))->count;
 }

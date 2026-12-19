@@ -22,16 +22,33 @@ const FORMS: Record<string, string[]> = {
     for (let I = 0; I < 3; I++) { V += I; S } ¦ for (let I = E, left = 3; I <= E && left--; I += N) { V = I; S } ¦ for (let I = (E & 3); I--; ) { V = I * E; S } ¦ for (const I of [E, E]) { V -= I; S }
     for (let I = 0; I < 70; I++) V += V; ¦ try { S refuse(C); S } catch { S } ¦ try { S } finally { V = E; } ¦ list.forEach((x, n) => { V += x * n; });`),
 };
+/** With few calls, so that src/parts/numbers.ts has hunches, and with values that refute them. */
+const DENSE: typeof FORMS = {
+  N: [...FORMS.N, ...split(`0x3fff ¦ 0x3ffffff ¦ 0x7ffffffffe ¦ -0x7fffffffff ¦ 14 ¦ 16`)],
+  E: split(`
+    E + E ¦ E - E ¦ E * E ¦ E * N ¦ E / N ¦ E % N ¦ E * N % E ¦ (E | 0) / 8 | 0 ¦ Math.floor((E >> 1) / 4) ¦ E ** 2 ¦ Math.max(E, E, E) ¦ -E ¦ ~E ¦ E | 0 ¦ E >>> 0 ¦ E & E ¦ E & N ¦ E ^ E ¦ E << E ¦ E >> N ¦ E >>> N ¦ E + E | 0 ¦ (E >> N) * (E >> N) ¦ (E & N) * (E | 0) + E
+    Math.imul(E, E) ¦ Math.floor(E) ¦ Math.round(E) ¦ Math.trunc(E) ¦ Math.abs(E) ¦ Math.min(E, E) ¦ Math.fround(E) ¦ V++ ¦ --V ¦ V = E ¦ V += E ¦ C ? E : E ¦ E || E
+    view[E & 3] ¦ view[+V] ¦ view[V++] ¦ view[V - 1] ¦ list[E & 3] ¦ list[V * 2 + 1] ¦ other[E & 3] ¦ other[round] ¦ odd[E & 7] ¦ text.charCodeAt(E) ¦ view.length ¦ box.n`),
+  C: split(`E < E ¦ E <= N ¦ E >= 0 ¦ E === E ¦ E !== N ¦ !E ¦ E & N ¦ C && C ¦ C || C ¦ round === 1`),
+  S: split(`
+    V = E; ¦ V = E; ¦ V += E; ¦ V -= E; ¦ V *= E; ¦ V ^= E; ¦ V++; ¦ V = V; ¦ view[E & 3] = E; ¦ other[E & 7] = E; ¦ other[+V] += E; ¦ list[E & 7] = E; ¦ if (C) PAUSE(V); ¦ S S ¦ S S S
+    if (C) { S } ¦ if (C) { S } else { S } ¦ if (C) continue; ¦ if (C && C) break; ¦ if (C && C) continue rounds; ¦ try { S if (C) throw 0; S } catch { S } ¦ try { S V ^= odd[C ? 8 : 0]; } catch {}
+    switch (C ? E : E & 7) { case 0: S case 1: break; case 2: case 7: case 4: S break; case -1: continue; default: S case 5: case N: S }
+    for (let I = 0; I < 3; I++) { V += I; S } ¦ for (let I = E, left = 4; left--; I++) { V ^= I; S } ¦ { let I = 3; do { S S } while (--I); } ¦ for (let I = 0; I < 45; I++) V ^= V -= -V;`),
+};
+const VIEWS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64".split(" ");
 const HELPERS = `const add_$ = (a, b) => a + b, pair_$ = (x, y) => ({ x, y });
 function six_$(a, b, c, d, e, f) { return a - b + c * e - f; }
 function refuse_$(x) { if (x) throw 0; }
 `;
 
-export function arithmetic(seed: number): Case {
+export const arithmetic = (seed: number) => caseOf(seed, FORMS);
+export const computing = (seed: number) => caseOf(seed, DENSE);
+function caseOf(seed: number, grammar: typeof FORMS): Case {
   const random = randomFrom(seed);
   const pick = <T>(list: T[]) => list[Math.floor(random() * list.length)];
   const some = (forms: string[], share = pick([0.15, 0.4, 1])) => forms.filter((_, n) => !n || random() < share);
-  const forms = Object.fromEntries(Object.entries(FORMS).map(([key, all]) => [key, some(all)]));
+  const forms = Object.fromEntries(Object.entries(grammar).map(([key, all]) => [key, some(all)]));
   const count = random() < 0.01 ? 400 : pick([1, 2, 3, 5, 8, 14, 35]);
   const names = Array.from({ length: count }, (_, n) => "v" + (n + 5));
   let counters = 0;
@@ -48,6 +65,9 @@ export function arithmetic(seed: number): Case {
   const lines = [
     "const view = v3, text = v4, list = [1, 2, 3, 4], box = { n: 1 };",
     ...names.map(name => `let ${name} = ${pick(starts)};`),
+    grammar === DENSE
+      ? `const other = new ${pick(VIEWS)}Array([-1, 0, 2.5, 4e9]), odd = [1, 2, -0, 0.5, null, true, undefined, 2 ** 40, 1n]; rounds:`
+      : "",
     `for (let round = 0; round < 3; round++) { ${"S ".repeat(pick([1, 2, 4, 9]))} }`,
     ...["v0", "v1", "v2", "box.n", "list", ...names].map(name => `log(${name});`),
   ];

@@ -3,9 +3,12 @@
 // Each slow path comes back to its fast one, and there all that the checks have shown is lost. So this runs through the function twice.
 // The first run leaves the cold ways out, and notes which blocks lie between a fact and its use. The second gives the cold ways their
 // own copies of those. It only uses what holds on every way to a copy, so the first run cannot make it wrong.
+//
+// A loop with hunches gets a second head behind their tests, where its lane begins. The ways that stay in the lane keep their numbers
+// without boxes. All others finish the round in the copy for cold ways, and come back to the tests.
 
-import { blocksOf, type Block, type Cell, type Line } from "./graph";
-import { backward, forward, Value, Values, type Range } from "./values";
+import { ANY_NUMBER, blocksOf, Cell, REFERENCE, type Block, type Hints, type Line } from "./graph";
+import { backward, forward, isBox, Value, Values, type Range } from "./values";
 
 /** Heaps of loads and stores: the tag and the shape of an object, whatever is surely neither, and what is never loaded. */
 export const [LAYOUTS, CONTENTS, CARDS] = [1, 2, 3];
@@ -14,7 +17,13 @@ const MAX_THREADED = 8;
 /** Each may become two, at every test of a long chain. */
 const MAX_THREADED_WAYS = 12;
 const MAX_COMPARED_WAYS = 6;
+/** Where a function mostly computes, a copy spares far more than the one check. */
+const DENSE_DISCOUNT = 8;
+/** There, ways are compared up to this product with their cells. */
+const MAX_COMPARED = 4000;
 const MAX_SEARCH = 16;
+/** In steps of a search for each line. Every way out of a lane looks at all that has changed there, so a long one does without its hints. */
+const MAX_WORK = 400;
 /** With BUN_STATIC_RECHECK=1, the program still does each load, operation and test that is taken out, and ends if that gives something else. */
 export const RECHECK = !!process.env.BUN_STATIC_RECHECK;
 const [LOAD, REWRITE, RANGE] = ["0", "1", "2"];
@@ -24,6 +33,9 @@ export class Known {
   value?: Value = undefined;
   min = 0;
   max = Infinity;
+  /** Of a cell without a value, as in one. */
+  low = -Infinity;
+  high = Infinity;
   /** The state of memory that a load has seen. */
   memory = 0;
   /** What a search that gets here finds. */
@@ -55,8 +67,12 @@ export class Version {
   memory: number;
   layouts: number;
   isCold: boolean;
+  /** The second head of a loop, if each way comes from there and has passed no other head. */
+  lane?: Version;
   isRare = false;
   isHandler = false;
+  /** Since a check has moved up, it no longer dominates the way on which that fails. */
+  isBypassed = false;
   weight = -1;
   label = -1;
   visit = 0;
@@ -68,9 +84,22 @@ export class Version {
     this.memory = preds[0]?.memory ?? 0;
     this.layouts = preds[0]?.layouts ?? 0;
     this.isCold = preds[0]?.isCold ?? false;
+    this.lane = preds[0]?.lane;
   }
 }
 const NONE: never[] = [];
+const UNKNOWN = new Value("Get", "i");
+const BRANCH = { op: "Branch" } as Line;
+const LOADED: Record<string, { low: number; high: number }> = {
+  Load8Z: { low: 0, high: 255 },
+  Load8S: { low: -128, high: 127 },
+  Load16Z: { low: 0, high: 65535 },
+  Load16S: { low: -32768, high: 32767 },
+};
+/** What a lane keeps is less in magnitude. That leaves room for any index, and a step from there. */
+const limitOf = (bits: number) => 2 ** (bits - 1) + (bits === 32 ? 2 ** 32 : 0);
+/** Whether it takes a conversion to put it into its variable. */
+const isConverted = (v?: Value) => !!v && (isBox(v) || v.op === "IToD" || !!v.integer);
 const earlier = (a?: Version, b?: Version) => (!a || (b && b.depth < a.depth) ? b : a);
 const isSet = (step: Step) => !!step.cell && !step.result;
 /** The successor that a check goes on to, if the other one is cold. */
@@ -88,8 +117,11 @@ class Optimizer {
   #since?: Version;
   #clock = 0;
   #nextVariable = 6;
+  #work = 0;
   /** Pairs of checks of which the second implies the first. */
   #implied: [Version, Version][] = [];
+  /** The ways from the current block to the head of its loop or out of that, if it has hunches. */
+  #leaving: [way: Version, head: Block, to: Block][] = [];
 
   constructor(
     private texts: string[],
@@ -97,16 +129,26 @@ class Optimizer {
     private budget: number,
     /** For RECHECK, the start of a call. */
     private comparer?: string,
+    private hints?: Hints,
   ) {
-    this.#blocks = blocksOf(texts, this.#values.constant);
+    this.#blocks = blocksOf(texts, this.#values.constant, hints);
   }
+  get #isTooLong() {
+    return this.#work > MAX_WORK * this.texts.length;
+  }
+  /** With hints, it may give up. */
   run() {
     for (this.#isSurvey of [true, false]) {
       const root = (this.#current = new Version(undefined, []));
       [this.#versions, this.#path, this.#blocks[0].arrivals] = [[root], [root], [root]];
-      for (const b of this.#blocks) this.#visit(b);
+      for (const b of this.#blocks) {
+        this.#visit(b);
+        while (this.#leaving.length) this.#leave(...this.#leaving.pop()!);
+        if (this.hints && this.#isTooLong) return;
+      }
     }
     for (const [first, second] of this.#implied.reverse()) this.#hoist(first, second);
+    this.#dropDeadSets();
     return this.#write();
   }
 
@@ -127,6 +169,7 @@ class Optimizer {
     let { known } = subject;
     let steps = 0;
     for (; known && !this.#dominates(known.block); steps++) known = known.earlier;
+    this.#work += steps;
     if (known && known.original !== known) known = known.original;
     // The blocks below this one, which are all yet to come, need not go that far again.
     if (steps > MAX_SEARCH && this.#current === this.#versions.at(-1)) this.#note(subject).original = known;
@@ -164,17 +207,30 @@ class Optimizer {
     return (this.#current.steps.push({ line, cell, args, result }), result!);
   }
   #recheck(what: string, ...values: Value[]) {
-    const args = values.map(v => (v.kind === "i" ? v : new Value(v.kind === "w" ? "ZExt32" : "BitwiseCast", "i", v)));
+    const args = values
+      .map(v => (v.kind === "f" ? new Value("FloatToDouble", "d", v) : v))
+      .map(v => (v.kind === "i" ? v : new Value(v.kind === "w" ? "ZExt32" : "BitwiseCast", "i", v)));
     const call = { op: "Invoke", head: this.comparer } as Line;
     this.#step(call, undefined, [...args, this.#values.constant("i", what)]);
+  }
+  #recheckBounds(v: Value) {
+    if (!this.comparer || v.kind !== "i" || !(v.high - v.low < Infinity)) return v;
+    const [low, high, yes] = [v.low, v.high, 1].map(n => this.#values.constant("i", `${n}`));
+    this.#recheck(RANGE, yes, new Value("GreaterEqual", "w", v, low));
+    return (this.#recheck(RANGE, yes, new Value("LessEqual", "w", v, high)), v);
+  }
+  #recheckBare(bare: Value, cell: Cell) {
+    if (this.comparer) this.#recheck(REWRITE, this.#dressed(bare, cell), this.#read(cell));
   }
   #read(cell: Cell) {
     const known = this.#find(cell);
     if (known?.value) return ((this.#since = earlier(this.#since, known.since)), known.value);
     const value = (this.#note(cell).value = new Value("Get", cell.kind));
     if (known?.min) value.min = known.min;
+    if (known && known.high - known.low < Infinity) ((value.low = known.low), (value.high = known.high));
+    else if (cell.isInt) ((value.low = -(2 ** 31)), (value.high = 2 ** 32 - 1));
     if (!this.#isSurvey && cell.variable < 0) cell.variable = this.#nextVariable++;
-    return this.#step(undefined, cell, NONE, value);
+    return this.#recheckBounds(this.#step(undefined, cell, NONE, value));
   }
   #assign(cell: Cell, value: Value) {
     const isTelling = cell.sets > 1 && (value.op === "Const" || value.floats);
@@ -194,7 +250,7 @@ class Optimizer {
     const visit = (since.visit = ++this.#clock);
     let size = 0;
     for (const { source, preds } of between) {
-      size += !source || source.isSplit ? 0.1 : source.size;
+      size += !source || source.isSplit ? 0.1 : source.isDense ? source.size / DENSE_DISCOUNT : source.size;
       if (size > this.budget || source?.loop) return false;
       for (const from of preds) if (from.visit !== visit) ((from.visit = visit), between.push(from));
     }
@@ -202,34 +258,199 @@ class Optimizer {
     return true;
   }
 
+  // Numbers
+
+  /** Goes on where the condition holds. */
+  #need(condition: Value, failures: Version[]) {
+    if (this.#sideOf(condition) === 0) return;
+    const from = this.#current;
+    const [passing, failing] = (from.succs = [new Version(from), new Version(from)]);
+    from.end = { line: BRANCH, cell: undefined, args: [condition], result: undefined };
+    Object.assign(failing, { isCold: true, isRare: true, weight: Math.min(this.#blocks[0].weight, 0) });
+    if (!this.#isSurvey) (failures.push(failing), this.#versions.push(failing));
+    this.#assume(condition, true, this.#begin(passing));
+  }
+  #extend(way: Version) {
+    way.succs = [this.#begin(new Version(way))];
+  }
+  #numberIn(cell: Cell) {
+    return cell.isCounter ? this.#values.make("IToD", this.#read(cell)) : this.#read(cell);
+  }
+  #doubleIn(v: Value) {
+    return this.#simplest(v.kind === "d" ? v : this.#values.unbox(v));
+  }
+  #simplest(v: Value) {
+    const known = v.alias && this.#find(v.alias);
+    return known ? ((this.#since = earlier(this.#since, known.block)), known.value!) : v;
+  }
+  /** The same, but it is not computed again wherever it is used. */
+  #pinned(v: Value) {
+    if (!v.floats || v.kind === "d") return v;
+    const bare = this.#bareCell(v.kind);
+    return (this.#step(undefined, bare, [v]), this.#getBare(bare, v.low, v.high));
+  }
+  /** The integer or the double, as that cell has it. */
+  #dressed(bare: Value, { kind, isCounter }: Cell) {
+    if (isCounter) return bare;
+    const double = bare.kind === "d" ? bare : this.#values.make("IToD", bare);
+    return kind === "d" ? double : this.#values.box(double);
+  }
+  /** Tests a hunch. Behind that, the result has the very bits of the value if it is dressed again. */
+  #stripped(v: Value, bits: number, failures: Version[]) {
+    const [values, double] = [this.#values, this.#doubleIn(v)];
+    if (bits === ANY_NUMBER) {
+      const high = v.kind === "i" && values.make("ZShr", v, values.constant("w", "32"));
+      if (high) this.#need(values.make("NotEqual", high, values.constant("i", "0")), failures);
+      return double;
+    }
+    const [n, limit, shift] = [values.integerIn(double), 2 ** (bits - 1), values.constant("w", `${64 - bits}`)];
+    if (n && n.low >= -limit && n.high < limit) return n;
+    const long = n ?? values.make("DToI", double);
+    const short = this.#pinned(
+      bits === 32
+        ? values.make("SExt32", values.make("Trunc", long))
+        : values.make("SShr", values.make("Shl", long, shift), shift),
+    );
+    const [a, b] = n ? [short, n] : [values.make("IToD", short), double].map(x => values.make("BitwiseCast", x));
+    this.#need(values.make("Equal", a, b), failures);
+    if (!n && double.op !== "Const")
+      this.#note((double.alias ??= new Value("", ""))).value = values.make("IToD", short);
+    return short;
+  }
+  /** Returns the way on which the hunches of a block that is no head hold. */
+  #tryHunches(b: Block, way: Version, failures: Version[]) {
+    this.#extend(way);
+    for (const { cell, bits } of b.hunches!) {
+      this.#since = undefined;
+      const v = this.#read(cell);
+      const double = this.#doubleIn(v);
+      const n = double.integer ?? this.#values.integerIn(double);
+      const isKnown = n?.high! < Infinity;
+      if (v.op === "Const" || (isKnown && (isConverted(v) || double.integer))) continue;
+      const bare = isKnown ? n! : this.#stripped(v, bits, failures);
+      this.#recheckBare(bare, cell);
+      this.#since ??= this.#current;
+      this.#assign(cell, this.#dressed(bare, cell));
+      this.#split();
+      b.isSplit = true;
+    }
+    return this.#current;
+  }
+  #bareCell(kind: string) {
+    return Object.assign(new Cell(), { kind, variable: this.#isSurvey ? -1 : this.#nextVariable++ });
+  }
+  #getBare(bare: Cell, low: number, high: number) {
+    const value = Object.assign(new Value("Get", bare.kind), { low, high });
+    return this.#recheckBounds(this.#step(undefined, bare, NONE, value));
+  }
+  #enterLane(b: Block, ways: Version[]) {
+    const [loop, hunches, failures] = [b.loop!, b.hunches!.filter(({ bits }) => bits !== REFERENCE), [] as Version[]];
+    this.#join(b, ways, true).source = b;
+    for (const { cell } of b.hunches!.filter(({ bits }) => bits === REFERENCE)) {
+      const [first, count] = [2 ** 28, 2 ** 32 - 2 ** 28].map(n => this.#values.constant("i", `${n}`));
+      this.#need(this.#values.make("Below", this.#values.make("Sub", this.#read(cell), first), count), failures);
+    }
+    const numbers = hunches.map(({ cell, bits }) => this.#stripped(this.#numberIn(cell), bits, failures));
+    hunches.forEach((hunch, n) => {
+      this.#recheckBare(numbers[n], hunch.cell);
+      hunch.bare = loop.cells.has(hunch.cell) ? this.#bareCell(numbers[n].kind) : undefined;
+      if (hunch.bare) return this.#step(undefined, hunch.bare, [numbers[n]]);
+      this.#note(hunch.cell).value = this.#dressed(numbers[n], hunch.cell);
+    });
+    this.#extend(this.#current);
+    const lane = (loop.lane = this.#current.lane = this.#current);
+    lane.memory = lane.layouts = ++this.#clock;
+    for (const cell of loop.cells) (this.#note(cell), lane.changed.push(cell));
+    this.#since = undefined;
+    for (const { cell, bits, bare } of hunches) {
+      const limit = bits ? limitOf(bits) : Infinity;
+      if (bare) this.#assign(cell, this.#dressed(this.#getBare(bare, -limit, limit - 1), cell));
+    }
+    this.#evaluate(b);
+    this.#finish(b);
+    if (failures.length) this.#copy(b, failures, false);
+  }
+  #leave(way: Version, head: Block, to: Block) {
+    const [loop, changing] = [head.loop!, head.hunches!.filter(({ bare }) => bare)];
+    if (way.isHandler || !loop.lane) return;
+    if (to === head && way.lane === loop.lane && !way.isCold) {
+      const failures: Version[] = [];
+      this.#extend(way);
+      const numbers = changing.map(({ cell, bits }) => {
+        const v = this.#numberIn(cell);
+        const n = bits && this.#values.integerIn(this.#doubleIn(v));
+        // An index has been compared with a length.
+        if (n && (this.#rangeOf(n).max < limitOf(bits) || (n.low >= -limitOf(bits) && n.high < limitOf(bits))))
+          return n;
+        const bare = this.#stripped(v, bits, failures);
+        return n || bare;
+      });
+      changing.forEach(
+        ({ cell, bare }, n) => (this.#recheckBare(numbers[n], cell), this.#step(undefined, bare, [numbers[n]])),
+      );
+      this.#current.succs = [loop.lane];
+      if (!failures.length) return;
+      (way = this.#join(head, failures)).succs = [loop.head!];
+    }
+    // The earlier Sets are then dead, and the lane need not box what they have.
+    this.#enter(way);
+    for (const { cell } of changing) {
+      const value = this.#find(cell)?.value;
+      if (isConverted(value)) this.#step(undefined, cell, [value!]);
+    }
+  }
+  /** The numbers that a cell has on some ways, if they can meet without a conversion that one of them would need. */
+  #numbersOn(ways: Version[], values: (Value | undefined)[]) {
+    if (!values.some(isConverted) || !values.every((v, n) => v && !ways[n].isHandler)) return;
+    const isNumber = (v: Value | undefined, n: number) => (this.#enter(ways[n]), this.#rangeOf(v!).min >= 2 ** 32);
+    // Any other integer is no box, whatever its bits are.
+    if (values[0]!.kind === "i" && !values.every(isNumber)) return;
+    const doubles = values.map((v, n) => (this.#enter(ways[n]), this.#doubleIn(v!)));
+    const integers = doubles.map(double => this.#values.integerIn(double)!);
+    return integers.every(Boolean) ? integers : values[0]!.kind === "i" ? doubles : undefined;
+  }
+
   // Blocks
 
   #visit(b: Block) {
     let ways = b.arrivals;
     b.arrivals = [];
-    if (b.loop) b.loop.head = undefined;
+    if (b.loop) b.loop.head = b.loop.lane = undefined;
     else if (ways.length > 1 && ways.length <= MAX_THREADED_WAYS) ways = ways.filter(way => !this.#thread(way, b));
     if (!ways.length && b.loop?.hasOneEntry !== false) return;
-    const cold = b.isSplit && !b.loop && ways.length > 1 ? ways.filter(way => way.isCold) : NONE;
-    if (cold.length && cold.length < ways.length) {
-      this.#copy(b, cold);
-      ways = ways.filter(way => !way.isCold);
-    }
-    this.#copy(b, ways);
+    if (b.loop) return b.hunches && ways.some(way => !way.isCold) ? this.#enterLane(b, ways) : this.#copy(b, ways);
+    if (!b.hunches && !(b.isSplit && ways.length > 1)) return this.#copy(b, ways);
+    const lane = b.within?.loop!.lane;
+    const hasLane = !!lane && ways.some(way => way.lane === lane && !way.isCold);
+    const isLikely = (way: Version) => !way.isCold && (!hasLane || way.lane === lane);
+    let [likely, others] = [ways.filter(isLikely), ways.filter(way => !isLikely(way))];
+    if (b.hunches) likely = likely.map(way => this.#tryHunches(b, way, others));
+    // Those that have just turned cold box the same numbers.
+    const fresh =
+      others.length > 2 ? others.filter(way => way.isRare && !way.isHandler && !way.dominator!.isCold) : NONE;
+    if ((lane || b.isDense) && fresh.length > 1 && fresh.length < others.length)
+      others = [...others.filter(way => !fresh.includes(way as never)), this.#join(b, fresh)];
+    for (const some of b.isSplit ? [others, likely] : [others.concat(likely)]) if (some.length) this.#copy(b, some);
   }
-  #copy(b: Block, ways: Version[]) {
-    if (ways.length === 1 && !b.loop) this.#begin(new Version(ways[0], ways));
-    else this.#merge(b, ways);
+  #join(b: Block, ways: Version[], isHead = false) {
+    if (ways.length === 1 && !isHead) this.#begin(new Version(ways[0], ways));
+    else this.#merge(b, ways, isHead);
     for (const way of ways) way.succs = [this.#current];
+    return this.#current;
+  }
+  #copy(b: Block, ways: Version[], isHead = !!b.loop) {
+    this.#join(b, ways, isHead);
     this.#evaluate(b);
     this.#finish(b);
   }
-  #merge({ loop, order }: Block, ways: Version[]) {
+  #merge({ loop, order, within, isDense }: Block, ways: Version[], isHead: boolean) {
+    if (!isHead) loop = undefined;
     const knowsNothing = loop?.hasOneEntry === false;
     let dominator = knowsNothing ? this.#versions[0] : ways[0];
     const visit = ++this.#clock;
     const cells: Cell[] = [];
     const leave = (v: Version) => {
+      this.#work += 1 + v.changed.length;
       for (const cell of v.changed)
         if (cell.lastUse >= order && cell.visit !== visit) ((cell.visit = visit), cells.push(cell));
       return ((v.visit = visit), v.dominator!);
@@ -241,19 +462,42 @@ class Optimizer {
 
     const version = new Version(dominator, ways);
     const merged = cells.map(cell => new Known(version, cell.known, undefined));
-    for (const way of cells.length && ways.length <= MAX_COMPARED_WAYS ? ways : NONE) {
+    const compares =
+      ways.length <= MAX_COMPARED_WAYS || ((within?.hunches || isDense) && ways.length * cells.length <= MAX_COMPARED);
+    /** By cell, what it has on each way, if that is converted on any. */
+    let converted: Map<number, (Value | undefined)[]> | undefined;
+    for (const way of cells.length && compares ? ways : NONE) {
       this.#enter(way);
       cells.forEach((cell, n) => {
-        const [known, all] = [this.#find(cell), merged[n]];
-        const [value, min] = [known?.value, (known?.value ?? known)?.min ?? 0];
-        all.value = way === ways[0] || all.value === value ? value : undefined;
-        all.min = way === ways[0] ? min : Math.min(all.min, min);
+        const [known, all, isFirst] = [this.#find(cell), merged[n], way === ways[0]];
+        const [value, { min, low, high }] = [known?.value, known?.value ?? known ?? UNKNOWN];
+        all.value = isFirst || all.value === value ? value : undefined;
+        all.min = isFirst ? min : Math.min(all.min, min);
+        all.low = isFirst ? low : Math.min(all.low, low);
+        all.high = isFirst ? high : Math.max(all.high, high);
+        if (isConverted(value) && !cell.isCounter) (converted ??= new Map()).set(n, []);
         // The earlier Set is then dead, and the likely way need not compute the value.
-        if (value?.floats && way.isRare && !way.isHandler) this.#step(undefined, cell, [value]);
+        if (value?.floats && (way.isRare || isConverted(value)) && !way.isHandler) this.#step(undefined, cell, [value]);
       });
     }
+    for (const way of converted && !loop ? ways : NONE) {
+      this.#enter(way);
+      converted!.forEach((values, n) => merged[n].value || values.push(this.#find(cells[n])?.value));
+    }
+    const meeting = Array.from(converted ?? NONE, ([n, values]) => [cells[n], this.#numbersOn(ways, values)] as const);
+    for (const [cell, numbers] of this.comparer ? meeting : NONE)
+      numbers?.forEach((bare, n) => (this.#enter(ways[n]), this.#recheckBare(bare, cell)));
     this.#begin(version).changed = cells;
-    cells.forEach((cell, n) => (cell.known = merged[n]));
+    cells.forEach((cell, n) => ((merged[n].earlier = cell.known), (cell.known = merged[n])));
+    for (const [cell, numbers] of meeting) {
+      if (!numbers) continue;
+      const bare = this.#bareCell(numbers[0].kind);
+      ways.forEach((way, n) => way.steps.push({ line: undefined, cell: bare, args: [numbers[n]], result: undefined }));
+      const [low, high] = [Math.min(...numbers.map(n => n.low)), Math.max(...numbers.map(n => n.high))];
+      this.#since = version;
+      this.#assign(cell, this.#dressed(this.#getBare(bare, low, high), cell));
+    }
+    if (loop || ways.some(way => way.lane !== version.lane)) version.lane = undefined;
     version.isCold = !knowsNothing && ways.every(way => way.isCold);
     if (loop || ways.some(way => way.memory !== version.memory)) version.memory = ++this.#clock;
     if (loop || ways.some(way => way.layouts !== version.layouts)) version.layouts = ++this.#clock;
@@ -328,7 +572,12 @@ class Optimizer {
         }
         const loaded = this.#note(place);
         [loaded.memory, this.#since] = [memory, undefined];
-        return this.#step(line, undefined, [base], (loaded.value = new Value(op, line.kind)));
+        return this.#step(
+          line,
+          undefined,
+          [base],
+          (loaded.value = Object.assign(new Value(op, line.kind), LOADED[line.head])),
+        );
       }
       case "Store":
       case "Invoke":
@@ -349,13 +598,18 @@ class Optimizer {
     }
     const { spared } = this.#values;
     const [a, b] = [this.#operand(line, args[0]), args.length > 1 ? this.#operand(line, args[1]) : undefined];
-    const value = this.#values.make(op, a, b);
-    if (this.comparer && (value.op !== op || value.a !== a))
+    const value =
+      op === "BitwiseCast"
+        ? this.#values.make(op, a)
+        : this.#values.make(op, this.#simplest(a), b && this.#simplest(b));
+    if (this.comparer && (value.op !== op || value.a !== a || value.b !== b))
       this.#recheck(REWRITE, value, new Value(op, value.kind, a, b));
     if (spared !== this.#values.spared) this.#split();
     // Until it is written out, its line is the block that has last made it.
     if (value.a === a || spared !== this.#values.spared) value.line = line.block.order;
-    return value.a && !value.floats ? this.#step(undefined, undefined, NONE, value) : value;
+    const computed = value.integer ?? (value.op === "IToD" && op !== "IToD" ? value.a! : value);
+    if (computed.a && !computed.floats) this.#step(undefined, undefined, NONE, computed);
+    return value;
   }
   #forward(store: Line) {
     const [value, base] = store.args.map(a => this.#operand(store, a));
@@ -363,14 +617,15 @@ class Optimizer {
     [stored.value, stored.memory] = [value, this.#current.memory];
   }
   #goTo(from: Block, to: Block) {
-    const way = this.#current;
+    const [way, head] = [this.#current, from.within];
+    if (head?.hunches && !this.#isSurvey && (to === head || to.within !== head)) this.#leaving.push([way, head, to]);
     if (to.order <= from.order) way.succs = [to.loop!.head!];
     else if (!this.#isSurvey || !way.isCold) to.arrivals.push(way);
   }
   #edge(from: Version, side: number) {
     const [b, edge] = [from.source!, this.#begin(new Version(from))];
     edge.isRare = b.rare === side;
-    edge.isCold ||= edge.isRare && b.succs[side].weight <= 0;
+    edge.isCold ||= edge.isRare && b.succs[side].weight <= 0 && !b.succs[side].isDetour;
     edge.weight = Math.min(b.succs[side].weight, edge.isCold ? 0 : Infinity);
     from.succs.push(edge);
     return (this.#goTo(b, b.succs[side]), edge);
@@ -387,6 +642,7 @@ class Optimizer {
       }
       return;
     }
+    if (b.isExtra && version.isCold) return this.#goTo(b, b.succs[1]);
     const condition = this.#conditionOf(b);
     if (this.#isBroughtAlong(condition)) this.#split();
     const side = this.#sideOf(condition);
@@ -427,7 +683,7 @@ class Optimizer {
   #hoist(first: Version, second: Version) {
     const [recheck, rejoin] = [new Version(first), new Version(first)];
     const [before, after] = [passingSide(first), passingSide(second)];
-    for (let v = second; v !== first; v = v.dominator!) rejoin.steps.unshift(...v.steps);
+    for (let v = second; v !== first; v = v.dominator!) (rejoin.steps.unshift(...v.steps), (v.isBypassed = true));
     rejoin.succs = [second.succs[1 - after]];
     Object.assign(recheck, { end: first.end, succs: first.succs.with(before, rejoin), isCold: true, isRare: true });
     recheck.weight = rejoin.succs[0].weight;
@@ -438,14 +694,52 @@ class Optimizer {
 
   // Lines again
 
+  /** The back end would compute what they set all the same, and use that on the ways that really need it. */
+  #dropDeadSets() {
+    const cells = new Map<Cell, { sets: Map<Version, Step>; liveAt: Set<Version> }>();
+    for (const { steps } of this.#versions)
+      for (const { cell, args } of steps)
+        if (cell && cell.variable >= 0 && isConverted(args[0]))
+          cells.getOrInsertComputed(cell, () => ({ sets: new Map(), liveAt: new Set() }));
+    if (!cells.size) return;
+    const [preds, needed] = [new Map<Version, Version[]>(), new Set<Step>()];
+    for (const v of this.#versions) {
+      for (const to of v.succs) preds.get(to)?.push(v) ?? preds.set(to, [v]);
+      for (const step of v.steps) {
+        const found = cells.get(step.cell!);
+        if (found && isSet(step)) found.sets.set(v, step);
+        else if (found) found.sets.has(v) ? needed.add(found.sets.get(v)!) : found.liveAt.add(v);
+      }
+    }
+    this.#work = 0;
+    for (const { sets, liveAt } of cells.values()) {
+      for (const v of liveAt)
+        for (const from of preds.get(v) ?? NONE) sets.has(from) ? needed.add(sets.get(from)!) : liveAt.add(from);
+      this.#work += 8 * liveAt.size;
+      if ((liveAt.clear(), this.#isTooLong)) return;
+    }
+    const isDead = (step: Step) => isSet(step) && cells.has(step.cell!) && !needed.has(step);
+    if (this.comparer) this.#recheckSets(new Map(cells.keys().map(cell => [cell, this.#bareCell("i")])), isDead);
+    for (const v of this.#versions) if (v.steps.some(isDead)) v.steps = v.steps.filter(step => !isDead(step));
+  }
+  /** A flag says whether the last Set of its cell was taken out. */
+  #recheckSets(flags: Map<Cell, Cell>, isDead: (step: Step) => boolean) {
+    const [no, yes] = ["0", "1"].map(text => this.#values.constant("i", text));
+    for (const v of this.#versions)
+      for (const step of this.#enter(v).steps.splice(0)) {
+        const flag = (v.steps.push(step), flags.get(step.cell!));
+        if (flag && isSet(step)) this.#step(undefined, flag, [isDead(step) ? yes : no]);
+        else if (flag) this.#recheck(REWRITE, no, this.#getBare(flag, -Infinity, Infinity));
+      }
+  }
   #write() {
     const out: string[] = [];
     let [block, labels] = [this.#versions[0], 1];
     const isWritten = (step: Step) => !step.cell || step.cell.variable >= 0;
     const lineOf = (v: Value): number | string => {
       if (!v.a && v.op !== "Const") return v.op === "-" ? v.op : v.line;
-      if (v.writtenIn && (v.floats ? v.writtenIn === block : this.#dominates(v.writtenIn) && (v.a || v.line > start)))
-        return v.line;
+      const lasts = (v.a && !v.writtenIn?.isBypassed) || v.line > start;
+      if (v.writtenIn && (v.floats ? v.writtenIn === block : this.#dominates(v.writtenIn) && lasts)) return v.line;
       const text = !v.a ? v.text : v.b ? `${v.op} ${lineOf(v.a)} ${lineOf(v.b)}` : `${v.op} ${lineOf(v.a)}`;
       v.writtenIn = v.floats ? block : this.#current;
       return (v.line = out.push(text) - 1);
@@ -502,5 +796,11 @@ class Optimizer {
 }
 
 /** "keepsLayouts" has the callees that change the tag or the shape of no object. "budget" is how many instructions may be copied to spare one check. */
-export const optimize = (lines: string[], keepsLayouts: Set<number>, budget: number, comparer?: string) =>
-  new Optimizer(lines, keepsLayouts, budget, comparer).run();
+export const optimize = (
+  lines: string[],
+  keepsLayouts: Set<number>,
+  budget: number,
+  comparer?: string,
+  hints?: Hints,
+): string[] =>
+  new Optimizer(lines, keepsLayouts, budget, comparer, hints).run() ?? optimize(lines, keepsLayouts, budget, comparer);

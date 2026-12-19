@@ -13,7 +13,8 @@ export interface Scan {
   types: Uint16Array;
 }
 const [MAX_BLOCKS, MAX_TIGHT] = [80, 16];
-const readsCode = (i: RegInstr) => i.op === "call" && /^(charCode|codePoint)At$/.test(i.node.callee?.property?.name);
+export const readsCode = (i: RegInstr) =>
+  i.op === "call" && /^(charCode|codePoint)At$/.test(i.node.callee?.property?.name);
 const FREE = new Set("mov const jmp br not tonumber nonnull".split(" "));
 const OF_NUMBERS = new Set("binary seq lt le gt ge".split(" "));
 const CHEAP = new Set([
@@ -23,10 +24,10 @@ const CHEAP = new Set([
 ]);
 const isCheap = (i: RegInstr) => CHEAP.has(i.op) || readsCode(i);
 
-function blocksOf(head: Block) {
+export function blocksOf(head: Block, most = MAX_BLOCKS) {
   const blocks = new Set([head, ...head.preds.filter(b => b.id >= head.id)]);
   for (const b of blocks)
-    for (const from of b === head ? [] : b.preds) if (from.id < head.id || blocks.add(from).size > MAX_BLOCKS) return;
+    for (const from of b === head ? [] : b.preds) if (from.id < head.id || blocks.add(from).size > most) return;
   return [...blocks].sort((a, b) => a.id - b.id);
 }
 /** Whether an element is compared with a number or a character. */

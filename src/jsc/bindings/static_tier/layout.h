@@ -161,6 +161,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, promise_catch, "Promise#catch") Y(X, async_new, "newAsyncGenerator") Y(X, async_adopt, "METHODS.adopt") Y(X, async_finish, "METHODS.finish") Y(X, async_iterate, "iterateAsync") \
   Y(X, then, "Promise#then") Y(X, async_next, "AsyncGenerator#next") Y(X, async_yield, "METHODS.yield") Y(X, async_sent, "METHODS.sent") \
   Y(X, async_returns, "METHODS.returns") Y(X, async_mode, "METHODS.mode") Y(X, async_given, "METHODS.given") Y(X, filled, "filled") Y(X, take_rest, "takeRest") \
+  Y(X, sqrt, "Math.sqrt") Y(X, trunc, "Math.trunc") Y(X, sin, "Math.sin") Y(X, cos, "Math.cos") Y(X, exp, "Math.exp") Y(X, log, "Math.log") Y(X, raise, "Math.pow") \
   Y(X, get_i8, "DataView#getInt8") Y(X, get_u8, "DataView#getUint8") Y(X, get_i16, "DataView#getInt16") Y(X, get_u16, "DataView#getUint16") \
   Y(X, get_i32, "DataView#getInt32") Y(X, get_u32, "DataView#getUint32") Y(X, get_f32, "DataView#getFloat32") Y(X, get_f64, "DataView#getFloat64") \
   Y(X, set_i8, "DataView#setInt8") Y(X, set_u8, "DataView#setUint8") Y(X, set_i16, "DataView#setInt16") Y(X, set_u16, "DataView#setUint16") \
@@ -205,7 +206,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(async_generator_keys, "k$$frame $$requests $$phase $$promise $$mode $$given") X(regexp_keys, "k$$pattern $$lastIndex $$program $$traits") \
   X(match_keys, "kindex input groups") X(result_shape, "kvalue done") X(weak_table_shape, "w") X(bound_infos, "b") \
   X(index_keys, "k$$list $$kind $$index") X(index_next, "pIndexSteps#next") X(data_view_keys, "k$$view") X(view_keys, "k$$buffer") X(array_buffer_keys, "k$$bytes") X(bound_name, "sbound") \
-  X(map_set, "pMap#set") X(text_iterator, "pString.prototype[Symbol.iterator]") X(text_steps_prototype, "pTextSteps.prototype") X(text_next, "pTextSteps#next") \
+  X(map_set, "pMap#set") X(text_iterator, "pString.prototype[Symbol.iterator]") X(text_steps_prototype, "pTextSteps.prototype") X(text_next, "pTextSteps#next") X(text_steps_keys, "k$$subject $$to $$from") \
   X(index_prototype, "pIndexSteps.prototype") X(entries_text, "sentries") X(path_shape, "kroot dir base ext name") X(split_symbol, "pSymbol.split") X(spreadable_symbol, "pSymbol.isConcatSpreadable") X(regexp_split, "pRegExp.prototype[Symbol.split]") \
   X(environment_handler, "pENVIRONMENT_HANDLER") X(shape_places, "T") \
   X(status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs") X(follower, "qfollower 3 0") X(arrival, "qarrival 3 0") \

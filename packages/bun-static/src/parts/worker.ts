@@ -2,6 +2,7 @@
 
 import { edenGC, fullGC } from "bun:jsc";
 import { appendFileSync, writeFileSync } from "node:fs";
+import { directionOf } from "../direction";
 import { ownerOf, type FrameOwner } from "../frames";
 import { forgetSites } from "../lower";
 import { isConstructor, isMethod } from "../open/lower";
@@ -36,6 +37,7 @@ import { Leads } from "./leads";
 import { checkLoans } from "./loans";
 import { idOf, PartLowering, standInFor, type Part } from "./lower";
 import { compilePattern, lowerMatchers } from "./matchers";
+import { viewsMadeIn, type Views } from "./numbers";
 import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, MAIN, RESUME, TREATMENTS, type SharedOutline } from "./outline";
 import { boxesOf, type Depth } from "./owned";
 import { explainPlans, finishPlans, MIN_RUNS, planOf, startPlans, usePlans, type Hints, type Plans } from "./ownership";
@@ -81,6 +83,8 @@ export interface Description {
   captures: number;
   constructs: number;
   hasPrototype: boolean;
+  /** As from "directionOf", unless that is 0. */
+  direction?: number;
   /** See `structOf`. */
   struct: number;
   from: number;
@@ -117,6 +121,13 @@ const [TIDY_EVERY, MAX_GARBAGE] = [40, 40e6];
 
 declare const self: Worker;
 let source: string;
+/** By the piece of the source, the typed arrays that it and its neighbors make. */
+const [PIECE, views] = [1 << 17, new Map<number, Views>()];
+const viewsNear = (position: number) =>
+  views.getOrInsertComputed(Math.floor((position - setup.outline.systemEnd) / PIECE), n => {
+    const [from, to] = [Math.max(n - 1, 0), n + 2].map(n => setup.outline.systemEnd + n * PIECE);
+    return viewsMadeIn(n < 0 ? "" : source.slice(from, to));
+  });
 let setup: Setup;
 let summary: Summary | undefined;
 let profile: Profile | undefined;
@@ -210,6 +221,7 @@ function describe(flow: Flow) {
     constructs: fn.classNode ? 1 : flow.lowering.struct ? 3 : 2 * +isConstructor(fn),
     struct: setup.without.includes("structs") || !(fn.classNode || isConstructor(fn)) ? 0 : structOf(fn),
     hasPrototype: (!!generator || (!fn.classNode && isConstructor(fn))) && !isHelperOfSystem(fn),
+    direction: (!(flow.lowering instanceof DeclaredLowering) && !fn.classNode && directionOf(fn.node)) || undefined,
     from: standsForNative(fn) && !fn.classNode ? end : start + (isMember && parent.static ? "static ".length : 0),
     to: end,
     length: params.slice(0, params.findIndex((p: Node) => /^(Assignment|Rest)/.test(p.type)) >>> 0).length,
@@ -417,6 +429,7 @@ function emit(key: number, order: string, isDraft: boolean) {
           sourceOf: id => consult(id)?.fn,
           planOf,
           variantOf,
+          viewsNear,
           records,
           stops: setup.hasTimeLimits && !part.isSystem,
           passesStops: setup.hasTimeLimits,

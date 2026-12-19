@@ -87,7 +87,13 @@ static V plain_steps(V v, P at) {
   if (!is_known && look(is_set ? parts.set_cursor_prototype : parts.cursor_prototype, parts.next_key) != (is_set ? parts.set_cursor_next : parts.cursor_next)) return 0;
   return cursor_at(at ?: part_alloc(CURSOR_SIZE), v, is_set ? TABLE_KEYS : TABLE_ENTRIES, !is_set);
 }
-COUNTED(iterate, V source) { return plain_steps(source) ?: helper(ITERATE, source); }
+enum { STEPS_TEXT, STEPS_TO, STEPS_FROM };
+INLINE B texts_iterate_plainly(void) { return look(parts.string_prototype, parts.iterator_symbol) == parts.text_iterator && look(parts.text_steps_prototype, parts.next_key) == parts.text_next; }
+INLINE B is_text_steps(V steps) { return has_shape(steps, shapes.text_steps) && BODY(steps)->proto == parts.text_steps_prototype && is_text(FIELD(steps, STEPS_TEXT)); }
+COUNTED(iterate, V source) {
+  if (is_text(source) && texts_iterate_plainly()) return new_object<IN_HEAP>(shapes.text_steps, 3, with(source, f64_V(0), f64_V(0)), parts.text_steps_prototype);
+  return plain_steps(source) ?: helper(ITERATE, source);
+}
 static V part_iterate(V source) {
   if (LIKELY(is_plain_list(source))) return source;
   TAIL counted<iterate_counted>(source);
@@ -122,6 +128,8 @@ COUNTED(next, V steps, V n) {
       V list = FIELD(steps, 0), index = FIELD(steps, 2) = i64_V(n), item = SHORT_TAG(list) == ARRAY_TAG ? element_or_undefined(list, n) : typed_get(V_P(list), n);
       return kind == 'k' ? index : kind == 'v' ? item : array_of(index, item);
     }
+  if (is_text_steps(steps))
+    if (u64 s = FIELD(steps, STEPS_TEXT), at = V_i64(FIELD(steps, STEPS_TO)); at < LEN(s) && !is_pair(V_P(s), at)) return FIELD(steps, STEPS_TO) = i64_V(at + 1), P_V(str_unit(str_code(V_P(s), at)));
   // A SegmentSteps, which has a fourth slot.
   if (begins_like(steps, shapes.index) && is_plain_list(FIELD(steps, 0)) && *DATA(FIELD(steps, 1)) == 'v')
     if (u64 n = V_i64(FIELD(steps, 2)) + 1; n < LEN(FIELD(steps, 0))) return FIELD(steps, 2) = i64_V(n), element_or_undefined(FIELD(steps, 0), n);
@@ -136,6 +144,19 @@ INLINE P next_entry(V cursor) {
   return place.at = n + 1 + place.width, DATA(t) + 8 * n;
 }
 OUTLINE V next_of_table(V steps, V) { return step_cursor(steps); }
+// These two expect the position to be the count of the loop, which is at hand sooner. STEPS_FROM only matters within a step of the prelude.
+OUTLINE V next_of_text(V steps, V n) {
+  if (V s = FIELD(steps, STEPS_TEXT); is_text_steps(steps) && FIELD(steps, STEPS_TO) == i64_V(n)) {
+    if (n >= LEN(s)) return HOLE;
+    if (u64 code = is_rope(V_P(s)) ? 256 : IS_WIDE(s) ? ((u16*)DATA(s))[n] : (u8)DATA(s)[n]; code < 256) return UNTYPED(V, &FIELD(steps, STEPS_TO)) = i64_V(n + 1), IMAGE + 20 * code;
+  }
+  TAIL counted<next_counted>(steps, n);
+}
+OUTLINE V next_of_view(V steps, V n) {
+  if (V view = FIELD(steps, 0); is_tagged(view, I8_TAG, BYTES_TAG) && n < LEN(view) && FIELD(steps, 2) == i64_V((i64)n - 1) && *DATA(FIELD(steps, 1)) == 'v')
+    return UNTYPED(V, &FIELD(steps, 2)) = i64_V(n), typed_get(V_P(view), n);
+  TAIL counted<next_counted>(steps, n);
+}
 static V part_next(V steps, V n) {
   if (BODY(steps)->shape == shapes.cursor) {
     const Place& place = *(Place*)&FIELD(steps, CURSOR_PLACE);
@@ -143,6 +164,8 @@ static V part_next(V steps, V n) {
     TAIL next_of_table(steps, n);
   }
   if (LIKELY(SHORT_TAG(steps) == ARRAY_TAG && (n < LEN(steps) ? ELEMENT(steps, n) != HOLE : !is_sparse(V_P(steps))))) return n < LEN(steps) ? +ELEMENT(steps, n) : HOLE;
+  if (BODY(steps)->shape == shapes.text_steps) TAIL next_of_text(steps, n);
+  if (BODY(steps)->shape == shapes.index) TAIL next_of_view(steps, n);
   TAIL counted<next_counted>(steps, n);
 }
 // It is outside of the heap, and lasts until the next one. What is being iterated over holds the values.
@@ -188,7 +211,7 @@ ONLY_COUNTED(abandon, V steps, V error) {
   return *throwing ? 0 : throw_counted(error);
 }
 OUTLINE B append_characters(V list, V s) {
-  if (look(parts.string_prototype, parts.iterator_symbol) != parts.text_iterator || look(parts.text_steps_prototype, parts.next_key) != parts.text_next) return false;
+  if (!texts_iterate_plainly()) return false;
   array_reserve(V_P(list), LEN(list) + LEN(s), 8);
   for (u32 n = 0; n < LEN(s); n++) part_push(list, UNLIKELY(is_pair(V_P(s), n)) ? (n++, slice_of(s, n - 1, n + 1)) : P_V(str_unit(str_code(V_P(s), n))));
   return true;

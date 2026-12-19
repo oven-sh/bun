@@ -738,6 +738,34 @@ OUTLINE V get_computed_rarely(V v, V name, SPARE) {
   }
   TAIL through<get_computed_counted>(v, name, 0, 0, 0, 0);
 }
+// Where the indices of ordinary objects were last found. The key there decides, so an entry may be wrong.
+static u16 index_positions[2048];
+INLINE u16& last_position(Shape* s, u64 index) { return index_positions[((P_R((P)s) * 0x9e3779b1u >> 21) + index) % std::size(index_positions)]; }
+// As find_index, but it does not search.
+INLINE i64 guess_index(Shape* s, u64 index) {
+  auto is_at = [&](u64 n) { return n < s->count && PROPERTIES(s)[n].key == 2 * index + 1 && !PROPERTIES(s)[n].flags; };
+  return is_at(index) ? (i64)index : s->count <= std::size(index_positions) && is_at(last_position(s, index)) ? last_position(s, index) : -1;
+}
+OUTLINE V search_numbered(V v, V name, u64 index, V, V, V) {
+  Shape* s = shape_of(V_P(v));
+  i64 at = shape_find(s, 2 * index + 1);
+  // The collector would take two larger positions for an address.
+  if (at >= 0 && s->count <= std::size(index_positions)) last_position(s, index) = at;
+  if (at >= 0 && !PROPERTIES(s)[at].flags) return SLOT(body_of(V_P(v)), at);
+  if (at < 0 && body_of(V_P(v))->proto == REALM->object && !state.list_flags && !(s->flags & EXOTIC)) return 0;
+  TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
+}
+OUTLINE V get_numbered(V v, V name, SPARE) {
+  if (u64 n = V_i64(name); V_is_ref(v) && n < MAX_LENGTH && i64_V(n) == name) {
+    if (TAG(V_P(v)) == OBJECT_TAG) {
+      if (i64 at = guess_index(shape_of(V_P(v)), n); at >= 0) return SLOT(body_of(V_P(v)), at);
+      TAIL search_numbered(v, name, n, 0, 0, 0);
+    }
+    if (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && (n >= LEN(v) || ELEMENT(v, n) == HOLE) && !(list_flags(V_P(v)) & IRREGULAR)) return 0;
+    if (is_text(v) && n < LEN(v) && !is_rope(V_P(v)) && !IS_WIDE(v)) return IMAGE + 20 * (u8)DATA(v)[n];
+  }
+  TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
+}
 static V part_get_computed(V v, V name, SPARE) {
   if (name - IMAGE < CODE - IMAGE && name != parts.length_key) {
     if (v == environment && unset_variable(name) == name) return 0;
@@ -748,6 +776,7 @@ static V part_get_computed(V v, V name, SPARE) {
   }
   if (u64 n = V_i64(name); is_tagged(v, ARRAY_TAG, ARRAY_TAG) && n < LEN(v) && i64_V(n) == name && ELEMENT(v, n) != HOLE) return ELEMENT(v, n);
   if (u64 n = V_i64(name); is_tagged(v, I8_TAG, BYTES_TAG) && n < LEN(v) && i64_V(n) == name) return typed_get(V_P(v), n);
+  if (V_is_number(name)) TAIL get_numbered(v, name, 0, 0, 0, 0);
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }
 // It notes the usual tag of what is indexed in place of a position, or 0 for a name. The kind only says whether there has ever been no such element.
@@ -816,6 +845,11 @@ template<auto otherwise> OUTLINE V set_spelled_element(V v, V name, V value) {
   u64 n = short_index(V_P(name));
   TAIL counted<otherwise>(v, n < MAX_LENGTH && !list_flags(V_P(v)) ? i64_V(n) : name, value);
 }
+template<auto otherwise> OUTLINE V set_numbered(V v, V name, V value) {
+  if (u64 n = V_i64(name); has_tag(v, OBJECT_TAG, OBJECT_TAG) && n < MAX_LENGTH && i64_V(n) == name && !dyn_state(v))
+    if (i64 at = guess_index(shape_of(V_P(v)), n); at >= 0) return part_store(body_of(V_P(v))->slots + 8 * at, value);
+  TAIL counted<otherwise>(v, name, value);
+}
 template<auto otherwise> static V set_element(V v, V name, V value) {
   if (u64 n = V_i64(name); LIKELY(is_tagged(v, ARRAY_TAG, BYTES_TAG) && i64_V(n) == name)) {
     if (SHORT_TAG(v) == ARRAY_TAG && !list_flags(V_P(v))) {
@@ -828,7 +862,8 @@ template<auto otherwise> static V set_element(V v, V name, V value) {
       TAIL store_growing(v, (V)m, value);
     }
     if (is_packed(V_P(v))) TAIL set_packed_element<otherwise>(v, name, value);
-  } else if (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && is_text(name)) TAIL set_spelled_element<otherwise>(v, name, value);
+  } else if (V_is_number(name)) TAIL set_numbered<otherwise>(v, name, value);
+  else if (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && is_text(name)) TAIL set_spelled_element<otherwise>(v, name, value);
   TAIL counted<otherwise>(v, name, value);
 }
 constexpr auto part_set_computed = set_element<set_computed_counted>;

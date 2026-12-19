@@ -19,6 +19,15 @@ type Mistake = [file: string, right: RegExp, wrong: string];
 const WRONG_TYPE: Mistake = ["models.txt", /(isWellFormed\(\).*r = )boolean/, "$1undefined | string"];
 const LOST_FLOW: Mistake = ["models.txt", /(\n  slice\(.*r = new array); r\[\] = this\[\]/, "$1"];
 const NO_BOUNDS: Mistake = ["emit.ts", /need\(.*\(length, affix.length\)\)\);/, ""];
+const ANY_NAN: Mistake = ["emit.ts", /need\(this.#op\("Equal", line, line\)\), /, ""];
+const ANY_VIEW: Mistake = ["emit.ts", /need\(isIt\), /, "tags[k] === 30 || $&"];
+const ANY_FLOAT: Mistake = [
+  "emit.ts",
+  /need\(this.#isNumber\(v\)\)(?=;\n +const line = !isInteger)/,
+  "isInteger && $&",
+];
+const ANY_INTEGER: Mistake = ["optimize.ts", /this.#need\(values.make\("Equal", a, b\), failures\);/, ""];
+const ALL_DEAD: Mistake = ["optimize.ts", / && !needed.has\(step\)/, ""];
 const FAST_PATH: Mistake = ["emit.ts", /key.constant === "endsWith", need/, "false, need"];
 const SLOW_PATH: Mistake = ["emit.ts", /("endsWith", need\), )shortly/, "$1() => this.#int(2)"];
 const READS_TWICE: Mistake = [
@@ -76,6 +85,14 @@ const ends = (rounds: number) => `let count = 0;
 function f(s) { if (s.endsWith(".js")) count++; }
 for (let n = 0; n < ${rounds}; n++) f(process.pid + ".js");
 console.log(count === ${rounds} ? "right" : "wrong");`;
+const FLOATS = `const view = new Float64Array(8).fill(process.pid);
+globalThis.x = process.pid;
+function f(list, n) { list[0] = globalThis.x; globalThis.x = list[n & 7]; }
+for (let n = 0; n < 5000; n++) f(view, n);
+console.log(globalThis.x === process.pid ? "right" : "wrong");`;
+const SUMS = `globalThis.f = (x, count) => { for (let n = 0; n < count; n++) x = (x + n) | 0; return x; };
+for (let n = 0; n < 5000; n++) f(n, 4);
+console.log(f(1.5, 0) + f(1, 3) === 5.5 ? "right" : "wrong");`;
 
 describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
   test.each<[string, Mistake, string, object, string[], RegExp]>([
@@ -99,6 +116,11 @@ describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
       /still reachable/,
     ],
     ["the audit", NO_BOUNDS, ends(5000), { BUN_STATIC_AUDIT: "1" }, [], /has no proof of bounds/],
+    ["the audit, in a NaN", ANY_NAN, FLOATS, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of a number/],
+    ["the audit, in a kind of array", ANY_VIEW, FLOATS, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of a typed array/],
+    ["the audit, in a stored float", ANY_FLOAT, FLOATS, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of a number/],
+    ["rechecks, in a hunch", ANY_INTEGER, SUMS, { BUN_STATIC_RECHECK: "1" }, [], /refuted\trewrite/],
+    ["rechecks, in a dead store", ALL_DEAD, SUMS, { BUN_STATIC_RECHECK: "1" }, [], /refuted\trewrite/],
     ["chaos, in a fast path", FAST_PATH, ends(9), { BUN_STATIC_CHAOS: "3" }, [], /wrong/],
     ["chaos, in a type", WRONG_TYPE, TYPES, { BUN_STATIC_CHAOS: "3" }, [], /proven to have type/],
     ["fickle checks", SLOW_PATH, ends(5000), { BUN_STATIC_FICKLE: "1" }, [], /wrong/],

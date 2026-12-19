@@ -60,6 +60,8 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
     /\s+/,
   ),
+  // What emit.ts computes in line.
+  ..."abs ceil clz32 floor fround imul max min pow round sqrt trunc".split(" ").map(name => "Math." + name),
   ...(system ? [...KEPT_GLOBALS, "namespaceOf"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),

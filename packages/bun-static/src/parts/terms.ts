@@ -10,6 +10,8 @@ export interface Term {
   x: string;
   /** It has 32 bits. */
   isWord: boolean;
+  /** Of a load or a store of a float or a double, "f" or "d". */
+  float?: string;
   /** Where one that is no such operation gets its value. */
   block?: Block;
   line: number;
@@ -169,7 +171,17 @@ export class Terms {
       if (op.startsWith("Store")) return this.#make(op, all(0, 2).reverse(), words[2], this.at(+words[0]).isWord, line);
       return this.pure(op, all(0));
     };
-    return (this.#terms[line] = parse());
+    const term = (this.#terms[line] = parse());
+    if (op === "Load" || op === "Store") term.float = this.#floatAt(op === "Load" ? line : +words[0]);
+    return term;
+  }
+  #floatAt(line: number): string | undefined {
+    const [op, first] = this.lines[line].split(" ");
+    if (op === "DoubleToFloat") return "f";
+    if (op === "IToD" || op === "FloatToDouble") return "d";
+    if (op === "BitwiseCast") return this.#floatAt(+first) ? undefined : "d";
+    if (/^(Add|Sub|Mul|Div|Floor|Ceil|FTrunc|Abs|Sqrt)$/.test(op)) return this.#floatAt(+first);
+    return first === "d" || first === "f" ? first : undefined;
   }
 
   /** What a term was before control took that edge into the block, unless the block makes it. */

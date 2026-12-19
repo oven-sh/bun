@@ -9,6 +9,7 @@ import { Flow, type Block } from "./flow";
 import { functionOf, IS_CLASS, IS_SLOPPY, IS_SYSTEM, RUNS_ONCE } from "./ir";
 import { calleeOf, idOf, Link } from "./lower";
 import { addMember, noteMembers, type Member, type Members } from "./members";
+import { nameOfArray } from "./numbers";
 import { positionOfId, type Callee } from "./outline";
 import type { Counts } from "./profile";
 import type { Description } from "./worker";
@@ -104,13 +105,14 @@ export function newShelf(hasMembers = false) {
         ((last = node), (lastQuoted = quoted));
         const quote = quoteOf(quoted);
         const callee = node?.callee;
-        const object = counts && (callee ?? node)?.object;
+        const isElement = (node?.left ?? node?.argument ?? node)?.computed;
+        const object = (counts || callee?.object?.name === "Math") && (callee ?? node)?.object;
         words[at++] = (text(node?.type) << 8) | (callee?.name ? 128 : 0) | quote[2];
         words[at++] = node?.start ?? 0;
         words[at++] = quote[0];
         words[at++] = quote[1];
         words[at++] = text(callee ? (callee.name ?? callee.property?.name) : node?.regex && "/" + node.regex.flags);
-        words[at++] = object ? text((object.property ?? object).name) : 0;
+        words[at++] = text(object ? (object.property ?? object).name : isElement ? nameOfArray(node) : undefined);
       }
     }
     end = at;
@@ -180,7 +182,7 @@ class Sketch {
     const name = this.shelf.text(this.shelf.words[this.at + 4]);
     if (name?.[0] === "/") return { flags: name.slice(1) };
   }
-  /** The last name in it, if the function has run. */
+  /** The last name in it, if the function has run, if that is "Math", or if this is an element. */
   get object() {
     return { name: this.shelf.text(this.shelf.words[this.at + 5]) };
   }

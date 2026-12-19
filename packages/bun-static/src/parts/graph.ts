@@ -4,6 +4,32 @@ import { reversePostorder } from "../ssa";
 import type { Known, Version } from "./optimize";
 import { Value } from "./values";
 
+/** A variable is expected to have an integer of so many bits with its sign, or one of the two below. */
+export type Hunch = [variable: number, bits: number];
+/** A reference is only expected of what a loop does not set. */
+export const [ANY_NUMBER, REFERENCE] = [0, -1];
+/** What the emitter says about numbers. */
+export class Hints {
+  // These may be wrong.
+
+  /** By the label of a block. Each is tested there, unless that is the head of a loop. */
+  hunches = new Map<number, Hunch[]>();
+  /** The same for heads. The lines may have no way back to one, and then it has none. */
+  rounds = new Map<number, Hunch[]>();
+  /** The labels of slow paths that may well be taken in each round, and so stay in their lane. */
+  detours: number[] = [];
+  /** The lines that mostly compute. */
+  dense: [from: number, to: number][] = [];
+
+  // These are trusted.
+
+  /** The variables of registers whose type is INT. */
+  ints = new Set<number>();
+  /** Those with a hunch that have no box, but an integer that a double holds exactly. */
+  counters = new Set<number>();
+  /** The labels of blocks that end with a check whose second successor is right in any case. A cold way goes there. */
+  extras: number[] = [];
+}
 /** A variable, or the result of a line, which needs one too once that has been copied. */
 export class Cell {
   kind = "";
@@ -11,6 +37,8 @@ export class Cell {
   /** The last block that reads it. For a line, its own does not count. */
   lastUse = -1;
   sets = 0;
+  isInt = false;
+  isCounter = false;
   /** In the output, once something there reads it. */
   variable = -1;
   visit = 0;
@@ -46,17 +74,24 @@ export class Block {
   size = 0;
   isPure = true;
   /** Of the head of a loop: what that sets. A coroutine also enters loops in the middle. */
-  loop?: { cells: Set<Cell>; hasOneEntry: boolean; head?: Version } = undefined;
+  loop?: { cells: Set<Cell>; hasOneEntry: boolean; head?: Version; lane?: Version } = undefined;
+  /** The head of its innermost loop. */
+  within?: Block = undefined;
+  /** "bare" has the number without its box, from one round of a loop to the next. */
+  hunches?: { cell: Cell; bits: number; bare?: Cell }[] = undefined;
   arrivals: Version[] = [];
   /** Whether the likely ways get a copy of it for themselves. */
   isSplit = false;
+  isDetour = false;
+  isExtra = false;
+  isDense = false;
   visit = -1;
 }
 
 const SIZE_OF_CALL = 6;
 
 /** In reverse postorder. */
-export function blocksOf(texts: string[], constant: (kind: string, text: string) => Value) {
+export function blocksOf(texts: string[], constant: (kind: string, text: string) => Value, hints?: Hints) {
   const [lines, labels, cells]: [Line[], Block[], Cell[]] = [[], [], []];
   let [block, text, at] = [undefined as never as Block, "", 0];
   function word() {
@@ -142,6 +177,13 @@ export function blocksOf(texts: string[], constant: (kind: string, text: string)
     block.lines.push(line);
   }
 
+  for (const variable of hints?.ints ?? []) if (cells[variable]) cells[variable].isInt = true;
+  for (const variable of hints?.counters ?? []) if (cells[variable]) cells[variable].isCounter = true;
+  for (const label of hints?.detours ?? []) labels[label].isDetour = true;
+  for (const label of hints?.extras ?? []) labels[label].isExtra = true;
+  for (const [from, to] of hints?.dense ?? [])
+    for (let n = from; n < to; n++) if (lines[n]) lines[n].block.isDense = true;
+
   const blocks = reversePostorder(labels[0] as never) as never as Block[];
   blocks.forEach((b, order) => {
     b.order = order;
@@ -151,7 +193,19 @@ export function blocksOf(texts: string[], constant: (kind: string, text: string)
       for (const operand of args) if (operand.block !== b) operand.lastUse = order;
     }
   });
+  for (const isHead of hints ? [false, true] : [])
+    for (const [label, all] of isHead ? hints!.rounds : hints!.hunches) {
+      const b = labels[label];
+      if (isHead !== b.preds.some(from => from.order >= b.order)) continue;
+      const fits = ([n, bits]: Hunch) => (cells[n].isCounter ? isHead && bits > 0 : isHead || bits !== REFERENCE);
+      b.hunches = all
+        .filter(hunch => cells[hunch[0]]?.kind && fits(hunch))
+        .map(([n, bits]) => ({ cell: cells[n], bits }));
+      b.isPure = false;
+      for (const { cell } of b.hunches) cell.lastUse = Math.max(cell.lastUse, b.order);
+    }
   for (const head of blocks) if (head.preds.some(b => b.order >= head.order)) findLoop(head);
+  for (const b of blocks) b.isSplit = !!b.within?.hunches;
   return blocks;
 }
 
@@ -159,9 +213,12 @@ function findLoop(head: Block) {
   const loop = (head.loop = { cells: new Set<Cell>(), hasOneEntry: true as boolean });
   const pending = head.preds.filter(b => b.order >= head.order);
   for (let b; (b = pending.pop());) {
-    if (b.order < head.order) return void (loop.hasOneEntry = false);
+    if (b.order < head.order) return void ((loop.hasOneEntry = false), (head.hunches = undefined));
     if (b.visit === head.order) continue;
     b.visit = head.order;
+    b.within = head;
+    // The ways back read them.
+    if (head.hunches) for (const { cell } of head.hunches) cell.lastUse = Math.max(cell.lastUse, b.order);
     for (const { op, cell } of b.lines) if (op === "Set") loop.cells.add(cell!);
     if (b !== head) for (const from of b.preds) pending.push(from);
   }

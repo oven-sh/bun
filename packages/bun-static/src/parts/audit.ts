@@ -64,7 +64,12 @@ const [LIST, INDEXED, BIGINT] = [
 ];
 const SYMBOL = tagged(TAG.bytes + 1);
 /** The typed arrays, by the size of an element. */
-const VIEWS: Record<number, number> = { 1: tagged(22, 24) | tagged(31), 2: tagged(25, 26), 4: tagged(27, 29), 8: 0 };
+const VIEWS: Record<number, number> = {
+  1: tagged(22, 24) | tagged(31),
+  2: tagged(25, 26),
+  4: tagged(27, 29),
+  8: tagged(30),
+};
 const BY_TYPEOF = {
   undefined: 1,
   boolean: BOOLEAN | HOLE,
@@ -419,7 +424,14 @@ class Audit extends Terms {
   /** Returns what has not been shown. */
   #access(access: Term): string | false {
     const [writes, parts] = [access.op[0] === "S", addends(access.args[0])];
-    const size = /8/.test(access.op) ? 1 : /16/.test(access.op) ? 2 : access.isWord ? 4 : 8;
+    const float = access.float;
+    const size = /8/.test(access.op) ? 1 : /16/.test(access.op) ? 2 : access.isWord || float === "f" ? 4 : 8;
+    // Only a typed array has numbers without boxes.
+    if (
+      float &&
+      !(isPointer(parts[0]) && parts[0].args[0].x === "8" && this.#is(parts[0].args[0].args[0], VIEWS[size]))
+    )
+      return "a typed array";
     const offset = parts.reduce((sum, { op, x }) => (op === "Const" ? sum + +x : sum), +access.x);
     const rest = parts.filter(({ op }) => op !== "Const");
     const take = (test: (term: Term) => unknown) => rest.splice(rest.findIndex(test) >>> 0, 1)[0] as Term | undefined;
@@ -457,7 +469,7 @@ class Audit extends Terms {
     const pointer =
       !rest.some(term => this.#halves.has(term)) &&
       (take(term => isPointer(term) && term.args[0].x !== "4") ?? take(isPointer))?.args[0];
-    if (pointer) return this.#behind(pointer, offset, rest, size, writes);
+    if (pointer) return this.#behind(pointer, offset, rest, size, writes, !!float);
 
     const object = fixed ?? rest.pop()!;
     if (rest.length) return "a known form";
@@ -493,7 +505,7 @@ class Audit extends Terms {
     );
   }
   /** The same for what a field points at. */
-  #behind(pointer: Term, offset: number, rest: Term[], size: number, writes: boolean) {
+  #behind(pointer: Term, offset: number, rest: Term[], size: number, writes: boolean, isFloat: boolean) {
     const [object] = pointer.args;
     if (object.op === "Link" && object.x[0] === "i" && +pointer.x === INFO.kind)
       return (writes || !!rest.length || offset < 0 || offset + size > KIND.entry) && "a kind of function";
@@ -534,7 +546,7 @@ class Audit extends Terms {
         if (
           isText
             ? size === 2 && !this.#hasTested(object, 12, true, 1)
-            : !this.#is(object, size === 8 ? LIST : VIEWS[size])
+            : !this.#is(object, size === 8 && !isFloat ? LIST : VIEWS[size])
         )
           return "the kind of elements";
         if (writes && size === 8 && typeof index === "object" && this.#hasRoom(index, object))
@@ -558,6 +570,8 @@ class Audit extends Terms {
   #isNumeric(double: Term): boolean {
     const [{ op }, [a]] = [double, double.args];
     if (op === "BitwiseCast") return a.op === "Sub" && isConstant(a.args[1], BOX) && this.#is(a.args[0], NUMBER);
+    // So may a NaN from a typed array be.
+    if (isLoaded(double)) return this.#holds("Equal", [double], (a, b, [x]) => a === x && b === x, true);
     return op === "IToD" || !!double.block || double.args.every(arg => this.#isNumeric(arg));
   }
   #isSet(value: Term) {
@@ -614,6 +628,8 @@ class Audit extends Terms {
         ? this.at(this.#line).args
         : [];
     if (used.some(value => this.#mayBeUnset(value) && !this.#isSet(value))) return "a value";
+    // The program could read the address of an object from there.
+    if (op === "Store" && isDouble(first()) && !this.#isNumeric(first())) return "a number";
     if (op.startsWith("Load") || op.startsWith("Store")) return this.#access(this.at(this.#line));
     // The runtime stores where it is told to.
     if (stub === "store") return this.#access({ ...this.at(this.#line), op: "Store", x: "0" });
@@ -656,10 +672,14 @@ class Audit extends Terms {
     }
   }
 }
-const isDouble = ({ op, args: [a, b] }: Term): boolean =>
-  op === "BitwiseCast"
+const OF_FLOATS = /^(Add|Sub|Mul|Div|Floor|Ceil|FTrunc|Abs|Sqrt|FloatToDouble|DoubleToFloat)$/;
+const isLoaded = (term: Term): boolean =>
+  term.op === "FloatToDouble" ? isLoaded(term.args[0]) : term.op === "Load" && !!term.float;
+/** Whether it comes from a box or from a typed array. */
+const isDouble = (term: Term, [a] = term.args): boolean =>
+  term.op === "BitwiseCast"
     ? a.op === "Sub" && isConstant(a.args[1], BOX)
-    : /^(Add|Sub|Mul|Div)$/.test(op) && (isDouble(a) || isDouble(b));
+    : isLoaded(term) || (OF_FLOATS.test(term.op) && term.args.some(arg => isDouble(arg)));
 
 export const audit = (subject: Subject, captures: number, nameOfLink: (spelling: string) => string) =>
   new Audit(subject, captures, nameOfLink).run();

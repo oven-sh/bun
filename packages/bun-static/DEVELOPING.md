@@ -94,7 +94,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test/fuzz.ts 0 200 graph`                                         | Random programs. Also each of the names in `test/generators.ts`                 | Under a minute each    |
 | `bun test/fuzzers/modules/run.ts 0 200`                                | Random scopes, module graphs, evaluated texts, spellings and sizes              | Ten minutes            |
 | `bun test/fuzzers/system/run.ts 0 20`                                  | Files, streams, HTTP, children and timers. `TAME=1` mostly needs no engine      | Fifteen minutes        |
-| `bun test/fuzzers/parts/run.ts 0 27`                                   | Programs in parts, with inputs that their profiles have not seen                | Ten minutes            |
+| `bun test/fuzzers/parts/run.ts 0 29`                                   | Programs in parts, with inputs that their profiles have not seen                | Ten minutes            |
 | `bun test/fuzzers/annotations.ts 1 3`                                  | Declared structs, with annotations that are often false                         | Five minutes           |
 | `bun test/fuzzers/builtins/meddle.ts 0 150`                            | Callbacks and conversions that change what a built-in works on                  | 4 minutes              |
 | `bun test/scaling.ts`                                                  | Whether each phase of a build in parts grows with the program, and no faster    | 7 minutes              |

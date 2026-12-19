@@ -7,8 +7,8 @@ use bun_lint::types::{Literal as LiteralValue, Type, TypeFlags};
 use bun_lint::utils::eslint_utils::{HasSideEffectOptions, has_side_effect};
 use bun_lint::utils::ts_scope::is_reference_to_global_function;
 use bun_lint::utils::ts_utils::{
-    FixOrSuggest, OperatorPrecedence, get_fix_or_suggest, get_operator_precedence,
-    get_operator_precedence_for_node, ts_operator_kind, ts_syntax_kind,
+    FixOrSuggest, OperatorPrecedence, get_operator_precedence,
+    for_each_child_estree, get_operator_precedence_for_node, ts_operator_kind, ts_syntax_kind,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -1661,8 +1661,9 @@ fn get_new_code<'a>(file: &'a File<'a>, chain: &[ValidOperand<'a>]) -> Option<Ve
 }
 
 /// Replaces `report_range`, which is inside `node`, with `new_code`. If the range opens parentheses that are closed after
-/// it, those closing parentheses go too.
-fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, new_code: Vec<u8>) -> Fix {
+/// it, those closing parentheses go too. If it closes some that are opened before it, they stay:
+/// `(a && b) && b.c` becomes `(a && b?.c)`.
+fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, mut new_code: Vec<u8>) -> Fix {
     let file = fixer.file();
     let mut unclosed_parens = 0i32;
     for token in file.tokens_in(report_range) {
@@ -1671,6 +1672,9 @@ fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, new_code: Vec
         } else if token.is_punctuator(")") {
             unclosed_parens -= 1;
         }
+    }
+    if let Ok(closed_outside) = usize::try_from(-unclosed_parens) {
+        new_code.resize(new_code.len() + closed_outside, b')');
     }
     if unclosed_parens <= 0 || report_range.end >= node.end {
         return fixer.replace(report_range, new_code);
@@ -1696,6 +1700,22 @@ fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, new_code: Vec
     }
     code.extend_from_slice(file.slice(Span::new(kept_from, node.end)));
     fixer.replace(node, code)
+}
+
+/// True if evaluating what `operand` compares the chain with can do something. The optional chain is also compared where
+/// it short-circuits: `a?.b === f(a)` calls `f` with a missing `a`, and `a !== null && a.b === f(a)` doesn't.
+fn compares_with_effect(operand: ValidOperand) -> bool {
+    let (ExprKind::Binary { left, right, .. }, Some(side)) = (operand.node.kind(), operand.compared_side) else {
+        return false;
+    };
+    let other = match side {
+        Side::Left => right,
+        Side::Right => left,
+    };
+    // eslint-utils doesn't count a tagged template, which is a call.
+    let is_tagged = |it: Node| matches!(it, Node::Expr(it) if it.tag() == ExprTag::TaggedTemplate).then_some(());
+    has_side_effect(other, HasSideEffectOptions { consider_getters: true, ..Default::default() })
+        || for_each_child_estree(other, is_tagged).is_some()
 }
 
 /// The operands that may become one optional chain.
@@ -1984,27 +2004,15 @@ impl PreferOptionalChain {
             let new_code = get_new_code(fixer.file(), chain)?;
             Some(fix_chain(fixer, node.span(), report_range, new_code))
         };
-        // The optional chain is also compared where it short-circuits: `a?.b === f(a)` calls `f` with a missing `a`,
-        // and `a !== null && a.b === f(a)` doesn't.
-        let compares_with_effect = !is_oxlint
-            && end == ChainEnd::LastChainOperand
-            && fix_or_suggest == FixOrSuggest::Suggest
-            && matches!(
-                (last_operand.node.kind(), last_operand.compared_side),
-                (ExprKind::Binary { left, right, .. }, Some(side))
-                    if has_side_effect(
-                        match side {
-                            Side::Left => right,
-                            Side::Right => left,
-                        },
-                        HasSideEffectOptions { consider_getters: true, ..Default::default() },
-                    )
-            );
-        if compares_with_effect {
-            report.suggest_behavior_change(OPTIONAL_CHAIN_SUGGEST, &[], fix);
-        } else {
-            get_fix_or_suggest(report, fix_or_suggest, OPTIONAL_CHAIN_SUGGEST, fix);
-        }
+        // `a === null || a.b === null` isn't `a?.b === null`. Only tsgolint has chains that end like this.
+        let keeps_answer = can_valid_operand_end_chain(operator, last_operand.comparison_type);
+        let is_safe = || keeps_answer && !(end == ChainEnd::LastChainOperand && compares_with_effect(*last_operand));
+        match fix_or_suggest {
+            FixOrSuggest::None => report,
+            FixOrSuggest::Fix => report.fix_where_safe(is_safe, fix),
+            FixOrSuggest::Suggest if is_safe() => report.suggest(OPTIONAL_CHAIN_SUGGEST, fix),
+            FixOrSuggest::Suggest => report.suggest_behavior_change(OPTIONAL_CHAIN_SUGGEST, &[], fix),
+        };
     }
 
     /// `new_chain_seed` is what the next chain starts with. Returns true if there was a chain of more than one operand.

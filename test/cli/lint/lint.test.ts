@@ -11876,6 +11876,7 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
           "row !== null && row.size === 1",
           "row !== null && row.size === area(row)",
           "row && row.size === other.size",
+          "row !== null && row.size === area`${other}`",
         ];
         const code = (expressions: string[]) =>
           declarations + expressions.map((it, index) => `export const v${index} = ${it};\n`).join("");
@@ -11888,8 +11889,13 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
           run({ "bunfig.toml": bunfig }, "--fix-dangerously"),
           run({ "eslint.config.js": eslintConfig }, "--fix-suggestions"),
         ]);
-        const all = code(["row?.size === 1", "row?.size === area(row)", "row?.size === other.size"]);
-        expect(suggestions.files["a.ts"]).toBe(code(["row?.size === 1", chains[1], chains[2]]));
+        const all = code([
+          "row?.size === 1",
+          "row?.size === area(row)",
+          "row?.size === other.size",
+          "row?.size === area`${other}`",
+        ]);
+        expect(suggestions.files["a.ts"]).toBe(code(["row?.size === 1", ...chains.slice(1)]));
         expect(dangerously.files["a.ts"]).toBe(all);
         expect(eslint.files["a.ts"]).toBe(all);
       });
@@ -11914,6 +11920,8 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
           ["row !== null && (row.size === 1 && flag)", "row?.size === 1 && flag"],
           ["flag && (row !== null && row.size === 1 && n)", "flag && row?.size === 1 && n"],
           ["(flag && (row !== null && (row.size === 1 && n))) && area", "(flag && row?.size === 1 && n) && area"],
+          ["(flag && row !== null && row.size === 1) && n", "(flag && row?.size === 1) && n"],
+          ["(flag && row !== null) && row.size === 1", "(flag && row?.size === 1)"],
           ["row !== null && row.size === (flag ? 1 : 2)", "row?.size === (flag ? 1 : 2)"],
           ["row !== null && (n || 1) === row.size", "(n || 1) === row?.size"],
           ["row !== null && row.size === (n + 1)", "row?.size === n + 1"],
@@ -11927,6 +11935,36 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
           { reads: ["a.ts"] },
         );
         expect(result.files["a.ts"]).toBe(code(1));
+      });
+
+      test("with an oxlint config, a rewrite that changes the result or runs more code takes --fix-dangerously", async () => {
+        const declarations = `type Row = { size: number; total: number; path: string | null };\ndeclare const row: Row | null;\ndeclare function check(path: string): boolean;\n`;
+        const chains = [
+          ["row !== null && row.size === 1", "row?.size === 1"],
+          ["row !== null && row.size === row.total - 1", "row?.size === row.total - 1"],
+          ["row && row.size === -row.total", "row?.size === -row.total"],
+          ["row === null || row.path === null || check(row.path)", "row?.path === null || check(row.path)"],
+          ["row !== null && row.path !== null && row.path !== null", "row?.path !== null"],
+        ];
+        const code = (dangerous: boolean) =>
+          declarations +
+          chains.map((it, index) => `export const v${index} = ${it[index === 0 || dangerous ? 1 : 0]};\n`).join("");
+        const run = (flags: string[]) =>
+          lint(
+            {
+              "tsconfig.json": files["tsconfig.json"],
+              ".oxlintrc.json": JSON.stringify({
+                plugins: ["typescript"],
+                rules: { "typescript/prefer-optional-chain": "error" },
+              }),
+              "a.ts": declarations + chains.map((it, index) => `export const v${index} = ${it[0]};\n`).join(""),
+            },
+            ["--type-aware", ...flags],
+            { reads: ["a.ts"] },
+          );
+        const [safe, dangerously] = await Promise.all([run(["--fix"]), run(["--fix-dangerously"])]);
+        expect(safe.files["a.ts"]).toBe(code(false));
+        expect(dangerously.files["a.ts"]).toBe(code(true));
       });
     });
 

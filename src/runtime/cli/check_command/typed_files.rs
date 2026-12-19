@@ -218,7 +218,7 @@ pub(crate) fn warn_unless_package_states(
 }
 
 // A program that loads a typed file has Bun's types, reads the file as a module, and has the libraries of `bun init` unless
-// the package states its own. The types are the compiler's copy, so that what the builder has installed does not decide.
+// the package states its own. The types are the copy that Bun carries, so that what the builder has installed does not decide.
 fn view_of_installing_program(options: &mut CompilerOptions, type_root: &[u8]) {
     let text = |value: &[u8]| Json::String(value.to_vec());
     let list = |values: &[&[u8]]| Json::Array(values.iter().map(|value| text(value)).collect());
@@ -242,11 +242,6 @@ fn view_of_installing_program(options: &mut CompilerOptions, type_root: &[u8]) {
 
 fn states_lib(options: &CompilerOptions) -> bool {
     options.iter().any(|option| option.0 == b"lib")
-}
-
-#[inline(never)]
-fn bun_types_of_compiler() -> Option<(&'static [u8], Texts)> {
-    Some(bun_aot::load::carried_bun_types())
 }
 
 pub(crate) fn typed_files_for_build(
@@ -275,25 +270,6 @@ pub(crate) fn typed_files_for_build(
             entry_point: entry_point.as_deref(),
         })
         .collect();
-    let warn = |why: core::fmt::Arguments<'_>| {
-        log.add_warning_fmt(
-            None,
-            bun_ast::Loc::EMPTY,
-            format_args!("{SKIPPED_TYPED_FILES}: {why}"),
-        );
-        TypedFiles::default()
-    };
-    // With `Throw` the trim table doesn't keep the compiler for `Bun.build({ dts: true })`.
-    let Some((type_root, bun_types)) = bun_removable_features::call_removable_or!(
-        AotCompiler,
-        Throw,
-        { None },
-        bun_types_of_compiler
-    ) else {
-        return warn(format_args!(
-            "this executable doesn't include the ahead-of-time compiler, which has the types of Bun that they are type checked with. To keep the ahead-of-time compiler, build it with trim: {{ allow: [\"bundler\", \"aot\"] }}"
-        ));
-    };
     let by_extension = script_kinds_by_extension(loaders);
     let tsconfig_of_sources = match tsconfig {
         Some(_) => None,
@@ -317,6 +293,8 @@ pub(crate) fn typed_files_for_build(
     let compiler_options = options_of_sources(cwd, tsconfig);
     let mut all_options = default_options_of_aot_package();
     config::merge_compiler_options(&mut all_options, compiler_options.clone(), &[]);
+    // Without a guard for the compiler: an executable that keeps the type checker alone keeps these types.
+    let (type_root, bun_types) = bun_aot::load::carried_bun_types();
     view_of_installing_program(&mut all_options, type_root);
     let mut config_text = Vec::new();
     Json::Object(vec![
@@ -411,6 +389,14 @@ pub(crate) fn typed_files_for_build(
     let found = match emitted_modules.is_empty() {
         true => without_emitted_declarations,
         false => build_typed_files(outdir, &outputs, modules, &emitted_modules),
+    };
+    let warn = |why: core::fmt::Arguments<'_>| {
+        log.add_warning_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!("{SKIPPED_TYPED_FILES}: {why}"),
+        );
+        TypedFiles::default()
     };
     let mut found = match found {
         Ok(found) => found,

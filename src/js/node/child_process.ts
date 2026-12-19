@@ -1191,13 +1191,14 @@ function exposeEnvPairs(options) {
 type StdioStream = $Node.Readable | $Node.Writable | $Node.Socket;
 
 function defineLazily(child: ChildProcess, name: string, create: () => unknown) {
-  const set = (value: unknown) => {
-    Reflect.defineProperty(child, name, { __proto__: null, value, writable: true } as PropertyDescriptor);
+  function set(this: object, value: unknown) {
+    const descriptor = { __proto__: null, value, writable: true, enumerable: true, configurable: true };
+    Reflect.defineProperty(this, name, descriptor);
     return value;
-  };
+  }
   Object.defineProperty(child, name, {
     __proto__: null,
-    get: () => set(create()),
+    get: () => set.$call(child, create()),
     set,
     enumerable: true,
     configurable: true,
@@ -1207,6 +1208,10 @@ function defineLazily(child: ChildProcess, name: string, create: () => unknown) 
 let isPollingFailedSpawn = false;
 
 function noop() {}
+
+function isCloseAwaited(stream: StdioStream | null | undefined) {
+  return stream?.destroyed && stream.listenerCount("close") > 0;
+}
 
 function brokenPipeError() {
   return new ErrnoException(process.binding("uv").UV_EPIPE, "write");
@@ -1815,11 +1820,15 @@ class ChildProcess extends EventEmitter {
       if (hooks) setNativeImmediate(() => hooks.destroyResource(resource));
       if (hasStdout || hasStderr) this.#maybeClose();
     };
+    const isFromImmediate = isRunningImmediates();
     const poll = () => {
-      // What is destroyed by now may have closed before this poll in Node, so its listeners do not wait for the immediates.
-      let closesNow = (!hasStdout || this.#stdout?.destroyed) && (!hasStderr || this.#stderr?.destroyed);
-      for (let i = 0; i < streams.length; i++)
-        closesNow ||= streams[i].destroyed && streams[i].listenerCount("close") > 0;
+      // After an immediate, Node closes what is destroyed before it polls.
+      const closesNow =
+        isFromImmediate &&
+        (((!hasStdout || this.#stdout?.destroyed) && (!hasStderr || this.#stderr?.destroyed)) ||
+          isCloseAwaited(this.#stdin) ||
+          isCloseAwaited(this.#stdout) ||
+          isCloseAwaited(this.#stderr));
 
       setNativeImmediate(() => (isPollingFailedSpawn = true));
       schedule(() => readEOF(1));

@@ -1297,6 +1297,7 @@ child_process[ChildProcess][prototype][unref] c-w function
 child_process[ChildProcess][prototype][unref]: function function name="unref" length=0 above=Function extensible=true
 child_process[ChildProcess][prototype][unref][length] c-- number
 child_process[ChildProcess][prototype][unref][name] c-- string
+child_process[ChildProcess][prototype][stdin] c-a accessor get=function set=function
 child_process[ChildProcess][prototype][Symbol(Symbol.dispose)] c-w function
 child_process[ChildProcess][prototype][Symbol(Symbol.dispose)]: function function name="[Symbol.dispose]" length=0 above=Function extensible=true
 child_process[ChildProcess][prototype][Symbol(Symbol.dispose)][length] c-- number

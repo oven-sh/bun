@@ -4,7 +4,7 @@ use bun_collections::VecExt;
 use bstr::BStr;
 use bun_core::strings;
 
-use super::visit_define::end_substituted_optional_chain;
+use super::visit_define::{allow_missing_import_meta_env, end_substituted_optional_chain};
 use crate::defines::{DefineData, DefineExpr, DefineFlags};
 use crate::lexer as js_lexer;
 use crate::lower::defer_requires::function_called_in_place;
@@ -763,6 +763,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
@@ -1206,6 +1209,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
 
         // 'require.resolve' -> .e_require_resolve_call_target
         if matches!(e_.target.data, Data::ERequireCallTarget) && e_.name == b"resolve" {
@@ -1539,6 +1545,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
+        // "var module = module || {}" is for a file that also runs where `module.require` does not exist.
+        // It can check for that, so a path that is not found is left to run time.
+        let was_aliased_require =
+            p.options.bundle && p.is_module_initialized && !target_was_identifier_before_visit;
         let call = &mut *e_;
         let target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
         end_substituted_optional_chain(&mut call.optional_chain, &call.target);
@@ -1850,6 +1860,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         Data::EString(..) if used_as.is_initializer() => Consumer::Declaration,
                         _ => Consumer::Other,
                     },
+                    was_aliased_require,
                     loc: expr.loc,
                     ..Default::default()
                 };

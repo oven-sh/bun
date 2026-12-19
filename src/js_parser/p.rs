@@ -333,6 +333,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_module_hidden: bool,
     /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
     pub(crate) is_module_initialized: bool,
+    /// In a bundle, where `is_module_hidden` begins to hold for `module.require`.
+    pub(crate) module_require_hidden_from: bun_ast::Loc,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -8655,6 +8657,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
             is_module_initialized: false,
+            module_require_hidden_from: bun_ast::Loc::EMPTY,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,

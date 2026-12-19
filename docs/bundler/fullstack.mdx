@@ -347,6 +347,7 @@ In production mode, Bun:
 - Enables in-memory caching of bundled assets. Bun bundles assets lazily on the first request to an `.html` file and caches the result in memory until the server restarts.
 - Enables `Cache-Control` and `ETag` headers
 - Minifies JavaScript/TypeScript/TSX/JSX files
+- Loads the `"production"` export of packages that have one
 
 ```ts title="src/backend.ts" icon="/icons/typescript.svg"
 import { serve } from "bun";

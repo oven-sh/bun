@@ -661,11 +661,15 @@ impl BuildCommand {
                 .conditions
                 .append_slice(&[b"production"]);
             // For the type checker, which resolves imports by itself.
-            this_transpiler
-                .options
-                .custom_conditions
-                .push(Box::from(&b"production"[..]));
-            ctx.args.conditions.push(Box::from(&b"production"[..]));
+            if !ctx.bundler_options.transform_only
+                && this_transpiler.checks_types_with_production_condition(false)
+            {
+                this_transpiler
+                    .options
+                    .custom_conditions
+                    .push(Box::from(&b"production"[..]));
+                ctx.args.conditions.push(Box::from(&b"production"[..]));
+            }
         }
 
         // Note: `resolver.opts` is the canonical

@@ -50,6 +50,36 @@ describe("Bun.build({ dts: true })", () => {
     expect(exitCode).toBe(0);
   });
 
+  const build = (options: string) => [
+    "-e",
+    `await Bun.build({ entrypoints: ["src/index.ts"], outdir: "out", dts: true, ${options} })`,
+  ];
+  const leavesExternal = `{ name: "external", setup: it => { it.onResolve({ filter: /^lib$/ }, () => ({ path: "lib", external: true })) } }`;
+  test.concurrent.each([
+    ['Bun.build({ packages: "external" })', build(`packages: "external"`)],
+    ["Bun.build({ external })", build(`external: ["lib"]`)],
+    ["a plugin of Bun.build()", build(`plugins: [${leavesExternal}]`)],
+    ["bun build --packages=external", ["build", "src/index.ts", "--outdir=out", "--dts", "--packages=external"]],
+    ["bun build --external", ["build", "src/index.ts", "--outdir=out", "--dts", "--external=lib"]],
+    ["bun build --no-bundle", ["build", "src/index.ts", "--outdir=out", "--dts", "--no-bundle"]],
+  ])("the types of a package that %s leaves external are those of the file that runs", async (_, args) => {
+    using dir = tempDir("build-api-dts", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `import { mode } from "lib"; export const value = mode();`,
+      "node_modules/lib/package.json": `{ "exports": { "production": "./production.js", "default": "./default.js" } }`,
+      "node_modules/lib/production.js": `export const mode = () => 1;`,
+      "node_modules/lib/production.d.ts": `export declare function mode(): number;`,
+      "node_modules/lib/default.js": `export const mode = () => "";`,
+      "node_modules/lib/default.d.ts": `export declare function mode(): string;`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stdout: "ignore" });
+    const exitCode = await proc.exited;
+    const declarations = readFileSync(join(String(dir), "out", "index.d.ts"), "utf8");
+    expect(declarations.trim()).toBe("export declare const value: string;");
+    expect(readFileSync(join(String(dir), "out", "index.js"), "utf8")).toContain('"lib"');
+    expect(exitCode).toBe(0);
+  });
+
   test("writes the bundle, its declaration files and the bundle with its types kept to outdir", async () => {
     using dir = tempDir("build-api-dts", project);
     const root = String(dir);

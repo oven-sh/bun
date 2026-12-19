@@ -894,6 +894,7 @@ impl JSBundleCompletionTask {
         config: &'a mut JSBundlerConfig,
         declarations: &mut Option<DeclarationOutputs>,
         transpiler: &mut Transpiler<'a>,
+        has_plugins: bool,
     ) -> bun_bundler::Result<&'a JSBundlerConfig> {
         transpiler.options.env.behavior = config.env_behavior;
         transpiler.options.env.prefix = Box::from(config.env_prefix.list.as_slice());
@@ -1118,10 +1119,12 @@ impl JSBundleCompletionTask {
         } else if !is_aot && transpiler.implies_production_condition() {
             transpiler.options.conditions.append_slice(&[b"production"]);
             // For the type checker, which resolves imports by itself.
-            transpiler
-                .options
-                .custom_conditions
-                .push(Box::from(&b"production"[..]));
+            if transpiler.checks_types_with_production_condition(has_plugins) {
+                transpiler
+                    .options
+                    .custom_conditions
+                    .push(Box::from(&b"production"[..]));
+            }
         }
         if let Some(declarations) = declarations {
             declarations
@@ -1234,7 +1237,13 @@ impl JSBundleCompletionTask {
         let env = Some(&raw mut self.env);
         let transpiler = transpiler.insert(Transpiler::init(heap, log, opts, env)?);
         transpiler.options.cli_args = Some(Arc::clone(&self.cli_args));
-        let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
+        let has_plugins = self.plugins.is_some();
+        let config = Self::configure_bundler(
+            &mut self.config,
+            &mut self.declarations,
+            transpiler,
+            has_plugins,
+        )?;
         transpiler.resolver.generation = generation;
 
         let worker_pool = Some(WorkPool::get());

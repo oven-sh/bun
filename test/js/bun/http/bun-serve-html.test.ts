@@ -2349,7 +2349,8 @@ describe("production headers and import.meta.env", () => {
         console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, process.env.SECRET, <a />);`,
       "node_modules/react/jsx-runtime.js": `export const jsx = () => "runtime:jsx";`,
       "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "runtime:jsxDEV";`,
-      "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
+      "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "production": "./production.js", "default": "./default.js" } }`,
+      "node_modules/conditional/production.js": `console.log("condition:production");`,
       "node_modules/conditional/development.js": `console.log("condition:development");`,
       "node_modules/conditional/default.js": `console.log("condition:default");`,
       "serve.ts": /*js*/ `
@@ -2371,7 +2372,7 @@ describe("production headers and import.meta.env", () => {
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout.trim().split(/\r?\n/)).toEqual([
       expected,
-      expected.startsWith("production") ? "default jsx" : "development jsxDEV",
+      expected.startsWith("production") ? "production jsx" : "development jsxDEV",
       String(option === inline),
     ]);
     expect(exitCode).toBe(0);

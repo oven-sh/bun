@@ -113,7 +113,12 @@ export function getStdioWriteStream(
   const underlyingSink = stream[require("internal/fs/streams").kWriteStreamFastPath];
   if (USES_THREADS && isTTY) {
     const made = stream;
-    stream = require("internal/process/shared_stdio").keepFirstTerminal(process, fd, made, () => made._refreshSize());
+    stream = require("internal/process/shared_stdio").keepFirstTerminal(fd, made);
+    if (stream === made) {
+      process.on("SIGWINCH", () => made._refreshSize());
+      // Another thread can have had it for a while.
+      made._refreshSize();
+    }
   }
   return [stream, underlyingSink];
 }

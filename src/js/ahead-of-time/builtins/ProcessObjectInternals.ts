@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8bfdc3bd3b54c3315756efc8be85e247fe2e5e05fedca498e01fa690ed35d216.
+// Written against that file with the SHA-256 61ec135bd567bb7ca5d80c337d0a3e4f1aaca9d82f4cc1f0f9e36e4b9fa3cab1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -137,7 +137,12 @@ export function getStdioWriteStream(
   const underlyingSink = stream[require("internal/fs/streams").kWriteStreamFastPath];
   if (USES_THREADS && isTTY) {
     const made = stream;
-    stream = require("internal/process/shared_stdio").keepFirstTerminal(process, fd, made, () => made._refreshSize());
+    stream = require("internal/process/shared_stdio").keepFirstTerminal(fd, made);
+    if (stream === made) {
+      process.on("SIGWINCH", () => made._refreshSize());
+      // Another thread can have had it for a while.
+      made._refreshSize();
+    }
   }
   return [stream, underlyingSink];
 }

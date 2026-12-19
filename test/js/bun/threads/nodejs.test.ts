@@ -458,7 +458,8 @@ describe("bun compile", () => {
       }).asyncJoin()));
       process.stdout.write(columns + "," + process.listenerCount("SIGWINCH") + ",");
       for (const end = Date.now() + 20_000; process.stdout.columns === 80 && Date.now() < end;) await Bun.sleep(1);
-      process.stdout.write([process.stdout, process.stderr].map(it => it.columns + "x" + it.rows) + ",done");`;
+      process.stdout.write(process.stdout.columns + "x" + process.stdout.rows + ",");
+      process.stdout.write(process.stderr.columns + "x" + process.stderr.rows + ",done");`;
       const sizes = Array(8).fill("160").join();
       const output = `${sizes},2,100x50,100x50,done`;
       expect(await compileAndRun(source, cmd => runOnTerminal(cmd, sizes))).toEqual({ output, exitCode: 0 });

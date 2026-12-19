@@ -158,8 +158,13 @@ export function getLightStdioWriteStreams(
     listenForSizeOfTerminal(fd: number) {
       const readSize = readsSizeOfTerminal[fd];
       readSize();
-      if (USES_THREADS) require("internal/process/shared_stdio").keepFirstTerminal(process, fd, {}, () => readSize());
-      else process.on("SIGWINCH", () => readSize());
+      if (USES_THREADS) {
+        const made = {};
+        if (require("internal/process/shared_stdio").keepFirstTerminal(fd, made) !== made) return;
+      }
+      process.on("SIGWINCH", () => readSize());
+      // Another thread can have had the stream for a while.
+      if (USES_THREADS) readSize();
     },
   };
 }

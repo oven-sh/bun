@@ -375,6 +375,7 @@ const openers: (Open & { className?: string })[] = [
   constructBinding("native:Bindgen:node_crypto_binding.bind.ts:DiffieHellmanGroup", "modp5"),
   constructBinding("native:Bindgen:node_crypto_binding.bind.ts:ECDH", "prime256v1"),
   () => ({ value: createSecretKey("0123456789abcdef", "latin1"), close: noop }),
+  () => ({ value: createSecretKey("0123456789abcdef", "latin1").toCryptoKey("AES-GCM", true, ["encrypt"]), close: noop }),
   () => ({ value: createPublicKey(readKey("agent1-key.pem")), close: noop }),
   () => ({ value: createPrivateKey(readKey("agent1-key.pem")), close: noop }),
   () => ({ value: new X509Certificate(readKey("agent1-cert.pem")), close: noop }),

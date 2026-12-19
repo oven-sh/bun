@@ -13,7 +13,7 @@ In Bun, YAML is a first-class citizen alongside JSON and TOML. You can:
 
 ## Conformance
 
-Bun's YAML parser, written in Rust, passes the official YAML test suite and covers the vast majority of real-world use cases.
+Bun's YAML parser, written in Rust, passes the official YAML test suite and covers the vast majority of real-world use cases. Two cases of the suite, `2JQS` and `X38W`, have the same key twice in one mapping. They parse only with [`uniqueKeys: false`](#duplicate-keys).
 
 ---
 
@@ -119,6 +119,37 @@ try {
 } catch (error: any) {
   console.error("Failed to parse YAML:", error.message);
 }
+```
+
+#### Duplicate keys
+
+A mapping that has the same key twice is a `SyntaxError`. The YAML specification requires the keys of a mapping to be unique.
+
+```ts
+Bun.YAML.parse(`
+port: 8080
+host: localhost
+port: 3000
+`);
+// SyntaxError: YAML Parse error: Duplicate mapping key "port"
+```
+
+Two keys are the same when they name the same property of the result. So `1` and `"1"` are the same key, and so are `~` and `"null"`. A key that is a sequence or a mapping is the same key only as an alias of itself. Its name is not known until the document is parsed, so it is not an error when it names the property of another key: the last one wins.
+
+A key that a merge key (`<<`) copies is not a duplicate. A key that the mapping has itself takes its place.
+
+To accept a document with a duplicate key, pass `uniqueKeys: false`. The document is then parsed as Bun parsed it before this check, and the last value wins:
+
+```ts
+Bun.YAML.parse("port: 8080\nport: 3000", { uniqueKeys: false }); // { port: 3000 }
+```
+
+A YAML file that is [imported as a module](#module-import) or bundled takes no options, so a duplicate key in it is always an error. Remove the duplicate key from the file. Where the file cannot change, code that runs in Bun can import it as text and parse it with `uniqueKeys: false`. The file is then parsed when the code runs, and it has no named exports:
+
+```ts
+import text from "./legacy.yaml" with { type: "text" };
+
+const data = Bun.YAML.parse(text, { uniqueKeys: false });
 ```
 
 ---

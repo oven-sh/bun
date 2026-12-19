@@ -674,6 +674,26 @@ overrides:
     expect(readPackageJson(dir)).toEqual({ ...rootPackageJson, workspaces: ["packages/*"] });
   });
 
+  // pnpm refuses such a file. `Bun.YAML.parse` does too, but the migration reads it as it always has, and takes the first.
+  test("when a key of it is written twice", async () => {
+    await using dir = tempDir("pnpm-workspace-yaml-duplicate-key", {
+      "package.json": JSON.stringify(rootPackageJson, null, 2) + "\n",
+      "pnpm-workspace.yaml": `${workspaceYaml}overrides:\n  first: 1.0.0\npackages:\n  - "nothing/*"\noverrides:\n  second: 2.0.0\n`,
+      ...workspacePackages,
+    });
+
+    const { stderr, exitCode } = await runBun(dir, "install");
+    expect(stderr).toContain("copied pnpm-workspace.yaml to workspaces");
+    expect(exitCode).toBe(0);
+
+    expect(readPackageJson(dir)).toEqual({
+      ...rootPackageJson,
+      workspaces: ["packages/*"],
+      overrides: { first: "1.0.0" },
+    });
+    await versionOfAResolvedFromB(dir);
+  });
+
   test("with its catalogs and overrides when there is no lockfile", async () => {
     await using dir = tempDir("pnpm-workspace-yaml-catalog", catalogFixture);
 
@@ -717,6 +737,39 @@ importers:
     expect(exitCode).toBe(0);
 
     expect(readPackageJson(dir)).toEqual(catalogFixtureImported);
+    await versionOfAResolvedFromB(dir);
+  });
+
+  // pnpm refuses such a lockfile. The migration reads it as it always has.
+  test("while migrating a pnpm-lock.yaml that has a key twice", async () => {
+    await using dir = tempDir("pnpm-lock-yaml-duplicate-key", {
+      "package.json": JSON.stringify(rootPackageJson, null, 2) + "\n",
+      "pnpm-workspace.yaml": workspaceYaml,
+      ...workspacePackages,
+      "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  autoInstallPeers: false
+
+importers:
+
+  .: {}
+
+  packages/a: {}
+
+  packages/b:
+    dependencies:
+      '@w/a':
+        specifier: workspace:*
+        version: link:../a
+`,
+    });
+
+    const { stderr, exitCode } = await runBun(dir, "install");
+    expect(stderr).toContain(movedWorkspaces);
+    expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+    expect(exitCode).toBe(0);
     await versionOfAResolvedFromB(dir);
   });
 

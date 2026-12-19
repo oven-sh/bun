@@ -625,6 +625,46 @@ describe("bundler", async () => {
     },
   });
 
+  itBundled("bun/loader-yaml-duplicate-key", {
+    target: "bun",
+    files: {
+      "/entry.ts": /* js */ `
+    import data from './config.yaml';
+    console.log(data);
+  `,
+      "/config.yaml": `port: 8080\nhost: localhost\nport: 3000\n`,
+    },
+    bundleErrors: {
+      "/config.yaml": ['Duplicate mapping key "port"'],
+    },
+  });
+  itBundled("bun/loader-yaml-duplicate-key-no-bundle", {
+    target: "bun",
+    bundling: false,
+    entryPoints: ["/config.yaml"],
+    files: {
+      "/config.yaml": `a: {1: one, "1": one}\n`,
+    },
+    bundleErrors: {
+      "/config.yaml": ['Duplicate mapping key "1"'],
+    },
+  });
+  itBundled("bun/loader-yaml-key-overrides-merged-key", {
+    target: "bun",
+    files: {
+      "/entry.ts": /* js */ `
+    import data from './config.yaml';
+    console.write(JSON.stringify(data.dev));
+  `,
+      "/config.yaml": `base: &base {port: 8080, host: localhost}\ndev:\n  <<: *base\n  port: 3000\n`,
+    },
+    onAfterBundle(api) {
+      // Once in `base` and once in `dev`: the merged one is not printed before the one that replaces it.
+      expect(api.readFile("/out.js").match(/port/g)).toHaveLength(2);
+    },
+    run: { stdout: `{"host":"localhost","port":3000}` },
+  });
+
   itBundled("bun/loader-xml-syntax-error", {
     target: "bun",
     files: {

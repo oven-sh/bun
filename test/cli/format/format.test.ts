@@ -7431,6 +7431,22 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  // `Bun.YAML.parse` and an import refuse these. Prettier formats them.
+  test("formats YAML that has a key twice in a mapping", async () => {
+    const files = {
+      "keys.yaml": 'a:   1\nb: 2\na: 3\n"a": 4\n1: x\n"1":   y\n',
+      "aliases.yaml": "? &k  [x]\n: 1\n? *k\n: 2\n&s c: 1\n*s  : 2\n<<: {d: 1, d: 2}\n<<: 3\n<<: 4\n",
+    };
+    const formatted = {
+      "keys.yaml": 'a: 1\nb: 2\na: 3\n"a": 4\n1: x\n"1": y\n',
+      "aliases.yaml": "&k [x]: 1\n*k : 2\n&s c: 1\n*s : 2\n<<: { d: 1, d: 2 }\n<<: 3\n<<: 4\n",
+    };
+    const result = await formatChecked(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual(formatted);
+    expect(result.exitCode).toBe(0);
+    expect(await format(formatted, ["--check"])).toMatchObject({ stderr: "All 2 files are formatted.", exitCode: 0 });
+  });
+
   test("formats CSS and SCSS", async () => {
     const result = await format({ "a.css": "a{color:red}\n", "b.scss": "a{b{color:RED}}\n" }, [], {
       reads: ["a.css", "b.scss"],

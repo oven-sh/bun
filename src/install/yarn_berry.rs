@@ -346,6 +346,7 @@ fn read_yarnrc_file(
         &parse_log,
         &arena,
         bun_parsers::yaml::CyclicAliases::Reject,
+        bun_parsers::yaml::DuplicateKeys::Allow,
     ) else {
         bail!(log, "{} is not valid YAML", shown(path));
     };
@@ -596,6 +597,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             log,
             &arena,
             bun_parsers::yaml::CyclicAliases::Reject,
+            bun_parsers::yaml::DuplicateKeys::Allow,
         )
     };
     let Ok(root) = parsed else {

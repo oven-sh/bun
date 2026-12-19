@@ -36,17 +36,28 @@ pub enum CyclicAliases {
     Reject,
 }
 
+/// Whether a mapping may write a key twice (`a: 1` then `a: 2`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateKeys {
+    /// Every property is kept, in the order written. What reads the `Expr` chooses which one it takes.
+    Allow,
+    /// A syntax error. No `E::Object` has two scalar keys that name one JavaScript property.
+    Reject,
+}
+
 impl YAML {
     pub fn parse(
         source: &bun_ast::Source,
         log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
         cyclic_aliases: CyclicAliases,
+        duplicate_keys: DuplicateKeys,
     ) -> Result<Expr, YamlParseError> {
         bun_core::analytics::Features::yaml_parse_inc();
         source.check_parseable_len(log, "YAML document")?;
 
-        let mut parser: Parser<Utf8> = Parser::init(bump, source.contents(), cyclic_aliases);
+        let mut parser: Parser<Utf8> =
+            Parser::init(bump, source.contents(), cyclic_aliases, duplicate_keys);
 
         let stream = match parser.parse() {
             Ok(s) => s,
@@ -121,7 +132,8 @@ impl YAML {
         let bump = bun_alloc::Arena::new();
         let mut allocator = ast::ASTMemoryAllocator::borrowing(&bump);
         let _scope = allocator.enter();
-        let mut parser: Parser<Utf8> = Parser::init(&bump, text, CyclicAliases::Reject);
+        let mut parser: Parser<Utf8> =
+            Parser::init(&bump, text, CyclicAliases::Reject, DuplicateKeys::Allow);
         parser.written = Some(Vec::new());
         match parser.parse() {
             Ok(stream) => {
@@ -605,6 +617,8 @@ pub enum ParseError {
     CyclicAlias,
     #[error("CyclicMerge")]
     CyclicMerge,
+    #[error("DuplicateKey")]
+    DuplicateKey,
 }
 
 bun_core::oom_from_alloc!(ParseError);
@@ -1781,6 +1795,7 @@ pub enum ParseResultError {
     ExcessiveAliasing { pos: Pos },
     CyclicAlias { pos: Pos },
     CyclicMerge { pos: Pos },
+    DuplicateKey { pos: Pos, key: Option<Expr> },
 }
 
 impl ParseResultError {
@@ -1852,6 +1867,30 @@ impl ParseResultError {
                     b"Merge key cannot reference an enclosing node",
                 );
             }
+            ParseResultError::DuplicateKey { pos, key } => {
+                let mut buf = [0u8; 124];
+                match key
+                    .as_ref()
+                    .and_then(|key| yaml_scalar_key_name(key, &mut buf))
+                {
+                    Some(name) => {
+                        // A key can be as long as the document.
+                        let end = bstr::ByteSlice::char_indices(name)
+                            .nth(80)
+                            .map_or(name.len(), |(start, _, _)| start);
+                        let rest = if end < name.len() { "..." } else { "" };
+                        log.add_error_fmt(
+                            Some(source),
+                            pos.loc(),
+                            format_args!(
+                                "Duplicate mapping key \"{}{rest}\"",
+                                bun_core::fmt::escape_control_chars(&name[..end]),
+                            ),
+                        );
+                    }
+                    None => log.add_error(Some(source), pos.loc(), b"Duplicate mapping key"),
+                }
+            }
         }
         Ok(())
     }
@@ -1917,6 +1956,10 @@ impl ParseResultError {
             ParseError::CyclicMerge => ParseResultError::CyclicMerge {
                 pos: parser.token.start,
             },
+            ParseError::DuplicateKey => ParseResultError::DuplicateKey {
+                pos: parser.token.start,
+                key: parser.duplicate_key,
+            },
         }
     }
 }
@@ -1969,6 +2012,11 @@ pub struct Parser<'i, Enc: Encoding> {
     /// Pushed/popped only by `parse_collection`.
     pub(crate) open_collections: Vec<OpenCollection>,
     pub(crate) cyclic_aliases: CyclicAliases,
+    pub(crate) duplicate_keys: DuplicateKeys,
+    /// Emptied tables of `KeyIndex`, for the next mapping that needs one.
+    key_tables: Vec<KeyTable>,
+    /// The key of `ParseError::DuplicateKey`.
+    duplicate_key: Option<Expr>,
     /// An alias in this document resolved to an enclosing collection, so the
     /// graph has a cycle and `charge_alias_expansion` must watch for it.
     pub(crate) has_cyclic_alias: bool,
@@ -2001,6 +2049,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         bump: &'i bun_alloc::Arena,
         input: &'i [Enc::Unit],
         cyclic_aliases: CyclicAliases,
+        duplicate_keys: DuplicateKeys,
     ) -> Self {
         // [206] l-document-prefix ::= c-byte-order-mark? l-comment*
         let start = Pos::from(Enc::bom_len(input));
@@ -2023,6 +2072,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             anchors: StringHashMap::default(),
             open_collections: Vec::new(),
             cyclic_aliases,
+            duplicate_keys,
+            key_tables: Vec::new(),
+            duplicate_key: None,
             has_cyclic_alias: false,
             tag_handles: StringHashMap::default(),
             whitespace_buf: Vec::new(),
@@ -2411,11 +2463,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     } else {
                         Expr::init(E::Null {}, this.token.start.loc())
                     };
-                    let mut props = MappingProps::init();
+                    let mut props = this.mapping_props();
                     this.append_entry(&mut props, key, value)?;
                     Expr::init(
                         E::Object {
-                            properties: props.move_list(),
+                            properties: props.finish(&mut this.key_tables),
                             ..Default::default()
                         },
                         pair_start.loc(),
@@ -2458,7 +2510,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     }
 
     fn parse_flow_mapping_entries(&mut self) -> Result<E::Object, ParseError> {
-        let mut props = MappingProps::init();
+        let mut props = self.mapping_props();
 
         // The scan after `}` is outside of `FlowIn`.
         {
@@ -2483,22 +2535,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 match this.token.data {
                     TokenData::CollectEntry => {
                         let value = Expr::init(E::Null {}, this.token.start.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        this.append_entry(&mut props, key, value)?;
 
                         this.scan(ScanOptions::default())?;
                         continue;
                     }
                     TokenData::MappingEnd => {
                         let value = Expr::init(E::Null {}, this.token.start.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        this.append_entry(&mut props, key, value)?;
                         continue;
                     }
                     TokenData::MappingValue => {}
@@ -2514,11 +2558,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     TokenData::MappingEnd | TokenData::CollectEntry
                 ) {
                     let value = Expr::init(E::Null {}, this.token.start.loc());
-                    props.append(G::Property {
-                        key: Some(key),
-                        value: Some(value),
-                        ..Default::default()
-                    });
+                    this.append_entry(&mut props, key, value)?;
                 } else {
                     // [147] the value is ns-flow-node; threading the value's
                     // own indent as current_mapping_indent makes the Scalar
@@ -2546,7 +2586,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         self.scan(ScanOptions::default())?;
 
         Ok(E::Object {
-            properties: props.move_list(),
+            properties: props.finish(&mut self.key_tables),
             ..Default::default()
         })
     }
@@ -2686,7 +2726,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             this.block_indent = Some(mapping_indent);
         }
 
-        let mut props = MappingProps::init();
+        let mut props = this.mapping_props();
         let mut first_entry_end_line = mapping_line;
 
         {
@@ -2746,7 +2786,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         if this.context == Context::FlowIn {
             return Ok(E::Object {
-                properties: props.move_list(),
+                properties: props.finish(&mut this.key_tables),
                 ..Default::default()
             });
         }
@@ -2779,11 +2819,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 TokenData::Eof => {
                     if explicit_key {
                         let value = Expr::init(E::Null {}, this.pos.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        this.append_entry(&mut props, key, value)?;
                         continue;
                     }
                     return Err(Self::unexpected_token());
@@ -2794,11 +2830,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         if this.token.indent.is_less_than(mapping_indent) {
                             // [189] e-node: the `:` belongs to an outer construct.
                             let value = Expr::init(E::Null {}, this.pos.loc());
-                            props.append(G::Property {
-                                key: Some(key),
-                                value: Some(value),
-                                ..Default::default()
-                            });
+                            this.append_entry(&mut props, key, value)?;
                             continue;
                         }
                         return Err(if this.tab_after_indent {
@@ -2818,11 +2850,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if explicit_key {
                         // [189] no explicit value: the token is the next entry's key.
                         let value = Expr::init(E::Null {}, this.pos.loc());
-                        props.append(G::Property {
-                            key: Some(key),
-                            value: Some(value),
-                            ..Default::default()
-                        });
+                        this.append_entry(&mut props, key, value)?;
                         continue;
                     }
                     return Err(Self::unexpected_token());
@@ -2870,7 +2898,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
 
         Ok(E::Object {
-            properties: props.move_list(),
+            properties: props.finish(&mut this.key_tables),
             ..Default::default()
         })
     }
@@ -2882,47 +2910,411 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
 pub(crate) struct MappingProps {
     list: G::PropertyList,
-    merge_index: bun_collections::HashMap<u64, Vec<u32>>,
-    merge_indexed: usize,
+    keys: MappingKeys,
+}
+
+enum MappingKeys {
+    /// `DuplicateKeys::Allow`: only a `<<` looks a key up, among the nodes.
+    Nodes {
+        merge_index: bun_collections::HashMap<u64, Vec<u32>>,
+        merge_indexed: usize,
+    },
+    /// `DuplicateKeys::Reject`: every key is looked up, among the names.
+    Names(KeyIndex),
+}
+
+/// The keys of a mapping by the property each one names, and which of them a `<<` put there.
+struct KeyIndex {
+    /// A byte of the hash of each of the first `INLINE` keys, the first in the low byte of `[0]`.
+    fingerprints: [u64; 2],
+    /// Bit `i` is set when the key at `i` came from a `<<`.
+    merged: u16,
+    /// Every key, once there are more than `INLINE`.
+    table: KeyTable,
+}
+
+#[derive(Default)]
+struct KeyTable {
+    /// Open addressing: 0, or the index of a key in the list plus one.
+    slots: Vec<u32>,
+    /// For each key of the list, 31 bits of its hash, and `MERGED` when it came from a `<<`.
+    entries: Vec<u32>,
+    /// What the keys are hashed with once a document has made many of them share a hash, which it cannot do with this.
+    secret: Option<std::hash::RandomState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeySource {
+    Written,
+    Merged,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyPlace {
+    /// No key has this name. It is indexed as the next entry of the list.
+    New,
+    /// A key from a `<<` has this name, at this index, and a written one takes its place.
+    Overrides(usize),
+    /// A key has this name, and it stays.
+    Taken,
+}
+
+impl KeyIndex {
+    const INLINE: usize = 16;
+    const MERGED: u32 = 1 << 31;
+    const EACH_BYTE: u64 = 0x0101_0101_0101_0101;
+
+    fn init() -> Self {
+        Self {
+            fingerprints: [0; 2],
+            merged: 0,
+            table: KeyTable::default(),
+        }
+    }
+
+    fn entry(hash: u64, source: KeySource) -> u32 {
+        let merged = if source == KeySource::Merged {
+            Self::MERGED
+        } else {
+            0
+        };
+        (hash as u32 & !Self::MERGED) | merged
+    }
+
+    /// Never zero, which is what the fingerprint of a key that is not there yet is.
+    #[inline(always)]
+    fn fingerprint(hash: u64) -> u8 {
+        ((hash >> 56) as u8).max(1)
+    }
+
+    /// Not zero when a byte of `word` is `fingerprint`.
+    #[inline(always)]
+    fn matching_bytes(word: u64, fingerprint: u8) -> u64 {
+        let differs = word ^ (Self::EACH_BYTE * u64::from(fingerprint));
+        differs.wrapping_sub(Self::EACH_BYTE) & !differs & (Self::EACH_BYTE << 7)
+    }
+
+    #[inline(always)]
+    fn place(
+        &mut self,
+        list: &[G::Property],
+        key: &Expr,
+        source: KeySource,
+        tables: &mut Vec<KeyTable>,
+    ) -> Result<KeyPlace, AllocError> {
+        let hash = yaml_key_name_hash(key);
+        let len = list.len();
+        if len >= Self::INLINE {
+            return self.place_in_table(list, key, hash, source, tables);
+        }
+        let fingerprint = Self::fingerprint(hash);
+        let [low, high] = self.fingerprints;
+        if Self::matching_bytes(low, fingerprint) | Self::matching_bytes(high, fingerprint) != 0 {
+            if let Some(index) = self.find_inline(list, key, fingerprint) {
+                return Ok(self.take_inline(index, source));
+            }
+        }
+        self.fingerprints[len / 8] |= u64::from(fingerprint) << (len % 8 * 8);
+        if source == KeySource::Merged {
+            self.merged |= 1 << len;
+        }
+        Ok(KeyPlace::New)
+    }
+
+    #[cold]
+    fn find_inline(&self, list: &[G::Property], key: &Expr, fingerprint: u8) -> Option<usize> {
+        for (index, prop) in list.iter().enumerate().take(Self::INLINE) {
+            let existing = (self.fingerprints[index / 8] >> (index % 8 * 8)) as u8;
+            if existing != fingerprint {
+                continue;
+            }
+            if let Some(existing) = &prop.key {
+                if yaml_key_name_eql(existing, key) {
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+
+    fn take_inline(&mut self, index: usize, source: KeySource) -> KeyPlace {
+        let bit = 1 << index;
+        if source == KeySource::Written && self.merged & bit != 0 {
+            self.merged &= !bit;
+            return KeyPlace::Overrides(index);
+        }
+        KeyPlace::Taken
+    }
+
+    fn place_in_table(
+        &mut self,
+        list: &[G::Property],
+        key: &Expr,
+        hash: u64,
+        source: KeySource,
+        tables: &mut Vec<KeyTable>,
+    ) -> Result<KeyPlace, AllocError> {
+        if self.table.slots.is_empty() {
+            self.spill(list, tables);
+        }
+        // More keys than this would fill a table that 31 bits of a hash address.
+        let number = u32::try_from(self.table.entries.len() + 1).map_err(|_| AllocError)?;
+        if number >= Self::MERGED >> 1 {
+            return Err(AllocError);
+        }
+        let tag = Self::entry(self.table.hash(key, hash), KeySource::Written);
+        let KeyTable { slots, entries, .. } = &mut self.table;
+        let mask = slots.len() - 1;
+        let mut at = tag as usize & mask;
+        let mut passed = 0;
+        while slots[at] != 0 {
+            let index = slots[at] as usize - 1;
+            if entries[index] & !Self::MERGED == tag
+                && list[index]
+                    .key
+                    .as_ref()
+                    .is_some_and(|existing| yaml_key_name_eql(existing, key))
+            {
+                if source == KeySource::Written && entries[index] & Self::MERGED != 0 {
+                    entries[index] = tag;
+                    return Ok(KeyPlace::Overrides(index));
+                }
+                return Ok(KeyPlace::Taken);
+            }
+            at = (at + 1) & mask;
+            passed += 1;
+        }
+        if passed > KeyTable::FEW_SLOTS && self.table.is_crowded(passed) {
+            self.table.hash_with_secret(list);
+            return self.place_in_table(list, key, hash, source, tables);
+        }
+        self.table.slots[at] = number;
+        self.table.entries.push(tag | Self::entry(0, source));
+        if self.table.entries.len() * 2 > self.table.slots.len() {
+            self.table.grow();
+        }
+        Ok(KeyPlace::New)
+    }
+
+    /// Moves the `INLINE` keys of `list` into a table.
+    #[cold]
+    fn spill(&mut self, list: &[G::Property], tables: &mut Vec<KeyTable>) {
+        let mut table = tables.pop().unwrap_or_default();
+        table.entries.clear();
+        table.secret = None;
+        for (index, prop) in list.iter().enumerate() {
+            let source = if self.merged & (1 << index) != 0 {
+                KeySource::Merged
+            } else {
+                KeySource::Written
+            };
+            let hash = prop.key.as_ref().map_or(0, yaml_key_name_hash);
+            table.entries.push(Self::entry(hash, source));
+        }
+        table.fill_slots(Self::INLINE * 4);
+        self.table = table;
+    }
+}
+
+impl KeyTable {
+    /// The hash of `key` in this table. `hash` is `yaml_key_name_hash(key)`.
+    #[inline]
+    fn hash(&self, key: &Expr, hash: u64) -> u64 {
+        match &self.secret {
+            None => hash,
+            Some(secret) => yaml_key_name_secret_hash(secret, key),
+        }
+    }
+
+    /// A lookup passes more slots than this only in a table of more than 64, or in a crowded one.
+    const FEW_SLOTS: usize = 48;
+
+    /// Whether `passed` is more slots in a row than a hash that spreads the keys leaves taken, with half of them free.
+    #[cold]
+    fn is_crowded(&self, passed: usize) -> bool {
+        self.secret.is_none() && passed > 8 * self.slots.len().ilog2() as usize
+    }
+
+    /// Hashes every key again, with a secret. A document can give its keys one `yaml_key_name_hash`, and a lookup then passes them all.
+    #[cold]
+    fn hash_with_secret(&mut self, list: &[G::Property]) {
+        let secret = std::hash::RandomState::new();
+        for (entry, prop) in self.entries.iter_mut().zip(list) {
+            let hash = (prop.key.as_ref()).map_or(0, |key| yaml_key_name_secret_hash(&secret, key));
+            *entry = KeyIndex::entry(hash, KeySource::Written) | (*entry & KeyIndex::MERGED);
+        }
+        self.secret = Some(secret);
+        self.fill_slots(self.slots.len());
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        self.fill_slots(self.slots.len() * 2);
+    }
+
+    /// Makes `len` slots, a power of two, and puts every entry in one.
+    fn fill_slots(&mut self, len: usize) {
+        self.slots.clear();
+        self.slots.resize(len, 0);
+        let mask = len - 1;
+        for (number, entry) in (1..).zip(&self.entries) {
+            let mut at = (entry & !KeyIndex::MERGED) as usize & mask;
+            while self.slots[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            self.slots[at] = number;
+        }
+    }
+}
+
+/// The name that JavaScript gives the property of a number key: `Number::toString`.
+fn yaml_number_key_name(buf: &mut [u8; 124], value: f64) -> &[u8] {
+    const MAX_SAFE_INTEGER: u64 = 9007199254740991;
+    let integer = value as i64;
+    if integer as f64 == value && integer.unsigned_abs() <= MAX_SAFE_INTEGER {
+        let mut rest = integer.unsigned_abs();
+        let mut start = buf.len();
+        loop {
+            start -= 1;
+            buf[start] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        if integer < 0 {
+            start -= 1;
+            buf[start] = b'-';
+        }
+        return &buf[start..];
+    }
+    bun_core::fmt::FormatDouble::dtoa(buf, value)
+}
+
+/// The name that JavaScript gives the property of a scalar key. A collection has none until JavaScript runs.
+fn yaml_scalar_key_name<'a>(key: &'a Expr, buf: &'a mut [u8; 124]) -> Option<&'a [u8]> {
+    match &key.data {
+        ast::ExprData::EString(s) => {
+            debug_assert!(s.is_utf8() && s.next.is_none());
+            Some(s.data.slice())
+        }
+        ast::ExprData::ENull(_) => Some(b"null"),
+        ast::ExprData::EBoolean(b) => Some(if b.value { b"true" } else { b"false" }),
+        ast::ExprData::ENumber(n) => Some(yaml_number_key_name(buf, n.value())),
+        _ => None,
+    }
+}
+
+/// Equal for keys that `yaml_key_name_eql` says are equal.
+#[inline(always)]
+fn yaml_key_name_hash(key: &Expr) -> u64 {
+    if let ast::ExprData::EString(s) = &key.data {
+        debug_assert!(s.is_utf8() && s.next.is_none());
+        return bun_wyhash::hash(s.data.slice());
+    }
+    yaml_non_string_key_name_hash(key)
+}
+
+#[inline(never)]
+fn yaml_non_string_key_name_hash(key: &Expr) -> u64 {
+    let mut buf = [0u8; 124];
+    match yaml_scalar_key_name(key, &mut buf) {
+        Some(name) => bun_wyhash::hash(name),
+        None => bun_wyhash::hash(&collection_id(key).unwrap_or(0).to_ne_bytes()),
+    }
+}
+
+/// As `yaml_key_name_hash`, but what it is for a key cannot be known from the key.
+fn yaml_key_name_secret_hash(secret: &std::hash::RandomState, key: &Expr) -> u64 {
+    use core::hash::BuildHasher;
+    let mut buf = [0u8; 124];
+    match yaml_scalar_key_name(key, &mut buf) {
+        Some(name) => secret.hash_one(name),
+        None => secret.hash_one(collection_id(key)),
+    }
+}
+
+/// Whether two keys are one property: scalars that JavaScript gives one name (`1`, `"1"` and `0x1`), or one collection.
+fn yaml_key_name_eql(l: &Expr, r: &Expr) -> bool {
+    if let (ast::ExprData::EString(l), ast::ExprData::EString(r)) = (&l.data, &r.data) {
+        return l.data.slice() == r.data.slice();
+    }
+    if let (Some(l), Some(r)) = (collection_id(l), collection_id(r)) {
+        return l == r;
+    }
+    let (mut l_buf, mut r_buf) = ([0u8; 124], [0u8; 124]);
+    match (
+        yaml_scalar_key_name(l, &mut l_buf),
+        yaml_scalar_key_name(r, &mut r_buf),
+    ) {
+        (Some(l), Some(r)) => l == r,
+        _ => false,
+    }
+}
+
+/// Whether no two keys of a short `list` are one property. A long one is not looked at.
+fn yaml_key_names_are_unique(list: &[G::Property]) -> bool {
+    let keys = || list.iter().filter_map(|prop| prop.key.as_ref());
+    list.len() > 64
+        || (keys().enumerate())
+            .all(|(at, key)| !keys().take(at).any(|it| yaml_key_name_eql(it, key)))
 }
 
 impl MappingProps {
     pub(crate) const MAX_MERGED_PROPERTIES: usize = 1024 * 1024;
 
-    pub(crate) fn init() -> Self {
+    fn init(duplicate_keys: DuplicateKeys) -> Self {
         Self {
             list: bun_alloc::AstAlloc::vec(),
-            merge_index: bun_collections::HashMap::default(),
-            merge_indexed: 0,
+            keys: match duplicate_keys {
+                DuplicateKeys::Allow => MappingKeys::Nodes {
+                    merge_index: bun_collections::HashMap::default(),
+                    merge_indexed: 0,
+                },
+                DuplicateKeys::Reject => MappingKeys::Names(KeyIndex::init()),
+            },
         }
     }
 
-    pub(crate) fn append(&mut self, mut prop: G::Property) {
-        if let Some(key) = &prop.key {
-            prop.flags |= E::own_key_property_flags(key);
-        }
-        self.list.push(prop);
-    }
-
-    pub(crate) fn merge(
+    fn merge(
         &mut self,
         merge_props: &[G::Property],
         budget: &mut usize,
+        tables: &mut Vec<KeyTable>,
     ) -> Result<(), AllocError> {
         self.list.reserve(merge_props.len().min(*budget));
 
-        while self.merge_indexed < self.list.len() {
-            let idx = self.merge_indexed;
+        let (merge_index, merge_indexed) = match &mut self.keys {
+            MappingKeys::Nodes {
+                merge_index,
+                merge_indexed,
+            } => (merge_index, merge_indexed),
+            MappingKeys::Names(index) => {
+                for merge_prop in merge_props.iter().rev() {
+                    let merge_key = merge_prop.key.as_ref().unwrap();
+                    if index.place(&self.list, merge_key, KeySource::Merged, tables)?
+                        == KeyPlace::New
+                    {
+                        *budget = budget.checked_sub(1).ok_or(AllocError)?;
+                        self.list.push(*merge_prop);
+                    }
+                }
+                return Ok(());
+            }
+        };
+
+        while *merge_indexed < self.list.len() {
+            let idx = *merge_indexed;
             let key = self.list[idx].key.as_ref().unwrap();
             let hash = yaml_merge_key_expr_hash(key);
-            self.merge_index.entry(hash).or_default().push(idx as u32);
-            self.merge_indexed += 1;
+            merge_index.entry(hash).or_default().push(idx as u32);
+            *merge_indexed += 1;
         }
 
         'next_merge_prop: for merge_prop in merge_props.iter().rev() {
             let merge_key = merge_prop.key.as_ref().unwrap();
             let merge_hash = yaml_merge_key_expr_hash(merge_key);
-            if let Some(candidates) = self.merge_index.get(&merge_hash) {
+            if let Some(candidates) = merge_index.get(&merge_hash) {
                 for existing_idx in candidates.iter() {
                     let existing_key = self.list[*existing_idx as usize].key.as_ref().unwrap();
                     if yaml_merge_key_expr_eql(existing_key, merge_key) {
@@ -2932,26 +3324,34 @@ impl MappingProps {
             }
             *budget = budget.checked_sub(1).ok_or(AllocError)?;
             self.list.push(*merge_prop);
-            self.merge_index
+            merge_index
                 .entry(merge_hash)
                 .or_default()
                 .push((self.list.len() - 1) as u32);
-            self.merge_indexed = self.list.len();
+            *merge_indexed = self.list.len();
         }
         Ok(())
     }
 
-    pub(crate) fn move_list(&mut self) -> G::PropertyList {
-        self.merge_index.clear();
-        self.merge_indexed = 0;
-        core::mem::replace(&mut self.list, bun_alloc::AstAlloc::vec())
+    /// The properties. The table of a long mapping is for the next one.
+    fn finish(self, tables: &mut Vec<KeyTable>) -> G::PropertyList {
+        if let MappingKeys::Names(index) = self.keys {
+            debug_assert!(yaml_key_names_are_unique(&self.list));
+            if !index.table.slots.is_empty() {
+                tables.push(index.table);
+            }
+        }
+        self.list
     }
 }
 
 impl<'i, Enc: Encoding> Parser<'i, Enc> {
-    /// Appends `key: value` to `props`, expanding a `<<` merge key. A merge
-    /// cannot pull in a collection that is still being parsed (its properties
-    /// are not there yet).
+    fn mapping_props(&self) -> MappingProps {
+        debug_assert!(self.written.is_none() || self.duplicate_keys == DuplicateKeys::Allow);
+        MappingProps::init(self.duplicate_keys)
+    }
+
+    /// The one way a written `key: value` gets into `props`. Expands a `<<` whose value is done being parsed.
     fn append_entry(
         &mut self,
         props: &mut MappingProps,
@@ -2967,15 +3367,22 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             self.reject_open_merge_source(&value)?;
             match &value.data {
                 ast::ExprData::EObject(value_obj) => {
-                    props.merge(value_obj.properties.slice(), &mut self.merge_props_budget)?;
+                    props.merge(
+                        value_obj.properties.slice(),
+                        &mut self.merge_props_budget,
+                        &mut self.key_tables,
+                    )?;
                     return Ok(());
                 }
                 ast::ExprData::EArray(value_arr) => {
                     for item in value_arr.items.slice() {
                         if let ast::ExprData::EObject(item_obj) = &item.data {
                             self.reject_open_merge_source(item)?;
-                            props
-                                .merge(item_obj.properties.slice(), &mut self.merge_props_budget)?;
+                            props.merge(
+                                item_obj.properties.slice(),
+                                &mut self.merge_props_budget,
+                                &mut self.key_tables,
+                            )?;
                         }
                     }
                     return Ok(());
@@ -2984,11 +3391,42 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }
         }
 
-        props.append(G::Property {
+        if let MappingKeys::Names(index) = &mut props.keys {
+            return self.append_unique(index, &mut props.list, key, value);
+        }
+        props.list.push(Self::property(key, value));
+        Ok(())
+    }
+
+    fn property(key: Expr, value: Expr) -> G::Property {
+        G::Property {
+            flags: E::own_key_property_flags(&key),
             key: Some(key),
             value: Some(value),
             ..Default::default()
-        });
+        }
+    }
+
+    /// Appends `key: value` unless a written key names the property of `key`. One from a `<<` gives its place.
+    #[inline(never)]
+    fn append_unique(
+        &mut self,
+        index: &mut KeyIndex,
+        list: &mut G::PropertyList,
+        key: Expr,
+        value: Expr,
+    ) -> Result<(), ParseError> {
+        match index.place(list, &key, KeySource::Written, &mut self.key_tables)? {
+            KeyPlace::New => list.push(Self::property(key, value)),
+            KeyPlace::Overrides(merged) => list[merged] = Self::property(key, value),
+            KeyPlace::Taken => {
+                if let Ok(start) = usize::try_from(key.loc.start) {
+                    self.token.start = Pos::from(start);
+                }
+                self.duplicate_key = Some(key);
+                return Err(ParseError::DuplicateKey);
+            }
+        }
         Ok(())
     }
 

@@ -25,6 +25,7 @@ impl<'a> SimpleArgument<'a> {
 
 /// The pattern of a regular expression that is up to five columns wide. oxfmt counted bytes up to 0.74, so to those
 /// `/[“”]/` is long.
+#[inline(never)]
 pub(crate) fn is_short_pattern(pattern: &[u8], flavor: Flavor) -> bool {
     // Text is never wider than its byte length.
     pattern.len() <= 5 || crate::ir::width::string_width_as(pattern, flavor) <= 5

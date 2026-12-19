@@ -61,7 +61,7 @@ With `external-import` and `build-option`, `--trim` keeps almost every API. With
 
 `shared-library` keeps the least. Bun passes no JavaScript value to a library that `bun:ffi` loads, so `--trim` only keeps regular expressions, `Date`, every locale, and the symbols that Bun exports for native addons. See [what happens](#using-a-removed-feature) if the library calls JavaScript on its own.
 
-Import the function by name, as in `import { dlopen } from "bun:ffi"`. With `import * as ffi`, a default import or `const ffi = require("bun:ffi")`, the compiler counts `cc()` as called too, and the report says `native-code`.
+Import the function by name, as in `import { dlopen } from "bun:ffi"`. With `import * as ffi`, a default import or `const ffi = require("bun:ffi")`, the compiler counts `cc()` as called too, and the report says `native-code`. It also says `native-code` when the program has another blocker that lets code run, such as `eval`.
 
 A computed name on a built-in object, like `globalThis[name]` or `Bun[name]`, keeps almost every API too. The report lists that line of your code as `eval` or `dynamic-import`. Write the name out, as in `Bun.color`, and `--trim` removes the rest.
 

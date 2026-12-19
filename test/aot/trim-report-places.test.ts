@@ -10,7 +10,6 @@ const evaluates = "eval: the program calls eval() or new Function()";
 const loadsByName = "dynamic-import: the program calls import() or require() with a dynamic path";
 const runsOtherCode = "runtime-code: the program can run code that isn't in the executable";
 const loadsMachineCode = "native-code: the program loads a native addon or a shared library";
-const loadsSharedLibrary = "shared-library: the program loads a shared library with bun:ffi";
 const importsFromOutside = "external-import: the program imports a module that isn't in the executable";
 const seesEveryApi = "the compiler can see every API this program uses";
 
@@ -167,7 +166,7 @@ describe.concurrent("a way for unseen code to run has its place in the program",
       [
         "dlopen of bun:ffi",
         `import { dlopen } from "bun:ffi";\ndlopen(process.argv[2], {});`,
-        `${loadsSharedLibrary} (bun:ffi.dlopen)`,
+        `${loadsMachineCode} (bun:ffi.dlopen)`,
         "3:1",
         "",
       ],

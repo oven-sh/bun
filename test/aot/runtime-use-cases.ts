@@ -255,7 +255,8 @@ group("parts of Bun that run code the compiler does not see", () => {
     expect(whyOpen.filter(why => why.endsWith(")"))).toEqual([why]);
   });
 
-  // The smaller set is for a loader that the program takes from the module by name. Where a call is made on the object of the module, every loader counts as called.
+  // The smaller set is for a loader that the program takes from the module by name. Where a call is made on the object of the module, every loader counts as called,
+  // cc among them, and beside cc the others are no longer told apart from it.
   const onTheObjectOfTheModule: [string, string][] = [
     ["a namespace import", `import * as ffi from "bun:ffi";\nconsole.log(ffi.dlopen("made-up", {}));`],
     ["a default import", `import ffi from "bun:ffi";\nconsole.log(ffi.dlopen("made-up", {}));`],
@@ -277,11 +278,23 @@ group("parts of Bun that run code the compiler does not see", () => {
   );
   test.each(onTheObjectOfTheModule)("dlopen of bun:ffi, called on %s: what the report says today", async (_, text) => {
     expect(namedLoaders(await of(text))).toEqual([
+      machineCode("bun:ffi.CFunction"),
       machineCode("bun:ffi.cc"),
-      sharedLibrary("bun:ffi.CFunction"),
-      sharedLibrary("bun:ffi.dlopen"),
-      sharedLibrary("bun:ffi.linkSymbols"),
+      machineCode("bun:ffi.dlopen"),
+      machineCode("bun:ffi.linkSymbols"),
     ]);
+  });
+  // Code that the compiler has not seen could come to every loader, so the engine lists them in a program that names none. They stay what they were: a program without bun:ffi loads no library with it.
+  test.each([
+    ["Bun.plugin", `Bun.plugin({ name: "made up", setup() {} });`],
+    [
+      "a dlopen beside an eval",
+      `import { dlopen } from "bun:ffi";\nconsole.log(dlopen("made-up", {}), eval(process.argv[2]));`,
+    ],
+  ])("beside code that the compiler does not see, no load is told apart: %s", async (_, text) => {
+    const why = completeness(await of(text)).whyOpen;
+    expect(why.filter(line => line.startsWith("shared-library"))).toEqual([]);
+    expect(why).toContain(machineCode("bun:ffi.dlopen"));
   });
   test("dlopen of bun:ffi, taken out of what require answers, names dlopen alone", async () => {
     const text = `const { dlopen } = require("bun:ffi");\nconsole.log(dlopen("made-up", {}));`;

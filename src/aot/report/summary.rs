@@ -182,12 +182,6 @@ fn collect_trim_causes(input: &ReportInput<'_>) -> Vec<TrimCause> {
     if causes.iter().any(is_root) {
         causes.retain(is_root);
     }
-    // A namespace of bun:ffi that goes out of sight names `cc` and `dlopen` at one place. That place is listed under the reason that keeps more:
-    // every other cause keeps what a library without a handle of JavaScript keeps.
-    let of_library = unseen_code_sentence(UnseenCodeCause::LoadsCodeWithoutJSAccess);
-    let (mut causes, keeping_least): (Vec<TrimCause>, Vec<TrimCause>) =
-        (causes.into_iter()).partition(|cause| cause.sentence != of_library);
-    causes.extend(keeping_least);
     // What an eval() can do, it can do by loading code too. Each place is listed under the first reason that names it.
     let mut listed: Vec<SourcePosition> = Vec::new();
     causes.retain_mut(|cause| {

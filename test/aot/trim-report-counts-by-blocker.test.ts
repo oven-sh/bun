@@ -28,7 +28,7 @@ async function report(name: string, text: string) {
 
 const fromOutside = `process.argv[2]`;
 const helloWorld = `console.log("hi");`;
-const everyBlocker = "dynamic-import eval native-code runtime-code shared-library";
+const everyBlocker = "dynamic-import eval native-code runtime-code";
 
 // What code that nobody sees at build time can use of the language without naming it. A new feature there is kept for all such code.
 const named = model.trimFeatures.filter(({ name }) => ["intl", "temporal", "webassembly", "inspector"].includes(name));
@@ -98,13 +98,7 @@ describe.concurrent("one reason to keep more", () => {
       languageAnd(105),
       "dynamic-import runtime-code",
     ],
-    [
-      "Bun.plugin",
-      "main.mjs",
-      `Bun.plugin({ name: "made up", setup() {} });`,
-      allBut(57),
-      "dynamic-import eval runtime-code shared-library",
-    ],
+    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, allBut(57), everyBlocker],
     ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, languageAnd(101), "native-code"],
   ]);
 });
@@ -181,7 +175,7 @@ describe.concurrent("an alias of the global object that a closure captures", () 
       "main.mjs",
       outer("key => typeof g[key]") + `console.log(outer()(${fromOutside}));`,
       languageAnd(122),
-      "dynamic-import eval native-code shared-library",
+      "dynamic-import eval native-code",
     ],
   ]);
 });
@@ -208,7 +202,7 @@ describe.concurrent("a key that may be a string keeps what the object leads to",
       "main.mjs",
       `function mark() {\n  const key = Symbol("made up");\n  return globalThis[key];\n}\nconsole.log(mark());`,
       languageAnd(120),
-      "dynamic-import eval native-code shared-library",
+      "dynamic-import eval native-code",
     ],
   ]);
 });

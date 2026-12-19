@@ -68,8 +68,19 @@ fn from_records(
     for used in &mut used {
         used.is_named = named.contains(used.feature);
     }
+    // Beside code that the compiler has not seen, the engine lists every loader that such code could come to, in a program that names none.
+    // So a load counts as one that hands over nothing of JavaScript only where every other record brings in no code.
+    let brings_no_code_beside_libraries = unseen.iter().all(|record| {
+        matches!(
+            cause_of_record(record),
+            UnseenCodeCause::LoadsCodeWithoutJSAccess | UnseenCodeCause::LoadsModuleByName
+        )
+    });
     let causes = unseen.iter().enumerate().map(|(index, record)| UnseenCode {
-        cause: cause_of_record(record),
+        cause: match brings_no_code_beside_libraries {
+            true => cause_of_record(record),
+            false => cause_of(record.cause),
+        },
         witness: witness_at(index),
     });
     UsedFeatures {

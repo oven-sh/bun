@@ -2018,10 +2018,9 @@ impl<'a> Installer<'a> {
 
             let dep_pkg_id = self.store.pkg_id(dep.entry_id);
             let dep_res = &pkg_resolutions[dep_pkg_id];
-            let contained = &self.store.contained_folder_rows;
             let folder_inside_this_package = match dep_res.kind() {
                 ResolutionKind::Folder(folder)
-                    if super::folder_is_inside_package(lockfile, contained, pkg_id, dep_pkg_id) =>
+                    if (self.store.folders).is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
                 {
                     Some(folder)
                 }

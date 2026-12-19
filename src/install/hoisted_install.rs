@@ -275,6 +275,7 @@ pub(crate) fn install_hoisted_packages(
             break 'brk PackageInstaller {
                 root_node_modules_folder: node_modules_folder,
                 staging_lock: None,
+                folders: None,
                 tree_dir: None,
                 // Disabled on Windows, where the hardlink backend has its own queue. A batch keeps
                 // up to 64 directories open.

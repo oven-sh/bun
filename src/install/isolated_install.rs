@@ -46,7 +46,7 @@ use bun_wyhash::{Wyhash, Wyhash11};
 use crate::analytics;
 use crate::bun_progress::Progress;
 use crate::lockfile::tree::is_filtered_dependency_or_workspace;
-use crate::lockfile::{self, Lockfile};
+use crate::lockfile::{self, FolderTrust, Lockfile};
 use crate::network_task::ForTarballError;
 use crate::package_manager::Options::LogLevel;
 use crate::package_manager::{self, PackageManager, WorkspaceFilter, run_tasks};
@@ -360,75 +360,6 @@ pub fn store_folders(
     Ok(folders)
 }
 
-/// A `file:` path relative to the package declaring it, not to the project (local, `overrides`).
-/// Main thread only: the lookup of a dependency's rule fills a cache in `OverrideMap`.
-fn dependency_is_contained_folder(
-    lockfile: &Lockfile,
-    declarer: &Resolution,
-    dep_id: DependencyID,
-) -> bool {
-    !declarer.tag.is_local_package()
-        && lockfile.buffers.dependencies[dep_id].version.tag() == VersionTag::Folder
-        && !lockfile.is_overridden_dependency(dep_id)
-}
-
-/// The `DependencyID`s that are contained folders, and the `PackageID`s only those resolve to.
-fn contained_folders(
-    lockfile: &Lockfile,
-) -> Result<(IdSet<DependencyID>, IdSet<PackageID>), AllocError> {
-    let pkgs = &lockfile.packages;
-    let pkg_resolutions = pkgs.items_resolution();
-    let resolutions = lockfile.buffers.resolutions.as_slice();
-    let dependencies = lockfile.buffers.dependencies.as_slice();
-
-    let mut contained = IdSet::init_empty(dependencies.len())?;
-    let mut nested = IdSet::init_empty(pkg_resolutions.len())?;
-    for (pkg_id, pkg_res) in pkg_resolutions.iter_enumerated() {
-        if pkg_res.tag == ResolutionTag::Folder {
-            nested.set(pkg_id);
-        }
-    }
-    if nested.count() == 0 {
-        return Ok((contained, nested));
-    }
-    let mut inside_a_package = IdSet::init_empty(pkg_resolutions.len())?;
-
-    for (pkg_id, pkg_deps) in pkgs.items_dependencies().iter_enumerated() {
-        for dep_id in pkg_deps.ids() {
-            let Some(target) = resolutions[dep_id].within(pkg_resolutions) else {
-                continue;
-            };
-            if pkg_resolutions[target].tag != ResolutionTag::Folder {
-                continue;
-            }
-            if dependency_is_contained_folder(lockfile, &pkg_resolutions[pkg_id], dep_id) {
-                contained.set(dep_id);
-                inside_a_package.set(target);
-            } else if !dependencies[dep_id].behavior.is_peer() {
-                nested.unset(target);
-            }
-        }
-    }
-    // The hoisted tree binds an optional peer to a folder whose path only its declarer can follow.
-    nested.set_intersection(&inside_a_package);
-
-    Ok((contained, nested))
-}
-
-/// `pkg_id` has a dependency in `contained`, the first set of `contained_folders`, that resolves to
-/// `folder_pkg_id`. Called from task threads.
-pub(crate) fn folder_is_inside_package(
-    lockfile: &Lockfile,
-    contained: &IdSet<DependencyID>,
-    pkg_id: PackageID,
-    folder_pkg_id: PackageID,
-) -> bool {
-    let pkg_deps = lockfile.packages.items_dependencies()[pkg_id];
-    let resolutions = lockfile.buffers.resolutions.as_slice();
-
-    (pkg_deps.ids()).any(|dep_id| resolutions[dep_id] == folder_pkg_id && contained.is_set(dep_id))
-}
-
 /// For a finished node with more than `SHORT_LIST` dependencies, the index of the first dependency
 /// with a given name. Only names that are peer dependencies somewhere are recorded.
 type FirstNamed = HashMap<(store::node::Id, PackageNameHash), usize>;
@@ -497,8 +428,19 @@ fn build_store(
         dependencies,
     };
 
-    let (contained, nested_folders) = contained_folders(lockfile)?;
-    let is_contained_folder = |dep_id: DependencyID| contained.is_set(dep_id);
+    let folders = lockfile.folder_rows();
+    // A `file:` path that is relative to the package that declares it, not to the project.
+    let is_contained_folder = |dep_id: DependencyID| folders.is_in_declarer(dep_id);
+    // Only a lockfile binds dependencies to this folder, and it isn't there. npm writes such an
+    // entry for an optional dependency that it didn't install.
+    let is_missing_unnamed_folder = |pkg_id: PackageID| {
+        !folders.is_only_in_declarer(pkg_id)
+            && folders.trust(pkg_id) == FolderTrust::Unnamed
+            && matches!(
+                pkg_resolutions[pkg_id].kind(),
+                ResolutionKind::Folder(path) if !sys::exists(path.slice(string_buf))
+            )
+    };
     let mut linked = lockfile::reachable::Linked::default();
 
     let mut nodes: store::node::List = store::node::List::default();
@@ -957,6 +899,9 @@ fn build_store(
                     let Some(pkg_id) = resolutions[dep_id].get() else {
                         continue;
                     };
+                    if dep.behavior.is_optional() && is_missing_unnamed_folder(pkg_id) {
+                        continue;
+                    }
                     // simple case:
                     // - add it as a dependency
                     // - queue it
@@ -988,13 +933,12 @@ fn build_store(
                 let peer_dep = &dependencies[peer_dep_id];
                 let best_version = (peer_ranges.shared_version(node_pkg_id, peer_dep))
                     .map_or(resolutions[peer_dep_id], OptionalPackageID::some);
-                let best_version = if is_omitted_peer(peer_dep)
-                    || nested_folders.is_set_allow_out_of_bound(best_version, false)
-                {
-                    None
-                } else {
-                    best_version.get()
-                };
+                let best_version = (best_version.get()).filter(|&best_version| {
+                    !is_omitted_peer(peer_dep)
+                        && !folders.is_only_in_declarer(best_version)
+                        && !(peer_dep.behavior.is_optional_peer()
+                            && is_missing_unnamed_folder(best_version))
+                });
 
                 // TODO: double check this
                 // Start with the current package. A package
@@ -1277,7 +1221,7 @@ fn build_store(
             };
 
         // never hoisted, so it must not claim the hoist slots for its name below
-        let new_entry_nested_folder = nested_folders.is_set(pkg_id);
+        let new_entry_nested_folder = folders.is_only_in_declarer(pkg_id);
 
         // An entry that is not linked claims its name too, or a deeper package would shadow it.
         let hoisted = !new_entry_nested_folder
@@ -1357,7 +1301,7 @@ fn build_store(
         entries: store_entries,
         nodes,
         hidden_hoist_keys,
-        contained_folder_rows: contained,
+        folders,
     })
 }
 
@@ -2166,7 +2110,8 @@ pub(crate) fn install_isolated_packages(
                     // linked by the packages containing it (`Installer::symlink_dependencies`)
                     let nested = entry_nested_folder[entry_id];
                     let folder = folder.slice(string_buf);
-                    let trusted = !nested && lockfile.is_trusted_folder_package(pkg_id);
+                    let trust = store.folders.trust(pkg_id);
+                    let trusted = !nested && trust == FolderTrust::Trusted;
                     // The resolver rejects most of these, so they come from an edited or old lockfile.
                     let refused = match trusted {
                         false => crate::bin::bin_target_escapes_package_dir(folder),
@@ -2210,7 +2155,7 @@ pub(crate) fn install_isolated_packages(
                         }
                     }
                     installer.tasks[entry_id.index()].lays_folder_links =
-                        trusted || lockfile.is_project_folder_package(pkg_id);
+                        trust >= FolderTrust::Named;
                     installer.start_task(entry_id);
                 }
 

@@ -70,6 +70,8 @@ export function guarded(text: string) {
       /^(Update|Rest|ArrayPattern|ObjectPattern)/.test(p.type) ||
       p.operator === "delete" ||
       (p.isTarget && (p.value === n || p.expression === n));
+    // A reduction may make it a target. A case may only assign its own, since the later ones need that of the harness.
+    if (n.isTarget && n.name === "log") used.add(n.name);
     if (p.body === n && /^(For|While|DoWhile)/.test(p.type)) wrap(n, "{$step();", "}");
     else if ((p.type === "AssignmentPattern" && p.right === n) || (p.type === "PropertyDefinition" && p.value === n))
       wrap(n, "($step(),");

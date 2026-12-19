@@ -1331,6 +1331,12 @@ impl BlobExt for Blob {
         // More from the end than there is: that's the whole file, which can grow.
         if relative_start == 0 && !end.is_number() && known_size == MAX_SIZE {
             relative_end = i64::try_from(known_size).unwrap_or(i64::MAX);
+            // Its size is the one that `start` was counted from, also if somebody has asked about the file before.
+            if size.is_some()
+                && let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
+            {
+                resolve_file_stat(file);
+            }
         }
 
         let mut blob_content_type = BlobContentType::default();

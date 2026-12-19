@@ -102,6 +102,24 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
   });
 });
 
+describe("the size of a slice from the end of a file that has changed since somebody asked about it", () => {
+  const asks: Record<string, (file: Bun.BunFile) => unknown> = {
+    "exists()": file => file.exists(),
+    "lastModified": file => file.lastModified,
+    "the size of such a slice": file => file.slice(-100).size,
+  };
+  it.each(Object.entries(asks))("%s", async (_, ask) => {
+    using dir = tempDir("bun-file-tail-size", { log: "0123456789" });
+    const path = join(String(dir), "log");
+    const file = Bun.file(path);
+    await ask(file);
+    appendFileSync(path, "abcdefghijklmnopqrst");
+    expect([file.slice(-100).size, file.slice(-30).size, file.slice(-5).size]).toEqual([30, 30, 5]);
+    writeFileSync(path, "xyz");
+    expect([file.slice(-100).size, file.slice(-2).size]).toEqual([3, 2]);
+  });
+});
+
 describe("a kept slice from the end of a file that was shorter than it gets what is written later", () => {
   const reads: Record<string, (tail: Blob, target: string) => Promise<string>> = {
     "text()": tail => tail.text(),

@@ -97,6 +97,10 @@ pub(crate) fn has_room_on_the_stack() -> bool {
     bun_core::StackCheck::init().is_safe_to_recurse()
 }
 
+/// A type whose parts nest deeper than this is infinite, like `type A<T> = { a: A<T[]> }`. Upstream follows such a type
+/// until it overflows its stack. Waiting for [`has_room_on_the_stack`] could take minutes and gigabytes of memory.
+pub const MAX_TYPE_DEPTH: u32 = 1000;
+
 /// A node that knows its file, so its type can be queried without `services`: every [`ast`](crate::ast) handle, a
 /// [`NameOf`] around one, and a [`TsNode`].
 ///

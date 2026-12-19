@@ -6046,7 +6046,7 @@ describe.concurrent("bundler", () => {
     run: { stdout: "1 2 3 4,5" },
   });
   // https://github.com/oven-sh/bun/issues/51171
-  for (const format of ["esm", "cjs"] as const) {
+  for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`default/CommonJSExportBehindConditionInESM_${format}`, {
       files: {
         "/entry.js": /* js */ `
@@ -6080,15 +6080,27 @@ describe.concurrent("bundler", () => {
       run: { stdout: "function 1 undefined\nes,late 2\nmain own late es own late" },
     });
   }
-  itBundled("default/CommonJSExportReadInESMKeepsMissingImportError", {
-    files: {
-      "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
-      "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
-    },
-    bundleErrors: {
-      "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
-    },
-  });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/CommonJSExportReadInESMKeepsMissingImportError_${format}`, {
+      files: {
+        "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
+        "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
+      },
+      format,
+      bundleErrors: {
+        "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
+      },
+    });
+    itBundled(`default/CommonJSExportReadInESM_${format}`, {
+      files: {
+        "/entry.js": `import { es } from 'reads'; import 'imports-only'; console.log(es)`,
+        "/node_modules/reads/index.js": `export const es = 1, other = 2; if (es) console.log(exports.other)`,
+        "/node_modules/imports-only/index.js": `import { es } from 'reads'; if (es) exports.late = 3; console.log(exports.late)`,
+      },
+      format,
+      run: { stdout: "2\n3\n1" },
+    });
+  }
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

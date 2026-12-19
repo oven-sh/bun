@@ -26,8 +26,9 @@ struct Member {
 struct Uses {
     /// `exports.name`
     members: Vec<Member>,
-    /// `typeof exports` and `typeof module`. `bun build` folds them, so what they guard exports nothing.
-    checks: Vec<ExprId>,
+    /// `typeof exports`, `typeof module` and `typeof module.exports`, with what each gives in other builds. What the
+    /// first two guard exports nothing.
+    checks: Vec<(ExprId, Atom)>,
 }
 
 fn find_uses(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> Uses {
@@ -56,16 +57,24 @@ fn find_uses(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> Us
             continue;
         }
         uses.members.extend(object.and_then(member_of));
-        if let Parent::Expr(check) = bound.parent_of_expr(ident)
-            && matches!(
-                hir[check].kind,
-                ExprKind::Unary {
-                    op: UnOp::Typeof,
-                    ..
-                }
-            )
+        let of_object = object
+            .filter(|&it| it != ident)
+            .map(|it| (it, known::object));
+        for (operand, answer) in [Some((ident, known::undefined)), of_object]
+            .into_iter()
+            .flatten()
         {
-            uses.checks.push(check);
+            if let Parent::Expr(check) = bound.parent_of_expr(operand)
+                && matches!(
+                    hir[check].kind,
+                    ExprKind::Unary {
+                        op: UnOp::Typeof,
+                        ..
+                    }
+                )
+            {
+                uses.checks.push((check, answer));
+            }
         }
     }
     uses
@@ -166,7 +175,6 @@ pub(crate) fn export_stored_names<'s>(
     if !hir.is_js()
         || hir.has_errors
         || hir.ran_out_of_stack
-        || !hir.known_evaluations.is_empty()
         || !bound.runtime.is_computed()
         || !bound.runtime.eval_scopes().is_empty()
     {
@@ -178,8 +186,8 @@ pub(crate) fn export_stored_names<'s>(
         return TreeChange::Unchanged;
     }
     if !checks.is_empty() {
-        for check in checks {
-            hir[check].kind = ExprKind::String(known::undefined);
+        for (check, answer) in checks {
+            hir[check].kind = ExprKind::String(answer);
         }
         return TreeChange::ChangedAndUnfinished;
     }
@@ -259,6 +267,14 @@ mod tests {
             ("exports.b = 1; delete exports.b;", ""),
             ("exports.__proto__ = null;", ""),
             ("if (typeof exports === 'object') exports.b = 1;", ""),
+            (
+                "if (typeof module.exports === 'object') module.exports.b = 1;",
+                "%exports:b as b",
+            ),
+            (
+                "if (a) exports.b = new Function('x', 'return x')(1);",
+                "%exports:b as b",
+            ),
             ("{ const exports = {}; exports.b = 1; }", ""),
             ("exports.b = 1; eval(a);", ""),
         ];

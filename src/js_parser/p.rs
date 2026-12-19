@@ -212,6 +212,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
+    pub(crate) stores_on_exports_in_esm: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
@@ -8333,6 +8334,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             require_ref,
 
             force_cjs_to_esm,
+            stores_on_own_namespace: exports_kind == js_ast::ExportsKind::Esm
+                && uses_exports_ref
+                && self.may_store_on_exports(),
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
             uses_module_ref,
             uses_exports_ref,
@@ -8624,6 +8628,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allow_private_identifiers: false,
             has_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
+            stores_on_exports_in_esm: false,
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,

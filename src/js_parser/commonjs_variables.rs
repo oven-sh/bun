@@ -235,6 +235,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         (!is_declared).then_some((name, Range { loc: root.loc, len }))
     }
 
+    /// "exports.foo = ...", "exports[foo] = ..." and "module.exports.foo = ..."
+    pub(crate) fn note_store_on_exports_in_esm(&mut self, assign_target: Expr) {
+        if self.options.bundle
+            && !self.stores_on_exports_in_esm
+            && !self.is_control_flow_dead
+            && self.why_es_module().is_some()
+        {
+            let object = match assign_target.data {
+                ExprData::EDot(dot) => dot.target,
+                ExprData::EIndex(index) => index.target,
+                _ => return,
+            };
+            self.stores_on_exports_in_esm = self.root_of_exports(object).is_some();
+        }
+    }
+
+    /// Without names in `commonjs_named_exports`, something else uses the whole object. Only ES module output lists names.
+    pub(crate) fn may_store_on_exports(&self) -> bool {
+        self.stores_on_exports_in_esm
+            || (self.commonjs_named_exports.values().iter())
+                .any(|export| export.needs_decl && export.assign_count > 0)
+            || (self.commonjs_named_exports.count() == 0 && self.should_unwrap_common_js_to_esm())
+    }
+
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."
     pub(crate) fn warn_about_commonjs_export_in_esm(&mut self, assign_target: Expr) {
         if !TYPESCRIPT

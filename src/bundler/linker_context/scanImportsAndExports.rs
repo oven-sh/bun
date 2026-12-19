@@ -119,9 +119,18 @@ pub(crate) fn scan_imports_and_exports(
                 continue;
             }
 
-            // `exports.name` can read any of the file's own exports.
-            if ast.flags[id].contains(AstFlags::STORES_ON_OWN_NAMESPACE) {
-                dyn_ref_aliases[id].merge_all();
+            // An ES module can read its own exports through `exports`.
+            if ast.exports_kind[id] == ExportsKind::Esm
+                && ast.flags[id].contains(AstFlags::USES_EXPORTS_REF)
+            {
+                let names = ast.commonjs_named_exports[id].keys();
+                if names.is_empty() {
+                    dyn_ref_aliases[id].merge_all();
+                }
+                for name in names {
+                    // The AST's heap owns the name, and nothing changes the map while linking.
+                    dyn_ref_aliases[id].insert(bun_ast::StoreStr::new(&name[..]).slice());
+                }
             }
 
             // Named static imports contribute exactly their aliases to the

@@ -651,6 +651,7 @@ pub(super) fn finalize_bundle(
     }
 
     dev.offer_unchanged_files();
+    dev.retire_orphans();
 
     // Index all failed files now that the incremental graph has been updated.
     if !dev.graphs.incremental_result.failures_removed.is_empty()

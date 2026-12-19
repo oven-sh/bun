@@ -300,14 +300,10 @@ impl DirectoryWatchStore {
 }
 
 impl DevServer {
-    pub(crate) fn remove_dependencies_for_file(
-        &mut self,
-        file: incremental_graph::ClientFileIndex,
-    ) {
+    pub(crate) fn remove_dependencies_for_file(&mut self, file: AnyFileIndex) {
         if self.directory_watchers.watches.count() == 0 {
             return;
         }
-        let file = AnyFileIndex::Client(file);
 
         bun_core::scoped_log!(
             DevServer,

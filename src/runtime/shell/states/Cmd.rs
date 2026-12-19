@@ -477,6 +477,15 @@ impl<'a> Cmd<'a> {
         // The command's end of the pipe, open until it has its own copy.
         let mut _stdin = None;
         if let Some(redirect) = js_redirect {
+            match StdinPipe::locate_slice(interp, this, redirect) {
+                Ok(None) => {}
+                Ok(Some(message)) => {
+                    return interp.with_mut(|interp| {
+                        Builtin::cmd_write_failing_error(interp, this, format_args!("{message}"))
+                    });
+                }
+                Err(_) => return Yield::Failed(this),
+            }
             match Self::init_subproc_js_redirect(interp, redirect, &mut spawn_args) {
                 Ok(None) => {}
                 Ok(Some((pipe, stdin))) => {

@@ -5,7 +5,11 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, SysErrorJsc as _};
 use bun_ptr::RefPtr;
 use bun_sys::File;
 
-use crate::shell::interpreter::ShellInterpreter;
+use crate::node::PathOrFileDescriptor;
+use crate::shell::builtin::Builtin;
+use crate::shell::interpreter::{NodeId, ShellInterpreter};
+use crate::shell::states::cmd::JsRedirect;
+use crate::webcore::blob::{check_file_opens, locate_file_slice};
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::{ReadableStream, body};
 
@@ -16,6 +20,49 @@ pub(crate) struct StdinPipe {
 }
 
 impl StdinPipe {
+    /// Makes a slice of a file behave like `< path`: its path is relative to the shell's directory, and the result is
+    /// the message for the failed command if the file can't be opened.
+    pub(crate) fn locate_slice(
+        interp: &ShellInterpreter,
+        cmd: NodeId,
+        (redirect, object): JsRedirect,
+    ) -> JsResult<Option<String>> {
+        let (_, object) = interp.global_and_jsobj(object.idx)?;
+        let Some(body) = body::Value::from_request_or_response(object) else {
+            return Ok(None);
+        };
+        if !redirect.stdin() {
+            return Ok(None);
+        }
+        // SAFETY: the script's object keeps its body alive, and no script runs while it is borrowed.
+        let body = unsafe { &mut *body };
+        body.to_blob_if_possible();
+        let body::Value::Blob(blob) = body else {
+            return Ok(None);
+        };
+        if !blob.is_file_slice.get() {
+            return Ok(None);
+        }
+        let Some(written) = blob.store().cloned() else {
+            return Ok(None);
+        };
+        interp.with_mut(|interp| locate_file_slice(blob, Builtin::shell(interp, cmd).cwd()));
+        let opens = blob
+            .store()
+            .map(|store| check_file_opens(store.data.as_file()));
+        let (Some(Err(err)), PathOrFileDescriptor::Path(path)) =
+            (opens, &written.data.as_file().pathlike)
+        else {
+            return Ok(None);
+        };
+        let message = err.to_shell_system_error().message;
+        let message = bstr::BStr::new(message.byte_slice());
+        Ok(Some(format!(
+            "bun: {message}: {}",
+            bstr::BStr::new(path.slice())
+        )))
+    }
+
     /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`.
     pub(crate) fn open(
         interp: &ShellInterpreter,

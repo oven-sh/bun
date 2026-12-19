@@ -438,10 +438,7 @@ When you're ready to deploy, use `bun build` to create optimized production bund
   </Tab>
 </Tabs>
 
-<Warning>
-  Plugins are only supported through `Bun.build`'s API or through `bunfig.toml` with the frontend dev server, not
-  through `bun build`'s CLI.
-</Warning>
+`bun build` loads the `plugins` list in the `[serve.static]` section of `bunfig.toml`, like the dev server. To add a plugin for one build, pass [`--plugin`](/bundler/plugins#command-line).
 
 ### Watch Mode
 

@@ -94,6 +94,56 @@ await Bun.build({
 });
 ```
 
+### Command line
+
+`bun build` and `bun compile` load each plugin from a module. The default export of the module is the plugin.
+
+```ts title="my-plugin.ts" icon="/icons/typescript.svg"
+import type { BunPlugin } from "bun";
+
+const myPlugin: BunPlugin = {
+  name: "Custom loader",
+  setup(build) {
+    // implementation
+  },
+};
+
+export default myPlugin;
+```
+
+Pass the module with `--plugin`. Repeat the flag to load more than one plugin.
+
+```bash terminal icon="terminal"
+bun build ./app.ts --outdir ./out --plugin ./my-plugin.ts
+```
+
+You can also list the modules in the `[serve.static]` section of `bunfig.toml`. [`Bun.serve`](/bundler/fullstack#plugins) uses the same list for HTML routes.
+
+```toml title="bunfig.toml" icon="settings"
+[serve.static]
+plugins = ["./my-plugin.ts"]
+```
+
+```bash terminal icon="terminal"
+bun build ./app.ts --outdir ./out
+```
+
+An entry is a path or a package name. Bun loads the `bunfig.toml` entries first, in list order, and resolves them from the folder of `bunfig.toml`. Bun then loads the `--plugin` modules in command-line order and resolves them from the working directory.
+
+In `setup()`, `build.config` holds the options of the command under their `Bun.build` names, such as `target` and `outdir`.
+
+Bun waits for every `setup()` function and `onStart` callback before it bundles. If a module does not load, has no plugin as its default export, or fails in `setup()` or `onStart`, Bun prints the error and exits with code 1. It writes no output files.
+
+On the command line, these rules apply:
+
+- The plugins run on their own thread, so `Bun.isMainThread` is `false` inside a plugin.
+- Bun runs the `onEnd` callbacks after it writes the output files, as `Bun.build` does. The `onDispose` callbacks run after them.
+- After a failed build, Bun runs the `onEnd` callbacks with `result.success` set to `false`.
+- Some errors end the command before the `onEnd` callbacks, such as an output folder that Bun cannot create. Bun then exits without running the `onEnd` callbacks, the `onDispose` callbacks, or the `process.on("exit")` handlers of a plugin.
+- `bun build --no-bundle` and `bun build --app` do not load these plugins. `--plugin` with either flag is an error.
+- A build does not read the top-level [`preload`](/runtime/bunfig#preload) list of `bunfig.toml`, so a `Bun.plugin()` call in a preload script does not apply to the build.
+- `Bun.build()` does not read the `bunfig.toml` list. Pass `plugins` to it.
+
 ## Plugin lifecycle
 
 ### Namespaces

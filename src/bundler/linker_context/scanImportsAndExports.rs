@@ -124,7 +124,7 @@ pub(crate) fn scan_imports_and_exports(
                 && ast.flags[id].contains(AstFlags::USES_EXPORTS_REF)
             {
                 let names = ast.commonjs_named_exports[id].keys();
-                if names.is_empty() {
+                if names.is_empty() || ast.flags[id].contains(AstFlags::READS_ANY_OWN_EXPORT) {
                     dyn_ref_aliases[id].merge_all();
                 }
                 for name in names {

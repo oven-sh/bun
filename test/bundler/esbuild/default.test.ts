@@ -6100,6 +6100,40 @@ describe.concurrent("bundler", () => {
       format,
       run: { stdout: "2\n3\n1" },
     });
+    itBundled(`default/CommonJSExportStoredInOtherWaysInESM_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { a } from './update.js'
+          import { b } from './pattern.js'
+          import { c } from './loop.js'
+          import { d } from './define.js'
+          import { e } from './assign.js'
+          console.log(a, b, c, d, e)
+        `,
+        "/update.js": `export const es = 1; exports.a++`,
+        "/pattern.js": `export const es = 1; [exports.b] = [2]`,
+        "/loop.js": `export const es = 1; for (exports.c of [3]);`,
+        "/define.js": `export const es = 1; Object.defineProperty(exports, 'd', { value: 4 })`,
+        "/assign.js": `export const es = 1; if (exports.es) Object.assign(exports, { e: 5 })`,
+      },
+      format,
+      run: { stdout: "NaN 2 3 4 5" },
+    });
+    itBundled(`default/CommonJSExportsObjectInESMHasEveryExport_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const { es } = require('./keys.js')
+          const { es: es2 } = require('./computed.js')
+          const { es: es3 } = require('./call.js')
+          console.log(es, es2, es3)
+        `,
+        "/keys.js": `export const es = 1, other = 2; console.log(exports.es, Object.keys(exports).join())`,
+        "/computed.js": `export const es = 1, other = 2; for (const key of ['other']) console.log(exports.es, exports[key])`,
+        "/call.js": `export const es = 1, other = 2; export function read() { return this.other } console.log(exports.read())`,
+      },
+      format,
+      run: { stdout: "1 es,other\n1 2\n2\n1 1 1" },
+    });
   }
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {

@@ -7,6 +7,7 @@ use bun_ast::{Expr, ExprData, OpCode, Part, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
+use crate::parser::UsedAs;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn declare_exports_and_module(&mut self) {
@@ -160,6 +161,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// An ES module stores `exports.foo` on its namespace object unless a top-level statement declares the export, so
     /// the parts that name it need that object.
     pub(crate) fn use_exports_for_undeclared_names(&mut self, parts: &mut [Part]) {
+        // A named use does not count as one of the object.
+        self.reads_any_own_export = self.passes_exports_as_this
+            || self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate > 0;
         for export in self.commonjs_named_exports.values() {
             if !export.needs_decl {
                 continue;
@@ -251,12 +255,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Without names in `commonjs_named_exports`, something else uses the whole object. Only ES module output lists names.
+    pub(crate) fn note_use_of_exports_object(&mut self, used_as: UsedAs) {
+        self.exports_escape |= !self.is_control_flow_dead
+            && !used_as.is_object()
+            && used_as != UsedAs::ObjectKeysArgument;
+    }
+
     pub(crate) fn may_store_on_exports(&self) -> bool {
-        self.stores_on_exports_in_esm
-            || (self.commonjs_named_exports.values().iter())
-                .any(|export| export.needs_decl && export.assign_count > 0)
-            || (self.commonjs_named_exports.count() == 0 && self.should_unwrap_common_js_to_esm())
+        self.stores_on_exports_in_esm || self.exports_escape
     }
 
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."

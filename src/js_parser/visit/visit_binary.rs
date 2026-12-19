@@ -477,9 +477,6 @@ impl BinaryExpressionVisitor {
         }
 
         v.left_used_as = Op::Code::binary_assign_target(e_.op).into();
-        if v.left_used_as.is_assigned() {
-            p.note_store_on_exports_in_esm(e_.left);
-        }
 
         None
     }

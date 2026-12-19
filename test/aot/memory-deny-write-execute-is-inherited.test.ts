@@ -3,6 +3,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
+import { isHardened } from "./hardened";
 import { built, spawned } from "./harness/commands";
 import { describe, test } from "./supported";
 
@@ -126,16 +127,21 @@ describe.skipIf(!!obstacle)("an executable that is started with memory-deny-writ
     );
   }, 120_000);
 
-  test("keeps it where the executable was built with --aot-allow-executable-memory", async () => {
-    using dir = tempDir("aot-mdwe-inherited", {
-      "launcher.ts": launcher,
-      "state.ts": state,
-      "twice.c": "int twice(int x) { return 2 * x; }\n",
-    });
-    const directory = String(dir);
-    const executable = await build(directory, "state", "--aot-allow-executable-memory");
-    expect(await inherited([executable, join(directory, "twice.c")], directory)).toEqual(restricted);
-  }, 120_000);
+  // A hardened build refuses the flag: a-hardened-build-runs-no-compiled-code-out-of-another-file.test.ts holds that.
+  test.skipIf(isHardened)(
+    "keeps it where the executable was built with --aot-allow-executable-memory",
+    async () => {
+      using dir = tempDir("aot-mdwe-inherited", {
+        "launcher.ts": launcher,
+        "state.ts": state,
+        "twice.c": "int twice(int x) { return 2 * x; }\n",
+      });
+      const directory = String(dir);
+      const executable = await build(directory, "state", "--aot-allow-executable-memory");
+      expect(await inherited([executable, join(directory, "twice.c")], directory)).toEqual(restricted);
+    },
+    120_000,
+  );
 
   test("hands it on to an executable that it starts", async () => {
     using dir = tempDir("aot-mdwe-inherited", {

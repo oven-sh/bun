@@ -1654,6 +1654,8 @@ class ChildProcess extends EventEmitter {
         ex != null && typeof ex === "object" && ObjectHasOwn(ex, "code") ? (ex as SystemError).code : undefined;
       // Bun alone has these, of any code: a program in an executable can't be written to `dest`, where it would start from.
       const hasDest = exCode !== undefined && ObjectHasOwn(ex as object, "dest");
+      // Node's message would blame the program for a bad `cgroup`.
+      const keepsMessage = hasDest || options.cgroup != null;
       if (
         // node sends these errors on the next tick rather than throwing
         exCode === "EACCES" ||
@@ -1664,7 +1666,7 @@ class ChildProcess extends EventEmitter {
         hasDest
       ) {
         this.#handle = null;
-        if (!hasDest) (ex as SystemError).message = "spawn " + this.spawnfile + " " + exCode;
+        if (!keepsMessage) (ex as SystemError).message = "spawn " + this.spawnfile + " " + exCode;
         (ex as SystemError).syscall = "spawn " + this.spawnfile;
         (ex as SystemError).spawnargs = Array.prototype.slice.$call(this.spawnargs, 1);
         if (exCode === "EMFILE" || exCode === "ENFILE") {
@@ -1683,7 +1685,7 @@ class ChildProcess extends EventEmitter {
           // Node throws errors that are not in the deferred list above
           // synchronously, with `syscall: "spawn"` (no file appended).
           (ex as SystemError).syscall = "spawn";
-          if (ObjectHasOwn(ex as object, "errno")) (ex as SystemError).message = "spawn " + exCode;
+          if (!keepsMessage && ObjectHasOwn(ex as object, "errno")) (ex as SystemError).message = "spawn " + exCode;
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         throw ex;

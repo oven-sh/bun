@@ -11,9 +11,10 @@ const lastingCopyOfThisModule: () => typeof setup = $newCppFunction(
   "jsFunctionTestEnvironmentModuleOfLastingRealm",
   0,
 );
+const hasReadOnlyBuiltins: () => boolean = $newCppFunction("TestEnvironment.cpp", "jsFunctionHasReadOnlyBuiltins", 0);
 
 const { captureStackTrace } = Error;
-const { isExtensible } = Object;
+const { getPrototypeOf, isExtensible, prototype: ObjectPrototype } = Object;
 const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
 const NativeBlob = Blob;
 const NativeFormData = FormData;
@@ -270,6 +271,37 @@ function acceptBinaryDataOfOtherRealms(win: any) {
   }
 }
 
+// The other classes that happy-dom tests what it's given against, with `instanceof`.
+// prettier-ignore
+const CLASSES_OF_ARGUMENTS = [
+  "Buffer", "Date", "Error", "Promise", "ReadableStream", "RegExp", "URL", "URLSearchParams",
+] as const;
+
+function classesOfArguments() {
+  const classes: Function[] = [];
+  for (let i = 0; i < CLASSES_OF_ARGUMENTS.length; i++) $arrayPush(classes, globalThis[CLASSES_OF_ARGUMENTS[i]]);
+  return classes;
+}
+
+let classesOfTestFile: Function[];
+
+function acceptInstancesOfTestFiles() {
+  const classes = classesOfArguments();
+  for (let i = 0; i < classes.length; i++) {
+    const constructor = classes[i];
+    $Object.$defineProperty(constructor, Symbol.hasInstance, {
+      __proto__: null,
+      value(this: unknown, value: unknown) {
+        return (
+          ordinaryHasInstance.$call(this, value) ||
+          (this === constructor && ordinaryHasInstance.$call(classesOfTestFile[i], value))
+        );
+      },
+      configurable: true,
+    } as PropertyDescriptor);
+  }
+}
+
 function createJSDOM(requireFromTest: NodeJS.Require, exports: any, options: any): Environment | string {
   const { CookieJar, JSDOM, ResourceLoader, VirtualConsole } = exports;
   if (typeof JSDOM !== "function") return "the package does not export JSDOM";
@@ -357,8 +389,18 @@ function createJSDOM(requireFromTest: NodeJS.Require, exports: any, options: any
   return { ...globals, forgetLastFile, close: () => win.close() };
 }
 
+// prettier-ignore
+const HAPPY_DOM_KEYS = [
+  "Request", "Response", "MessagePort", "fetch", "Headers", "AbortController", "AbortSignal", "URL", "URLSearchParams",
+  "FormData",
+];
+
+function windowClassOfHappyDOM(exports: any) {
+  return exports.GlobalWindow || exports.Window;
+}
+
 function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environment | string {
-  const Window = exports.GlobalWindow || exports.Window;
+  const Window = windowClassOfHappyDOM(exports);
   if (typeof Window !== "function") return "the package does not export Window";
   const win = new Window({
     ...options,
@@ -366,16 +408,21 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     url: options.url || "http://localhost:3000",
     settings: { ...options.settings, disableErrorCapturing: true },
   });
-  // prettier-ignore
-  const globals = windowProperties(win, [
-    "Request", "Response", "MessagePort", "fetch", "Headers", "AbortController", "AbortSignal", "URL",
-    "URLSearchParams", "FormData",
-  ]);
+  // close() waits for frames, and a timer that the file left pending can start a loop of them meanwhile. A file can hold a
+  // reference to this function, so it is wrapped from the start.
+  let isClosing = false;
+  const { requestAnimationFrame } = win;
+  if (requestAnimationFrame) {
+    win.requestAnimationFrame = (callback: (time: number) => void) =>
+      isClosing ? 0 : requestAnimationFrame.$call(win, callback);
+  }
+  const globals = windowProperties(win, HAPPY_DOM_KEYS);
   addReportError(win, globals);
   return {
     ...globals,
     async close() {
       if (win.close && win.happyDOM.abort) {
+        isClosing = true;
         await win.happyDOM.abort();
         win.close();
       } else {
@@ -394,6 +441,14 @@ function isClosed(window: Environment["window"]) {
   return window.closed || !window.document;
 }
 
+// With --rerun-each, for a file that closed its window. Its preloads don't run again, so what they patched has to stay.
+let isOpeningAgain = false;
+
+function beforeLoadingFileAgain(environment: Environment) {
+  environment.forgetLastFile?.();
+  return (isOpeningAgain = isClosed(environment.window));
+}
+
 // jsdom parses its default style sheet with the first window that's asked for a computed style, and keeps that window.
 function openWindowForJSDOMToKeep({ JSDOM }: any) {
   try {
@@ -401,6 +456,48 @@ function openWindowForJSDOMToKeep({ JSDOM }: any) {
     window.getComputedStyle(window.document.documentElement);
     window.close();
   } catch {}
+}
+
+// jsdom makes its classes for each window. The windows of happy-dom share most of theirs, and the package doesn't export
+// them all. They're taken from a window that is no test file's, because the snapshot keeps it alive.
+function saveClassesOfHappyDOM(exports: any): (() => void) | undefined {
+  const shared: object[] = [];
+  try {
+    const win = new (windowClassOfHappyDOM(exports))();
+    // The window also has classes of node:stream, which --isolate=modules leaves as a file left them.
+    const { keys } = windowProperties(win, HAPPY_DOM_KEYS);
+    for (let i = 0; i < keys.length; i++) {
+      const value = win[keys[i]];
+      if (!$isObject(value)) continue;
+      const prototype = getPrototypeOf(value);
+      // Such as NodeFilter. An instance of a class, such as `document`, is this window's alone.
+      if (typeof value === "function" || prototype === ObjectPrototype) $arrayPush(shared, value);
+      else if (prototype) $arrayPush(shared, prototype);
+    }
+  } catch {
+    return;
+  }
+  return require("internal/test/saved_properties")(shared);
+}
+
+// happy-dom holds a window until it's destroyed, and since version 18 `win.close()` only destroys one that a script has opened.
+// `happyDOM.close()` would run code of the test file that vitest doesn't run, such as disconnectedCallback() and its mocks.
+function windowsHeldByHappyDOM(requireFromTest: NodeJS.Require, packagePath: string, exports: any) {
+  try {
+    const path = packagePath.replace(/index(\.c?js)$/, "window/WindowBrowserContext$1");
+    const frames = requireFromTest(path).default[exports.PropertySymbol.browserFrames];
+    if ($isMap(frames)) return frames;
+  } catch {}
+}
+
+const loadedHappyDOMs = new $Map<string, { restoreClasses?(): void; heldWindows?: Map<unknown, unknown> }>();
+
+// All of them, because the packages share the builtins of this global.
+function resetHappyDOM() {
+  loadedHappyDOMs.$forEach(({ restoreClasses, heldWindows }) => {
+    restoreClasses?.();
+    heldWindows?.$clear();
+  });
 }
 
 function find(name: string, file: string, outlivesTestFiles: boolean) {
@@ -414,8 +511,9 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
   return {
     packagePath,
     requireFromTest,
-    load() {
+    load(isForSameFile: boolean) {
       if (failedToLoad.$has(packagePath)) throw failedToLoad.$get(packagePath);
+      if (!isForSameFile) resetHappyDOM();
       const isLoaded = packagePath in requireFromTest.cache;
       let exports;
       try {
@@ -425,6 +523,11 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
         throw error;
       }
       if (outlivesTestFiles && !isLoaded && name === "jsdom") openWindowForJSDOMToKeep(exports);
+      if (outlivesTestFiles && name === "happy-dom" && !(isLoaded && loadedHappyDOMs.$has(packagePath)))
+        loadedHappyDOMs.$set(packagePath, {
+          restoreClasses: saveClassesOfHappyDOM(exports),
+          heldWindows: windowsHeldByHappyDOM(requireFromTest, packagePath, exports),
+        });
       return exports;
     },
   };
@@ -438,12 +541,14 @@ function open(
   mayCreate: () => boolean,
   sharesGlobal = false,
 ) {
+  const isForSameFile = isOpeningAgain;
+  isOpeningAgain = false;
   // With --isolate every file has a new global. Loaded into that, the package would be evaluated and compiled again for each file.
   const lasting = keep || sharesGlobal ? undefined : lastingCopyOfThisModule();
   const found = (lasting ? lasting.find : find)(name, file, !keep);
   if (typeof found === "string") return found;
   // happy-dom's window has the classes of the global that the package is loaded into.
-  if (name === "happy-dom") lasting?.acceptBinaryDataOfTestFiles();
+  const forgetTestFile = name === "happy-dom" ? lasting?.acceptValuesOfTestFile(classesOfArguments()) : undefined;
   const { packagePath, requireFromTest } = found;
 
   const id = `${packagePath}\n${optionsText ?? ""}`;
@@ -458,8 +563,21 @@ function open(
   } catch (error) {
     return `its options are not JSON: ${(error as Error).message}`;
   }
-  const environment = (name === "jsdom" ? createJSDOM : createHappyDOM)(requireFromTest, found.load(), options ?? {});
-  if (keep && typeof environment !== "string") kept.$set(id, environment);
+  const exports = found.load(isForSameFile);
+  const environment = (name === "jsdom" ? createJSDOM : createHappyDOM)(requireFromTest, exports, options ?? {});
+  if (typeof environment === "string") return environment;
+  if (keep) kept.$set(id, environment);
+  if (forgetTestFile) {
+    const { close } = environment;
+    environment.close = async () => {
+      const isFileDone = !isOpeningAgain;
+      try {
+        await close();
+      } finally {
+        if (isFileDone) forgetTestFile();
+      }
+    };
+  }
   return environment;
 }
 
@@ -496,6 +614,8 @@ function putBack(key: string, original: PropertyDescriptor | undefined) {
 // Without --isolate. JSC stops caching reads of globals once several hundred names have been deleted from globalThis
 // and defined again a few times. So the last file's names stay until a file needs another environment.
 let left: { environment: Environment; teardown(isLoadingFileAgain: boolean): unknown; leave(): unknown } | undefined;
+// With --isolate the names stay on a file's global. Only --rerun-each sets it up again, if the file closed its window.
+let leaveBeforeNextSetup: (() => void) | undefined;
 
 function enter(name: string, environment: Environment, keep: boolean) {
   const { properties, assigned, keys } = environment;
@@ -520,12 +640,13 @@ function enter(name: string, environment: Environment, keep: boolean) {
   environment.forgetLastFile?.();
 
   function teardown(isLoadingFileAgain: boolean) {
-    if (isLoadingFileAgain) {
-      environment.forgetLastFile?.();
-      return isClosed(environment.window);
+    if (isLoadingFileAgain) return beforeLoadingFileAgain(environment);
+    if (!keep) {
+      leaveBeforeNextSetup = leave;
+      return environment.close();
     }
     // What can't be put back is this file's error, not the next one's.
-    if (!keep || !isExtensible(globalThis)) return leave();
+    if (!isExtensible(globalThis)) return leave();
     for (let i = 0; i < defined.length; i++) if (ownProperty(defined[i])?.configurable === false) return leave();
     left = { environment, teardown, leave };
     return true;
@@ -555,13 +676,11 @@ function enter(name: string, environment: Environment, keep: boolean) {
       // Only an error if the stuck property is still ours, not one the file redefined as non-configurable.
       if (isOurs) stuck ??= key;
     }
-    const closed = keep ? undefined : environment.close();
     if (stuck !== undefined) {
       throw new Error(
         `Cannot tear down the "${name}" test environment: globalThis.${stuck} can no longer be redefined`,
       );
     }
-    return closed;
   }
 
   return teardown;
@@ -580,7 +699,9 @@ function forwarder(key: string) {
     descriptor = {
       __proto__: null,
       get() {
-        return currentWindowProperties?.$get(key)?.get?.$call(this);
+        if (currentWindowProperties) return currentWindowProperties.$get(key)?.get?.$call(this);
+        const original = originalDescriptors.$get(key);
+        return original?.get ? original.get.$call(this) : original?.value;
       },
       set(value) {
         currentWindowProperties?.$get(key)?.set?.$call(this, value);
@@ -627,6 +748,8 @@ function setupSharedGlobal(
   isFromComment: boolean,
 ) {
   if (name === "node") return uninstallFromSharedGlobal();
+  // A window keeps what it reads from globalThis, such as `URL`, which mustn't be from the last file's window.
+  if (!isOpeningAgain) currentWindowProperties = undefined;
   let result;
   try {
     result = open(name, optionsText, file, false, () => true, true);
@@ -645,9 +768,7 @@ function setupSharedGlobal(
   const environment = result;
   installOnSharedGlobal(environment);
   return function teardown(isLoadingFileAgain: boolean) {
-    if (!isLoadingFileAgain) return environment.close();
-    environment.forgetLastFile?.();
-    return isClosed(environment.window);
+    return isLoadingFileAgain ? beforeLoadingFileAgain(environment) : environment.close();
   };
 }
 
@@ -662,6 +783,12 @@ function setup(
   sharesGlobal: boolean,
 ) {
   if (sharesGlobal) return setupSharedGlobal(name, optionsText, file, isFromComment);
+  // Not in the `try` below: a name that can't be put back is an error, also when `isFromComment`.
+  if (leaveBeforeNextSetup) {
+    const leave = leaveBeforeNextSetup;
+    leaveBeforeNextSetup = undefined;
+    leave();
+  }
   let last = left;
   left = undefined;
   function leaveLast() {
@@ -705,11 +832,20 @@ function setup(
 }
 
 setup.find = find;
-let acceptsBinaryDataOfTestFiles = false;
-setup.acceptBinaryDataOfTestFiles = () => {
-  if (acceptsBinaryDataOfTestFiles) return;
-  acceptsBinaryDataOfTestFiles = true;
-  acceptBinaryDataOfOtherRealms(globalThis);
+let acceptsValuesOfTestFiles = false;
+setup.acceptValuesOfTestFile = (classes: Function[]) => {
+  classesOfTestFile = classes;
+  if (!acceptsValuesOfTestFiles) {
+    acceptsValuesOfTestFiles = true;
+    acceptBinaryDataOfOtherRealms(globalThis);
+    // With --aot the engine only lets BINARY_CLASSES have another `Symbol.hasInstance`.
+    if (!hasReadOnlyBuiltins()) acceptInstancesOfTestFiles();
+  }
+  // The file's classes, patches and windows keep its global alive.
+  return function forgetTestFile() {
+    classesOfTestFile = [];
+    resetHappyDOM();
+  };
 };
 // For internal/test/globals.ts.
 setup.isEnvironmentGlobal = (key: PropertyKey) => originalDescriptors.$has(key as string);

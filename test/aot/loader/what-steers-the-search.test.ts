@@ -162,7 +162,7 @@ describe.concurrent("compile/aot/what steers the search for a file", () => {
   }
 });
 
-// `bun build` without `--aot` takes "development" by itself, so here `bun run` says what is right.
+// `bun build --development` without `--aot` takes "development" by itself, so here `bun run` says what is right.
 test.each([
   ["nobody asks for it", [], "default\n"],
   ["--conditions asks for it", ["--conditions", "development"], "development\n"],

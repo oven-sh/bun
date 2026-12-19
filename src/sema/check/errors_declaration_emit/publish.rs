@@ -6,7 +6,9 @@ use super::super::print::{ANY_LENGTH, IGNORE_ERRORS, to_valid_utf8};
 use super::*;
 use crate::atom::Interner;
 use crate::program::{ImportAttribute, ImportAttributes};
-use crate::resolve::{join, mangle_scoped, output_declaration_file_name, split_package_name};
+use crate::resolve::{
+    contains_path, join, mangle_scoped, output_declaration_file_name, split_package_name,
+};
 use crate::util::FxHashSet;
 
 /// What a module specifier of a declaration file names.
@@ -22,6 +24,21 @@ pub enum DeclaredImport<'p> {
     Package(Option<Vec<u8>>),
     /// A path, a `#name` or what is bundled, which leads to no file with types.
     Unresolved,
+}
+
+/// Why a specifier is [`DeclaredImport::Unresolved`].
+pub enum Untyped {
+    /// It names JavaScript of the project, at this path.
+    Source(Vec<u8>),
+    /// It names JavaScript of the installed package whose name it starts with.
+    Package,
+    /// `declare module "name";` in the file of the project at this path, and that name.
+    Shorthand(Vec<u8>, Vec<u8>),
+    /// `declare module "*.a";` in an installed package.
+    InstalledShorthand,
+    /// `with { type: "text" }` makes another value of it than its own types say.
+    Loaded,
+    Unknown,
 }
 
 /// Where the JavaScript gets what a module specifier names, wherever `paths` has its types.
@@ -227,7 +244,7 @@ impl<'p, 's> Checker<'p, 's> {
             true => DeclaredImport::Unresolved,
             false => DeclaredImport::Package(None),
         };
-        // The bundler picks no loader for a package that it leaves out.
+        // No loader runs for an external package, so the attributes don't change its types.
         let is_left_out = linkage == Some(Linkage::External) && !is_relative(specifier);
         let attributes = (attributes.iter())
             .filter(|_| !is_left_out || kind == SpecifierKind::SideEffect)
@@ -258,7 +275,7 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => DeclaredImport::Ambient(module, name),
             })
         };
-        // `declare module "*" with { type: "text" }` comes before the file.
+        // TypeScript prefers `declare module "*" with { type: "text" }` to the file that the specifier names.
         if !attributes.is_empty()
             && kind != SpecifierKind::SideEffect
             && let Some(module) = files.module_of_specifier_with(file, atom, mode, &attributes)
@@ -336,6 +353,48 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => DeclaredImport::Package(None),
         }
+    }
+
+    pub fn why_untyped(&self, file: FileId, specifier: &[u8]) -> Untyped {
+        let files = self.files();
+        let atom = files.atoms.lookup(specifier).unwrap_or(Atom::NONE);
+        let ambient = (files.module_of_specifier(file, atom))
+            .filter(|&it| files.is_shorthand_ambient_module_symbol(it));
+        if let Some((by, _, name)) = ambient.and_then(|it| self.ambient_blocks(it).next()) {
+            return match self.is_installed(by) {
+                true => Untyped::InstalledShorthand,
+                false => Untyped::Shorthand(self.file_path(by).to_vec(), name.to_vec()),
+            };
+        }
+        let module = files.module(file);
+        let Some(index) = module.untyped_imports.iter().position(|it| it.0 == atom) else {
+            return Untyped::Unknown;
+        };
+        let (path, package) = module.untyped_import_files[index];
+        let (path, package) = (
+            files.atoms.bytes(path),
+            package.map(|it| files.atoms.bytes(it)),
+        );
+        // A workspace links its packages into `node_modules`.
+        let directory = self.package_json_directory(file);
+        let own_name = (self.package_json_field(file, b"name")).and_then(Json::as_str);
+        let is_own = (package.is_none() || package == own_name)
+            && !files.is_in_node_modules(path)
+            && (is_relative(specifier) || contains_path(directory, path, files.case_sensitivity));
+        match package {
+            _ if is_own => Untyped::Source(path.to_vec()),
+            Some(name) if name == split_package_name(specifier).0 => Untyped::Package,
+            _ => Untyped::Unknown,
+        }
+    }
+
+    /// The text of `file`, and where it has `specifier`, unless a content mapper generated the text.
+    pub fn find_specifier(&self, file: FileId, specifier: &[u8]) -> (&'p [u8], Vec<u32>) {
+        let hir = self.hir(file);
+        let is_written = self.files().module(file).content_mapped.is_none();
+        let uses = (hir.specifier_uses.iter())
+            .filter(|it| is_written && self.atoms().bytes(it.spec) == specifier);
+        (&hir.text[..], uses.map(|it| it.pos).collect())
     }
 
     /// The file that `/// <reference path="reference" />` or `types="./reference"` names in `file`, or in the
@@ -880,7 +939,7 @@ fn names_used_in<'a>(
 }
 
 /// With `default` for a default export and for `export =`.
-fn names_declared_by(hir: &hir::File, statement: StmtId) -> Vec<(Atom, SymFlags, SymFlags)> {
+pub fn names_declared_by(hir: &hir::File, statement: StmtId) -> Vec<(Atom, SymFlags, SymFlags)> {
     let anything = (SymFlags::all(), SymFlags::all());
     let (names, (includes, excludes)) = match hir[statement].kind {
         StmtKind::Var(declarations) => {

@@ -544,14 +544,13 @@ pub fn parse_env_json(
     bump: &Bump,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
-    if contents.is_empty() {
+    let [first, rest @ ..] = contents else {
         return Ok(empty_object_expr());
-    }
+    };
 
-    if contents.len() >= 2 && contents[0] == b'\\' && matches!(contents[1], b'"' | b'\'') {
-        let quote = contents[1];
+    if let [b'\\', quote @ (b'"' | b'\''), ..] = *contents {
         let mut unescaped: Vec<u8> = Vec::with_capacity(contents.len());
-        unescaped.extend_from_slice(&contents[1..]);
+        unescaped.extend_from_slice(rest);
         let n = unescaped.len();
         if n >= 3 && unescaped[n - 2] == b'\\' && unescaped[n - 1] == quote {
             unescaped.truncate(n - 2);
@@ -562,7 +561,7 @@ pub fn parse_env_json(
         return Ok(parse_classic(&rw_source, log, bump, DOTENV_JSON_OPTS, false)?.root);
     }
 
-    match contents[0] {
+    match first {
         b'{' | b'[' | b'0'..=b'9' | b'"' | b'\'' => {
             Ok(parse_classic(source, log, bump, DOTENV_JSON_OPTS, false)?.root)
         }

@@ -112,6 +112,34 @@ async function lint(files: Record<string, string>, args: string[], options: Opti
   };
 }
 
+/**
+ * Like `lint`, for a run that prints megabytes: into a file. At a pipe it would wait, against its limit, for this
+ * process, which the other tests of the group keep busy.
+ */
+async function lintIntoFile(files: Record<string, string>, args: string[]) {
+  using dir = tempDir("bun-lint", files);
+  using reports = tempDir("bun-lint-report", {});
+  const report = Bun.file(join(String(reports), "report"));
+  await using proc = spawn({
+    cmd: [...command, ...args],
+    env,
+    cwd: String(dir),
+    stdin: "ignore",
+    stdout: report,
+    stderr: "pipe",
+  });
+  const started = performance.now();
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  if (exitCode !== 0 && exitCode !== 1) {
+    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    // Without a byte it was still linting, and with all of them it did not come to its end.
+    console.error(
+      `bun lint ${args.join(" ")}: exit code ${exitCode} after ${seconds} s, ${statSync(report.name!).size} bytes written\n${stderr}`,
+    );
+  }
+  return { raw: await report.text(), exitCode };
+}
+
 /** Like `lint`, but runs in an existing directory and doesn't normalize the output. */
 async function run(cwd: string, args: string[]) {
   const stdio = { stdin: "ignore", stdout: "pipe", stderr: "pipe" } as const;
@@ -2570,7 +2598,7 @@ describe.concurrent("bun lint", () => {
          * other error.
          */
         const count = async (files: Record<string, string>) => {
-          const { raw } = await lint({ ".oxlintrc.json": config, ...files }, ["-f", "json"]);
+          const { raw } = await lintIntoFile({ ".oxlintrc.json": config, ...files }, ["-f", "json"]);
           const errors = (JSON.parse(raw).diagnostics as OxlintDiagnostic[]).filter(it => it.severity === "error");
           return (name: string) => {
             const fileErrors = errors.filter(it => it.filename === name);
@@ -6851,7 +6879,7 @@ maybe(() => { return f; });
         files[`arrays-${depth}.js`] = `/* eslint no-restricted-syntax: [error, ${arrays}] */\n`;
         files[`objects-${depth}.js`] = `/* eslint "no-restricted-syntax": ["error", ${objects}] */\n`;
       }
-      const { raw, exitCode } = await lint(files, ["-f", "json"]);
+      const { raw, exitCode } = await lintIntoFile(files, ["-f", "json"]);
       expect(exitCode).toBe(1);
       const results: { errorCount: number }[] = JSON.parse(raw);
       expect(results.map(it => it.errorCount)).toEqual(Array(Object.keys(files).length - 1).fill(1));
@@ -6868,7 +6896,7 @@ maybe(() => { return f; });
       files[`objects-${depth}.js`] = `let ${"{a:".repeat(depth)}b${"}".repeat(depth)} = x;\n`;
       files[`rest-${depth}.js`] = `let ${"[...".repeat(depth)}a${"]".repeat(depth)} = x;\n`;
     }
-    const { raw, exitCode } = await lint(files, ["-f", "json"]);
+    const { raw, exitCode } = await lintIntoFile(files, ["-f", "json"]);
     expect(exitCode).toBe(1);
     const results: { messages: { ruleId: string | null }[] }[] = JSON.parse(raw);
     const rules = results.map(it => it.messages.map(it => it.ruleId ?? "refused").join());

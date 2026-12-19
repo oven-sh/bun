@@ -314,6 +314,22 @@ describe("bundler", () => {
     },
     run: { stdout: `[{"lazy.title":1},{"eager.title":2}]` },
   });
+  for (const target of ["browser", "node", "bun"] as const) {
+    itBundled(`loader/BytesDynamicImport-${target}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./a.bin" with { type: "bytes" };
+          const ns = await import("./a.bin", { with: { type: "bytes" } });
+          const { default: b } = await import("./b.bin", { with: { type: "bytes" } });
+          console.log(Object.keys(ns).join(), ns.default === a, a.join(), b.join());
+        `,
+        "/a.bin": "ab",
+        "/b.bin": "c",
+      },
+      target,
+      run: { stdout: "default true 97,98 99" },
+    });
+  }
   itBundled("loader/JSONMissingES6", {
     files: {
       "/entry.js": `import {missing} from './test.json'`,
@@ -1069,6 +1085,16 @@ describe("bundler", () => {
     outdir: "/out",
     assetNaming: "[name]-[hash]",
     run: { stdout: "false true" },
+  });
+  itBundled("loader/ExtensionlessRequireWithoutTheWordExports", {
+    files: {
+      "/entry.js": `console.log(require("pkg/this").a, require("pkg/eval").a, require("pkg/escape").a)`,
+      "/node_modules/pkg/this": `(function (g) { g.a = 1 })(this)`,
+      "/node_modules/pkg/eval": `eval("exp" + "orts.a = 2")`,
+      "/node_modules/pkg/escape": Buffer.from("\\u0065xports.a = 3"),
+    },
+    outdir: "/out",
+    run: { stdout: "1 2 3" },
   });
   itBundled("loader/ExtensionlessRequireOfAsset", {
     files: {

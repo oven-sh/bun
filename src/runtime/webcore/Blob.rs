@@ -269,6 +269,7 @@ pub(crate) trait BlobExt {
     fn stat(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue>;
     fn get_size(&self) -> f64;
     fn resolve_size(&self);
+    fn resolve_size_for_stream(&self);
     fn resolved_size(&self) -> (SizeType, SizeType);
     fn constructor(
         cx: &mut JsScope<'_>,
@@ -538,10 +539,13 @@ impl BlobExt for Blob {
                 writer.write_int_le::<u32>(stored_name.len() as u32)?;
                 writer.write_all(stored_name)?;
             } else if let store::Data::File(file) = &store.data {
-                // Version 4: a file-backed slice's window end. Written before
-                // resolve_size() so an unresolved blob stays MAX_SIZE (unknown)
-                // on the wire and the receiver stats it locally, like v3.
-                writer.write_int_le::<u64>(self.size.get())?;
+                // Version 4: a file-backed slice's window end. A whole file
+                // is MAX_SIZE (unknown) on the wire, whatever its size was
+                // here, and the receiver stats it locally, like v3.
+                writer.write_int_le::<u64>(match is_slice_of_its_own(self) {
+                    true => self.size.get(),
+                    false => MAX_SIZE,
+                })?;
                 self.resolve_size();
                 file.serialize(writer)?;
             }
@@ -1212,6 +1216,7 @@ impl BlobExt for Blob {
         // This copies over the charset field
         // which is okay because this will only be a <= slice
         let blob = self.dupe();
+        blob.ends_like_stream.set(false);
         blob.offset.set(offset);
         blob.size.set(len);
 
@@ -1241,16 +1246,14 @@ impl BlobExt for Blob {
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
 
-        if self.size.get() == 0 {
+        // A file that was empty when its size was asked for may have bytes by now, and those in /proc always say 0.
+        if self.size.get() == 0 && (self.is_file_slice.get() || size_on_disk(self).is_none()) {
             return Ok(Blob::default().into_js(global_this));
         }
-
-        let size_i64 = i64::try_from(self.size.get()).unwrap_or(i64::MAX);
-
-        // If the optional start parameter is not used as a parameter, let relativeStart be 0.
-        let mut relative_start: i64 = 0;
-        // If the optional end parameter is not used, let relativeEnd be size.
-        let mut relative_end: i64 = size_i64;
+        let known_size = match self.size.get() {
+            0 => MAX_SIZE,
+            size => size,
+        };
 
         // A string in place of `start` or `end` is the content type.
         let (start, end, content_type) = match (start.to_js(), end.to_js(), content_type.to_js()) {
@@ -1258,6 +1261,18 @@ impl BlobExt for Blob {
             (start, end, _) if end.is_string() => (start, JSValue::UNDEFINED, end),
             args => args,
         };
+
+        let is_negative = |index: JSValue| index.is_number() && index.to_int64() < 0;
+        let size = match is_negative(start) || is_negative(end) {
+            true => size_on_disk(self),
+            false => None,
+        };
+        let size_i64 = i64::try_from(size.unwrap_or(known_size)).unwrap_or(i64::MAX);
+
+        // If the optional start parameter is not used as a parameter, let relativeStart be 0.
+        let mut relative_start: i64 = 0;
+        // If the optional end parameter is not used, let relativeEnd be size.
+        let mut relative_end: i64 = size_i64;
 
         if start.is_number() {
             let start = start.to_int64();
@@ -1287,7 +1302,19 @@ impl BlobExt for Blob {
             }
         }
 
-        Ok(self.get_slice_from(global_this, relative_start, relative_end, blob_content_type))
+        let blob =
+            self.get_slice_from(global_this, relative_start, relative_end, blob_content_type);
+        if (relative_start > 0 || is_negative(start) || end.is_number())
+            && let Some(slice) = blob.as_class_ref::<Blob>()
+            && slice.needs_to_read_file()
+        {
+            // Without a start and an end that matters it is the whole file.
+            (slice.is_file_slice).set(slice.offset.get() > 0 || slice.size.get() != MAX_SIZE);
+        } else if let Some(slice) = blob.as_class_ref::<Blob>() {
+            // It ends where this one does.
+            (slice.ends_like_stream).set(self.ends_like_stream.get());
+        }
+        Ok(blob)
     }
 
     fn get_mime_type_or_content_type(&self) -> Option<MimeType> {
@@ -1468,23 +1495,10 @@ impl BlobExt for Blob {
     }
 
     fn get_size(&self) -> f64 {
-        if self.size.get() == MAX_SIZE {
-            if self.is_s3() {
-                return f64::NAN;
-            }
-            self.resolve_size();
-            if self.size.get() == MAX_SIZE && self.store.get().is_some() {
-                return f64::INFINITY;
-            } else if self.size.get() == 0
-                && let Some(store) = self.store()
-                && let store::Data::File(file) = &store.data
-                && !file.seekable().unwrap_or(true)
-                && file.max_size() == MAX_SIZE
-            {
-                return f64::INFINITY;
-            }
+        match knows_size(self) {
+            true => self.size.get() as i64 as f64,
+            false => ask_for_size(self),
         }
-        self.size.get() as f64
     }
 
     fn resolve_size(&self) {
@@ -1502,6 +1516,8 @@ impl BlobExt for Blob {
                     self.size.set(window_size(self.size.get(), available));
                 }
             }
+            // What was asked for. The file may have changed since somebody looked at it.
+            store::Data::File(_) if self.is_file_slice.get() && self.size.get() != MAX_SIZE => {}
             store::Data::File(file) => {
                 if file.seekable().is_none() {
                     resolve_file_stat(file);
@@ -1525,6 +1541,16 @@ impl BlobExt for Blob {
                 self.size.set(0);
             }
             store::Data::S3(_) => self.size.set(0),
+        }
+    }
+
+    /// For the stream of a body, which ends there: also a slice ends where the file does now.
+    fn resolve_size_for_stream(&self) {
+        self.resolve_size();
+        if self.is_file_slice.get()
+            && let Some(size @ 1..) = size_on_disk(self)
+        {
+            self.size.set(size);
         }
     }
 
@@ -2000,6 +2026,8 @@ impl BlobExt for Blob {
                                     ),
                                     size: Cell::new(blob.size.get()),
                                     offset: Cell::new(blob.offset.get()),
+                                    is_file_slice: Cell::new(blob.is_file_slice.get()),
+                                    ends_like_stream: Cell::new(blob.ends_like_stream.get()),
                                     store: JsCell::new(blob.take_store()), // ← the move
                                     content_type: JsCell::new(blob.content_type.get().clone()),
                                     content_type_was_set: Cell::new(
@@ -2524,11 +2552,12 @@ impl<'a> FormDataContext<'a> {
                             // `NodeFS` (it is stateless aside from a path scratch
                             // buffer; a per-VM cache would be purely a perf reuse).
                             let mut node_fs = crate::node::fs::NodeFS::default();
+                            let (offset, size) = part_of_file(blob);
                             let rf_args = crate::node::fs::args::ReadFile {
                                 encoding: crate::node::types::Encoding::Buffer,
                                 path: file.pathlike.clone(),
-                                offset: blob.offset.get(),
-                                max_size: Some(blob.size.get()),
+                                offset,
+                                max_size: Some(size),
                                 ..Default::default()
                             };
                             let res = node_fs.read_file(&rf_args, crate::node::fs::Flavor::Sync);
@@ -2709,6 +2738,8 @@ pub(crate) fn on_structured_clone_deserialize(
             blob.size.set(size as SizeType);
         }
     }
+    blob.is_file_slice
+        .set(blob.needs_to_read_file() && (offset > 0 || blob.size.get() < MAX_SIZE));
     if let Some(store) = blob.store.get() {
         let store_size = store.size();
         if store_size != MAX_SIZE {
@@ -3078,12 +3109,17 @@ pub(crate) fn write_file_with_source_destination(
     }
     // If this is file <> file, we can just copy the file
     else if destination_type == store::DataTag::File && source_type == store::DataTag::File {
+        let (offset, length) = match is_slice_of_its_own(source_blob) {
+            true => part_of_file(source_blob),
+            false => (0, MAX_SIZE),
+        };
+        // A slice of the destination limits what is written.
+        let (_, limit) = part_of_file(destination_blob);
         return Ok(CopyFile::create(
             destination_store,
             source_store,
-            #[cfg(not(windows))]
-            destination_blob.offset.get(),
-            destination_blob.size.get(),
+            offset,
+            length.min(limit),
             cx,
             options.mkdirp_if_not_exists.unwrap_or(true),
             options.mode,
@@ -3207,11 +3243,15 @@ pub(crate) fn write_file_with_source_destination(
                 }
             }
             store::Data::File(_) | store::Data::S3(_) => {
+                // A file is uploaded to its end, whatever size somebody has asked for before.
+                let whole_file = (source_store.data.tag() == store::DataTag::File
+                    && !is_slice_of_its_own(source_blob))
+                .then(|| Blob::init_with_store(source_store.clone()));
                 // stream
                 if let Some(stream) = ReadableStream::from_js(
                     ReadableStream::from_blob_copy_ref(
                         cx,
-                        source_blob,
+                        whole_file.as_ref().unwrap_or(source_blob),
                         s3.options.part_size as crate::webcore::blob::SizeType,
                     )?,
                     cx.global(),
@@ -3591,6 +3631,7 @@ pub(crate) fn write_file_internal(
             if readable.is_locked(cx.global()) || readable.is_disturbed(cx.global()) {
                 return Ok(body_used_rejection(cx.global()));
             }
+            readable.extend_to_end_of_file();
             return destination_blob.pipe_readable_stream_to_blob(cx, readable, &options);
         }
 
@@ -4356,16 +4397,232 @@ fn window_size(current: SizeType, available: SizeType) -> SizeType {
     }
 }
 
-/// resolve file stat like size, last_modified
-fn resolve_file_stat(file: &store::File) {
-    let stat = match &file.pathlike {
+/// Where the file of `blob` is read from, and how much of it: `MAX_SIZE` for all that there is. The `size` of a whole file is not that: it
+/// is what the file had when somebody asked.
+pub(crate) fn part_of_file(blob: &Blob) -> (SizeType, SizeType) {
+    match blob.is_file_slice.get() {
+        true => (blob.offset.get(), blob.size.get()),
+        false => (0, MAX_SIZE),
+    }
+}
+
+/// Whether `blob` is a slice for what copies the file or passes it on: `Bun.write()` and the stdin of a child. The end of a stream is no end
+/// for them, as a file that has grown would be cut off without an error.
+pub(crate) fn is_slice_of_its_own(blob: &Blob) -> bool {
+    blob.is_file_slice.get() && !blob.ends_like_stream.get()
+}
+
+/// Where a stream of `blob` ends: not behind the size that somebody has asked for. It may be the `Content-Length`, and what is appended later
+/// can be made of what the stream has given, as when HTMLRewriter rewrites a file in place. A whole file that was empty or missing then may have
+/// some bytes by now, and the stream ends there. Those in /proc always say 0, which is no end.
+pub(crate) fn part_of_stream(blob: &Blob) -> SizeType {
+    if knows_size(blob) && blob.size.get() == 0 {
+        return (size_on_disk(blob).filter(|&size| size > 0)).unwrap_or(MAX_SIZE);
+    }
+    part_of_pipe(blob)
+}
+
+/// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked.
+pub(crate) fn part_of_pipe(blob: &Blob) -> SizeType {
+    let was_regular =
+        (blob.store()).is_some_and(|store| bun_sys::is_regular_file(store.data.as_file().mode()));
+    match was_regular {
+        true => blob.size.get(),
+        false => part_of_file(blob).1,
+    }
+}
+
+/// Whether the size of `blob` is the answer: somebody has asked for it, and it's not a slice of a file, which may have changed.
+#[inline]
+fn knows_size(blob: &Blob) -> bool {
+    blob.size.get() != MAX_SIZE && !blob.is_file_slice.get()
+}
+
+// Not inlined, so that `get_size` has no registers to save.
+#[inline(never)]
+fn ask_for_size(blob: &Blob) -> f64 {
+    if blob.size.get() == MAX_SIZE {
+        if blob.is_s3() {
+            return f64::NAN;
+        }
+        blob.resolve_size();
+        if blob.size.get() == MAX_SIZE && blob.store.get().is_some() {
+            return f64::INFINITY;
+        } else if blob.size.get() == 0
+            && let Some(store) = blob.store()
+            && let store::Data::File(file) = &store.data
+            && !file.seekable().unwrap_or(true)
+            && file.max_size() == MAX_SIZE
+        {
+            return f64::INFINITY;
+        }
+    } else if let Some(size) = size_of_part(blob) {
+        return size;
+    }
+    blob.size.get() as f64
+}
+
+/// The `size` of a slice of a file, or `None` if `blob` is something else. A slice only knows what it was asked for, and the file may
+/// have changed since the last time.
+fn size_of_part(blob: &Blob) -> Option<f64> {
+    if !blob.is_file_slice.get() {
+        return None;
+    }
+    let (offset, size) = (blob.offset.get(), blob.size.get());
+    let available = match stat_file(blob.store()?.data.as_file()) {
+        Ok(stat) => size_of_regular_file(&stat).map(|size| size.saturating_sub(offset)),
+        Err(_) => Some(0),
+    };
+    Some(match available {
+        Some(available) => size.min(available) as f64,
+        None if is_open_ended(blob) => f64::INFINITY,
+        None => size as f64,
+    })
+}
+
+/// Whether a slice of a file has no end of its own.
+fn is_open_ended(slice: &Blob) -> bool {
+    slice.offset.get().saturating_add(slice.size.get()) >= MAX_SIZE
+}
+
+/// What a child process reads for a slice of a file. Not the file itself, whose position is not where every program starts to read.
+pub(crate) enum PartForChild {
+    Bytes(Vec<u8>),
+    /// A pipe, whose next byte is the first of the slice.
+    Pipe(bun_sys::File),
+    Stream,
+}
+
+/// `None` unless `blob` is a slice of a file. Only a synchronous call reads it here.
+pub(crate) fn part_for_child(
+    blob: &Blob,
+    flavor: crate::node::types::Flavor,
+) -> Option<bun_sys::Result<PartForChild>> {
+    use crate::node::types::Flavor;
+    if !is_slice_of_its_own(blob) {
+        return None;
+    }
+    let file = blob.store()?.data.as_file();
+    let stat = match stat_file(file) {
+        Ok(stat) => stat,
+        Err(err) => {
+            return Some(Err(match &file.pathlike {
+                PathOrFileDescriptor::Path(path) => err.with_path(path.slice()),
+                PathOrFileDescriptor::Fd(fd) => err.with_fd(*fd),
+            }));
+        }
+    };
+    let (offset, size) = (blob.offset.get(), blob.size.get());
+    if size == 0 {
+        return Some(Ok(PartForChild::Bytes(Vec::new())));
+    }
+    if flavor == Flavor::Async {
+        return Some(Ok(PartForChild::Stream));
+    }
+    if let Some(size_of_file) = size_of_regular_file(&stat) {
+        let read = match &file.pathlike {
+            // A file that reports no size, as in /proc, is read to its end.
+            PathOrFileDescriptor::Fd(fd) if size_of_file > 0 => {
+                read_at(*fd, offset, size.min(size_of_file.saturating_sub(offset)))
+            }
+            pathlike => read_part(pathlike.clone(), offset, size),
+        };
+        return Some(read.map(PartForChild::Bytes));
+    }
+    // A pipe cannot seek.
+    Some(if is_open_ended(blob) {
+        pipe_behind(file, offset).map(PartForChild::Pipe)
+    } else {
+        read_part(file.pathlike.clone(), 0, offset + size).map(|mut bytes| {
+            bytes.drain(..bytes.len().min(offset as usize));
+            PartForChild::Bytes(bytes)
+        })
+    })
+}
+
+fn read_part(
+    path: PathOrFileDescriptor<'static>,
+    offset: SizeType,
+    size: SizeType,
+) -> bun_sys::Result<Vec<u8>> {
+    use crate::node::fs;
+    let args = fs::args::ReadFile {
+        encoding: crate::node::types::Encoding::Buffer,
+        path,
+        offset,
+        max_size: Some(size),
+        ..Default::default()
+    };
+    let read = fs::NodeFS::default().read_file(&args, fs::Flavor::Sync)?;
+    Ok(read.slice().to_vec())
+}
+
+/// Leaves the position of `fd` as it is.
+fn read_at(fd: Fd, offset: SizeType, size: SizeType) -> bun_sys::Result<Vec<u8>> {
+    let size = size as usize;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return Err(bun_sys::Error::oom().with_fd(fd));
+    }
+    while bytes.len() < size {
+        let (position, rest) = (offset as i64 + bytes.len() as i64, size - bytes.len());
+        let count = bun_core::vec::append_with(&mut bytes, rest, |spare| {
+            bun_sys::pread_buf(fd, spare, position)
+        })?;
+        if count == 0 {
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Reads and drops the first `count` bytes. The writer may never close the pipe, so the child gets it and not its bytes.
+fn pipe_behind(file: &store::File, count: SizeType) -> bun_sys::Result<bun_sys::File> {
+    let pipe = match &file.pathlike {
+        PathOrFileDescriptor::Fd(fd) => bun_sys::File::from_fd(bun_sys::dup(*fd)?),
+        PathOrFileDescriptor::Path(path) => {
+            let mut buf = bun_paths::Path::new();
+            let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
+            bun_sys::File::open(path.slice_z(&mut buf), flags, 0)
+                .map_err(|err| err.with_path(path.slice()))?
+        }
+    };
+    if count > 0 {
+        read_part(PathOrFileDescriptor::Fd(pipe.fd()), 0, count)?;
+    }
+    Ok(pipe)
+}
+
+/// The end that a negative index of `slice` counts from, if `blob` is a file on disk with a size.
+pub(crate) fn size_on_disk(blob: &Blob) -> Option<SizeType> {
+    let store::Data::File(file) = &blob.store.get().as_ref()?.data else {
+        return None;
+    };
+    let size = size_of_regular_file(&stat_file(file).ok()?)?;
+    Some(match blob.is_file_slice.get() {
+        true => window_size(blob.size.get(), size.saturating_sub(blob.offset.get())),
+        false => size,
+    })
+}
+
+fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
+    match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
         }
         PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
-    };
+    }
+}
+
+/// Some systems report the unread bytes of a pipe as its size.
+fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
+    bun_sys::S::ISREG(stat.st_mode as _).then(|| stat.st_size.max(0) as SizeType)
+}
+
+/// resolve file stat like size, last_modified
+fn resolve_file_stat(file: &store::File) {
     // the file may not exist yet. That's okay.
-    let Ok(stat) = stat else { return };
+    let Ok(stat) = stat_file(file) else { return };
     let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
         ((stat.st_size.max(0)) as u64) as SizeType
     } else {

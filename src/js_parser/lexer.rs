@@ -2062,12 +2062,22 @@ impl<'a, 'log> Lexer<'a, 'log> {
         chunk: &[u8],
         pure: PureAnnotation,
     ) -> usize {
+        // Most are JSDoc tags.
+        if !matches!(chunk, [b'_' | b'j' | b' ', ..]) {
+            return 0;
+        }
+
         if pure == PureAnnotation::Allow {
             if strings::has_prefix_with_word_boundary(chunk, b"__PURE__") {
                 self.has_pure_comment_before = true;
                 return "__PURE__".len();
             }
-            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__") {
+            // Unlike in esbuild, not in a legal comment: a bundler that removes the function leaves that in front of the next one.
+            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__")
+                && !is_legal_comment(self.raw())
+                // `raw` of a line comment ends here.
+                && !is_legal_comment(&chunk[..strings::index_of_any(chunk, b"\r\n").unwrap_or(chunk.len())])
+            {
                 self.has_no_side_effects_comment_before = true;
                 return "__NO_SIDE_EFFECTS__".len();
             }
@@ -3111,11 +3121,12 @@ impl<'a, 'log> Lexer<'a, 'log> {
 
                 // Store bigints as text to avoid precision loss;
                 self.identifier = text;
-            } else if !has_dot_or_exponent && self.end - self.start < 10 {
-                // Parse a 32-bit integer (very fast path);
-                let mut number: u32 = 0;
+            } else if !has_dot_or_exponent && text.len() <= f64::DIGITS as usize {
+                // Parse an integer that a double holds exactly (very fast path). esbuild stops at
+                // 32 bits, which leaves timestamps in milliseconds to the slower float parser.
+                let mut number: i64 = 0;
                 for &c in text {
-                    number = number * 10 + u32::from(c - b'0');
+                    number = number * 10 + i64::from(c - b'0');
                 }
                 self.number = number as f64;
             } else {

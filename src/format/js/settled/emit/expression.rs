@@ -242,7 +242,7 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn substitution_content(&mut self, id: Id) {
+    pub(super) fn expr_or_type(&mut self, id: Id) {
         match self.kind(id) >= K::TypeKeyword {
             true => self.ty(id),
             false => self.expr(id),
@@ -252,13 +252,13 @@ impl Emitter<'_, '_> {
     fn flat_substitution(&mut self, id: Id) {
         self.group(|e| {
             e.token("${");
-            e.unbreakable(|e| e.substitution_content(id));
+            e.unbreakable(|e| e.expr_or_type(id));
             e.token("}");
         });
     }
 
     fn substitution(&mut self, id: Id, has_line_break: bool, starts_line: bool, indentation: u32) {
-        let content = self.intern(|e| e.substitution_content(id));
+        let content = self.intern(|e| e.expr_or_type(id));
         let breaks = has_line_break || content.is_some_and(|it| it.will_break(self.f));
         let inner = |e: &mut Self| {
             if !breaks {

@@ -3,7 +3,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 
-// tsconfig "jsx": "react-jsx" selects the production automatic runtime (jsx/jsxs),
+// At runtime, tsconfig "jsx": "react-jsx" selects the production automatic runtime (jsx/jsxs),
 // "react-jsxdev" selects the development runtime (jsxDEV), matching TypeScript/esbuild.
 // https://github.com/oven-sh/bun/issues/4227
 
@@ -32,9 +32,9 @@ const shimFiles = {
 
 describe("tsconfig compilerOptions.jsx", () => {
   test.each([
-    ["react-jsx", "prod jsx", "shim/jsx-runtime"],
-    ["react-jsxdev", "dev jsxDEV", "shim/jsx-dev-runtime"],
-  ] as const)('"%s" selects the matching automatic runtime', async (jsx, runStdout, importSource) => {
+    ["react-jsx", "prod jsx"],
+    ["react-jsxdev", "dev jsxDEV"],
+  ] as const)('"%s" selects the matching automatic runtime, apart from in a build', async (jsx, runStdout) => {
     using dir = tempDir("jsx-tsconfig", {
       ...shimFiles,
       "tsconfig.json": JSON.stringify({
@@ -65,8 +65,8 @@ describe("tsconfig compilerOptions.jsx", () => {
         stderr: "inherit",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(stdout).toContain(`"${importSource}"`);
-      expect(stdout).not.toContain(importSource === "shim/jsx-runtime" ? "jsx-dev-runtime" : '"shim/jsx-runtime"');
+      expect(stdout).toContain('"shim/jsx-runtime"');
+      expect(stdout).not.toContain("jsx-dev-runtime");
       expect(exitCode).toBe(0);
     }
   });
@@ -243,22 +243,30 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
       const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       return { stdout, exitCode };
     };
+    const names = async (text: string, ...cmd: string[]) => {
+      const { stdout, exitCode } = await run("build", ...flags, ...cmd);
+      return { compiled: stdout.includes(text), exitCode };
+    };
+    const inProduction = compiled.replace("/jsx-dev-runtime", "/jsx-runtime");
+    const inDevelopment = compiled.replace("/jsx-runtime", "/jsx-dev-runtime");
+    // Without bundling, tsconfig.json can turn jsxDEV off, unless bunfig.toml has taken the option from it.
+    const unbundledInDevelopment = bunfig.includes("react-jsx") ? inDevelopment : compiled;
     // `bun run` reads bunfig.toml after the flags, the others before.
-    const [ran, ranWithRun, bundled, transpiled] = await Promise.all([
+    const [ran, ranWithRun, bundled, transpiled, bundledDev, transpiledDev] = await Promise.all([
       run(...flags, "m.jsx"),
       run("run", ...flags, "m.jsx"),
-      run("build", ...flags, "m.jsx", "--external", "*"),
-      run("build", ...flags, "--no-bundle", "m.jsx"),
+      names(inProduction, "m.jsx", "--external", "*"),
+      names(inProduction, "--no-bundle", "m.jsx"),
+      names(inDevelopment, "--development", "m.jsx", "--external", "*"),
+      names(unbundledInDevelopment, "--development", "--no-bundle", "m.jsx"),
     ]);
-    const names = ({ stdout, exitCode }: { stdout: string; exitCode: number }) => ({
-      compiled: stdout.includes(compiled),
-      exitCode,
-    });
-    expect({ ran, ranWithRun, bundled: names(bundled), transpiled: names(transpiled) }).toEqual({
+    expect({ ran, ranWithRun, bundled, transpiled, bundledDev, transpiledDev }).toEqual({
       ran: { stdout: printed + "\n", exitCode: 0 },
       ranWithRun: { stdout: printed + "\n", exitCode: 0 },
       bundled: { compiled: true, exitCode: 0 },
       transpiled: { compiled: true, exitCode: 0 },
+      bundledDev: { compiled: true, exitCode: 0 },
+      transpiledDev: { compiled: true, exitCode: 0 },
     });
   });
 

@@ -4057,6 +4057,33 @@ pub fn has_exact_times(path: &ZStr) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum FileSystemType {
+    Ext,
+    Xfs,
+    Tmpfs,
+    Other,
+}
+
+impl FileSystemType {
+    #[cfg(target_os = "linux")]
+    pub fn of(path: &ZStr) -> FileSystemType {
+        // `libc` does not have it for musl.
+        const XFS_SUPER_MAGIC: libc::c_long = 0x5846_5342;
+        match statfs(path).map(|fs| fs.f_type as libc::c_long) {
+            Ok(libc::EXT4_SUPER_MAGIC) => FileSystemType::Ext,
+            Ok(XFS_SUPER_MAGIC) => FileSystemType::Xfs,
+            Ok(libc::TMPFS_MAGIC) => FileSystemType::Tmpfs,
+            _ => FileSystemType::Other,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn of(_: &ZStr) -> FileSystemType {
+        FileSystemType::Other
+    }
+}
+
 /// `bun.timespec` — re-exported from `bun_core` so `PosixStat.rs` can spell
 /// `crate::Timespec` (matching the `bun.timespec` namespacing).
 pub use bun_core::Timespec;

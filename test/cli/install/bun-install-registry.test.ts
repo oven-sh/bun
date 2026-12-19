@@ -13,9 +13,15 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  rmSync,
+  statfsSync,
   statSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
 } from "fs";
-import { cp, exists, lstat, mkdir, readlink, rename, rm, symlink, writeFile } from "fs/promises";
+import { cp, exists, lstat, mkdir, open, readlink, rename, rm, symlink, writeFile } from "fs/promises";
 import {
   assertManifestsPopulated,
   bunEnv,
@@ -14894,7 +14900,13 @@ describe("manifest conditional requests", () => {
   }
 
   /** `served` is read on every request, so a test can change what the registry serves between installs. */
-  function startRegistry(served: { etag?: string; lastModified?: string; versions?: string[]; cacheControl?: string }) {
+  function startRegistry(served: {
+    etag?: string;
+    lastModified?: string;
+    versions?: string[];
+    cacheControl?: string;
+    beforeNotModified?: () => void;
+  }) {
     const requests: ManifestRequest[] = [];
     const tarballRequests: string[] = [];
     const server = Bun.serve({
@@ -14928,6 +14940,7 @@ describe("manifest conditional requests", () => {
         const headers: Record<string, string> = {};
         if (served.cacheControl !== undefined) headers["Cache-Control"] = served.cacheControl;
         if (notModified) {
+          served.beforeNotModified?.();
           entry.status = 304;
           return new Response(null, { status: 304, headers });
         }
@@ -15117,6 +15130,61 @@ describe("manifest conditional requests", () => {
       await install("1.0.0");
       await install("1.0.0");
       expect(requests).toHaveLength(1);
+    },
+  );
+
+  function overwrite(path: string, change: (contents: string) => string) {
+    const contents = readFileSync(path, "latin1");
+    expect(change(contents)).not.toBe(contents);
+    writeFileSync(path, change(contents), "latin1");
+  }
+
+  test.skipIf(!isLinux).each([
+    ["is as it was read", "kept", () => {}],
+    ["is gone", "replaced", path => rmSync(path)],
+    ["is too short", "replaced", path => writeFileSync(path, "x")],
+    ["has another format", "replaced", path => writeFileSync(path, Buffer.alloc(statSync(path).size, "x"))],
+    ["has lost its end", "replaced", path => truncateSync(path, statSync(path).size - 1)],
+    ["is read-only", "replaced", path => chmodSync(path, 0o444)],
+    ["has a second name", "replaced", path => linkSync(path, path + ".other")],
+    [
+      "is behind a symlink",
+      "replaced",
+      path => (renameSync(path, path + ".other"), symlinkSync(path + ".other", path)),
+    ],
+    [
+      "has another ETag of the same length",
+      "replaced",
+      path => overwrite(path, it => it.replace(etag, etag.toUpperCase())),
+    ],
+    ["has another tarball", "replaced", path => overwrite(path, it => it.replace("1.0.0.tgz", "1.0.1.tgz"))],
+    ["has another first line", "replaced", path => overwrite(path, it => it.replace("env bun", "env Bun"))],
+  ] as [string, string, (path: string) => void][])(
+    "a 304 renews the cached manifest: a file that %s is %s",
+    async (_name, outcome, change) => {
+      const served = { etag, cacheControl: "no-cache", beforeNotModified: () => change(path) };
+      const { server, requests } = startRegistry(served);
+      using _ = server;
+      await setup(server.port);
+
+      await install("1.0.0");
+      const cacheDir = join(packageDir, ".bun-cache");
+      const path = join(
+        cacheDir,
+        readdirSync(cacheDir).find(name => name.endsWith(".npm"))!,
+      );
+      // Keeps the inode from being reused.
+      await using first = await open(path);
+      const [ext, xfs, tmpfs] = [0xef53, 0x58465342, 0x01021994];
+      const editsInPlace = [ext, xfs, tmpfs].includes(statfsSync(cacheDir).type);
+
+      served.cacheControl = "max-age=300";
+      await install("1.0.0");
+      await install("1.0.0");
+      expect({
+        statuses: requests.map(request => request.status),
+        outcome: statSync(path).ino === (await first.stat()).ino ? "kept" : "replaced",
+      }).toStrictEqual({ statuses: [200, 304], outcome: editsInPlace ? outcome : "replaced" });
     },
   );
 

@@ -822,11 +822,11 @@ void evaluateCommonJSCustomExtension(
 }
 
 // JSCommonJSModule::evaluate(ResolvedSource&) would cache plugin contents as the file's own source, so make and cache the provider here.
-static RefPtr<JSC::SourceProvider> commonJSProviderOfPluginContents(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, const String& key, const BunString* typeAttribute, const CodeString* pluginContents, ResolvedSource& source)
+static RefPtr<JSC::SourceProvider> commonJSProviderOfPluginContents(Zig::GlobalObject* globalObject, const String& key, const BunString* typeAttribute, const CodeString* pluginContents, ResolvedSource& source)
 {
     if (!pluginContents || globalObject->hasOverriddenModuleWrapper)
         return nullptr;
-    auto provider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, false, key, graph);
+    auto provider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program);
     if (Bun::IsolatedModuleCache::canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
         Bun::IsolatedModuleCache::insert(globalObject->vm(), key, provider.get(), pluginContents);
     return RefPtr<JSC::SourceProvider>(WTF::move(provider));
@@ -1045,7 +1045,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
     if (res->success && res->result.value.isCommonJSModule) {
         if constexpr (isExtension) {
             target->evaluateWithPotentiallyOverriddenCompile(globalObject, specifierWtfString, specifierValue, res->result.value);
-        } else if (auto provider = commonJSProviderOfPluginContents(globalObject, target->moduleGraph(), specifierWtfString, typeAttribute, pluginContents, res->result.value)) {
+        } else if (auto provider = commonJSProviderOfPluginContents(globalObject, specifierWtfString, typeAttribute, pluginContents, res->result.value)) {
             bool ignoresESModuleAnnotation = res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule;
             if (!typeAttribute)
                 globalObject->onLoadPlugins.addRequiredModule(target, Ref(*provider), ignoresESModuleAnnotation);
@@ -1529,12 +1529,12 @@ static JSValue fetchESMSourceCode(
     }
 
     if (res->success && res->result.value.isCommonJSModule) {
-        auto provider = commonJSProviderOfPluginContents(globalObject, graph, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value);
+        auto provider = commonJSProviderOfPluginContents(globalObject, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value);
         if constexpr (allowPromise) {
             if (waitsForOtherImports(globalObject, *specifier)) {
                 bool ignoreESModuleAnnotation = res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule;
                 if (!provider) {
-                    provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Program, false, specifier->toWTFString(BunString::ZeroCopy), graph);
+                    provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Program);
                     if (useIsolationCache)
                         Bun::IsolatedModuleCache::insertIfAbsent(vm, specifier->toWTFString(BunString::ZeroCopy), static_cast<Zig::SourceProvider&>(*provider));
                 }

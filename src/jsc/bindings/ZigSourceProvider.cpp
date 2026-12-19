@@ -105,9 +105,7 @@ Ref<SourceProvider> SourceProvider::create(
     Zig::GlobalObject* globalObject,
     ResolvedSource& resolvedSource,
     JSC::SourceProviderSourceType sourceType,
-    bool isBuiltin,
-    const WTF::String& moduleKey,
-    Bun::JSModuleGraph* graph)
+    bool isBuiltin)
 {
     // Use BunTranspiledModule when module_info is present.
     // This allows JSC to skip parsing during the analyze phase (uses pre-computed imports/exports).
@@ -131,10 +129,6 @@ Ref<SourceProvider> SourceProvider::create(
     if (isCodeCoverageEnabled && !isBuiltin) {
         BunString sourceURLBunString = Bun::toString(sourceURLString);
         shouldGenerateCodeCoverage = BunTest__shouldGenerateCodeCoverage(&sourceURLBunString);
-        // An import() of a CommonJS file that has run makes a text that never runs. It isn't always the same text, and then it would
-        // take the place of the one that ran. Under a key with another query, the file runs again.
-        if (shouldGenerateCodeCoverage && sourceType == JSC::SourceProviderSourceType::Program && Bun::hasFileRunAsCommonJS(globalObject, graph, moduleKey.isNull() ? sourceURLString : moduleKey))
-            shouldGenerateCodeCoverage = false;
     }
 
     const auto getSourceOrigin = [&]() -> SourceOrigin {

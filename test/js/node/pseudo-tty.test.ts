@@ -104,3 +104,41 @@ test.concurrent.skipIf(isWindows)("--trace-sigint shows the frame that called a 
   expect(stderr).toContain("at listOnTimeout (node:internal/timers");
   expect(proc.signalCode).toBe("SIGINT");
 });
+
+test.concurrent.skipIf(isWindows)("stdin reads on in its TTYWRAP after a 'data' listener throws", async () => {
+  const source = `const types = new Map();
+    let depth = 0;
+    async_hooks.createHook({
+      init: (id, type) => types.set(id, type),
+      before: id => types.get(id) === "TTYWRAP" && depth++,
+      after: id => types.get(id) === "TTYWRAP" && depth--,
+    }).enable();
+    process.on("uncaughtException", () => console.log("caught"));
+    process.stdin.on("data", chunk => {
+      console.log(types.get(async_hooks.executionAsyncId()) + " " + depth);
+      if (chunk.includes("a")) throw new Error();
+      process.stdin.destroy();
+    });
+    console.log("ready");`;
+  const steps = [
+    ["ready", "a\n"],
+    ["caught", "b\n"],
+  ];
+  let output = "";
+  const drained = Promise.withResolvers<void>();
+  await using proc = Bun.spawn({
+    cmd: [node, "-e", source],
+    env: bunEnv,
+    terminal: {
+      data(terminal, chunk) {
+        output += Buffer.from(chunk);
+        if (steps.length && output.endsWith(steps[0][0] + "\r\n")) terminal.write(steps.shift()![1]);
+      },
+      exit: () => drained.resolve(),
+    },
+  });
+  await Promise.all([proc.exited, drained.promise]);
+  // Without the echo of the input.
+  expect(lines(output).filter(line => line.length > 1)).toEqual(["ready", "TTYWRAP 1", "caught", "TTYWRAP 1"]);
+  expect(proc.exitCode).toBe(0);
+});

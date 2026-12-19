@@ -215,6 +215,9 @@ export function getStdinStream(
     stream._readableState.emitClose = false;
   }
 
+  const hooks = closesLikeSocket && isTTY ? require("internal/shared").asyncWrap.hooks : undefined;
+  const ttyResource = hooks?.initHandle({ fd }, "TTYWRAP");
+
   const originalOn = stream.on;
 
   let stream_destroyed = false;
@@ -242,8 +245,10 @@ export function getStdinStream(
   }
 
   // A net.Socket emits 'close' with hadError when its handle closes: https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L346-L350.
-  function emitClose() {
-    stream.emit("close", false);
+  function emitClose(hadError = false) {
+    if (!ttyResource) return void stream.emit("close", hadError);
+    hooks!.makeCallback(ttyResource, stream.emit, stream, ["close", hadError]);
+    hooks!.destroyResource(ttyResource);
   }
 
   // Both in one tick, as in the stream layer: when 'error' throws because nothing listens, no 'close' listener runs after it. Node exits there.
@@ -258,7 +263,7 @@ export function getStdinStream(
       return;
     }
     state.closeEmitted = true;
-    stream.emit("close", true);
+    emitClose(true);
   }
 
   // fd 0 belongs to the process and children inherit it, so it stays open. A final destroy() releases the reader here and not from a listener, which removeAllListeners() drops.
@@ -364,6 +369,21 @@ export function getStdinStream(
     throw err;
   }
 
+  function push(chunk: Uint8Array | null) {
+    if (ttyResource) hooks!.makeCallback(ttyResource, pushAndReadOn, undefined, [chunk]);
+    else stream.push(chunk);
+  }
+
+  // makeCallback() reports the exception, so internalRead() does not see it.
+  function pushAndReadOn(chunk: Uint8Array | null) {
+    try {
+      stream.push(chunk);
+    } catch (err) {
+      if (chunk) triggerRead.$call(stream, undefined);
+      throw err;
+    }
+  }
+
   async function internalRead(stream) {
     $debug("internalRead();");
     // The reader this read belongs to. releaseLock() rejects the in-flight read(); by the
@@ -388,7 +408,7 @@ export function getStdinStream(
 
     try {
       if (value) {
-        stream.push(value);
+        push(value);
       } else {
         // EOF. Nothing is left to read, so release the native reader before
         // push(null) runs user 'readable' listeners; the process must be able
@@ -398,7 +418,7 @@ export function getStdinStream(
         // push(null) instead of emitting 'end' by hand so read(n) can still
         // return the buffered < n byte remainder and 'end'/'readableEnded'
         // come from the stream machinery once the buffer drains.
-        stream.push(null);
+        push(null);
       }
     } catch (err) {
       if (value) triggerRead.$call(stream, undefined);

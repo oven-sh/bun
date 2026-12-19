@@ -550,6 +550,7 @@ const needsNodeRunner = new Set([
 const runsAsNode = new Set([
   "abort/test-abort-backtrace.js",
   "abort/test-abort-fatal-error.js",
+  "async-hooks/test-ttywrap.readstream.js",
   "client-proxy/test-http-proxy-fetch.mjs",
   "client-proxy/test-http-proxy-request-proxy-failure-hang-up.mjs",
   "client-proxy/test-http-set-global-proxy-from-env-fetch-default.mjs",
@@ -917,7 +918,7 @@ const needsNodeHelpers =
   /test-(?:child-process-stdio-overlapped|dlopen-binary|dlopen-binary-image-cleanup|permission-dlopen-binary|permission-drop-addons|process-dlopen-error-message-crash|process-execve-no-args|vfs-addon)\.js$/;
 
 /** These skip without a terminal. */
-const needsTerminal = /test-(?:repl-stdin-push-null|util-styletext)\.js$/;
+const needsTerminal = /test-(?:repl-stdin-push-null|ttywrap\.readstream|util-styletext)\.js$/;
 
 const resolutionGatingFlags = new Set([
   "--expose-internals",

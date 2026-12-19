@@ -696,12 +696,17 @@ describe("bundler", () => {
             let Card = kind;
             switch (kind) { default: function Card() {} return <Card />; }
           }
+          export function twoSwitches(kind) {
+            switch (kind) { default: function Card() {} }
+            switch (kind) { default: function Card() {} return <Card />; }
+          }
         `,
       },
       jsx: { runtime: "preserve" },
       minifyIdentifiers: true,
       onAfterBundle(api) {
         expect(api.readFile("/out.js").match(/<\w/g)).toEqual([
+          expect.stringMatching(/[A-Z]/),
           expect.stringMatching(/[A-Z]/),
           expect.stringMatching(/[A-Z]/),
         ]);

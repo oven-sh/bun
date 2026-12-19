@@ -4222,50 +4222,87 @@ describe.concurrent("bundler", () => {
     });
   }
   for (const format of ["esm", "iife", "cjs"] as const) {
-    itBundled(`default/RenamedFunctionInCaseBesideItsNewName-${format}`, {
-      files: {
-        "/entry.js": /* js */ `
-          import { pick as other } from "./other.js";
-          const functions = [
-            function () { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
-            function () { switch (1) { default: function pick() {} class pick2 {} return [typeof pick2, other()]; } },
-            function () {
-              switch (1) { default: function pick() {} }
-              switch (1) { default: function pick() {} const pick2 = 1; return [pick2, other()]; }
-            },
-            function (pick) { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
-            function () { let pick; switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
-            function () { { let pick2 = 1; switch (1) { default: function pick() {} return [pick2, other()]; } } },
-          ];
-          console.log(functions.map(f => f().join()).join(" "));
-        `,
-        "/other.js": `export function pick() { return "other"; }`,
-      },
-      format,
-      run: { stdout: "1,other function,other 1,other 1,other 1,other 1,other" },
-    });
-    itBundled(`default/RenamedGeneratorInCaseBesideFunction-${format}`, {
-      files: {
-        "/entry.js": /* js */ `
-          import "./global.js";
-          (function f22(f2) {
-            return {
-              run() {
-                switch (1) {
-                  default:
-                    function f22() {}
-                    function* f2() {}
-                    console.log(f2.constructor.name);
-                }
+    for (const minifyIdentifiers of [false, true]) {
+      const suffix = minifyIdentifiers ? "-minified" : "";
+      itBundled(`default/RenamedFunctionInCaseBesideItsNewName-${format}${suffix}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import { pick as other } from "./other.js";
+            const functions = [
+              function () { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+              function () { switch (1) { default: function pick() {} class pick2 {} return [typeof pick2, other()]; } },
+              function () {
+                switch (1) { default: function pick() {} }
+                switch (1) { default: function pick() {} const pick2 = 1; return [pick2, other()]; }
               },
-            };
-          })().run();
-        `,
-        "/global.js": `console.log(typeof f2);`,
-      },
-      format,
-      run: { stdout: "undefined\nGeneratorFunction" },
-    });
+              function (pick) { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+              function () { let pick; switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+              function () { { let pick2 = 1; switch (1) { default: function pick() {} return [pick2, other()]; } } },
+            ];
+            console.log(functions.map(f => f().join()).join(" "));
+          `,
+          "/other.js": `export function pick() { return "other"; }`,
+        },
+        format,
+        minifyIdentifiers,
+        run: { stdout: "1,other function,other 1,other 1,other 1,other 1,other" },
+      });
+      itBundled(`default/RenamedGeneratorInCaseBesideFunction-${format}${suffix}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import "./global.js";
+            (function f22(f2) {
+              return {
+                run() {
+                  switch (1) {
+                    default:
+                      function f22() {}
+                      function* f2() {}
+                      console.log(f2.constructor.name);
+                  }
+                },
+              };
+            })().run();
+          `,
+          "/global.js": `console.log(typeof f2);`,
+        },
+        format,
+        minifyIdentifiers,
+        run: { stdout: "undefined\nGeneratorFunction" },
+      });
+    }
+    for (const minifySyntax of [false, true]) {
+      // The getter assigns the variable, so the second property is one of another object.
+      itBundled(`default/AssignedFunctionInCase-${format}${minifySyntax ? "-minified" : ""}`, {
+        files: {
+          "/entry.js": /* js */ `
+            function parameter(f) {
+              switch (1) {
+                default:
+                  function f() {}
+                  f = { get x() { f = { y: 2 }; return 1; }, y: 3 };
+                  const a = f.x, b = f.y;
+                  return [a, b].join();
+              }
+            }
+            function twoSwitches() {
+              switch (1) { default: function f() {} }
+              switch (1) {
+                default:
+                  function f() {}
+                  f = { get x() { f = { y: 2 }; return 1; }, y: 3 };
+                  const a = f.x, b = f.y;
+                  return [a, b].join();
+              }
+            }
+            console.log(parameter(), twoSwitches());
+          `,
+        },
+        format,
+        minifySyntax,
+        run: { stdout: "1,2 1,2" },
+      });
+    }
   }
   itBundled("default/MinifyArguments", {
     files: {

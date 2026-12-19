@@ -55,7 +55,18 @@ function Worker(this: ClusterWorker, options?: { id?: number; state?: string; pr
       if ((code as NodeJS.ErrnoException | undefined)?.code === "EPIPE" && this.listenerCount("error") === 0) return;
       this.emit("error", code, signal);
     });
-    workerProcess.on("message", (message: unknown, handle: unknown) => this.emit("message", message, handle));
+    const forward = (message: unknown, handle: unknown) => this.emit("message", message, handle);
+    if (workerProcess !== (process as unknown)) {
+      workerProcess.on("message", forward);
+    } else {
+      // What arrives on the channel of a worker waits for the first listener of the program. This one comes with the first of `cluster.worker`.
+      const onNewListener = (name: string | symbol) => {
+        if (name !== "message") return;
+        this.removeListener("newListener", onNewListener);
+        workerProcess.on("message", forward);
+      };
+      this.on("newListener", onNewListener);
+    }
   }
 }
 $toClass(Worker, "Worker", EventEmitter);

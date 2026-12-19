@@ -288,6 +288,7 @@ pub struct VirtualMachine {
     /// does not count). What is still pending on the entry promise after that
     /// is a top-level await.
     pub entry_evaluation_started: Cell<bool>,
+    pub cluster_worker: Cell<ClusterWorker>,
 
     pub(crate) had_errors: Cell<bool>,
 
@@ -775,10 +776,14 @@ impl ExitHandler {
     pub(crate) extern "C" fn Bun__VM__entryEvaluationStarted(vm: &VirtualMachine) -> bool {
         vm.entry_evaluation_started.get()
             || (vm.worker.get().is_none()
-                && !vm
-                    .pending_ipc
-                    .get()
-                    .is_some_and(|ipc| ipc.of_cluster_worker))
+                && match vm.cluster_worker.get() {
+                    ClusterWorker::No => true,
+                    ClusterWorker::HoldsReads => false,
+                    // The program opened the channel itself, so nothing waits for the entry point.
+                    ClusterWorker::Started | ClusterWorker::Running => {
+                        vm.pending_ipc.get().is_none()
+                    }
+                })
     }
 
     /// The module-registry key of the current entry load's root: the
@@ -2851,6 +2856,7 @@ impl VirtualMachine {
             source_mappings: Default::default(),
             has_loaded: Cell::new(false),
             entry_evaluation_started: Cell::new(false),
+            cluster_worker: Cell::new(ClusterWorker::No),
             had_errors: Cell::new(false),
             runs_macros: Cell::new(false),
             macros: JsCell::default(),
@@ -3094,6 +3100,13 @@ impl VirtualMachine {
             crate::cpp::Bun__preExecutionBootstrap(self.global());
         } else if needs_pre_execution {
             crate::cpp::Bun__applyStackTraceLimitOption(self.global());
+        }
+        if self.set_up_cluster_worker(ClusterWorker::HoldsReads) {
+            // `delete process.env.NODE_UNIQUE_ID` does not reach the map that `Bun.spawn()` copies for a child.
+            // SAFETY: no Worker exists before the entry point, so nothing else reads the loader's map.
+            unsafe { self.transpiler.env_mut() }
+                .map
+                .remove(b"NODE_UNIQUE_ID");
         }
 
         if matches!(
@@ -3497,8 +3510,19 @@ impl IpcMode {
 pub struct PendingIpc {
     pub fd: bun_sys::Fd,
     pub mode: IpcMode,
-    /// The primary waits for this side to close it, so it opens when the entry point starts to run.
-    pub of_cluster_worker: bool,
+}
+
+/// What the main thread of a process that `cluster.fork()` started has done with its channel.
+/// The primary waits for a worker to close the channel, so it is open when the entry point starts to run at the latest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClusterWorker {
+    No,
+    /// No entry point has loaded yet.
+    Started,
+    /// `cluster._setupWorker()` has run and sent 'online'. Nothing is read from the channel until the
+    /// entry point starts to evaluate or the program listens, so no message runs JS before the program does.
+    HoldsReads,
+    Running,
 }
 
 /// Caller intent for runtime module resolution.
@@ -3833,11 +3857,15 @@ impl VirtualMachine {
                     .ok()
                     .filter(|&n| n >= 0)
                 {
-                    Some(fd) => self.pending_ipc.set(Some(PendingIpc {
-                        fd: bun_sys::Fd::from_crt(fd),
-                        mode,
-                        of_cluster_worker: map.get(b"NODE_UNIQUE_ID").is_some(),
-                    })),
+                    Some(fd) => {
+                        self.pending_ipc.set(Some(PendingIpc {
+                            fd: bun_sys::Fd::from_crt(fd),
+                            mode,
+                        }));
+                        if map.get(b"NODE_UNIQUE_ID").is_some_and(|id| !id.is_empty()) {
+                            self.cluster_worker.set(ClusterWorker::Started);
+                        }
+                    }
                     None => bun_core::warn!(
                         "Failed to parse IPC channel number '{}'",
                         bstr::BStr::new(fd_s)
@@ -5082,11 +5110,29 @@ impl VirtualMachine {
         }
 
         self.ensure_debugger(true);
+        // The global of the next isolated file reads `NODE_UNIQUE_ID` again, so it stays in the loader's map.
+        self.set_up_cluster_worker(ClusterWorker::Running);
 
         if !self.disables_transpilation() {
             return (runtime_hooks().load_preloads)(self, AfterPreloads::TestFile);
         }
         self.load_test_file()
+    }
+
+    /// Node's `initializeClusterIPC()`: a worker is set up once, before the preloads and the entry point.
+    /// An executable with a compiled program may hold no worker code, so there the first user of `node:cluster` still sets it up.
+    /// Returns whether it set the worker up.
+    fn set_up_cluster_worker(&self, then: ClusterWorker) -> bool {
+        if self.cluster_worker.get() != ClusterWorker::Started {
+            return false;
+        }
+        if crate::compiled_program::compiled_program().is_some() {
+            self.cluster_worker.set(ClusterWorker::Running);
+            return false;
+        }
+        self.cluster_worker.set(then);
+        // The C++ side catches and reports any JS exception.
+        crate::cpp::Bun__setUpClusterWorker(self.global())
     }
 
     fn load_test_file(&self) -> crate::CrateResult<&JSInternalPromise> {

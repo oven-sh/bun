@@ -10,6 +10,7 @@ const onInternalMessage: (
   callback: (this: ClusterWorker, message, handle: unknown) => void,
 ) => void = $bindgen("node_cluster_binding.bind.ts", "onInternalMessageChild");
 const closeRawHandle: (fd: number) => void = $bindgen("node_cluster_binding.bind.ts", "clusterCloseHandle");
+const setChannelRef: (enabled: boolean) => void = $bindgen("node_cluster_binding.bind.ts", "setRef");
 
 const FunctionPrototype = Function.prototype;
 const ArrayPrototypeJoin = Array.prototype.join;
@@ -104,8 +105,7 @@ cluster._setupWorker = function () {
 
   cluster.worker = worker;
 
-  // make sure the process.once("disconnect") doesn't count as a ref
-  // before calling, check if the channel is refd. if it isn't, then unref it after calling process.once();
+  // This listener is not the program's first, which is what the events of the channel wait for.
   ($bindgen("node_cluster_binding.bind.ts", "channelIgnoreOneDisconnectEventListener") as () => void)();
   process.once("disconnect", () => {
     (process as { channel: unknown }).channel = null;
@@ -120,6 +120,8 @@ cluster._setupWorker = function () {
 
   onInternalMessage(worker, onmessage);
   send({ act: "online" });
+  // In Node the two listeners above keep the channel referenced, so an idle worker lives until the channel closes.
+  if (process.connected) setChannelRef(true);
 
   function onmessage(this: ClusterWorker, message, handle) {
     const ack = message.ack;

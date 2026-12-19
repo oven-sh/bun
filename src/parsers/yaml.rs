@@ -1875,18 +1875,16 @@ impl ParseResultError {
                 {
                     Some(name) => {
                         // A key can be as long as the document.
-                        let shown = name.utf8_chunks().next().map_or("", |chunk| chunk.valid());
-                        let shown = match shown.char_indices().nth(80) {
-                            Some((end, _)) => &shown[..end],
-                            None => shown,
-                        };
-                        let rest = if shown.len() < name.len() { "..." } else { "" };
+                        let end = bstr::ByteSlice::char_indices(name)
+                            .nth(80)
+                            .map_or(name.len(), |(start, _, _)| start);
+                        let rest = if end < name.len() { "..." } else { "" };
                         log.add_error_fmt(
                             Some(source),
                             pos.loc(),
                             format_args!(
                                 "Duplicate mapping key \"{}{rest}\"",
-                                bun_core::fmt::escape_control_chars(shown.as_bytes()),
+                                bun_core::fmt::escape_control_chars(&name[..end]),
                             ),
                         );
                     }

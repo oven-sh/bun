@@ -3104,6 +3104,18 @@ config:
         expect(message("? &k [a]\n: 1\n? *k\n: 2\n")).toBe("YAML Parse error: Duplicate mapping key");
       });
 
+      // What reads such a key decides what the bytes are: `parse` and a bundle give them different names.
+      test("keys with bytes that are not UTF-8 are the same key when the bytes are", () => {
+        const parse = (input: string) => YAML.parse(Buffer.from(input, "latin1"));
+        expect(() => parse("caf\xe9: 1\ncaf\xe9: 2\n")).toThrow('YAML Parse error: Duplicate mapping key "caf\ufffd"');
+        expect(() => parse("\xff: 1\n\xff: 2\n")).toThrow('YAML Parse error: Duplicate mapping key "\ufffd"');
+        const long = Buffer.alloc(400, 0xff).toString("latin1");
+        expect(() => parse(`${long}: 1\n${long}: 2\n`)).toThrow(
+          `YAML Parse error: Duplicate mapping key "${"\ufffd".repeat(80)}..."`,
+        );
+        expect(parse("caf\xe9: 1\ncaf\xe8: 2\n")).toEqual({ "caf\ufffd": 2 });
+      });
+
       // The name of such a key is known only once JavaScript converts it, after the document is parsed.
       describe("a key that is a sequence or a mapping is compared as the node it is, not by its name", () => {
         test("two that are written apart are two keys, and the last one wins", () => {

@@ -54,7 +54,7 @@ for (const [command, args, options] of [
     ["-c", 'echo $ADDED $# $(ulimit -n); [ $(cut -d" " -f6 /proc/$$/stat) = $$ ]', "", "", ""],
     { detached: true },
   ],
-  ["sh", ["-c", "(sleep .05; echo late) & ls /proc/self/fd"]],
+  ["sh", ["-c", "ls /proc/self/fd; (sleep .05; echo late) &"]],
   ["sh", ["-c", "echo file; echo extra >&4"], { stdio: ["ignore", file, "pipe", "ignore", file] }],
   ["echo a | tr a b", [], { shell: true }],
   ["tool", ["x"], { env: { PATH: "/nowhere:bin" } }],

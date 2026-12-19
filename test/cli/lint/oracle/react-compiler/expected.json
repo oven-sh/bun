@@ -4397,6 +4397,315 @@
    }
   }
  },
+ "later": {
+  "oxlint": "1.97.0",
+  "reports": {
+   "captured functions": {
+    "exit": 1,
+    "files": 8,
+    "diagnostics": {
+     "called-during-render.jsx": [
+      {
+       "code": "react(purity)",
+       "help": "`Date.now` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 12,
+          "length": 10,
+          "line": 9,
+          "offset": 221
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Date.now` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 28,
+          "length": 10,
+          "line": 16,
+          "offset": 389
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Date.now` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 34,
+          "length": 10,
+          "line": 4,
+          "offset": 113
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 23,
+          "length": 13,
+          "line": 36,
+          "offset": 842
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 23,
+          "length": 13,
+          "line": 42,
+          "offset": 984
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 23,
+          "length": 13,
+          "line": 48,
+          "offset": 1121
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 35,
+          "length": 13,
+          "line": 30,
+          "offset": 654
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 35,
+          "length": 13,
+          "line": 56,
+          "offset": 1355
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      }
+     ],
+     "later-declaration.jsx": [
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 29,
+          "length": 13,
+          "line": 35,
+          "offset": 851
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      }
+     ],
+     "order-of-walks.jsx": [
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 35,
+          "length": 13,
+          "line": 11,
+          "offset": 393
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 35,
+          "length": 13,
+          "line": 18,
+          "offset": 670
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 35,
+          "length": 13,
+          "line": 25,
+          "offset": 905
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      },
+      {
+       "code": "react(purity)",
+       "help": "`Math.random` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 35,
+          "length": 13,
+          "line": 4,
+          "offset": 116
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      }
+     ],
+     "other-rules.jsx": [
+      {
+       "code": "react(globals)",
+       "help": "Variable `picked` is declared outside of the component/hook. Reassigning this value during render is a side effect which can cause unpredictable behavior. If this variable is used in rendering, use useState instead. Otherwise, update it in an effect",
+       "labels": [
+        {
+         "label": "`picked` cannot be reassigned",
+         "span": {
+          "column": 5,
+          "length": 6,
+          "line": 19,
+          "offset": 383
+         }
+        }
+       ],
+       "message": "Cannot reassign variables declared outside of the component/hook",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/globals",
+       "severity": "error"
+      },
+      {
+       "code": "react(immutability)",
+       "help": "Modifying a variable defined outside a component or hook is not allowed. Consider using an effect",
+       "labels": [
+        {
+         "label": "value cannot be modified",
+         "span": {
+          "column": 5,
+          "length": 15,
+          "line": 45,
+          "offset": 862
+         }
+        }
+       ],
+       "message": "This value cannot be modified",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/immutability",
+       "severity": "error"
+      }
+     ],
+     "use-memo.jsx": [
+      {
+       "code": "react(purity)",
+       "help": "`performance.now` is an impure function. Calling an impure function can produce unstable results that update unpredictably when the component re-renders",
+       "labels": [
+        {
+         "label": "Cannot call impure function",
+         "span": {
+          "column": 30,
+          "length": 17,
+          "line": 7,
+          "offset": 139
+         }
+        }
+       ],
+       "message": "Cannot call impure function during render",
+       "note": "React Compiler skipped optimizing this component or hook. Additional guidance: https://react.dev/reference/eslint-plugin-react-hooks/lints/purity",
+       "severity": "error"
+      }
+     ]
+    }
+   }
+  }
+ },
  "eslint": {
   "eslint": "10.12.0",
   "plugin": "7.1.1",
@@ -4617,6 +4926,53 @@
    "useMemo-named-function.ts": [
     "react-hooks/use-memo 6:21-6:30 Error: Expected the first argument to be an inline function expression"
    ]
+  },
+  "later": {
+   "captured functions": {
+    "called-during-render.jsx": [
+     "react-hooks/purity 4:34-4:44 Error: Cannot call impure function during render",
+     "react-hooks/purity 9:12-9:22 Error: Cannot call impure function during render",
+     "react-hooks/purity 16:28-16:38 Error: Cannot call impure function during render",
+     "react-hooks/purity 30:35-30:48 Error: Cannot call impure function during render",
+     "react-hooks/purity 36:23-36:36 Error: Cannot call impure function during render",
+     "react-hooks/purity 42:23-42:36 Error: Cannot call impure function during render",
+     "react-hooks/purity 48:23-48:36 Error: Cannot call impure function during render",
+     "react-hooks/purity 56:35-56:48 Error: Cannot call impure function during render"
+    ],
+    "handlers-in-a-map.jsx": [
+     "react-hooks/purity 5:21-5:31 Error: Cannot call impure function during render",
+     "react-hooks/purity 51:41-51:58 Error: Cannot call impure function during render",
+     "react-hooks/purity 63:21-63:34 Error: Cannot call impure function during render",
+     "react-hooks/purity 79:23-79:36 Error: Cannot call impure function during render"
+    ],
+    "later-declaration.jsx": [
+     "react-hooks/purity 9:12-9:22 Error: Cannot call impure function during render",
+     "react-hooks/purity 28:45-28:58 Error: Cannot call impure function during render",
+     "react-hooks/purity 35:29-35:42 Error: Cannot call impure function during render"
+    ],
+    "order-of-walks.jsx": [
+     "react-hooks/purity 4:35-4:48 Error: Cannot call impure function during render",
+     "react-hooks/purity 11:35-11:48 Error: Cannot call impure function during render",
+     "react-hooks/purity 18:35-18:48 Error: Cannot call impure function during render",
+     "react-hooks/purity 25:35-25:48 Error: Cannot call impure function during render"
+    ],
+    "other-rules.jsx": [
+     "react-hooks/globals 6:5-6:11 Error: Cannot reassign variables declared outside of the component/hook",
+     "react-hooks/globals 19:5-19:11 Error: Cannot reassign variables declared outside of the component/hook",
+     "react-hooks/immutability 32:5-32:20 Error: This value cannot be modified",
+     "react-hooks/immutability 45:5-45:20 Error: This value cannot be modified"
+    ],
+    "use-memo.jsx": [
+     "react-hooks/purity 7:30-7:47 Error: Cannot call impure function during render"
+    ],
+    "without-a-map.jsx": [
+     "react-hooks/purity 15:46-15:56 Error: Cannot call impure function during render",
+     "react-hooks/purity 21:46-21:59 Error: Cannot call impure function during render",
+     "react-hooks/purity 28:35-28:48 Error: Cannot call impure function during render",
+     "react-hooks/purity 49:41-49:51 Error: Cannot call impure function during render",
+     "react-hooks/purity 50:40-50:53 Error: Cannot call impure function during render"
+    ]
+   }
   },
   "small": {
    "casts.tsx": {

@@ -13,6 +13,7 @@ import {
   eslintConfig,
   eslintSmall,
   type Files,
+  later,
   long,
   rc,
   small,
@@ -419,6 +420,69 @@ ${chain}
   });
 });
 
+// Where the rules don't follow oxlint ${expected.oxlint}. See `later` in oracle/react-compiler/inputs.ts.
+describe.concurrent(
+  `bun lint: a function that's only captured isn't called during render, as in oxlint ${expected.later.oxlint}`,
+  () => {
+    const files = later["captured functions"];
+    const theirs = expected.later.reports["captured functions"];
+
+    test("with an oxlint config", async () => {
+      const { diagnostics, files: linted, exit } = await report({ ".oxlintrc.json": rc(), ...files });
+      expect(diagnostics).toEqual(theirs.diagnostics);
+      // Nothing that a handler does is reported, in `picker.tsx`, `handlers-in-a-map.jsx` and `without-a-map.jsx`.
+      expect(
+        Object.fromEntries(Object.entries(diagnostics).map(([name, found]) => [name, locationsOf(found)])),
+      ).toEqual({
+        "called-during-render.jsx": [
+          ["react(purity)", 16, 28],
+          ["react(purity)", 30, 35],
+          ["react(purity)", 36, 23],
+          ["react(purity)", 4, 34],
+          ["react(purity)", 42, 23],
+          ["react(purity)", 48, 23],
+          ["react(purity)", 56, 35],
+          ["react(purity)", 9, 12],
+        ],
+        "later-declaration.jsx": [["react(purity)", 35, 29]],
+        "order-of-walks.jsx": [
+          ["react(purity)", 11, 35],
+          ["react(purity)", 18, 35],
+          ["react(purity)", 25, 35],
+          ["react(purity)", 4, 35],
+        ],
+        "other-rules.jsx": [
+          ["react(globals)", 19, 5],
+          ["react(immutability)", 45, 5],
+        ],
+        "use-memo.jsx": [["react(purity)", 7, 30]],
+      });
+      expect(linted).toBe(theirs.files);
+      expect(exit).toBe(1);
+    });
+
+    // No other tool's config decides what the rules report, so they report the same as with an oxlint config.
+    test("with only a bunfig.toml", async () => {
+      const rules = ["purity", "globals", "immutability"];
+      const { raw, stderr, exitCode, directories } = await lint(
+        { "bunfig.toml": `[lint.rules]\n${rules.map(rule => `"react-hooks/${rule}" = "error"\n`).join("")}`, ...files },
+        ["-f", "json"],
+      );
+      if (!raw.startsWith("[")) throw new Error(`No report (exit ${exitCode}): ${stderr}`);
+      const found = Object.entries(byEslintFile(JSON.parse(raw), directories)).flatMap(([name, { messages }]) =>
+        messages
+          .filter(it => it.ruleId?.startsWith("react-hooks/"))
+          .map(it => `${name}:${it.line}:${it.column} ${it.ruleId}`),
+      );
+      const reported = Object.entries(theirs.diagnostics).flatMap(([name, found]) =>
+        locationsOf(found).map(([code, line, column]) => `${name}:${line}:${column} ${code}`),
+      );
+      expect(found.sort()).toEqual(reported.map(it => it.replace(/react\((.+)\)$/, "react-hooks/$1")).sort());
+      expect(exitCode).toBe(1);
+    });
+  },
+);
+
 describe.concurrent("bun lint: how a diagnostic's labels, help and note are printed", () => {
   const files = { ".oxlintrc.json": rc(["react/set-state-in-effect"]), "a.jsx": twoLabels };
 
@@ -493,6 +557,15 @@ describe.concurrent(
       },
       slow,
     );
+
+    // The plugin reports what a handler does as done during render if something that runs during render holds the
+    // handler. oxlint doesn't since 1.91.
+    test("a function that's only captured is called during render", async () => {
+      const { files, exitCode } = await messages(later["captured functions"]);
+      expect(briefly(files)).toEqual(expected.eslint.later["captured functions"]);
+      expect(briefly(files)["handlers-in-a-map.jsx"]).toHaveLength(4);
+      expect(exitCode).toBe(1);
+    });
 
     // Matches the plugin. The report is located at the first missing dependency.
     test("missing dependencies are sorted with localeCompare", async () => {

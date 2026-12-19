@@ -377,6 +377,9 @@ describe("Bun.serve HTML manifest", () => {
         .replaceAll(/.\/index-[a-z0-9]+\.css/g, "index-[hash].css"),
     ).toMatchInlineSnapshot(`
       "PORT=99999
+      File: index-[hash].js Loader: js
+        Content-Type: text/javascript;charset=utf-8
+        Has ETag: true
       File: ./index.html Loader: html
         Content-Type: text/html;charset=utf-8
         Has ETag: true

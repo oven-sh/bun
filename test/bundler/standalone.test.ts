@@ -48,18 +48,6 @@ describe("compile --target=browser", () => {
     expect(html).not.toContain('href="');
   });
 
-  test("a page without a script has no script tag", async () => {
-    using dir = tempDir("compile-browser-no-script", {
-      "index.html": `<head><link rel="stylesheet" href="./style.css"></head><body>text</body>`,
-      "style.css": `body { color: red; }`,
-    });
-    const { outputs } = await Bun.build({ entrypoints: [`${dir}/index.html`], compile: true, target: "browser" });
-    expect(outputs.map(it => it.loader)).toEqual(["html"]);
-    const html = await outputs[0].text();
-    expect(html).toContain("color: red");
-    expect(html).not.toContain("<script");
-  });
-
   test.each([undefined, "dist"])("inlines copied files that have the same name, with outdir %p", async outdir => {
     using dir = tempDir("compile-browser-copies", {
       "index.html": `<img src="./a/logo.png"><img src="./b/logo.png">`,

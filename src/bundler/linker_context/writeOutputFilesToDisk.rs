@@ -443,9 +443,17 @@ pub(crate) fn write_output_files_to_disk(
             } else {
                 None
             },
-            referenced_css_chunks: (chunk.css_chunks.iter())
-                .map(|&i| OutputFileIndex::init(i))
-                .collect(),
+            referenced_css_chunks: match &chunk.content {
+                Content::Javascript(js) => {
+                    // `Index` is `#[repr(transparent)]` over u32.
+                    js.css_chunks
+                        .iter()
+                        .map(|&i| OutputFileIndex::init(i))
+                        .collect()
+                }
+                Content::Css(_) => Box::default(),
+                Content::Html => Box::default(),
+            },
             source_index: IndexOptional::NONE,
             bake_extra: BakeExtra::default(),
         }));

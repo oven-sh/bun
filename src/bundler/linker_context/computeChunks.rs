@@ -61,16 +61,6 @@ fn css_chunk_key<'a>(
     key
 }
 
-/// Whether one of the scripts of `page` is bundled. Those that are external or copied keep their tags.
-fn has_bundled_script(this: &LinkerContext, page: u32) -> bool {
-    let records = this.graph.ast.items_import_records()[page as usize].as_slice();
-    let loaders = this.parse_graph().input_files.items_loader();
-    records.iter().any(|record| {
-        record.source_index.is_valid()
-            && loaders[record.source_index.get() as usize].is_javascript_like()
-    })
-}
-
 #[inline(never)]
 pub(crate) fn compute_chunks<'a>(
     this: &mut LinkerContext<'_, 'a>,
@@ -89,9 +79,10 @@ pub(crate) fn compute_chunks<'a>(
 
     // Key is the hash of the CSS order. This deduplicates identical CSS files.
     let mut css_chunks: ArrayHashMap<u64, Chunk> = ArrayHashMap::new();
+    let mut js_chunks_with_css: usize = 0;
 
     // Maps entry point IDs to their index in js_chunks.values().
-    // CSS-only entry points and pages without a script skip JS chunk creation and get maxInt as sentinel.
+    // CSS-only entry points that skip JS chunk creation get maxInt as sentinel.
     let entry_point_to_js_chunk_idx: &mut [u32] =
         temp.alloc_slice_fill_copy(this.graph.entry_points.len(), u32::MAX);
 
@@ -100,7 +91,6 @@ pub(crate) fn compute_chunks<'a>(
     let entry_source_indices = this.graph.entry_points.items_source_index();
     let css_asts = &parse_graph.css_asts;
     let mut html_chunks: ArrayHashMap<&[u8], Chunk> = ArrayHashMap::new();
-    let mut pages_without_script = AutoBitSet::init_empty(this.graph.entry_points.len())?;
     let loaders = parse_graph.input_files.items_loader();
     let has_css = loaders.iter().any(|loader| loader.is_css());
     let sources = parse_graph.input_files.items_source();
@@ -148,6 +138,24 @@ pub(crate) fn compute_chunks<'a>(
         let js_chunk_key: &[u8] =
             temp.alloc_slice_copy(entry_point_chunk_bits.bytes(this.graph.entry_points.len()));
 
+        // Put this early on in this loop so that CSS-only entry points work.
+        if has_html_chunk {
+            let html_chunk_entry = html_chunks.get_or_put(js_chunk_key);
+            if !html_chunk_entry.found_existing {
+                *html_chunk_entry.value_ptr = Chunk {
+                    entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
+                    entry_bits: entry_point_chunk_bits.clone()?,
+                    content: chunk::Content::Html,
+                    flags: make_flags(
+                        false,
+                        could_be_browser_target_from_server_build
+                            && ast_targets[source_index as usize] == Target::Browser,
+                    ),
+                    ..Default::default()
+                };
+            }
+        }
+
         if css_asts[source_index as usize].is_some() {
             let order = find_imported_files_in_css_order(this, &[Index::init(source_index)]);
             let order = css_order_or_log(log, sources, order);
@@ -185,7 +193,28 @@ pub(crate) fn compute_chunks<'a>(
             continue;
         }
 
-        let mut css_chunk: Option<u32> = None;
+        // Create a chunk for the entry point here to ensure that the chunk is
+        // always generated even if the resulting file is empty
+        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key);
+        debug_assert!(!js_chunk_entry.found_existing);
+        entry_point_to_js_chunk_idx[entry_id_] =
+            u32::try_from(js_chunk_entry.index).expect("int cast");
+        *js_chunk_entry.value_ptr = Chunk {
+            entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
+            entry_bits: entry_point_chunk_bits,
+            content: chunk::Content::Javascript(chunk::JavaScriptChunk::default()),
+            flags: make_flags(
+                has_html_chunk,
+                could_be_browser_target_from_server_build
+                    && ast_targets[source_index as usize] == Target::Browser,
+            ),
+            ..Default::default()
+        };
+        js_chunk_entry.value_ptr.flags.set(
+            chunk::Flags::IS_EXECUTABLE,
+            banner_has_hashbang || !hashbangs[source_index as usize].is_empty(),
+        );
+
         if has_css {
             // If this JS entry point has an associated CSS entry point, generate it
             // now. This is essentially done by generating a virtual CSS file that
@@ -215,7 +244,12 @@ pub(crate) fn compute_chunks<'a>(
                 let css_chunk_entry =
                     css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()));
 
-                css_chunk = Some(u32::try_from(css_chunk_entry.index).expect("int cast"));
+                if let chunk::Content::Javascript(js) = &mut js_chunk_entry.value_ptr.content {
+                    js.css_chunks = Box::<[u32]>::from(
+                        &[u32::try_from(css_chunk_entry.index).expect("int cast")][..],
+                    );
+                }
+                js_chunks_with_css += 1;
 
                 if !css_chunk_entry.found_existing {
                     let mut css_files_with_parts_in_chunk: ArrayHashMap<IndexInt, ()> =
@@ -242,49 +276,6 @@ pub(crate) fn compute_chunks<'a>(
                 }
             }
         }
-
-        if has_html_chunk {
-            let page = Chunk {
-                entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
-                entry_bits: entry_point_chunk_bits.clone()?,
-                content: chunk::Content::Html,
-                css_chunks: css_chunk.into_iter().collect(),
-                flags: make_flags(
-                    false,
-                    could_be_browser_target_from_server_build
-                        && ast_targets[source_index as usize] == Target::Browser,
-                ),
-                ..Default::default()
-            };
-            html_chunks.put(js_chunk_key, page);
-            if !has_bundled_script(this, source_index) {
-                pages_without_script.set(entry_bit as usize);
-                continue;
-            }
-        }
-
-        // Create a chunk for the entry point here to ensure that the chunk is
-        // always generated even if the resulting file is empty
-        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key);
-        debug_assert!(!js_chunk_entry.found_existing);
-        entry_point_to_js_chunk_idx[entry_id_] =
-            u32::try_from(js_chunk_entry.index).expect("int cast");
-        *js_chunk_entry.value_ptr = Chunk {
-            entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
-            entry_bits: entry_point_chunk_bits,
-            content: chunk::Content::Javascript(chunk::JavaScriptChunk::default()),
-            css_chunks: css_chunk.into_iter().collect(),
-            flags: make_flags(
-                has_html_chunk,
-                could_be_browser_target_from_server_build
-                    && ast_targets[source_index as usize] == Target::Browser,
-            ),
-            ..Default::default()
-        };
-        js_chunk_entry.value_ptr.flags.set(
-            chunk::Flags::IS_EXECUTABLE,
-            banner_has_hashbang || !hashbangs[source_index as usize].is_empty(),
-        );
     }
     this.copied_css_stubs = this.find_copied_css_stubs()?;
     // With `await_classes`, this is the second time.
@@ -331,10 +322,7 @@ pub(crate) fn compute_chunks<'a>(
                     let entry_bits: &AutoBitSet = &file_entry_bits[source_index.get() as usize];
 
                     if this.graph.code_splitting {
-                        // What only pages without a script load, such as an image, has no JavaScript.
-                        let has_no_script = entry_bits.has_intersection(&pages_without_script)
-                            && entry_bits.subset_of(&pages_without_script);
-                        if has_no_script || !contributes_code.is_set(source_index.get() as usize) {
+                        if !contributes_code.is_set(source_index.get() as usize) {
                             continue;
                         }
                         let await_class = this.graph.await_class(source_index.get());
@@ -428,31 +416,26 @@ pub(crate) fn compute_chunks<'a>(
             js_chunks.count() + css_chunks.count() + html_chunks.count(),
         );
 
-        // A page has the key of its JavaScript chunk, and stands behind that.
-        let mut sorted_keys: Vec<&[u8]> = js_chunks.keys().to_vec();
-        let pages = html_chunks.keys().iter();
-        sorted_keys.extend(pages.filter(|key| js_chunks.get(*key).is_none()));
+        let mut sorted_keys = Vec::<&[u8]>::init_capacity(js_chunks.count());
+
+        sorted_keys.append_slice_assume_capacity(js_chunks.keys());
 
         // sort by entry_point_id to ensure the main entry point (id=0) comes first,
         // then by key for determinism among the rest.
         struct ChunkSortContext<'r, 'a> {
-            js_chunks: &'r ArrayHashMap<&'r [u8], Chunk<'a>>,
-            html_chunks: &'r ArrayHashMap<&'r [u8], Chunk<'a>>,
+            chunks: &'r ArrayHashMap<&'r [u8], Chunk<'a>>,
         }
 
         impl ChunkSortContext<'_, '_> {
-            fn entry_point_id(&self, key: &[u8]) -> Option<chunk::EntryPointId> {
-                let chunk = (self.js_chunks.get(&key)).or_else(|| self.html_chunks.get(&key))?;
-                Some(chunk.entry_point.entry_point_id())
-            }
-
             fn less_than(&self, a_key: &[u8], b_key: &[u8]) -> bool {
-                let Some(a_id) = self.entry_point_id(a_key) else {
+                let Some(a_chunk) = self.chunks.get(&a_key) else {
                     return true;
                 };
-                let Some(b_id) = self.entry_point_id(b_key) else {
+                let Some(b_chunk) = self.chunks.get(&b_key) else {
                     return false;
                 };
+                let a_id = a_chunk.entry_point.entry_point_id();
+                let b_id = b_chunk.entry_point.entry_point_id();
 
                 // Main entry point (id=0) always comes first
                 if a_id == 0 && b_id != 0 {
@@ -467,10 +450,7 @@ pub(crate) fn compute_chunks<'a>(
             }
         }
 
-        let ctx = ChunkSortContext {
-            js_chunks: &js_chunks,
-            html_chunks: &html_chunks,
-        };
+        let ctx = ChunkSortContext { chunks: &js_chunks };
         index_sort::sort_slice_by(&mut sorted_keys, |a, b| {
             if ctx.less_than(a, b) {
                 core::cmp::Ordering::Less
@@ -480,13 +460,28 @@ pub(crate) fn compute_chunks<'a>(
                 core::cmp::Ordering::Equal
             }
         });
+        let mut js_chunk_indices_with_css = Vec::<u32>::init_capacity(js_chunks_with_css);
         for &key in sorted_keys.slice() {
-            // `Chunk` is not `Clone`; take by index.
-            if let Some(idx) = js_chunks.get_index(&key) {
-                sorted_chunks.push(core::mem::take(&mut js_chunks.values_mut()[idx]));
+            let chunk = js_chunks.get(&key).expect("unreachable");
+
+            if let chunk::Content::Javascript(js) = &chunk.content {
+                if js.css_chunks.len() > 0 {
+                    js_chunk_indices_with_css.append_assume_capacity(sorted_chunks.len() as u32);
+                }
             }
-            if let Some(idx) = html_chunks.get_index(&key) {
-                sorted_chunks.push(core::mem::take(&mut html_chunks.values_mut()[idx]));
+
+            // `Chunk` is not `Clone`; take by index.
+            let idx = js_chunks.get_index(&key).expect("unreachable");
+            let owned = core::mem::take(&mut js_chunks.values_mut()[idx]);
+            let has_html = owned.flags.contains(chunk::Flags::HAS_HTML_CHUNK);
+            sorted_chunks.append_assume_capacity(owned);
+
+            // Attempt to order the JS HTML chunk immediately after the non-html one.
+            if has_html {
+                if let Some(html_idx) = html_chunks.get_index(&key) {
+                    let (_, html_chunk) = html_chunks.swap_remove_at(html_idx);
+                    sorted_chunks.append_assume_capacity(html_chunk);
+                }
             }
         }
 
@@ -498,20 +493,32 @@ pub(crate) fn compute_chunks<'a>(
             let remapped_css_indexes: &mut [u32] =
                 temp.alloc_slice_fill_copy(css_chunks.count(), 0u32);
 
-            let first_css_chunk = sorted_chunks.len();
-            for (sorted_index, &key) in (first_css_chunk..).zip(sorted_css_keys.iter()) {
+            // Use sorted_chunks.len as the starting index because HTML chunks
+            // may be interleaved with JS chunks, so js_chunks.count() would be
+            // incorrect when HTML entry points are present.
+            for (sorted_index, &key) in (sorted_chunks.len() as usize..).zip(sorted_css_keys.iter())
+            {
                 let index = css_chunks.get_index(&key).expect("unreachable");
                 let owned = core::mem::take(&mut css_chunks.values_mut()[index]);
                 sorted_chunks.append_assume_capacity(owned);
                 remapped_css_indexes[index] = u32::try_from(sorted_index).expect("int cast");
             }
 
-            // Point the other chunks at the final index of their CSS chunk.
-            for chunk in &mut sorted_chunks.slice_mut()[..first_css_chunk] {
-                for idx in chunk.css_chunks.iter_mut() {
-                    *idx = remapped_css_indexes[*idx as usize];
+            // Update all affected JS chunks to point at the correct CSS chunk index.
+            for &js_index in js_chunk_indices_with_css.slice() {
+                if let chunk::Content::Javascript(js) =
+                    &mut sorted_chunks.slice_mut()[js_index as usize].content
+                {
+                    for idx in js.css_chunks.iter_mut() {
+                        *idx = remapped_css_indexes[*idx as usize];
+                    }
                 }
             }
+        }
+
+        // We don't care about the order of the HTML chunks that have no JS chunks.
+        for v in html_chunks.values_mut() {
+            sorted_chunks.push(core::mem::take(v));
         }
 
         break 'sort_chunks sorted_chunks;

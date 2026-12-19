@@ -63,11 +63,6 @@ pub struct Chunk<'a> {
     /// For code splitting
     pub(crate) cross_chunk_imports: Vec<ChunkImport>,
 
-    /// The CSS chunks of an entry point, which its JavaScript chunk and the HTML chunk of a page have. Currently zero or one.
-    ///
-    /// Mutated while sorting chunks in `computeChunks`
-    pub(crate) css_chunks: Box<[u32]>,
-
     pub content: Content<'a>,
 
     pub entry_point: EntryPoint,
@@ -106,7 +101,6 @@ impl Default for Chunk<'_> {
             final_rel_path: Box::default(),
             template: PathTemplate::default(),
             cross_chunk_imports: Vec::new(),
-            css_chunks: Box::default(),
             content: Content::default(),
             entry_point: EntryPoint::default(),
             final_output_size: 0,
@@ -202,8 +196,32 @@ impl<'a> Chunk<'a> {
         &self,
         chunks: &'c [Chunk<'a>],
     ) -> Option<&'c Chunk<'a>> {
-        let css_chunk = *self.css_chunks.first()?;
-        chunks.get(css_chunk as usize)
+        // Look up the CSS chunk via the JS chunk's css_chunks indices.
+        // This correctly handles deduplicated CSS chunks that are shared
+        // across multiple HTML entry points (see issue #23668).
+        let entry_point_id = self.entry_point.entry_point_id();
+        for other in chunks.iter() {
+            if let Content::Javascript(js) = &other.content {
+                if other.entry_point.is_entry_point()
+                    && other.entry_point.entry_point_id() == entry_point_id
+                {
+                    if let Some(&css_idx) = js.css_chunks.first() {
+                        return Some(&chunks[css_idx as usize]);
+                    }
+                    break;
+                }
+            }
+        }
+        // Fallback: match by entry_point_id for cases without a JS chunk.
+        for other in chunks.iter() {
+            if matches!(other.content, Content::Css(_))
+                && other.entry_point.is_entry_point()
+                && other.entry_point.entry_point_id() == entry_point_id
+            {
+                return Some(other);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -991,6 +1009,13 @@ pub struct JavaScriptChunk {
     pub(crate) imports_from_other_chunks: ImportsFromOtherChunks,
     pub(crate) cross_chunk_prefix_stmts: Vec<Stmt>,
     pub(crate) cross_chunk_suffix_stmts: Vec<Stmt>,
+
+    /// Indexes to CSS chunks. Currently this will only ever be zero or one
+    /// items long, but smarter css chunking will allow multiple js entry points
+    /// share a css file, or have an entry point contain multiple css files.
+    ///
+    /// Mutated while sorting chunks in `computeChunks`
+    pub(crate) css_chunks: Box<[u32]>,
 
     /// Serialized ModuleInfo for ESM bytecode (--compile --bytecode --format=esm)
     pub(crate) module_info_bytes: Option<Box<[u8]>>,

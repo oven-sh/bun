@@ -321,8 +321,10 @@ fn output_for_chunk<'c>(
             .collect();
         output.entry_point = input_path(c, source_index);
     }
-    let css_chunk = (chunk.css_chunks.first()).and_then(|&i| chunks.get(i as usize));
-    output.css_bundle = css_chunk.map(|chunk| &*chunk.final_rel_path);
+    if let ChunkContent::Javascript(js) = &chunk.content {
+        let css_chunk = js.css_chunks.first().and_then(|&i| chunks.get(i as usize));
+        output.css_bundle = css_chunk.map(|chunk| &*chunk.final_rel_path);
+    }
     Ok(output)
 }
 

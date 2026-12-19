@@ -129,6 +129,9 @@ most members of `Bun`, and most invalid arguments. The library differs from Bun 
 - A static `Bun.serve` sends a fetched body in chunks, and keeps the 206 of one that `fetch` has decoded. It refuses an empty `Transfer-Encoding`, and skips empty lines before a request.
 - `node:http2` and Bun's own `ws` are the engine's. They use a function that the program stores in `dns.lookup`, `net.connect`, `tls.connect` or `tls.createSecureContext`.
   **No other change to those modules reaches them**, such as to `net.Socket.prototype.connect`, and none to `https.request`. So a restriction that is made in that way does not hold for them.
+- A body or the output of a child that is collected whole throws a `RangeError` when the heap is nearly full, and `zlib` fails with `Z_MEM_ERROR`. If the program collects the chunks itself, a full heap ends the process.
+- A server's `new tls.TLSSocket(socket)` removes the `data` and `readable` listeners that `socket` has. One that is added later hears the encrypted bytes, and so do all after `server.emit("connection", socket)`.
+- A property such as `get`, `value` or `length` on `Object.prototype` makes calls of the library throw. One that is defined there as not enumerable may be taken for an option.
 - `crypto.sign` and `crypto.verify` ignore an option such as `padding` if it is not enumerable, or is stored on a `KeyObject` itself.
 - `WebSocket` has no `handshake` event, and `ws:` offers no compression on the loopback. `Bun.serve` has no error page there, and an error in its handler leaves the exit code alone.
 - There are no entries for `PerformanceObserver`, no trace events and no domains for sockets. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.

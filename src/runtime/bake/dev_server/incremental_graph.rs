@@ -745,8 +745,9 @@ impl DevServer {
             {
                 result.client_components_removed.push(file_index);
                 let key = &graph.bundled_files.keys()[file_index.get() as usize];
+                let key_loader = graph.bundled_files.key_loader_at(file_index.get() as usize);
                 let client = &mut self.graphs.client;
-                if let Some(client_index) = client.get_file_index(key) {
+                if let Some(client_index) = client.get_file_index(key, key_loader) {
                     let i = client_index.get() as usize;
                     if client.edge_lists[i].first_dep.is_some() {
                         // Another client component imports it.
@@ -911,13 +912,16 @@ impl DevServer {
             return;
         };
         let Graphs { client, server, .. } = &mut self.graphs;
-        let (keys, files) = (client.bundled_files.keys(), client.bundled_files.values());
+        let table = &client.bundled_files;
+        let (keys, files) = (table.keys(), table.values());
         let mut chunk_len = client.current_chunk_len;
         client.current_chunk_parts.retain(|index| {
-            let (key, file) = (&keys[index.get() as usize], &files[index.get() as usize]);
+            let i = index.get() as usize;
+            let (key, file) = (&keys[i], &files[i]);
             let changed_on_server_only = !file.code_changed
                 && framework.client_page_server_exports(key).is_some()
-                && (server.bundled_files.get(key)).is_some_and(|file| file.code_changed);
+                && (server.bundled_files.get(key, table.key_loader_at(i)))
+                    .is_some_and(|file| file.code_changed);
             if changed_on_server_only {
                 chunk_len -= file.content.js_code().map_or(0, <[u8]>::len);
             }
@@ -1371,7 +1375,8 @@ impl Graphs {
         };
         if is_hmr_root {
             let key = &self.client.bundled_files.keys()[file_index.get() as usize];
-            if let Some(index) = self.server.get_file_index(key) {
+            let key_loader = self.client.bundled_files.key_loader_at(file_index.get() as usize);
+            if let Some(index) = self.server.get_file_index(key, key_loader) {
                 self.trace_dependencies(index, gts, goal, index);
             }
         } else if let Some(route_bundle_index) = html_rbi {
@@ -1442,7 +1447,8 @@ impl Graphs {
         };
         if is_scb || kind == FileKind::Css {
             let key = &self.server.bundled_files.keys()[file_index.get() as usize];
-            if let Some(index) = self.client.get_file_index(key) {
+            let key_loader = self.server.bundled_files.key_loader_at(file_index.get() as usize);
+            if let Some(index) = self.client.get_file_index(key, key_loader) {
                 self.trace_imports(index, gts, goal);
             }
 

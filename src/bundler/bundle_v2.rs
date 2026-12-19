@@ -3877,6 +3877,7 @@ pub mod bv2_impl {
             &mut self,
             data: crate::ServerComponentParseTask::Data<'a>,
             source_without_index: bun_ast::Source<'a>,
+            key_loader: Option<Loader>,
         ) -> Result<IndexInt, AllocError> {
             let mut new_source = source_without_index;
             let source_index = u32::try_from(self.graph.input_files.len()).expect("int cast");
@@ -3892,6 +3893,7 @@ pub mod bv2_impl {
                 source: new_source,
                 loader: Loader::Js,
                 side_effects: bun_ast::SideEffects::HasSideEffects,
+                key_loader,
                 ..Default::default()
             })?;
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
@@ -5790,6 +5792,26 @@ pub mod bv2_impl {
             )
         }
 
+        /// `path_with_pretty_initialized` for the dev server, where `pretty` is the id of the
+        /// module: with a key it ends in the type, as in `d.json with { type: 'text' }`.
+        pub(crate) fn dev_server_module_path(
+            &self,
+            path: &Fs::Path<'_>,
+            target: options::Target,
+            key_loader: Option<Loader>,
+        ) -> Result<Fs::Path<'a>, Error> {
+            let mut path = self.path_with_pretty_initialized(path, target)?;
+            if let Some(loader) = key_loader
+                && self.dev_server.is_some()
+            {
+                let suffix = path.ignored_suffix();
+                let mut pretty: Vec<u8> = path.pretty[..path.pretty.len() - suffix.len()].to_vec();
+                pretty.extend_from_slice(&Self::pretty_path_ending(loader, suffix));
+                path.pretty = self.graph.heap.alloc_slice_copy(&pretty);
+            }
+            Ok(path)
+        }
+
         fn reserve_source_indexes_for_bake(&mut self) -> Result<(), Error> {
             let Some(fw) = &self.framework else {
                 return Ok(());
@@ -7648,6 +7670,9 @@ pub mod bv2_impl {
                         let tsconfig_options = *tsconfig_options;
                         let source_key_loader =
                             this.graph.input_files.items_key_loader()[result_source_index];
+                        // Bun.build keeps the rows and the ids of the copies as they are.
+                        let copy_key_loader =
+                            source_key_loader.filter(|_| this.dev_server.is_some());
 
                         let (reference_source_index, ssr_index) = if separate_ssr_graph {
                             // Enqueue two files, one in server graph, one in ssr graph.
@@ -7664,6 +7689,7 @@ pub mod bv2_impl {
                                         },
                                     ),
                                     scb_source,
+                                    copy_key_loader,
                                 )
                                 .expect("oom");
 
@@ -7674,9 +7700,10 @@ pub mod bv2_impl {
                             // `fs_path_from_logger`/`fs_path_to_logger` until the
                             // three `Path` mirrors unify.
                             ssr_source.path = this
-                                .path_with_pretty_initialized(
+                                .dev_server_module_path(
                                     &ssr_source.path,
                                     Target::ServerComponentsSsr,
+                                    copy_key_loader,
                                 )
                                 .expect("oom");
                             let ssr_index = this
@@ -7697,7 +7724,11 @@ pub mod bv2_impl {
                                 this.graph.input_files.items_source()[result_source_index].clone();
                             let server_target = this.transpiler.options.target;
                             server_source.path = this
-                                .path_with_pretty_initialized(&server_source.path, server_target)
+                                .dev_server_module_path(
+                                    &server_source.path,
+                                    server_target,
+                                    copy_key_loader,
+                                )
                                 .expect("oom");
                             let server_index = this
                                 .enqueue_parse_task2(

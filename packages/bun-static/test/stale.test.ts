@@ -17,9 +17,8 @@ function liveWords(...lines: string[]) {
   const words = [...Array(live[0] >> 2).keys()].filter(word => !isSave(word));
   return [...live].filter((_, n) => n && n % 2 === 0).map(bits => words.filter(word => (bits >> word) & 1).length);
 }
-const hasTables = hasTier && liveWords("Parameters", "Slot 8", "Call v 1 2", "Oops").length > 0;
 
-describe.concurrent.skipIf(!hasTables)("stale words", () => {
+describe.concurrent.skipIf(!hasTier)("stale words", () => {
   test("a list is needed from its first store to its last call, and any other slot always", () => {
     const around = (slot: string, ...more: string[]) =>
       liveWords(

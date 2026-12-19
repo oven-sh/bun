@@ -1,3 +1,4 @@
+// clang-format off
 // Finds the words of the stack that generated code will not read again. Such a word may last as long as its frame,
 // and from a cell that has left a linked queue it would keep all that has been added since.
 

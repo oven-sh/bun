@@ -8,8 +8,8 @@ import { ACTIONS, CALLBACK, frameName, NOWHERE, placeAt, positionOf } from "./pl
 import { RUNTIME } from "./runtime";
 import { isCoroutine, type Fn } from "./scope";
 import type { Snapshot } from "./snapshot";
-import type { SystemLibrary } from "./system";
 import { LiveTable, packLive, readUnlinked, type Unlinked } from "./stale";
+import type { SystemLibrary } from "./system";
 
 /** As in frames.h. */
 export const [MODULE, CONSTRUCTS, BUILTIN, WRITTEN_IN_JS, MAKES_TRACE, UNSEEN, ACCESSOR, DERIVED, RESUMES, TRACKED] = [

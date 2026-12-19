@@ -187,8 +187,7 @@ pub(crate) fn find_imported_parts_in_js_order(
         Vec::new()
     };
 
-    let early_external_imports =
-        find_early_external_imports(this, chunk, &parts_in_chunk_order, &order.entered)?;
+    let early_external_imports = find_early_external_imports(this, chunk, &parts_in_chunk_order)?;
 
     match &mut chunk.content {
         chunk::Content::Javascript(js) => {

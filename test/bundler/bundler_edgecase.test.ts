@@ -4528,6 +4528,7 @@ describe("bundler", () => {
   });
   for (const [name, { imports, ...options }] of Object.entries<{
     files: Record<string, string>;
+    entryPoints?: string[];
     imports?: string[];
     splitting?: boolean;
     treeShaking?: boolean;
@@ -4551,14 +4552,77 @@ describe("bundler", () => {
         "/model.js": `import "db";`,
       },
     },
-    RequiredFileInSharedChunk: {
+    SeveralLazyFiles: {
       files: {
-        "/entry.js": `import "./shared.js"; import("./lazy.js");`,
-        "/lazy.js": `import "./shared.js";`,
-        "/shared.js": `import "env"; require("./model.js");`,
+        "/entry.js": `import "env"; import("./a.js"); import("./b.js");`,
+        "/a.js": `import "db";`,
+        "/b.js": `import "db";`,
+      },
+    },
+    OneLazyFileAtATime: {
+      files: {
+        "/entry.js": `import "./util.js"; import("./util.js"); import("./boot.js"); import("./boot.js");`,
+        "/util.js": `globalThis.util = 1;`,
+        "/boot.js": `import("./lazy.js");`,
+        "/lazy.js": `import "env"; import "./model.js";`,
+        "/model.js": `import "db";`,
+      },
+    },
+    LazyFileOfOtherEntry: {
+      files: {
+        "/entry.js": `import { x } from "lib"; x(); import("./lazy.js");`,
+        "/other.js": `import { y } from "lib"; y();`,
+        "/lazy.js": `import "env"; import "./model.js";`,
+        "/model.js": `import "db";`,
+        "/node_modules/lib/package.json": `{ "name": "lib", "sideEffects": false }`,
+        "/node_modules/lib/index.js": `export * from "./x.js"; export * from "./y.js";`,
+        "/node_modules/lib/x.js": `export const x = () => Date.now();`,
+        "/node_modules/lib/y.js": `export const y = () => import("./big.js");`,
+        "/node_modules/lib/big.js": `export default 1;`,
+      },
+      entryPoints: ["/entry.js", "/other.js"],
+    },
+    RequiredFileInLazyChunk: {
+      files: {
+        "/entry.js": `import("./lazy.js");`,
+        "/lazy.js": `import "env"; require("./model.js");`,
         "/model.js": `import "db";`,
       },
       splitting: true,
+    },
+    SharedChunkOfLazyFiles: {
+      files: {
+        "/entry.js": `export function open() { import("./admin.js"); } await import("./app.js");`,
+        "/admin.js": `import "./model.js"; import "./setup.cjs";`,
+        "/app.js": `import "./setup.cjs"; import "./model.js";`,
+        "/model.js": `import "db";`,
+        "/setup.cjs": `require("./env.js");`,
+        "/env.js": `import "env";`,
+      },
+      splitting: true,
+    },
+    SharedChunkBelowExternal: {
+      files: {
+        "/entry.js": `import "env"; import "./shared.js"; import("./lazy.js");`,
+        "/lazy.js": `import "./shared.js";`,
+        "/shared.js": `import "db"; globalThis.open = () => require("./admin.js");`,
+        "/admin.js": `import "env";`,
+      },
+      splitting: true,
+    },
+    RequiredExternal: {
+      files: {
+        "/entry.js": `import "./setup.cjs"; import "db"; import("./lazy.js");`,
+        "/setup.cjs": `require("env");`,
+        "/lazy.js": `import "env";`,
+      },
+    },
+    LazyExternal: {
+      files: {
+        "/entry.js": `await import("env"); await import("./app.js");`,
+        "/app.js": `import "db"; import "./config.js";`,
+        "/config.js": `import "env";`,
+      },
     },
     RequiredFileThatRunsFirst: {
       files: {
@@ -4596,6 +4660,31 @@ describe("bundler", () => {
         "/model.js": `import "db";`,
       },
       imports: ["env", "db"],
+    },
+    UnloadedLazyFile: {
+      files: {
+        "/entry.js": `export function open() { import("./admin.js"); } await import("./app.js");`,
+        "/admin.js": `import "db"; import "./app.js";`,
+        "/app.js": `import "env"; import "db";`,
+      },
+    },
+    LazyFileBehindUncalledRequire: {
+      files: {
+        "/entry.js": `export function open() { require("./menu.js"); } import("./app.js");`,
+        "/menu.js": `import("./admin.js");`,
+        "/admin.js": `import "db"; import "./app.js";`,
+        "/app.js": `import "env"; import "db";`,
+      },
+    },
+    UncalledRequireOfSharedChunk: {
+      files: {
+        "/entry.js": `import "./menu.js"; import "./app.js"; import("./lazy.js");`,
+        "/menu.js": `globalThis.open = () => require("./admin.js");`,
+        "/lazy.js": `globalThis.open = () => require("./admin.js");`,
+        "/admin.js": `import "db"; import "./app.js";`,
+        "/app.js": `import "env"; import "db";`,
+      },
+      splitting: true,
     },
     Builtin: {
       files: {

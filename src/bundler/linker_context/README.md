@@ -767,7 +767,13 @@ The renamed symbols are then used during final code generation to produce output
 
 #### `findEarlyExternalImports.rs`
 
-**Purpose**: Keeps external modules in source order. Wrapped files print first in a chunk, with their external `import` statements. Where that changes the order, the chunk starts with bare imports that restore it.
+**Purpose**: Keeps external modules in source order. Wrapped files print first in a chunk, with their external `import` statements. Where that changes the order, an entry chunk starts with bare imports that restore it.
+
+The printed order stays where the source order is only known at run time:
+
+- In a shared chunk, since any of its importers can load it first
+- For the imports of a `require()`d file, and everything that prints ahead of them
+- Among the imports of several `import()` targets
 
 #### `findImportedCSSFilesInJSOrder.rs`
 

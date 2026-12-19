@@ -671,17 +671,16 @@ pub(super) fn request_from_context<'r, 'a>(
                 if !ctx.bundler_options.compile_autoload_bunfig {
                     flags |= Flags::DISABLE_AUTOLOAD_BUNFIG;
                 }
-                // Code from disk finds what it imports as under `bun run`: by the package.json and tsconfig.json files that lie there.
-                let aot = ctx.bundler_options.aot.as_ref();
-                let loads_code_from_disk = aot.is_some_and(|aot| aot.loads_code_from_disk);
-                let autoloads_tsconfig = ctx.bundler_options.compile_autoload_tsconfig;
-                if !autoloads_tsconfig.unwrap_or(loads_code_from_disk) {
+                if !ctx.bundler_options.compile_autoload_tsconfig {
                     flags |= Flags::DISABLE_AUTOLOAD_TSCONFIG;
                 }
                 // An executable compiled in place looks on the disk for a name that is put together at run time, as `bun run` does: by the package.json of the package.
-                let runs_in_place = aot.is_some_and(|aot| aot.runs_in_place);
-                let autoloads_package_json = ctx.bundler_options.compile_autoload_package_json;
-                if !autoloads_package_json.unwrap_or(loads_code_from_disk) && !runs_in_place {
+                let runs_in_place = ctx
+                    .bundler_options
+                    .aot
+                    .as_ref()
+                    .is_some_and(|aot| aot.runs_in_place);
+                if !ctx.bundler_options.compile_autoload_package_json && !runs_in_place {
                     flags |= Flags::DISABLE_AUTOLOAD_PACKAGE_JSON;
                 }
                 flags

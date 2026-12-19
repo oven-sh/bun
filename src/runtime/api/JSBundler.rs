@@ -264,10 +264,8 @@ pub(crate) mod js_bundler {
         pub(crate) assets: Vec<Box<[u8]>>,
         pub(crate) autoload_dotenv: bool,
         pub(crate) autoload_bunfig: bool,
-        /// `None`: only with `aotAllowCodeFromDisk`.
-        pub(crate) autoload_tsconfig: Option<bool>,
-        /// `None`: only with `aotAllowCodeFromDisk`.
-        pub(crate) autoload_package_json: Option<bool>,
+        pub(crate) autoload_tsconfig: bool,
+        pub(crate) autoload_package_json: bool,
         /// `compile.jitPolicy`: the tier-up threshold scale the executable starts with (1 = normal JIT policy).
         pub(crate) jit_policy: f32,
         /// `compile.bytecodeOrder`: payload order files, most important first.
@@ -313,8 +311,8 @@ pub(crate) mod js_bundler {
                 assets: Vec::new(),
                 autoload_dotenv: true,
                 autoload_bunfig: true,
-                autoload_tsconfig: None,
-                autoload_package_json: None,
+                autoload_tsconfig: false,
+                autoload_package_json: false,
                 jit_policy: 1.0,
                 bytecode_order: Vec::new(),
                 aot: None,
@@ -865,13 +863,13 @@ pub(crate) mod js_bundler {
             if let Some(autoload_tsconfig) =
                 object.get_boolean_loose(global_this, "autoloadTsconfig")?
             {
-                this.autoload_tsconfig = Some(autoload_tsconfig);
+                this.autoload_tsconfig = autoload_tsconfig;
             }
 
             if let Some(autoload_package_json) =
                 object.get_boolean_loose(global_this, "autoloadPackageJson")?
             {
-                this.autoload_package_json = Some(autoload_package_json);
+                this.autoload_package_json = autoload_package_json;
             }
 
             let raw = RawCompileFlags::from_js(global_this, object)?;

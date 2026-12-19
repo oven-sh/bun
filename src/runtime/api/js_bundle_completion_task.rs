@@ -523,10 +523,10 @@ impl JSBundleCompletionTask {
         if !compile_options.autoload_bunfig {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_BUNFIG;
         }
-        if compile_options.autoload_tsconfig != Some(true) {
+        if !compile_options.autoload_tsconfig {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_TSCONFIG;
         }
-        if compile_options.autoload_package_json != Some(true) {
+        if !compile_options.autoload_package_json {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
 

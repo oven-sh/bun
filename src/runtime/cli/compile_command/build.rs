@@ -22,7 +22,7 @@ use bun_resolver::compiled_program::{
 };
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
-    CompileResult, ExecutableRequest, GraphRequest, target_base_public_path, to_graph_bytes,
+    CompileResult, ExecutableRequest, Flags, GraphRequest, target_base_public_path, to_graph_bytes,
     with_graph_slices, write_executable,
 };
 use bun_standalone_graph::program_file::{self, ProgramFileRequest, is_program_file};
@@ -64,6 +64,11 @@ pub(crate) fn compile_to_executable(
     log_time_outside_stages("before the build");
     let bundler = request.bundler.take().expect("one call per request");
     let target = check_request(request)?;
+    // Code from disk finds what it imports as under `bun run`: by the package.json and tsconfig.json files that lie there.
+    if request.options.loads_code_from_disk {
+        let disabled = Flags::DISABLE_AUTOLOAD_PACKAGE_JSON | Flags::DISABLE_AUTOLOAD_TSCONFIG;
+        request.executable.flags.remove(disabled);
+    }
     let _reports_where_it_stops =
         bun_crash_handler::report_stopped_builds(bun_crash_handler::BuildDescribers {
             where_this_thread_stopped: Bun__AOT__describeWhereThisThreadStopped,

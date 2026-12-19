@@ -87,7 +87,6 @@ fn add_compile_logs(
 fn executable_destination(
     config: &JSBundlerConfig,
     compile_options: &CompileOptions,
-    aot: &AotOptions,
 ) -> Result<ExecutableDestination, CompileError> {
     let full_path = executable_path(config, compile_options);
 
@@ -133,12 +132,10 @@ fn executable_destination(
     if !compile_options.autoload_bunfig {
         flags |= StandaloneFlags::DISABLE_AUTOLOAD_BUNFIG;
     }
-    // Code from disk finds what it imports as under `bun run`: by the package.json and tsconfig.json files that lie there.
-    let autoloads = |asked: Option<bool>| asked.unwrap_or(aot.loads_code_from_disk);
-    if !autoloads(compile_options.autoload_tsconfig) {
+    if !compile_options.autoload_tsconfig {
         flags |= StandaloneFlags::DISABLE_AUTOLOAD_TSCONFIG;
     }
-    if !autoloads(compile_options.autoload_package_json) {
+    if !compile_options.autoload_package_json {
         flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
     }
 
@@ -174,7 +171,7 @@ pub(super) fn compile(
     entry_points: &[&[u8]],
     bundler: BundlerInputs<'_>,
 ) -> Result<CompiledExecutable, CompileError> {
-    let destination = executable_destination(config, compile_options, aot)?;
+    let destination = executable_destination(config, compile_options)?;
     let (log, env) = (bundler.transpiler.log(), bundler.transpiler.env);
 
     // Without an output directory a metafile is handed to the caller and not written.

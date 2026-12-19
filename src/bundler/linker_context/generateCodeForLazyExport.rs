@@ -247,8 +247,14 @@ pub(crate) fn generate_code_for_lazy_export(
                     let alias: &[u8] = key_str.flattened(alloc).string(alloc);
 
                     // Unlike esbuild, not always: a split `import("./en.json")` would have every key twice.
-                    let local_name = if js_lexer::is_identifier(alias) {
-                        alias
+                    let local_name: &[u8] = if js_lexer::is_identifier(alias) {
+                        match alias {
+                            // An ES module cannot declare these, and the renamer does not reserve them.
+                            b"arguments" => b"_arguments",
+                            b"await" => b"_await",
+                            b"eval" => b"_eval",
+                            _ => alias,
+                        }
                     } else if this.graph.meta.items_flags()[source_index as usize].needs_string_exports
                         // An export name cannot have a lone surrogate.
                         && key_str.eql_bytes(alias)

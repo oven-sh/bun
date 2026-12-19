@@ -181,7 +181,10 @@ pub(crate) fn scan_imports_and_exports(
                 if let Some(record) = ast.import_records[id].as_slice().get(star as usize)
                     && record.source_index.is_valid()
                 {
-                    dyn_ref_aliases[record.source_index.get() as usize].merge_all();
+                    let other = record.source_index.get() as usize;
+                    dyn_ref_aliases[other].merge_all();
+                    meta.flags[other].needs_string_exports |=
+                        ast.flags[other].contains(AstFlags::HAS_LAZY_EXPORT);
                 }
             }
 
@@ -512,19 +515,24 @@ pub(crate) fn scan_imports_and_exports(
         {
             let mut export_star_ctx: Option<ExportStarContext> = None;
             let _trace = perf::trace("Bundler.ResolveExportStarStatements");
+
+            // Expression-style loaders defer code generation until linking. Code
+            // generation is done here because at this point we know that the
+            // "ExportsKind" field has its final value and will not be changed.
+            // In a cycle, an export star can reach a file that comes later.
+            for source_index in &reachable {
+                let id = source_index.get();
+                if this.graph.ast.items_flags()[id as usize].contains(AstFlags::HAS_LAZY_EXPORT) {
+                    this.generate_code_for_lazy_export(log, id)?;
+                }
+            }
+
             for source_index_ in &reachable {
                 let source_index = source_index_.get();
                 let id = source_index as usize;
                 let exports_ref = this.graph.ast.items_exports_ref()[id];
                 let has_export_stars =
                     this.graph.ast.items_export_star_import_records()[id].len() > 0;
-
-                // Expression-style loaders defer code generation until linking. Code
-                // generation is done here because at this point we know that the
-                // "ExportsKind" field has its final value and will not be changed.
-                if this.graph.ast.items_flags()[id].contains(AstFlags::HAS_LAZY_EXPORT) {
-                    this.generate_code_for_lazy_export(log, id as u32)?;
-                }
 
                 // Propagate exports for export star statements
                 if has_export_stars {
@@ -1780,7 +1788,8 @@ impl ExportStarContext {
         let exports_kind = graph.ast.items_exports_kind();
         let ast_flags = graph.ast.items_flags();
         let meta = graph.meta.split_mut();
-        let resolved_exports = &mut meta.resolved_exports[source_index as usize];
+        let mut resolved_exports =
+            core::mem::take(&mut meta.resolved_exports[source_index as usize]);
 
         let mut initialized_by: Option<Dependency> = None;
 
@@ -1839,9 +1848,16 @@ impl ExportStarContext {
             }
 
             let exports = &named_exports[other_id];
-            'next_export: for (alias, &name) in exports.keys().iter().zip(exports.values()) {
+            let parsed = (exports.keys().iter().zip(exports.values()))
+                .map(|(alias, it)| (&alias[..], it.ref_, it.alias_loc));
+            // The exports of a JSON file or the like are made by the linker, and are not in its AST.
+            let generated = (ast_flags[other_id].contains(AstFlags::HAS_LAZY_EXPORT))
+                .then_some(&meta.resolved_exports[other_id])
+                .into_iter()
+                .flat_map(|exports| exports.keys().iter().zip(exports.values()))
+                .map(|(alias, it)| (&alias[..], it.data.import_ref, it.data.name_loc));
+            'next_export: for (alias_slice, import_ref, name_loc) in parsed.chain(generated) {
                 // ES6 export star statements ignore exports named "default"
-                let alias_slice: &[u8] = alias.as_ref();
                 if alias_slice == b"default" && !reexports_default {
                     continue;
                 }
@@ -1858,9 +1874,9 @@ impl ExportStarContext {
                     // Initialize the re-export
                     *gop.value_ptr = ExportData {
                         data: ImportTracker {
-                            import_ref: name.ref_,
+                            import_ref,
                             source_index: Index::source(other_source_index),
-                            name_loc: name.alias_loc,
+                            name_loc,
                         },
                         initialized_by,
                         ..Default::default()
@@ -1869,10 +1885,10 @@ impl ExportStarContext {
                     // Make sure the symbol is marked as imported so that code splitting
                     // imports it correctly if it ends up being shared with another chunk
                     meta.imports_to_bind[source_index as usize].put(
-                        name.ref_,
+                        import_ref,
                         ImportData {
                             data: ImportTracker {
-                                import_ref: name.ref_,
+                                import_ref,
                                 source_index: Index::source(other_source_index),
                                 ..Default::default()
                             },
@@ -1886,8 +1902,8 @@ impl ExportStarContext {
                         .push(ImportData {
                             data: ImportTracker {
                                 source_index: Index::source(other_source_index),
-                                import_ref: name.ref_,
-                                name_loc: name.alias_loc,
+                                import_ref,
+                                name_loc,
                             },
                             ..Default::default()
                         });
@@ -1900,6 +1916,8 @@ impl ExportStarContext {
                 self.push(other_source_index);
             }
         }
+
+        meta.resolved_exports[source_index as usize] = resolved_exports;
     }
 
     fn push(&mut self, source_index: IndexInt) {

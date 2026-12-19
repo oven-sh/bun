@@ -5,6 +5,74 @@ import { join } from "path";
 import { itBundled } from "./expectBundled";
 
 describe("bundler", async () => {
+  describe("export * from a data file", () => {
+    for (const [extension, contents] of [
+      ["json", `{ "a": [1], "b-c": 2, "default": 3, "own": 4 }`],
+      ["toml", `a = [1]\nb-c = 2\ndefault = 3\nown = 4`],
+      ["yaml", `a: [1]\nb-c: 2\ndefault: 3\nown: 4`],
+    ]) {
+      itBundled(`loader/ExportStar-${extension}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import * as ns from "./outer.js";
+            import { a } from "./outer.js";
+            import data from "./data.${extension}";
+            console.log(JSON.stringify(Object.entries(ns).sort()), a === data.a);
+          `,
+          "/outer.js": `export * from "./inner.js";`,
+          "/inner.js": `export * from "./data.${extension}"; export const own = 5;`,
+          [`/data.${extension}`]: contents,
+        },
+        run: { stdout: `[["a",[1]],["b-c",2],["own",5]] true` },
+      });
+    }
+    for (const format of ["esm", "cjs"] as const) {
+      itBundled(`loader/ExportStarInEntryPoint-${format}`, {
+        files: {
+          "/entry.js": `export * from "./data.json";`,
+          "/data.json": `{ "a": 1, "b-c": 2, "class": 3, "arguments": 4, "await": 5, "eval": 6 }`,
+        },
+        format,
+        runtimeFiles: { "/test.js": `console.log(JSON.stringify(Object.entries(require("./out.js")).sort()));` },
+        run: { file: "/test.js", stdout: `[["a",1],["arguments",4],["await",5],["b-c",2],["class",3],["eval",6]]` },
+      });
+    }
+    for (const splitting of [false, true]) {
+      itBundled(`loader/ExportStarInLazyModule${splitting ? "-splitting" : ""}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import { a } from "./data.json";
+            import("./star.js").then(ns => console.log(JSON.stringify(Object.entries(ns).sort()), ns.a === a));
+          `,
+          "/star.js": `export * from "./data.json";`,
+          "/data.json": `{ "a": [1], "b": 2 }`,
+        },
+        splitting,
+        outdir: "/out",
+        run: { file: "/out/entry.js", stdout: `[["a",[1]],["b",2]] true` },
+      });
+    }
+    itBundled("loader/ExportStarInCycle", {
+      files: {
+        "/entry.js": `import "./first.js"; import { a } from "./second.js"; console.log(a);`,
+        "/first.js": `export * from "./second.js"; export * from "./data.json";`,
+        "/second.js": `export * from "./first.js";`,
+        "/data.json": `{ "a": 1, "unused": "REMOVE" }`,
+      },
+      dce: true,
+      run: { stdout: "1" },
+    });
+    itBundled("loader/ExportStarLeavesOutAmbiguousKey", {
+      files: {
+        "/entry.js": `import * as ns from "./star.js"; console.log(Object.keys(ns).sort().join());`,
+        "/star.js": `export * from "./a.json"; export * from "./b.js"; export * from "./array.json";`,
+        "/a.json": `{ "a": 1, "both": 1 }`,
+        "/b.js": `export const b = 2, both = 2;`,
+        "/array.json": `[1]`,
+      },
+      run: { stdout: "a,b" },
+    });
+  });
   for (let target of ["bun", "node"] as const) {
     describe(`${target} loader`, async () => {
       itBundled("bun/loader-yaml-file", {

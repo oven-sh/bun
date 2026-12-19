@@ -403,22 +403,10 @@ function queryCacheOfThread(handle: object, cacheOfOpener: Map<string, Statement
   return cacheOfOpener;
 }
 
-// SQLite opens paths of the disk alone. The binding of node:fs reads what an executable holds.
-function readEmbeddedDatabase(filename: string) {
-  if (!Bun.isStandaloneExecutable) return;
-  let bytes: Buffer;
-  try {
-    bytes = require("internal/fs/binding").readFileSync(filename);
-  } catch {
-    return;
-  }
-  // A database in write-ahead mode needs a file beside it. Its last checkpoint is a database of the older mode.
-  if (bytes.length > 19) {
-    if (bytes[18] === 2) bytes[18] = 1;
-    if (bytes[19] === 2) bytes[19] = 1;
-  }
-  return bytes;
-}
+const findEmbeddedFile: (path: string) => Buffer | string | undefined = $bindgen(
+  "node_fs_binding.bind.ts",
+  "findEmbeddedFile",
+);
 
 class Database implements SqliteTypes.Database {
   declare exec: Database["run"];
@@ -491,9 +479,12 @@ class Database implements SqliteTypes.Database {
     try {
       this.#handle = SQL.open(anonymous ? ":memory:" : filename, flags);
     } catch (error) {
-      const bytes = (flags & constants.SQLITE_OPEN_READONLY) !== 0 ? readEmbeddedDatabase(filename) : undefined;
-      if (bytes === undefined) throw error;
-      this.#handle = SQL.deserialize(bytes, constants.SQLITE_DESERIALIZE_READONLY);
+      const isReadOnly = (flags & constants.SQLITE_OPEN_READONLY) !== 0;
+      // SQLite opens paths of the disk alone.
+      const file = isReadOnly ? findEmbeddedFile(filename) : undefined;
+      if (file === undefined) throw error;
+      this.#handle =
+        typeof file === "string" ? SQL.open(file, flags) : SQL.deserialize(file, constants.SQLITE_DESERIALIZE_READONLY);
     }
     this.filename = filename;
   }

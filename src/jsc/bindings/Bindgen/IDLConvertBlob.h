@@ -3,6 +3,7 @@
 #include "BunIDLConvertBase.h"
 #include "blob.h"
 #include "GeneratedBlob.h"
+#include <JavaScriptCore/ThreadsEnabled.h>
 
 namespace Bun::Bindgen {
 struct IDLBlobRef : IDLRef<WebCore::BlobImpl, WebCore::BlobImplRefDerefTraits> {};
@@ -17,9 +18,13 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLBlobRef> : Bun::DefaultTry
         JSC::JSValue value,
         Ctx& ctx)
     {
-        if (auto* jsBlob = dynamicDowncast<Bun::Bindgen::Generated::JSBlob>(value))
-            return static_cast<BlobImpl*>(jsBlob->wrapped());
-        return std::nullopt;
+        auto* jsBlob = dynamicDowncast<Bun::Bindgen::Generated::JSBlob>(value);
+        if (!jsBlob)
+            return std::nullopt;
+        // The ref is used without the lock, and a write on another thread replaces the store of a file.
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return adoptRef<BlobImpl, WTF::RawPtrTraits<BlobImpl>, BlobImplRefDerefTraits>(static_cast<BlobImpl*>(Blob__snapshot(JSC::JSValue::encode(value))));
+        return static_cast<BlobImpl*>(jsBlob->wrapped());
     }
 
     template<Bun::IDLConversionContext Ctx>

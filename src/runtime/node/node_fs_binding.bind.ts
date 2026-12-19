@@ -176,6 +176,14 @@ export const readdirSync = syncFunction("readdir");
 export const readFileSync = syncFunction("readFile");
 export const statSync = syncFunction("stat");
 
+/** For a path under which the system finds no file: the bytes that the executable holds, or the path on disk that the program means. */
+export const findEmbeddedFile = b.fn({
+  args: { path: b.string.utf8 },
+  returns: b.any.returning("Buffer", "string", "undefined"),
+  capability: "js",
+  throws: true,
+});
+
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
 

@@ -1533,6 +1533,97 @@ try {
     expect(warnings(built)).toEqual(["warn TS100098 texts/own.txt", "warn TS100098 views"]);
   }, 120_000);
 
+  test.each([
+    ["all files of a folder", {}, "de.json,en.json", []],
+    [
+      "some files of a folder",
+      { "app/words/note.txt": "no data" },
+      "ENOENT",
+      ["warn TS100098 words", "warn TS100098 words"],
+    ],
+  ])(
+    "a require() of a computed name finds %s, which the program also reads",
+    async (_, more, listed, warned) => {
+      using dir = tempDir("aot-folder-of-computed-names", {
+        "app/package.json": "{}",
+        "app/words/de.json": `{ "word": "Haus" }`,
+        "app/words/en.json": `{ "word": "house" }`,
+        ...more,
+        "app/main.cjs": `const fs = require("node:fs"), path = require("node:path");
+const name = [..."ed"].reverse().join("");
+const attempt = read => {
+  try {
+    return String(read());
+  } catch (error) {
+    return error.code;
+  }
+};
+console.log(require("./words/" + name + ".json").word);
+console.log(attempt(() => fs.readdirSync(path.join(__dirname, "words")).sort()));
+console.log(attempt(() => JSON.parse(fs.readFileSync(path.join(__dirname, "words", name + ".json"), "utf8")).word));
+`,
+      });
+      const { built, compiled } = await bothWays(String(dir), "./main.cjs");
+      const read = listed === "ENOENT" ? listed : "Haus";
+      expect(compiled).toEqual({ stdout: `Haus\n${listed}\n${read}\n`, stderr: "", exitCode: 0 });
+      expect(warnings(built).filter(it => it.includes("TS100098"))).toEqual(warned);
+    },
+    120_000,
+  );
+
+  const withoutLast = "de.json,en.json,more,more/a.txt,more/deep,more/deep/b.txt";
+  test.each([
+    ["all files below it are", ["a.txt", "deep/b.txt", "deep/c.txt"], `${withoutLast},more/deep/c.txt`, []],
+    ["a file two folders below it isn't", ["a.txt", "deep/b.txt"], withoutLast, ["warn TS100098 words"]],
+  ])(
+    "a folder is listed in the executable, and %s there",
+    async (_, assets, listed, warned) => {
+      using dir = tempDir("aot-folder-with-subfolders", {
+        "app/package.json": "{}",
+        "app/words/de.json": `{ "word": "Haus" }`,
+        "app/words/en.json": `{ "word": "house" }`,
+        "app/words/more/a.txt": "a",
+        "app/words/more/deep/b.txt": "b",
+        "app/words/more/deep/c.txt": "c",
+        "app/main.cjs": `const fs = require("node:fs"), path = require("node:path");
+const listed = fs.readdirSync(path.join(__dirname, "words"), { recursive: true });
+console.log(require("./words/" + [..."ed"].reverse().join("") + ".json").word);
+console.log(listed.map(it => it.replaceAll(path.sep, "/")).sort().join());
+`,
+      });
+      const flags = assets.flatMap(it => ["--asset", `words/more/${it}`]);
+      const { plain, built, compiled } = await bothWays(String(dir), "./main.cjs", ...flags);
+      expect(plain.stdout).toBe(`Haus\n${withoutLast},more/deep/c.txt\n`);
+      expect(compiled).toEqual({ stdout: `Haus\n${listed}\n`, stderr: "", exitCode: 0 });
+      expect(warnings(built)).toEqual(warned);
+    },
+    120_000,
+  );
+
+  test("a folder beside the root isn't taken for one below it", async () => {
+    const words = { "de.json": `{ "word": "Haus" }`, "en.json": `{ "word": "house" }` };
+    using dir = tempDir("aot-folder-beside-the-root", {
+      "app/package.json": "{}",
+      "app/lib/data": words,
+      "app/web/data": words,
+      "app/web/main.cjs": `const fs = require("node:fs"), path = require("node:path");
+const name = [..."ed"].reverse().join("");
+console.log(require("./data/" + name + ".json").word, require("../lib/data/" + name + ".json").word);
+for (const folder of ["data", "../lib/data"]) {
+  try {
+    console.log(fs.readdirSync(path.join(__dirname, folder)).sort().join());
+  } catch (error) {
+    console.log(error.code);
+  }
+}
+`,
+    });
+    const { plain, built, compiled } = await bothWaysIn(String(dir), "app/web", "./main.cjs");
+    expect(plain.stdout).toBe("Haus Haus\nde.json,en.json\nde.json,en.json\n");
+    expect(compiled).toEqual({ stdout: "Haus Haus\nde.json,en.json\nENOENT\n", stderr: "", exitCode: 0 });
+    expect(warnings(built)).toEqual(["warn TS100098 ../lib/data"]);
+  }, 120_000);
+
   test.skipIf(isWindows)(
     "links and hidden files in a folder that a package lists stay out",
     async () => {

@@ -184,6 +184,8 @@ pub(crate) struct Build<'a> {
     files_of_guesses: Vec<FileId>,
     /// Those of them that failed to load, and what failed. Sorted.
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
+    /// `Code::TextIsReadDifferently`
+    files_read_differently: Vec<Diagnostic>,
     pub(crate) started_workers: StartedWorkers,
     importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
@@ -550,6 +552,7 @@ impl<'a> Build<'a> {
             adjacent_web_assembly: Vec::new(),
             files_of_guesses: Vec::new(),
             refused_guessed_files: Vec::new(),
+            files_read_differently: Vec::new(),
             started_workers: StartedWorkers::default(),
             importers: Vec::new(),
             stays_in_compiled_files: false,
@@ -596,6 +599,7 @@ impl<'a> Build<'a> {
                 build.stop_for_threads_condition()?;
                 build.stop_if_errors(Stage::BindModules)?;
                 let units = build.check_and_lower(&loaded, &bound);
+                build.report_files_read_differently(&loaded);
                 (loaded.finish_asset_reads)();
                 build.diagnostics.add_load_messages(loaded.messages);
                 build.stop_if_errors(Stage::Lower)?;
@@ -611,6 +615,18 @@ impl<'a> Build<'a> {
             self.provider.note_threads();
         }
         output
+    }
+
+    /// Only if the program has no other error.
+    fn report_files_read_differently(&mut self, loaded: &LoadedBuild<'_, '_>) {
+        let found = core::mem::take(&mut self.files_read_differently);
+        if self.diagnostics.has_errors() && !self.diagnostics.has_internal_errors() {
+            return;
+        }
+        let view = loaded.project(ProjectId::Application).view();
+        for diagnostic in found {
+            self.diagnostics.add(Some(view), diagnostic);
+        }
     }
 
     fn emit(

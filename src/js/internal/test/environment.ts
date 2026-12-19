@@ -18,8 +18,10 @@ const { getPrototypeOf, isExtensible, prototype: ObjectPrototype } = Object;
 const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
 const NativeBlob = Blob;
 const NativeFormData = FormData;
+const NativePromise = Promise;
 const NativeRequest = Request;
 const NativeURL = URL;
+const nativeSetTimeout = setTimeout;
 
 // Test files can patch builtins before this runs, so use $-private names, index loops and null-prototype descriptors.
 type Properties = Map<string, PropertyDescriptor>;
@@ -393,6 +395,10 @@ function windowClassOfHappyDOM(exports: any) {
   return exports.GlobalWindow || exports.Window;
 }
 
+function nextTurn() {
+  return new NativePromise<void>(resolve => void nativeSetTimeout(resolve, 1));
+}
+
 function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environment | string {
   const Window = windowClassOfHappyDOM(exports);
   if (typeof Window !== "function") return "the package does not export Window";
@@ -402,13 +408,26 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     url: options.url || "http://localhost:3000",
     settings: { ...options.settings, disableErrorCapturing: true },
   });
-  // close() waits for frames, and a timer that the file left pending can start a loop of them meanwhile. A file can hold a
-  // reference to this function, so it is wrapped from the start.
+  // close() waits for frames and requests, or refuses them. Code that the file left behind can start a loop of them meanwhile,
+  // so none are started from then on. A file can hold a reference to these functions, so they are wrapped from the start.
   let isClosing = false;
-  const { requestAnimationFrame } = win;
+  const { requestAnimationFrame, fetch, XMLHttpRequest } = win;
   if (requestAnimationFrame) {
     win.requestAnimationFrame = (callback: (time: number) => void) =>
       isClosing ? 0 : requestAnimationFrame.$call(win, callback);
+  }
+  if (fetch) {
+    win.fetch = (...args: unknown[]) => (isClosing ? new NativePromise(() => {}) : fetch.$apply(win, args));
+  }
+  if (XMLHttpRequest) {
+    const replacement = {
+      XMLHttpRequest: class extends XMLHttpRequest {
+        send(body?: unknown) {
+          if (!isClosing) super.send(body);
+        }
+      },
+    };
+    win.XMLHttpRequest = replacement.XMLHttpRequest;
   }
   const globals = windowProperties(win, HAPPY_DOM_KEYS);
   addReportError(win, globals);
@@ -417,7 +436,8 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     async close() {
       if (win.close && win.happyDOM.abort) {
         isClosing = true;
-        await win.happyDOM.abort();
+        // Some versions also wait for what is started meanwhile, such as the callbacks of an observer that feeds itself.
+        await NativePromise.race([win.happyDOM.abort(), nextTurn()]);
         win.close();
       } else {
         win.happyDOM.cancelAsync();

@@ -9,6 +9,7 @@ use crate::{is_package_path, is_package_path_not_absolute};
 
 use core::cell::{OnceCell, UnsafeCell};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -485,6 +486,8 @@ pub struct Resolver<'a> {
     /// Why "exports" or "imports" led to no file: the first time since this was last `None`.
     pub esm_failure: Option<EsmFailure>,
 }
+
+static DIR_CACHE_BUST_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Differs once an entry was added to a folder or removed from it.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -2686,6 +2689,12 @@ impl<'a> Resolver<'a> {
         self.note_folder_version(path) || has_lost_parent
     }
 
+    /// How many folders were busted, by any thread. A lookup that failed has to be repeated if this has changed since it began:
+    /// another thread can have busted the listing that it saw, and then `bust_dir_cache` finds nothing to remove.
+    pub fn dir_cache_bust_count() -> usize {
+        DIR_CACHE_BUST_COUNT.load(Ordering::Relaxed)
+    }
+
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
     pub fn bust_dir_cache_in(fs: &Fs::file_system::RealFS, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);
@@ -2694,6 +2703,10 @@ impl<'a> Resolver<'a> {
         let mut entries_map = fs.entries.lock();
         let first_bust = entries_map.remove(path);
         let second_bust = DirInfo::hash_map_instance().remove(path);
+        if first_bust || second_bust {
+            // The locks of the caches order this with a lookup that saw what was removed.
+            DIR_CACHE_BUST_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         drop(entries_map);
         bun_core::scoped_log!(
             ResolverDev,

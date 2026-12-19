@@ -1,14 +1,14 @@
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{intersection_constituents, union_constituents};
 use bun_lint::types::utils::{
-    get_constrained_type_at_location, get_type_flags, is_type_flag_set,
+    get_constrained_type_at_location, get_type_flags, is_possibly_falsy, is_type_flag_set,
 };
 use bun_lint::types::{Literal as LiteralValue, Type, TypeFlags};
 use bun_lint::utils::eslint_utils::{HasSideEffectOptions, has_side_effect};
 use bun_lint::utils::ts_scope::is_reference_to_global_function;
 use bun_lint::utils::ts_utils::{
-    FixOrSuggest, OperatorPrecedence, get_operator_precedence,
-    for_each_child_estree, get_operator_precedence_for_node, ts_operator_kind, ts_syntax_kind,
+    FixOrSuggest, OperatorPrecedence, for_each_child_estree, get_operator_precedence,
+    get_operator_precedence_for_node, is_only_tested, ts_operator_kind, ts_syntax_kind,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -1347,6 +1347,33 @@ fn is_valid_last_chain_operand(operator: BinOp, comparison_value: Expr, comparis
     }
 }
 
+/// True if the optional chain gives what `chain` gave where it ended early, or if only its truthiness matters. `a?.b` is
+/// `undefined` then, while `a && a.b` was `a`, and `a !== undefined && a.b` was `false`.
+fn keeps_result(node: Expr, operator: BinOp, chain: &[ValidOperand]) -> bool {
+    use NullishComparisonType as T;
+    let Some((last, earlier)) = chain.split_last() else {
+        return true;
+    };
+    let gives_boolean = |it: &ValidOperand| it.comparison_type != T::Boolean;
+    match (operator, gives_boolean(last)) {
+        // `a == null || a.b` is true without an `a`.
+        (BinOp::Or, false) => false,
+        (_, true) => earlier.iter().all(gives_boolean) || is_only_tested(node),
+        (_, false) => {
+            let is_undefined_or_truthy = |it: &ValidOperand| {
+                let ty = it.compared_name.expr().ty();
+                let unsure = TypeFlags::ANY | TypeFlags::UNKNOWN | TypeFlags::INSTANTIABLE_NON_PRIMITIVE;
+                let mut types = union_constituents(ty).iter();
+                !gives_boolean(it)
+                    && types.all(|it| {
+                        it.has_flags(TypeFlags::UNDEFINED) || !it.has_flags(unsure) && !is_possibly_falsy(it)
+                    })
+            };
+            earlier.iter().all(is_undefined_or_truthy) || is_only_tested(node)
+        }
+    }
+}
+
 /// `canValidOperandEndChain`. When the optional chain short-circuits, its last operand tests `undefined`. That has to
 /// be falsy after `&&` and truthy after `||`, as the operand it replaces was.
 fn can_valid_operand_end_chain(operator: BinOp, comparison_type: NullishComparisonType) -> bool {
@@ -2009,7 +2036,7 @@ impl PreferOptionalChain {
         let is_safe = || keeps_answer && !(end == ChainEnd::LastChainOperand && compares_with_effect(*last_operand));
         match fix_or_suggest {
             FixOrSuggest::None => report,
-            FixOrSuggest::Fix => report.fix_where_safe(is_safe, fix),
+            FixOrSuggest::Fix => report.fix_where_safe(|| is_safe() && keeps_result(node, operator, chain), fix),
             FixOrSuggest::Suggest if is_safe() => report.suggest(OPTIONAL_CHAIN_SUGGEST, fix),
             FixOrSuggest::Suggest => report.suggest_behavior_change(OPTIONAL_CHAIN_SUGGEST, &[], fix),
         };

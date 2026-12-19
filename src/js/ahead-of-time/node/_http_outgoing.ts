@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b143e8470271bc8a7ee4333b40add26d42a7c0ab76d2953d11684ea583c71a43.
+// Written against that file with the SHA-256 7f42eb92b019c5f123db5bf699be54d4f36cf577f614d5d4d4e2c1ab0857b20c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -26,6 +26,7 @@ const kOutHeaders: typeof http.kOutHeaders = http.kOutHeaders;
 const kNeedDrain: typeof http.kNeedDrain = http.kNeedDrain;
 const kFailHeldWrites: typeof http.kFailHeldWrites = http.kFailHeldWrites;
 const kFinishesWithoutLastWrite: typeof http.kFinishesWithoutLastWrite = http.kFinishesWithoutLastWrite;
+const kError: typeof http.kError = http.kError;
 const kErrored: typeof http.kErrored = http.kErrored;
 const kHighWaterMark: typeof http.kHighWaterMark = http.kHighWaterMark;
 const kSocket: typeof http.kSocket = http.kSocket;
@@ -2255,15 +2256,17 @@ function queueEndCallback(msg: $Node.OutgoingMessage, callback: () => void) {
 }
 
 // When the last write of a response fails there's no 'finish', and end() callbacks get the error like a Writable's.
-// A request does what it does in Node 26.3 and Bun 1.4: it emits 'finish' unless its socket has reported an error, and
-// end() callbacks never get one. HTTP clients like got end a request from a stream's final(callback), where an error
-// would end that stream, and they couldn't try again.
+// A request does what it does in Node 26.3: it emits 'finish' unless its socket has reported an error or it was destroyed
+// with one, and end() callbacks never get one. HTTP clients like got end a request from a stream's final(callback),
+// where an error would end that stream, and they couldn't try again.
 function onFinish(outmsg, err?) {
   const callbacks = outmsg[kEndCallbacks];
   if (callbacks) outmsg[kEndCallbacks] = undefined;
   const finishes = outmsg[kFinishesWithoutLastWrite];
   const isRequest = finishes === undefined;
-  if ((finishes && outmsg[kSocket] && !outmsg._closed) || ((isRequest || !err) && !outmsg.socket?._hadError)) {
+  // The socket reports the error later than it fails the write, over TLS.
+  const isComplete = !err || (isRequest && !outmsg[kError]);
+  if ((finishes && outmsg[kSocket] && !outmsg._closed) || (isComplete && !outmsg.socket?._hadError)) {
     return void outmsg.emit("finish");
   }
   if (!callbacks || isRequest) return;

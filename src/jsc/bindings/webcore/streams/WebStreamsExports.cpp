@@ -225,6 +225,15 @@ extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReada
     return stream && stream->m_state == ReadableStreamState::Closed && !stream->m_disturbed && !isReadableStreamLocked(stream);
 }
 
+// Empty unless the stream has failed.
+extern "C" JSC::EncodedJSValue ReadableStream__storedError(JSC::EncodedJSValue possibleReadableStream)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream || stream->m_state != ReadableStreamState::Errored)
+        return JSValue::encode({});
+    return JSValue::encode(stream->m_storedError.get());
+}
+
 // A Body consumer took this stream's contents; its spec reader is never released.
 extern "C" void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*)
 {

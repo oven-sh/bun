@@ -1340,12 +1340,18 @@ impl<'a> Build<'a> {
     ) -> Result<PerProject<Sources>, Stage> {
         let in_parallel = self.parallel_runner();
         let refused = &self.refused_guessed_files;
+        let mut read_differently = Vec::new();
         let frozen_application = frozen_application.map(|mut frozen| {
             frozen
                 .diagnostics
                 .leave_out_errors(|file| refused.binary_search_by_key(&file, |it| it.0).is_ok());
+            // They wait for the files' own errors, which say more.
+            read_differently = frozen
+                .diagnostics
+                .take_all_with(Code::TextIsReadDifferently);
             frozen
         });
+        self.files_read_differently = read_differently;
         let application = self.finish_freeze(programs.application, frozen_application)?;
         let input = self.create_freeze_input(shared, programs.runtime, Some(roots), &[]);
         let runtime = freeze_sources(&input, &in_parallel);

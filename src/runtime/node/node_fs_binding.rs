@@ -2,7 +2,8 @@ use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    JSGlobalObject, JSPromise, JSValue, JsError, JsResult, SysErrorJsc as _, js_threads,
+    JSGlobalObject, JSPromise, JSValue, JsError, JsResult, SysErrorJsc as _, bun_string_jsc,
+    js_threads,
 };
 use bun_sys::Maybe;
 use bun_sys_jsc::SystemErrorJsc as _;
@@ -578,6 +579,16 @@ impl Binding {
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
     Binding.into_js(&cx.heap)
+}
+
+pub(crate) fn find_embedded_file(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<JSValue> {
+    match fs::find_embedded_file(path) {
+        Some(fs::EmbeddedFile::Bytes(bytes)) => bytes.fs_to_js(cx.global()),
+        Some(fs::EmbeddedFile::OnDisk(path)) => {
+            bun_string_jsc::create_utf8_for_js(cx.global(), &path)
+        }
+        None => Ok(JSValue::UNDEFINED),
+    }
 }
 
 /// Test-only (`bun:internal-for-testing`): run `(path, options)` through the

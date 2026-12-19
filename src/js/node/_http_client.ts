@@ -30,6 +30,7 @@ const {
   kNeedDrain,
   kProxyConfig,
   checkShouldUseProxy,
+  kError,
   kPerRequestCheckServerIdentity,
 } = require("internal/http");
 const { validateInteger, validateBoolean, validateString, validateOneOf } = require("internal/validators");
@@ -72,7 +73,6 @@ function onCreateConnection(this: any, err, socket) {
 
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
-const kError = Symbol("kError");
 const kPath = Symbol("kPath");
 // Chunks queued while parser.execute() is already running on this socket
 // (undefined when no execute() is in progress).

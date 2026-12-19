@@ -284,6 +284,7 @@ const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
 const kFinishesWithoutLastWrite = Symbol("kFinishesWithoutLastWrite");
 const kFailHeldWrites = Symbol("kFailHeldWrites");
+const kError = Symbol("kError");
 const kProxyConfig = Symbol("kProxyConfig");
 const kWaitForProxyTunnel = Symbol("kWaitForProxyTunnel");
 const kPerRequestCheckServerIdentity = Symbol("kPerRequestCheckServerIdentity");
@@ -461,6 +462,7 @@ export {
   isTlsSymbol,
   kAbortController,
   kCloseCallback,
+  kError,
   kFailHeldWrites,
   kFinishesWithoutLastWrite,
   kHandle,

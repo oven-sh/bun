@@ -241,6 +241,23 @@ const cases = {
     for (const form of forms) same(form.get("file").name, "name");
   },
 
+  async "TLS options read a Bun.file() that other threads write to"() {
+    writeFileSync("ca.pem", "text");
+    const file = Bun.file("ca.pem");
+    // The last one ends the call once the others have been read.
+    const tls = { ca: [...times(50, () => file), new Blob(["text"])] };
+    const listen = () => Bun.listen({ hostname: "127.0.0.1", port: 0, tls, socket: { data() {} } });
+    await together(async thread => {
+      // A write that is refused leaves the file as it is, and still forgets its size.
+      const locked = new ReadableStream();
+      locked.getReader();
+      for (let step = 0; step < STEPS; step++) {
+        if (thread % 2) assert.throws(listen, /is not a valid BunFile/);
+        else await Promise.allSettled(times(20, () => (same(file.size, 4), file.write(locked))));
+      }
+    });
+  },
+
   async "FormData reads its files while it changes"() {
     writeFileSync("file", "file");
     const form = new FormData();

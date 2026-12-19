@@ -206,11 +206,8 @@ pub struct Blob {
     pub reported_estimated_size: Cell<usize>,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
-    /// Whether this is a slice of a file, whose `size` was asked for. The `size` of a whole file is what it had when somebody
-    /// looked, and it may have changed.
-    pub is_file_slice: Cell<bool>,
-    /// Whether it's a slice only because it was a stream of the file, which ended at the size that somebody had asked for.
-    pub ends_like_stream: Cell<bool>,
+    /// What the file had of a slice when it became a body whose stream was asked for, or `MAX_SIZE`. The stream ends there.
+    pub asked_size: Cell<SizeType>,
     pub store: JsCell<Option<RefPtr<Store>>>,
     pub content_type: JsCell<BlobContentType>,
     pub content_type_was_set: Cell<bool>,
@@ -219,6 +216,11 @@ pub struct Blob {
     pub interface: Cell<BlobInterface>,
     /// Set while these are, or were, the bytes of a Request or Response body.
     pub body_facts: Cell<BodyFacts>,
+    /// Whether this is a slice of a file, whose `size` was asked for. The `size` of a whole file is what it had when somebody
+    /// looked, and it may have changed.
+    pub is_file_slice: Cell<bool>,
+    /// Whether it's a slice only because it was a stream of the file, which ended at the size that somebody had asked for.
+    pub ends_like_stream: Cell<bool>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
     /// Dead or thread-shareable if another thread clones or drops the `Blob`.
@@ -233,6 +235,7 @@ impl Default for Blob {
             offset: Cell::new(0),
             is_file_slice: Cell::new(false),
             ends_like_stream: Cell::new(false),
+            asked_size: Cell::new(MAX_SIZE),
             store: JsCell::new(None),
             content_type: JsCell::new(BlobContentType::default()),
             content_type_was_set: Cell::new(false),
@@ -376,6 +379,7 @@ impl Blob {
             offset: Cell::new(self.offset.get()),
             is_file_slice: Cell::new(self.is_file_slice.get()),
             ends_like_stream: Cell::new(self.ends_like_stream.get()),
+            asked_size: Cell::new(self.asked_size.get()),
             store: JsCell::new(self.store.get().clone()),
             content_type: JsCell::new(self.content_type.get().clone()),
             content_type_was_set: Cell::new(self.content_type_was_set.get()),

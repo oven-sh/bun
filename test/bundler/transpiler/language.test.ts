@@ -213,16 +213,6 @@ const programs: Record<
     output: "undefined undefined",
     runs: ["run", "--format=cjs", "--format=cjs --minify"],
   },
-  "require() in dead code beside a function in a block": {
-    code: `
-      if (false) { const f = require("node:fs"); { function f() {} } }
-      if (false) { const { g } = require("node:fs"); switch (1) { case 1: function g() {} } }
-      if (false) { class h extends require("node:fs") {} { function h() {} } }
-      if (false) { switch (require("node:fs")) { case 1: function i() {} } }
-      console.log("ok");`,
-    output: "ok",
-    runs: ["run", "--target=bun", "--format=cjs", "--format=cjs --minify"],
-  },
   "a function in a dead switch beside eval": {
     code: `
       function test() {

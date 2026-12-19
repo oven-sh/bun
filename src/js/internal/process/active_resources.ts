@@ -38,14 +38,40 @@ function hasHandle(owner: { _handle?: unknown }) {
   return owner._handle != null;
 }
 
+interface ActiveHandle {
+  owner: object;
+  name: string;
+  order: number;
+}
+
+// A radix sort: metrics libraries list the handles of servers that have thousands.
+function sortByOrder(list: ActiveHandle[]) {
+  const radix = 64;
+  const length = list.length;
+  if (length < radix) return list.sort((a, b) => a.order - b.order);
+  const ends = $newArrayWithSize<number>(radix);
+  for (let unit = 1; unit < nextHandleOrder; unit *= radix) {
+    for (let digit = 0; digit < radix; digit++) $putByValDirect(ends, digit, 0);
+    for (let i = 0; i < length; i++) ends[(list[i].order / unit) & (radix - 1)]++;
+    for (let digit = 1; digit < radix; digit++) ends[digit] += ends[digit - 1];
+    const sorted = $newArrayWithSize<ActiveHandle>(length);
+    for (let i = length - 1; i >= 0; i--) {
+      $putByValDirect(sorted, --ends[(list[i].order / unit) & (radix - 1)], list[i]);
+    }
+    list = sorted;
+  }
+  return list;
+}
+
 function activeHandles() {
   const entries: any[] = getWeakMapEntries(handles);
-  const active: [object, Handle][] = [];
+  const active: ActiveHandle[] = [];
   for (let i = 0; i < entries.length; i += 2) {
     const handle: Handle = entries[i + 1];
-    if (handle.hasRef && handle.isOpen(entries[i])) $arrayPush(active, [entries[i], handle]);
+    const owner = entries[i];
+    if (handle.hasRef && handle.isOpen(owner)) $arrayPush(active, { owner, name: handle.name, order: handle.order });
   }
-  return active.sort((a, b) => a[1].order - b[1].order);
+  return sortByOrder(active);
 }
 
 function repeat<T>(list: T[], counted: CountedResource, make: () => T) {
@@ -63,14 +89,14 @@ function getActiveRequests() {
 }
 
 function getActiveHandles() {
-  return activeHandles().map(entry => entry[0]);
+  return activeHandles().map(entry => entry.owner);
 }
 
 function getActiveResourcesInfo() {
   const names: string[] = [];
   repeat(names, CountedResource.FSReqCallback, () => "FSReqCallback");
   repeat(names, CountedResource.FSReqPromise, () => "FSReqPromise");
-  for (const entry of activeHandles()) $arrayPush(names, entry[1].name);
+  for (const entry of activeHandles()) $arrayPush(names, entry.name);
   repeat(names, CountedResource.Timeout, () => "Timeout");
   const immediates =
     countActiveResources(CountedResource.Immediate) - require("internal/handle_wrap").countPendingCloses();

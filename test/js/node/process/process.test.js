@@ -4576,6 +4576,16 @@ describe.concurrent("active resources", () => {
     });
   });
 
+  it("lists many handles in the order in which they were made", async () => {
+    const script = `
+      const sockets = Array.from({ length: 100 }, () => require("dgram").createSocket("udp4"));
+      for (let i = 0; i < 100; i += 10) sockets[i].unref();
+      console.log(process._getActiveHandles().map(handle => sockets.indexOf(handle)).join());
+      for (const socket of sockets) socket.close();`;
+    const expected = [...Array(100).keys()].filter(i => i % 10 !== 0);
+    expect(await run(script)).toEqual({ lines: [expected.join()], exitCode: 0 });
+  });
+
   it("does not list a watcher that its signal closed", async () => {
     const script = `
       const controller = new AbortController();

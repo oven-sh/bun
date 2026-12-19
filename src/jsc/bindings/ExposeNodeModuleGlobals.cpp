@@ -129,6 +129,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__setUpClusterWorker(Zig::GlobalObjec
         CLEAR_IF_EXCEPTION(scope);
         Bun__reportError(globalObject, JSC::JSValue::encode(exception));
     }
+    // cluster._setupWorker() says so of its 'disconnect' listener.
     bool isSetUp = Bun__shouldIgnoreOneDisconnectEventListener(globalObject);
     if (isSetUp)
         globalObject->processObject()->holdChannelEvents();

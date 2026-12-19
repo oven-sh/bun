@@ -81,6 +81,18 @@ function both(user: User | undefined, other: User) {
 }
 ```
 
+A chain is only reported up to a test that the optional chain can end with. `row?.path !== null` is `true` for a `row` that is `null`, so this isn't reported:
+
+{/* good */}
+```ts
+type Row = { path: string | null };
+declare function exists(path: string): boolean;
+
+function found(row: Row | null) {
+  return row !== null && row.path !== null && exists(row.path);
+}
+```
+
 ## Options
 
 | Option | Default | What it does |

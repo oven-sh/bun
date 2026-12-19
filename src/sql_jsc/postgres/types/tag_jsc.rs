@@ -57,7 +57,7 @@ pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Tag> 
 
         // It's something internal
         if !tag.is_indexable()
-            && tag != JSType::ProxyObject
+            && !value.likeness(global)?.js_type().is_indexable()
             && !value.is::<bun_jsc::webcore::DOMURL>()
         {
             return Err(global.throw_value(global.ERR_INVALID_ARG_TYPE(format_args!(

@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import * as wire from "../../../test/js/sql/wire-frames";
 import { CALLERS, DETOURS, OWNERS, PLACES, programOf } from "./fuzzers/modules/detours";
 import { together } from "./fuzzers/modules/states";
 import { run, scratch } from "./fuzzers/parts/batch";
@@ -30,6 +31,29 @@ async function agrees(given: string | Record<string, unknown>, flags = SEALED, o
 }
 const check = (name: string, ...args: Parameters<typeof agrees>) =>
   test.concurrent.skipIf(!hasTier)(name, () => agrees(...args), 900_000);
+
+test.concurrent.skipIf(!hasTier).each(Object.entries(MODES))(
+  "Bun.SQL takes and refuses the same objects, %s",
+  async (_, flags) => {
+    const [JSONB, TEXT] = [3802, 25];
+    // Answers with the parameter.
+    const { port, server } = await wire.pgMockServer((type, body) => {
+      if (type === "P") return wire.pgParseComplete();
+      if (type === "D")
+        return [wire.pgParameterDescription([JSONB]), wire.pgRowDescription([{ name: "v", typeOid: TEXT }])];
+      if (type === "B") return [wire.pgBindComplete(), wire.pgDataRow(wire.pgBindParameters(body))];
+      if (type === "E") return wire.pgCommandComplete("SELECT 1");
+      if (type === "S") return wire.pgReadyForQuery();
+    });
+    await using _server = server;
+    const source = `const sql = new Bun.SQL("postgres://user@127.0.0.1:${port}/db", { max: 1 });
+    for (const value of [{ zero }, [zero], new Map([[zero, 1]]), new Set([zero])])
+      console.log(await sql.unsafe("SELECT $1 AS v", [value]).then(rows => rows[0].v, error => error.code));
+    await sql.close();`;
+    await agrees(source, flags, '{"zero":0}\n[0]\nERR_INVALID_ARG_TYPE\nERR_INVALID_ARG_TYPE\n');
+  },
+  900_000,
+);
 
 const cases = PLACES.flatMap((place, k) => [
   ...OWNERS.map((owner, n) => programOf(owner, [], CALLERS[(n + k) % CALLERS.length], place)),

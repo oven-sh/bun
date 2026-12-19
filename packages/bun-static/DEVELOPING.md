@@ -11,10 +11,9 @@ It is on a branch of the same name in two repositories.
 | oven-sh/bun    | `a82a8977d`   | This package. The runtime: `src/jsc/bindings/static_tier` and `BunStaticTier*`. Startup: `src/runtime/cli/static_tier.rs` |
 | oven-sh/WebKit | `06e6416e92`  | `Source/JavaScriptCore/aot/image/AOTStatic{Code,Function}.{h,cpp}`, and `t_followsCConvention` in `aot/machine`           |
 
-These changes are visible to programs that do not use the tier. The first three could land alone.
+These changes are visible to programs that do not use the tier. The first two could land alone.
 
 - Wider array checks in `child_process`, `util`, `fs.writev` and `Bun.Archive`.
-- `Bun.SQL` takes any proxy as a parameter for MySQL and PostgreSQL, where it threw.
 - WebKit: `apply` and `for...in` on a subclass of `JSArray`, and a debug assertion in BigInt arithmetic.
 - `Bun.Image` shrinks an image in its own buffer, unless the system does the resizing on macOS.
 - TLS does not parse a certificate in `ca` to validate it if it has the bytes of a bundled root.
@@ -27,7 +26,7 @@ These add a test to a path that such programs take, and are not meant to change 
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Has the executable an image?                                       | Startup: before the initializers, in `main`, before the payload is read and before it is run. Replacing a payload clears the mark. `process.binding` has the bridge only if there is one                                                     |
 | Does this proxy, error or derived array stand for a static object? | `console`, `Bun.inspect`, `util.inspect` and `util.format`, the printers of errors and of `bun:test`, messages about arguments, deep equality, native `JSON.stringify`, the serializer, and the search for buffers of IPC and `v8.serialize` |
-| Is this proxy a wrapper?                                           | The lookup of options; reads, stores and `delete` on the global object of `node:vm`; and `JSValue::is_function`, which `expect` and `validate_object` now use                                                                                |
+| Is this proxy a wrapper?                                           | The lookup of options; the parameters of `Bun.SQL`; reads, stores and `delete` on the global object of `node:vm`; and `JSValue::is_function`, which `expect` and `validate_object` now use                                                   |
 | Is this agent or server the system library's?                      | `ws`, by two registered symbols                                                                                                                                                                                                              |
 | Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects                                                                                                                                                                   |
 | Has the thread static frames?                                      | Formatting a stack, and parsing one to print an error                                                                                                                                                                                        |

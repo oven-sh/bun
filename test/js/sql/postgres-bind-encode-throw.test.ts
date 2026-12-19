@@ -24,6 +24,18 @@ const throwingToString = {
 describeWithContainer("postgres", { image: "postgres_plain" }, container => {
   const url = () => `postgres://bun_sql_test@${container.host}:${container.port}/bun_sql_test`;
 
+  test.each<[string, object]>([
+    ["text", { a: 1 }],
+    ["text[]", ["a"]],
+    ["jsonb", new Map([["a", 1]])],
+  ])("a proxy is refused as %s", async (type, target) => {
+    await container.ready;
+    await using sql = new SQL({ url: url(), max: 1, idleTimeout: 5, connectionTimeout: 5 });
+    expect(await sql.unsafe(`SELECT $1::${type} AS v`, [new Proxy(target, {})]).catch(e => e.message)).toBe(
+      "Unknown object is not a valid PostgreSQL type",
+    );
+  });
+
   test("a parameter that throws while encoded does not break the queries pipelined behind it", async () => {
     await container.ready;
     await using sql = new SQL({ url: url(), max: 1, idleTimeout: 5, connectionTimeout: 5 });

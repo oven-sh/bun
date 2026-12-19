@@ -793,12 +793,22 @@ export function windowsEnv(
   return envProxy;
 }
 
-export function getChannel() {
+type CountChannelRef = (isAdded: boolean) => void;
+
+export function getChannel(countRef: CountChannelRef) {
   const EventEmitter = require("node:events");
   const setRef = $bindgen("node_cluster_binding.bind.ts", "setRef");
   return new (class Control extends EventEmitter {
     constructor() {
       super();
+    }
+
+    refCounted() {
+      countRef(true);
+    }
+
+    unrefCounted() {
+      countRef(false);
     }
 
     ref() {

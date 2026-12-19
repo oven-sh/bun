@@ -2059,6 +2059,31 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
     return listenerCount;
 }
 
+static void didChangeChannelRefs(GlobalObject* global, EventEmitter& eventEmitter, bool isAdded)
+{
+    auto& vm = JSC::getVM(global);
+    auto* process = global->processObject();
+    auto messageListenerCount = eventEmitter.listenerCount(vm.propertyNames->message);
+    auto disconnectListenerCount = eventEmitter.listenerCount(Identifier::fromString(vm, "disconnect"_s));
+    if (disconnectListenerCount >= 1 && Bun__shouldIgnoreOneDisconnectEventListener(global)) {
+        disconnectListenerCount--;
+    }
+    auto totalListenerCount = messageListenerCount + disconnectListenerCount;
+    int64_t refs = process->m_countedChannelRefs + totalListenerCount;
+    if (isAdded) {
+        if (Bun__GlobalObject__hasIPC(global) && (refs == 1 || totalListenerCount == 1)) {
+            JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
+            if (refs == 1)
+                Bun__refChannelUnlessOverridden(global);
+            if (totalListenerCount == 1)
+                process->releaseChannelEvents();
+        }
+        process->schedulePendingMessages();
+    } else if (Bun__GlobalObject__hasIPC(global) && refs <= 0) {
+        Bun__unrefChannelUnlessOverridden(global);
+    }
+}
+
 static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
 {
     if (Bun__isMainThreadVM()) {
@@ -2077,27 +2102,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
         // IPC handlers
         if (eventName == "message" || eventName == "disconnect") {
             auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->globalObject());
-            auto& vm = JSC::getVM(global);
-            auto messageListenerCount = eventEmitter.listenerCount(vm.propertyNames->message);
-            auto disconnectListenerCount = eventEmitter.listenerCount(Identifier::fromString(vm, "disconnect"_s));
-            if (disconnectListenerCount >= 1 && Bun__shouldIgnoreOneDisconnectEventListener(global)) {
-                disconnectListenerCount--;
-            }
-            auto totalListenerCount = messageListenerCount + disconnectListenerCount;
-            if (isAdded) {
-                if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 1) {
-                    JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
-                    Bun__refChannelUnlessOverridden(global);
-                    global->processObject()->releaseChannelEvents();
-                }
-                global->processObject()->schedulePendingMessages();
-            } else {
-                if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 0) {
-                    Bun__unrefChannelUnlessOverridden(global);
-                }
-            }
+            didChangeChannelRefs(global, eventEmitter, isAdded);
             return;
         }
 
@@ -5244,11 +5249,23 @@ static JSValue constructProcessDisconnect(VM& vm, JSObject* processObject)
     }
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCountChannelRef, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* global = defaultGlobalObject(globalObject);
+    auto* process = global->processObject();
+    bool isAdded = callFrame->argument(0).isTrue();
+    process->m_countedChannelRefs += isAdded ? 1 : -1;
+    didChangeChannelRefs(global, process->wrapped(), isAdded);
+    return JSValue::encode(jsUndefined());
+}
+
 static JSValue constructProcessChannel(VM& vm, JSObject* processObject)
 {
     auto* globalObject = processObject->globalObject();
     if (Bun__GlobalObject__hasIPC(globalObject)) {
-        return callLazyProcessBuilder(vm, globalObject, processObjectInternalsGetChannelCodeGenerator, JSC::ArgList());
+        MarkedArgumentBuffer args;
+        args.append(JSFunction::create(vm, globalObject, 1, String(), jsFunctionCountChannelRef, ImplementationVisibility::Private));
+        return callLazyProcessBuilder(vm, globalObject, processObjectInternalsGetChannelCodeGenerator, args);
     }
     return jsUndefined();
 }

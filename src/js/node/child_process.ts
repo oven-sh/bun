@@ -1190,6 +1190,7 @@ class ChildProcess extends EventEmitter {
   #handle: $Bindgen.Subprocess | null | undefined;
   #processWrap: any;
   #hasRef = true;
+  #channelHasRef = false;
   #isHandleClosed = false;
   #closesNeeded = 1;
   #closesGot = 0;
@@ -1633,7 +1634,7 @@ class ChildProcess extends EventEmitter {
       if (has_ipc) {
         this.send = this.#send;
         this.disconnect = this.#disconnect;
-        this.channel = new Control();
+        this.channel = new Control(this.#setChannelRef.bind(this));
         Object.defineProperty(this, "_channel", {
           __proto__: null,
           get() {
@@ -1769,12 +1770,23 @@ class ChildProcess extends EventEmitter {
     });
   }
 
+  // The channel holds the event loop through the process.
+  #setChannelRef(hasRef: boolean) {
+    hasRef &&= this.connected;
+    if (hasRef === this.#channelHasRef) return;
+    this.#channelHasRef = hasRef;
+    if (this.#hasRef) return;
+    if (hasRef) this.#handle!.ref();
+    else this.#handle!.unref();
+  }
+
   #onDisconnect(firstTime: boolean) {
     if (!firstTime) {
       // strange
       return;
     }
     $assert(!this.connected);
+    this.#setChannelRef(false);
     process.nextTick(() => {
       this.#pendingMessages = undefined;
       this.emit("disconnect");
@@ -1832,6 +1844,7 @@ class ChildProcess extends EventEmitter {
   unref() {
     this.#hasRef = false;
     (this.#processWrap ?? this.#handle)?.unref();
+    if (this.#channelHasRef) this.#handle!.ref();
     activeResources?.setHasRef(this, false);
   }
 
@@ -2221,8 +2234,31 @@ function abortChildProcess(child: ChildProcess, killSignal: string | number | un
 }
 
 class Control extends EventEmitter {
-  constructor() {
+  #setRef: (hasRef: boolean) => void;
+  #refs = 0;
+  #refExplicitlySet = false;
+
+  constructor(setRef: (hasRef: boolean) => void) {
     super();
+    this.#setRef = setRef;
+  }
+
+  refCounted() {
+    if (++this.#refs === 1 && !this.#refExplicitlySet) this.#setRef(true);
+  }
+
+  unrefCounted() {
+    if (--this.#refs === 0 && !this.#refExplicitlySet) this.#setRef(false);
+  }
+
+  ref() {
+    this.#refExplicitlySet = true;
+    this.#setRef(true);
+  }
+
+  unref() {
+    this.#refExplicitlySet = true;
+    this.#setRef(false);
   }
 }
 

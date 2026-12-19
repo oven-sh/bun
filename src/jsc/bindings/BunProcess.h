@@ -213,6 +213,8 @@ public:
     // Opens the IPC channel ahead of the program, unless a preload did. What arrives waits for the first listener (node:cluster's Worker adds one for 'message'), as if that had opened it.
     void openChannelToParent(Zig::GlobalObject*);
     bool holdMessage(JSValue message, JSValue fd);
+    // Calls of process.channel.refCounted() less those of unrefCounted(). Each 'message' and 'disconnect' listener counts too.
+    int64_t m_countedChannelRefs = 0;
     bool m_disconnectWasCalled = false;
     bool m_isDisconnectingForParent = false;
     bool holdDisconnect() { return m_heldDisconnect = m_holdsChannelEvents; }

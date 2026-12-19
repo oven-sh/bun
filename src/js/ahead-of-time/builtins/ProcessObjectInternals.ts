@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 abe963f9366bf15b3e939c8d041d6f4a22371e041cb5400824683244da9ebae4.
+// Written against that file with the SHA-256 98be81e63fc4ab2468bf2bbae4dc37b13ffa40d7c282217f714cdc8f12d27d63.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -772,12 +772,22 @@ export function windowsEnv(
   return envProxy;
 }
 
-export function getChannel() {
+type CountChannelRef = (isAdded: boolean) => void;
+
+export function getChannel(countRef: CountChannelRef) {
   const EventEmitter = require("node:events");
   const setRef: (enabled: boolean) => void = $bindgen("node_cluster_binding.bind.ts", "setRef");
   return new (class Control extends EventEmitter {
     constructor() {
       super();
+    }
+
+    refCounted() {
+      countRef(true);
+    }
+
+    unrefCounted() {
+      countRef(false);
     }
 
     ref() {

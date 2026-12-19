@@ -1224,6 +1224,9 @@ class ChildProcess extends EventEmitter {
   #closesGot = 0;
   // Pairs of a message and its handle that found no listener. Undefined without a channel.
   #pendingMessages: unknown[] | undefined;
+  // Node may have had the messages of the next read pending when the listener was added.
+  #nextReadIsFlush = false;
+  #isReadingFlush = false;
 
   declare send?: (message, handle?, options?, callback?) => boolean;
   declare disconnect?: () => void;
@@ -1684,7 +1687,9 @@ class ChildProcess extends EventEmitter {
         });
         this.#pendingMessages = [];
         this.on("newListener", event => {
-          if (event === "message" && this.#pendingMessages?.length) process.nextTick(() => this.#emitPendingMessages());
+          if (event !== "message") return;
+          this.#nextReadIsFlush = $bindgen("ipc_host.bind.ts", "isPollOverdue")();
+          if (this.#pendingMessages?.length) process.nextTick(() => this.#emitPendingMessages());
         });
         if (options[kFromNode]) this.#closesNeeded += 1;
       }
@@ -1837,8 +1842,13 @@ class ChildProcess extends EventEmitter {
     if (isInternalIpcMessage(message)) {
       this.#emitMessage("internalMessage", message, handle);
     } else if (this.listenerCount("message") > 0) {
+      if (this.#nextReadIsFlush) {
+        this.#nextReadIsFlush = false;
+        this.#isReadingFlush = true;
+        process.nextTick(() => (this.#isReadingFlush = false));
+      }
       this.#emitMessage("message", message, handle);
-    } else if (this.#pendingMessages && this.listenerCount("newListener") > 0) {
+    } else if (this.#pendingMessages && !this.#isReadingFlush && this.listenerCount("newListener") > 0) {
       $arrayPush(this.#pendingMessages, message);
       $arrayPush(this.#pendingMessages, handle);
     }

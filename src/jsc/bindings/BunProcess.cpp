@@ -242,6 +242,7 @@ extern "C" bool Bun__GlobalObject__connectedIPC(JSGlobalObject*);
 extern "C" bool Bun__GlobalObject__hasIPC(JSGlobalObject*);
 extern "C" void Bun__ensureProcessIPCInitialized(JSGlobalObject*);
 extern "C" void Bun__openProcessIPCIfValid(JSGlobalObject*);
+extern "C" bool Bun__isProcessIPCReadOverdue(JSGlobalObject*, bool opensOnDemand);
 extern "C" void Bun__deliverHeldIPCMessage(JSGlobalObject*, EncodedJSValue, EncodedJSValue);
 extern "C" const char* Bun__githubURL;
 extern "C" const char* Bun__sqlite3_version();
@@ -7555,6 +7556,8 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
         JSC::MarkedArgumentBuffer args;
         args.append(message);
         args.append(JSValue::decode(handle));
+        if (ident == vm.propertyNames->message)
+            process->willEmitMessage();
         process->wrapped().emit(ident, args);
     } else if (ident == vm.propertyNames->message) {
         process->addPendingMessage(global, message, JSValue::decode(handle));
@@ -7611,6 +7614,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionFlushPendingMessages, (JSGlobalObject * globa
 // Node.js does this from a 'newListener' listener: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L772-L788
 void Process::schedulePendingMessages(Zig::GlobalObject* global)
 {
+    m_nextReadIsFlush = JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__isProcessIPCReadOverdue>(global, Bun::hasCompiledModules());
     if ((m_pendingMessages.isEmpty() && m_heldChannelMessages.isEmpty()) || wrapped().didRemoveAllNewListeners)
         return;
     queueNextTick(global, JSFunction::create(vm(), global, 0, String(), jsFunctionFlushPendingMessages, ImplementationVisibility::Private), JSValue());
@@ -7635,6 +7639,18 @@ void Process::flushPendingMessages(Zig::GlobalObject* global)
         wrapped().emit(vm.propertyNames->message, args);
         RETURN_IF_EXCEPTION(scope, );
     }
+}
+
+void Process::willEmitMessage()
+{
+    if (!std::exchange(m_nextReadIsFlush, false)) [[likely]]
+        return;
+    m_tasksLeftInFlush = m_heldChannelMessages.size() / 2 + 1;
+    if (m_holdsChannelEvents)
+        return;
+    wrapped().scriptExecutionContext()->postTask([](ScriptExecutionContext& context) {
+        defaultGlobalObject(context.globalObject())->processObject()->m_tasksLeftInFlush = 0;
+    });
 }
 
 void Process::dropPendingMessages()

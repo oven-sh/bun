@@ -388,6 +388,7 @@ unsafe extern "C" {
 /// Child-side IPC channel: the send queue for the inherited channel fd.
 pub(crate) struct IPCInstance {
     pub data: Attached<SendQueue>,
+    opened_in_turn: u64,
 }
 
 /// One channel per JS thread; the VMs of Workers and macros record no `PendingIpc`, so theirs stay `None`.
@@ -493,7 +494,10 @@ pub(crate) fn get_ipc_instance(
         data
     };
 
-    let instance: &'static IPCInstance = Box::leak(Box::new(IPCInstance { data }));
+    let instance: &'static IPCInstance = Box::leak(Box::new(IPCInstance {
+        data,
+        opened_in_turn: vm.uws_loop().iteration_number(),
+    }));
     CHANNEL.set(Some(instance));
     if vm.channel_counted_refs.get() > 0 {
         crate::node::node_cluster_binding::update_channel_ref(vm, true);
@@ -514,6 +518,22 @@ pub(crate) fn global_object_connected_ipc(global: &JSGlobalObject) -> bool {
         return inst.data().is_connected();
     }
     global.bun_vm().pending_ipc.get().is_some()
+}
+
+/// Node polls before its immediates and Bun after them, so Node may already have the messages of the next read.
+pub(crate) fn is_poll_overdue() -> bool {
+    let vm = bun_jsc::virtual_machine::VirtualMachine::get();
+    vm.event_loop().is_running_immediates.get()
+}
+
+/// `opens_on_demand`: the channel has missed the polls before it was opened.
+// HOST_EXPORT(Bun__isProcessIPCReadOverdue, c)
+pub(crate) fn is_process_ipc_read_overdue(global: &JSGlobalObject, opens_on_demand: bool) -> bool {
+    let turn = global.bun_vm().uws_loop().iteration_number();
+    is_poll_overdue()
+        || (opens_on_demand
+            && turn > 0
+            && CHANNEL.get().is_some_and(|it| it.opened_in_turn == turn))
 }
 
 // HOST_EXPORT(Bun__GlobalObject__hasIPC, c)

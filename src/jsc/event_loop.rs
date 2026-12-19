@@ -81,6 +81,7 @@ pub struct EventLoop {
     owes_checkpoint: Cell<bool>,
     /// See [`EventLoop::defer_checkpoint`].
     defers_checkpoint: Cell<bool>,
+    pub is_running_immediates: Cell<bool>,
 
     pub(crate) concurrent_tasks: ConcurrentQueue,
     /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
@@ -132,6 +133,7 @@ impl EventLoop {
             immediate_tasks: Cell::default(),
             next_immediate_tasks: Cell::default(),
             native_immediates: Cell::default(),
+            is_running_immediates: Cell::new(false),
             yield_tasks: Cell::default(),
             owes_checkpoint: Cell::new(false),
             defers_checkpoint: Cell::new(false),
@@ -1152,6 +1154,7 @@ impl EventLoop {
         if virtual_machine.has_pending_gc_performance_entries.get() {
             Self::hand_off_gc_performance_entries(virtual_machine);
         }
+        let was_running = self.is_running_immediates.replace(true);
         self.run_native_immediates(virtual_machine);
         let mut to_run_now = self
             .immediate_tasks
@@ -1167,6 +1170,7 @@ impl EventLoop {
             let _ = self.maybe_drain_microtasks();
         }
         self.run_native_immediates(virtual_machine);
+        self.is_running_immediates.set(was_running);
 
         if to_run_now.capacity() > 1024 * 128 {
             // once in a while, deinit the array to free up memory

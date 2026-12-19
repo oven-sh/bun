@@ -283,7 +283,11 @@ describe.each([
     ["are emitted in one go", `peer.once("message", log)`, "1,4,5"],
     ["outlast a listener that is removed at once", `peer.on("message", log).off("message", log)`, "1,2,3,4,5"],
     ["outlast removeAllListeners('message')", `peer.removeAllListeners("message")`, "1,2,3,4,5"],
-    ["are dropped by removeAllListeners()", `peer.once("message", log); await turn(); peer.removeAllListeners()`, "1,5"],
+    [
+      "are dropped by removeAllListeners()",
+      `peer.once("message", log); await turn(); peer.removeAllListeners()`,
+      "1,5",
+    ],
     [
       "are dropped by disconnect()",
       `peer.once("message", log); await ask(); await ask(4); return peer.on("message", log).disconnect()`,
@@ -322,6 +326,37 @@ describe.each([
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([expected + "\n", "", 0]);
   });
 });
+
+// On Windows, the two messages need not come in one read.
+test.concurrent.skipIf(isWindows).each(["parent", "child"])(
+  "messages that arrive before an immediate of the %s are emitted in one go",
+  async receiver => {
+    using dir = tempDir("ipc-pending", {
+      "main.cjs": `
+        const fs = require("fs");
+        const side = process.argv[2] ?? "parent";
+        const peer = side === "child" ? process : require("child_process").fork(__filename, ["child"]);
+        if (side === "${receiver}") {
+          process.channel?.ref();
+          while (!fs.existsSync(__dirname + "/sent"));
+          setImmediate(() => peer.once("message", message => (console.log(message), peer.send("more"))));
+          peer.once("internalMessage", () => {
+            peer.once("message", message => (console.log(message), setImmediate(() => peer.disconnect())));
+          });
+        } else {
+          peer.send("first");
+          peer.send("unheard", () => fs.writeFileSync(__dirname + "/sent", ""));
+          peer.on("message", () => (peer.send("waiting"), peer.send({ cmd: "NODE_MARKER" })));
+        }`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/main.cjs`], env: bunEnv, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+      "first\nwaiting\n",
+      "",
+      0,
+    ]);
+  },
+);
 
 test.concurrent("no message waits in a cluster worker that never loads node:cluster", async () => {
   using dir = tempDir("ipc-pending", {

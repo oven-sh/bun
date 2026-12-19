@@ -39,6 +39,8 @@ export const emitHandleIPCMessage = b.fn({
 /** A socket for another thread, of the handle of a `net.Server` or a `net.Socket`. Negative if there is none. */
 export const duplicateSocket = b.fn({ args: { handle: b.any }, returns: b.f64, capability: "js" });
 
+export const isPollOverdue = b.fn({ returns: b.bool });
+
 /** `process.send()` */
 export const send = b.fn({
   args: { message: b.any, handle: b.any, options: b.any, callback: b.any },

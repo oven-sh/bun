@@ -1,8 +1,8 @@
 use super::numbering::TableIds;
-use crate::ir::InParallel;
-use crate::ir::generated::Function;
+use crate::ir::generated::{Function, FunctionKind, FunctionSyntax};
 use crate::ir::parallel::map_each;
 use crate::ir::references::IdMap;
+use crate::ir::{FunctionId, Id, InParallel};
 use core::mem::take;
 use std::sync::Arc;
 
@@ -52,6 +52,18 @@ impl LinkedFunctions {
         self.lists.iter().map(|list| list.functions.len()).sum()
     }
 
+    /// The functions that hold the top-level code of a file, or of a module inside a bundle, in ascending order.
+    pub fn module_bodies(&self) -> Vec<FunctionId> {
+        let functions = self.lists.iter().flat_map(|list| &list.functions);
+        let bodies = functions.enumerate().filter(|(_, function)| {
+            matches!(
+                function.kind,
+                FunctionKind::Module | FunctionKind::CommonJsModule
+            ) || (function.syntax).contains(FunctionSyntax::IS_WRAPPED_MODULE_BODY)
+        });
+        bodies.map(|(index, _)| FunctionId::new(index)).collect()
+    }
+
     pub fn tables(&self) -> &[TableIds] {
         &self.tables
     }
@@ -67,8 +79,9 @@ impl LinkedFunctions {
             let map = ids_of(&tables, &list).map(TableIds::as_map);
             let records = list.functions.into_iter().map(Arc::unwrap_or_clone);
             let mut records: Vec<Function> = records.collect();
-            if let Some(map) = &map {
-                for function in &mut records {
+            for function in &mut records {
+                function.body.unpack();
+                if let Some(map) = &map {
                     remap_to_program_ids(function, map);
                 }
             }
@@ -85,7 +98,7 @@ mod tests {
     use super::*;
     use crate::builtins::id::BuiltinId;
     use crate::ir::testing::build_function;
-    use crate::ir::{FunctionId, Id, ModuleId, Reference, StringId, TypeId, TypeTable, VariableId};
+    use crate::ir::{ModuleId, Reference, StringId, TypeId, TypeTable, VariableId};
 
     fn function_at(position: u32) -> Function {
         Function {
@@ -122,6 +135,30 @@ mod tests {
     }
 
     #[test]
+    fn module_bodies_have_the_ids_of_the_program() {
+        let of_kind = |kind| Function {
+            kind,
+            ..Function::default()
+        };
+        let wrapped = Function {
+            syntax: FunctionSyntax::IS_WRAPPED_MODULE_BODY,
+            ..of_kind(FunctionKind::Plain)
+        };
+        let lists = [
+            vec![of_kind(FunctionKind::Module), of_kind(FunctionKind::Plain)],
+            vec![],
+            vec![of_kind(FunctionKind::Arrow), wrapped],
+            vec![of_kind(FunctionKind::CommonJsModule)],
+        ];
+        let lists = lists.map(|functions| FunctionsOfUnit {
+            tables: 0,
+            functions: functions.into_iter().map(Arc::new).collect(),
+        });
+        let linked = LinkedFunctions::new(vec![ids_with_module(0)], lists.into());
+        assert_eq!(linked.module_bodies(), [0, 3, 4].map(FunctionId::new));
+    }
+
+    #[test]
     fn each_list_is_remapped_by_its_tables_whatever_the_order_of_the_tasks() {
         let move_functions = |in_parallel: InParallel<'_>| -> Vec<(ModuleId, u32)> {
             let moved = link_four_functions().into_program_functions(in_parallel);
@@ -147,7 +184,7 @@ mod tests {
             ..TableIds::default()
         };
         let function_types = [2, 6].map(FunctionId::new);
-        let function = Function {
+        let mut function = Function {
             name: Some(StringId::new(1)),
             function_types: function_types.to_vec(),
             builtin_members: vec![BuiltinId::default()],
@@ -156,6 +193,7 @@ mod tests {
                 builder.return_value(Some(value));
             })
         };
+        function.body.pack(&mut Vec::new());
         let lists = vec![FunctionsOfUnit {
             tables: 0,
             functions: vec![Arc::new(function)],

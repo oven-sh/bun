@@ -1,5 +1,5 @@
 use super::SourceDialect;
-use super::mentions::mentioned_id;
+use super::mentions::{STEPS_CLIMBED_WITHOUT_NOTES, mentioned_id};
 use super::resolver::{
     ExprState, HolderKind, HooksOfInstanceof, ResolvedValue, Resolver, is_of_loader,
 };
@@ -7,6 +7,7 @@ use super::written_members::{follows_unlisted_names_of, holder_of, writes_on_fir
 use crate::builtins::table::{
     self, BuiltinId, BuiltinKind, BuiltinName, Intrinsic, Platforms, Prototype, Scope,
 };
+use crate::ir::Opcode;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, BindingStability, Parent, SymbolId};
 use bun_sema::hir::{
@@ -25,6 +26,9 @@ pub(super) enum MentionUse {
     Exposed,
 }
 
+/// The table knows what stands above every prototype object but one above which native code puts an
+/// object of the program while the program runs. What lies there gets whoever was asked as `this`.
+/// Without a name: a name that no built-in object has.
 pub(super) fn lookup_passes_holder_linked_anew(
     holder: BuiltinId,
     name: Option<BuiltinName>,
@@ -97,17 +101,57 @@ impl Resolver<'_, '_> {
     fn may_have_hook_of_instanceof(&self, right: ExprId) -> bool {
         match self.hooks_of_instanceof_supposed.get() {
             HooksOfInstanceof::OnWhatIsNoBuiltin => {
-                !self.is_resolved(self.input.hir.skip_type_assertions(right))
+                let right = self.input.hir.skip_type_assertions(right);
+                !self.is_resolved(right) || self.is_own_exports(right)
             }
             HooksOfInstanceof::Nowhere => false,
             HooksOfInstanceof::Everywhere => true,
         }
     }
 
+    fn is_own_exports(&self, e: ExprId) -> bool {
+        let value = self.value_of(e).or_else(|| self.held_value_of(e));
+        value.is_some_and(|value| value.path.id == BuiltinId::ModuleObjectExports)
+    }
+
+    /// The outermost operator of a row of `||`, `??` and `&&` that may answer with what `operand` answers.
+    pub(super) fn find_end_of_row(&self, operand: ExprId) -> ExprId {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let mut node = operand;
+        let mut climbed = Vec::new();
+        while let Parent::Expr(parent) = bound.parent_of_expr(node)
+            && match hir[parent].kind {
+                ExprKind::Binary { op, right, .. } => match op {
+                    BinOp::Or | BinOp::Nullish => true,
+                    BinOp::And => node == right,
+                    _ => false,
+                },
+                _ => false,
+            }
+        {
+            node = parent;
+            if let Some(&end) = self.ends_of_rows.borrow().get(&node) {
+                node = end;
+                break;
+            }
+            climbed.push(node);
+        }
+        if !climbed.is_empty() {
+            let mut ends = self.ends_of_rows.borrow_mut();
+            ends.extend(climbed.into_iter().map(|expr| (expr, node)));
+        }
+        node
+    }
+
     pub(super) fn classify_use(&self, e: ExprId) -> MentionUse {
         let input = self.input;
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let flow = match input.bound.parent_of_expr(node) {
                 Parent::Expr(parent) => self.classify_expr_parent(e, node, parent),
                 Parent::Stmt(stmt) => {
@@ -181,6 +225,8 @@ impl Resolver<'_, '_> {
         ControlFlow::Break(mention_use)
     }
 
+    /// `(a = process) === null`, `(a = process) == null`, `a = process;`: the store is the only one to `a`, and nothing but
+    /// `a` has the object from it. Each place that names `a` is a mention of the object by itself.
     fn is_kept_to_be_read_by_name(&self, e: ExprId, target: ExprId, assignment: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         if !self
@@ -254,14 +300,10 @@ impl Resolver<'_, '_> {
         variable: SymbolId,
         object: ResolvedValue,
     ) -> bool {
-        let (hir, bound) = (self.input.hir, self.input.bound);
+        let bound = self.input.bound;
         let mut stores = bound.stores_to(variable).iter();
-        let mut names = (0..hir.exprs.len() as u32).map(ExprId).filter(|&name| {
-            matches!(hir[name].kind, ExprKind::Ident(_))
-                && bound.binding(name) == Binding::Symbol(variable)
-        });
         stores.all(|it| self.stores_object(it.target, object))
-            && names.all(|name| {
+            && self.names_of(variable).all(|name| {
                 bound.dynamic_lookup_scope(NodeData::Expr(name)).is_none()
                     && (bound.is_store_target(name)
                         || self.is_asked_for_unlisted_member(name, object))
@@ -311,7 +353,7 @@ impl Resolver<'_, '_> {
             && !self.is_inherited_object_prototype_member(Some(object.path.id), name)
             && !self.may_be_answered_by_accessor_above(object.path.id, name)
             && !self.is_deleted(member)
-            && !self.is_callee(self.outermost_assertion_of(member))
+            && !self.is_callee(member)
             && self.find_named_member(object, name).is_none()
     }
 
@@ -320,6 +362,9 @@ impl Resolver<'_, '_> {
         let callee = hir.skip_type_assertions(hir[call].callee);
         let is_first = hir.ids(hir[call].args).next() == Some(operand);
         if is_first && self.input.runs_tests && self.is_receiver_of_own_method(operand, callee) {
+            return MentionUse::Inspected;
+        }
+        if self.takes_receiver(call, operand) {
             return MentionUse::Inspected;
         }
         let Some(builtin) = mentioned_id(self.state(callee)) else {
@@ -331,7 +376,10 @@ impl Resolver<'_, '_> {
                 if is_first
                     && self.input.runs_tests
                     && writes_on_first_operand(builtin)
-                    && !self.is_of_loader(operand) =>
+                    // Native code makes every member of the object before it deletes one.
+                    && builtin != BuiltinId::ReflectDeleteProperty
+                    && !self.is_of_loader(operand)
+                    && !self.exposes_first_operand(call, operand, builtin) =>
             {
                 MentionUse::Inspected
             }
@@ -342,6 +390,34 @@ impl Resolver<'_, '_> {
     fn is_of_loader(&self, object: ExprId) -> bool {
         let object = self.input.hir.skip_type_assertions(object);
         mentioned_id(self.state(object)).is_none_or(is_of_loader)
+    }
+
+    pub(super) fn is_receiver(&self, object: ExprId) -> bool {
+        let operand = self.outermost_assertion_of(object);
+        match self.input.bound.parent_of_expr(operand) {
+            Parent::Expr(user) => match self.input.hir[user].kind {
+                ExprKind::Call(call) => self.takes_receiver(call, operand),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn takes_receiver(&self, call: CallId, operand: ExprId) -> bool {
+        let hir = self.input.hir;
+        if self.input.dialect == SourceDialect::Program {
+            return false;
+        }
+        let callee = hir.skip_type_assertions(hir[call].callee);
+        match self.state(callee) {
+            ExprState::Intrinsic(Intrinsic::Operation(
+                Opcode::FindsDeclaredMember | Opcode::FindsNoMember,
+            )) => true,
+            _ => {
+                hir.ids(hir[call].args).next() == Some(operand)
+                    && self.is_receiver_of_own_method(operand, callee)
+            }
+        }
     }
 
     fn is_receiver_of_own_method(&self, operand: ExprId, callee: ExprId) -> bool {
@@ -382,6 +458,9 @@ impl Resolver<'_, '_> {
             }
             Some((_, MemberKey::Name(_) | MemberKey::PrivateName(_))) => MentionUse::Holder,
             Some((_, MemberKey::Computed(_))) if self.is_resolved(member) => MentionUse::Holder,
+            Some((_, MemberKey::Computed(key))) if self.names_no_builtin_member(object, key) => {
+                MentionUse::Holder
+            }
             Some((_, MemberKey::Computed(_))) => MentionUse::ReadByComputedKey,
             None => MentionUse::Exposed,
         }
@@ -400,6 +479,8 @@ impl Resolver<'_, '_> {
         table::own_member(BuiltinId::ObjectPrototype, name).is_some() && !holds_member_itself
     }
 
+    /// Whether the language looks above `object` here: for a name that neither it nor the built-in
+    /// objects above it have, or for what makes a text, a number or a key of it.
     pub(super) fn is_handed_to_code_laid_above(&self, e: ExprId, object: BuiltinId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let (input, holder) = (self.input, holder_of(object));
@@ -407,7 +488,12 @@ impl Resolver<'_, '_> {
             return false;
         }
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let parent = match bound.parent_of_expr(node) {
                 Parent::Expr(parent) => parent,
                 Parent::PropKey(_)
@@ -535,6 +621,7 @@ impl Resolver<'_, '_> {
 
     fn is_callee(&self, function: ExprId) -> bool {
         let hir = self.input.hir;
+        let function = self.outermost_assertion_of(function);
         let Parent::Expr(parent) = self.input.bound.parent_of_expr(function) else {
             return false;
         };

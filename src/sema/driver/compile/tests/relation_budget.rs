@@ -127,6 +127,7 @@ fn ask(families: &str, main: &str) -> Asked {
             checked_elsewhere: &[],
             builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
             named_values: &NoNamedValues,
+            alias_mentions: None,
             max_inference_nodes: 0,
             limits: Default::default(),
         };
@@ -231,7 +232,7 @@ fn question_that_hits_instantiation_limit_is_asked_again_and_answered() {
         false,
     );
     let asked = ask(&write_member_past_instantiation_limit(200), ASKS_ONLY);
-    assert_eq!(asked.answers.first(), Some(&Err(GaveUp::ErrorType)));
+    assert_eq!(asked.answers.first(), Some(&Err(GaveUp::Unresolved)));
     assert_eq!(
         asked.answers.last(),
         Some(&Ok(false)),

@@ -37,4 +37,13 @@ test("import.meta properties are NOT inlined without bake framework", async () =
 
   // The values should NOT be inlined - they should be the actual runtime values
   expect(stdout).not.toContain("undefined");
+
+  const { outputs } = await Bun.build({ entrypoints: [`${dir}/index.ts`], target: "bun" });
+  expect((await outputs[0].text()).match(/import\.meta\.\w+/g)).toEqual([
+    "import.meta.dir",
+    "import.meta.dirname",
+    "import.meta.file",
+    "import.meta.path",
+    "import.meta.url",
+  ]);
 });

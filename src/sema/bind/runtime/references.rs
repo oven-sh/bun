@@ -12,22 +12,32 @@ use super::stores::{
 };
 use super::type_only_code::TypeOnlyCode;
 use super::{
-    Binding, CodeUnit, CommonJsVariable, FunctionFlags, RuntimeBindOptions, RuntimeInput,
-    RuntimeScopes,
+    Binding, BindingKind, CodeUnit, CommonJsVariable, FunctionFlags, RuntimeBindOptions,
+    RuntimeInput, RuntimeScopes,
 };
 use crate::atom::{Atom, Intern, known};
 use crate::bind::{BoundBuilder, Decl, Parent, ScopeId, ScopeKind, SymbolId};
-use crate::fold::{DefinePath, DefineRoot, PathInPlace};
+use crate::fold::PathInPlace;
 use crate::hir::*;
 
 pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &RuntimeScopes) {
     let (hir, idents, options, atoms) = (input.hir, input.idents, input.options, input.atoms);
-    let arguments_variables = find_arguments_variables(hir, input.bound, scopes);
+    let arguments_variables = find_arguments_variables(hir, input.bound, scopes, atoms);
     for &(_, binding) in &arguments_variables {
         if let Binding::Arguments(CodeUnit::Function(function)) = binding {
             input.bound.runtime.function_flags[function.idx()] |=
                 FunctionFlags::HAS_ARGUMENTS_VARIABLE;
         }
+    }
+    let copies = input.bound.runtime.declarations.parameter_var_copies.iter();
+    let copying: Vec<FnId> = copies
+        .filter(|copy| copy.parameter.is_none())
+        .map(|copy| copy.function)
+        .collect();
+    for function in copying {
+        input.bound.runtime.function_flags[function.idx()] |= FunctionFlags::HAS_ARGUMENTS_VARIABLE
+            | FunctionFlags::USES_ARGUMENTS
+            | FunctionFlags::HANDS_ARGUMENTS_ON;
     }
     let bound: &BoundBuilder = &*input.bound;
     let type_only = TypeOnlyCode::new(hir, bound);
@@ -40,7 +50,9 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
             hir,
             bound,
             scopes,
+            atoms,
             dynamic,
+            global_code: hir.global_code(),
         },
         idents,
         options,
@@ -55,18 +67,20 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
         hands_arguments_on: Vec::new(),
         reads_elements_of_arguments: Vec::new(),
         may_read_above_arguments: Vec::new(),
+        mentions_own_name: Vec::new(),
         has_direct_eval: Vec::new(),
-        import_meta_may_be_modified: false,
-        has_import_meta: false,
+        import_meta: None,
     };
     pass.resolve_idents();
     pass.collect_eval_scopes();
     pass.resolve_hoisted_vars();
+    pass.resolve_vars_of_scripts();
     let initialized_bindings = &mut pass.references.initialized_bindings;
     initialized_bindings.extend(arguments_variables);
     pass.find_redeclared_commonjs_variables();
     pass.collect_dynamic_declarators();
     pass.collect_stores();
+    pass.bind_names_in_keys_of_decorated_classes();
     pass.resolve_exports();
     pass.resolve_entity_roots();
     pass.resolve_classic_jsx();
@@ -81,9 +95,9 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
         hands_arguments_on,
         reads_elements_of_arguments,
         may_read_above_arguments,
+        mentions_own_name,
         has_direct_eval,
-        import_meta_may_be_modified,
-        has_import_meta,
+        import_meta,
         ..
     } = pass;
     let bound = &mut *input.bound;
@@ -91,12 +105,19 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
         matches!(
             binding,
             Binding::CommonJs(
-                CommonJsVariable::Require | CommonJsVariable::Module | CommonJsVariable::Filename
+                CommonJsVariable::Require
+                    | CommonJsVariable::Module
+                    | CommonJsVariable::Filename
+                    | CommonJsVariable::Dirname
             )
         )
     };
     let mut named = references.ident_bindings.iter();
-    bound.runtime.may_name_own_require = has_import_meta || named.any(names_require_or_own_path);
+    let mut redeclared = references.redeclared_commonjs_variables.iter();
+    bound.runtime.may_name_own_require = import_meta.is_some()
+        || named.any(names_require_or_own_path)
+        || redeclared
+            .any(|it| matches!(it.1, CommonJsVariable::Require | CommonJsVariable::Module));
     let names_own_path = |&(_, binding): &(ExprId, Binding)| {
         matches!(
             binding,
@@ -104,13 +125,21 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
         )
     };
     let mut named = references.ident_bindings.iter();
-    bound.runtime.may_name_own_path = has_import_meta || named.any(names_own_path);
+    bound.runtime.may_name_own_path = import_meta.is_some() || named.any(names_own_path);
     bound.runtime.references = references;
     exported_block_bindings.record(&mut bound.runtime.declarations);
     bound.runtime.depends_on_sloppy_mode |= has_sloppy_eval;
-    bound.runtime.import_meta_may_be_modified = import_meta_may_be_modified;
+    bound.runtime.import_meta_may_be_modified = import_meta.is_some_and(|it| it.may_be_modified);
+    bound.runtime.writes_import_meta_path = import_meta.is_some_and(|it| it.has_path_written);
     bound.ids.extend(eval_symbol_ids);
-    for unit in uses_arguments {
+    let stored_by_blocks = bound.runtime.declarations.annex_b_functions.iter();
+    let owners: Vec<CodeUnit> = stored_by_blocks.filter_map(|it| it.arguments_of).collect();
+    for &unit in &owners {
+        if let CodeUnit::Function(function) = unit {
+            bound.runtime.function_flags[function.idx()] |= FunctionFlags::HANDS_ARGUMENTS_ON;
+        }
+    }
+    for unit in uses_arguments.into_iter().chain(owners) {
         match unit {
             CodeUnit::File => bound.runtime.file_uses_arguments = true,
             CodeUnit::Function(function) => {
@@ -128,6 +157,9 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     for function in may_read_above_arguments {
         bound.runtime.function_flags[function.idx()] |= FunctionFlags::MAY_READ_ABOVE_ARGUMENTS;
     }
+    for function in mentions_own_name {
+        bound.runtime.function_flags[function.idx()] |= FunctionFlags::MENTIONS_OWN_NAME;
+    }
     for function in has_direct_eval {
         bound.runtime.function_flags[function.idx()] |= FunctionFlags::HAS_DIRECT_EVAL;
     }
@@ -137,6 +169,7 @@ fn find_arguments_variables(
     hir: &File<'_>,
     bound: &BoundBuilder,
     scopes: &RuntimeScopes,
+    atoms: &dyn Intern,
 ) -> Vec<(PatId, Binding)> {
     let name = known::arguments;
     let mut variables = Vec::new();
@@ -147,21 +180,27 @@ fn find_arguments_variables(
         hir,
         bound,
         scopes,
+        atoms,
         dynamic: DynamicScopes::default(),
+        global_code: hir.global_code(),
     };
-    for scope in bound.scopes.iter() {
-        let Some(local) = bound.find_in_table(scope.locals, name) else {
-            continue;
-        };
-        let binding = lookup.local_binding(scope.kind, ScopeKind::Block, name, local);
-        let Some(arguments @ Binding::Arguments(_)) = binding else {
-            continue;
-        };
-        for &decl in bound.symbols[local.idx()].decls.iter() {
-            if let Decl::Var(pat) | Decl::Require(pat) = decl
-                && declaration_kind(hir, bound, decl) == DeclarationKind::Var
-            {
-                variables.push((pat, arguments));
+    for (index, scope) in bound.scopes.iter().enumerate() {
+        let appended = scopes.appended_bindings.get(&(ScopeId(index as u32), name));
+        let locals = [
+            bound.find_in_table(scope.locals, name),
+            appended.map(|entry| entry.0),
+        ];
+        for local in locals.into_iter().flatten() {
+            let binding = lookup.local_binding(scope.kind, ScopeKind::Block, name, local);
+            let Some(arguments @ Binding::Arguments(_)) = binding else {
+                continue;
+            };
+            for &decl in bound.symbols[local.idx()].decls.iter() {
+                if let Decl::Var(pat) | Decl::Require(pat) = decl
+                    && declaration_kind(hir, bound, decl) == DeclarationKind::Var
+                {
+                    variables.push((pat, arguments));
+                }
             }
         }
     }
@@ -183,9 +222,15 @@ pub(super) struct ReferencePass<'a, 's> {
     pub(super) hands_arguments_on: Vec<FnId>,
     pub(super) reads_elements_of_arguments: Vec<FnId>,
     pub(super) may_read_above_arguments: Vec<FnId>,
+    pub(super) mentions_own_name: Vec<FnId>,
     pub(super) has_direct_eval: Vec<FnId>,
-    pub(super) import_meta_may_be_modified: bool,
-    pub(super) has_import_meta: bool,
+    pub(super) import_meta: Option<ImportMetaUse>,
+}
+
+#[derive(Copy, Clone, Default)]
+pub(super) struct ImportMetaUse {
+    pub(super) may_be_modified: bool,
+    pub(super) has_path_written: bool,
 }
 
 impl ReferencePass<'_, '_> {
@@ -211,6 +256,7 @@ impl ReferencePass<'_, '_> {
     fn resolve_idents(&mut self) {
         let (hir, bound) = (self.lookup.hir, self.lookup.bound);
         let taken_out_by_bundler = self.find_names_that_the_bundler_takes_out();
+        let binding_kinds = &bound.runtime.declarations.binding_kinds;
         let mut recent = RecentLookups::new(&self.lookup);
         for &(ident, scope) in self.idents {
             let ExprKind::Ident(name) = hir[ident].kind else {
@@ -221,16 +267,6 @@ impl ReferencePass<'_, '_> {
             }
             insert_bit(&mut self.references.evaluated_idents, ident.idx());
             let mut found = recent.find(&self.lookup, scope, name, hir[ident].pos);
-            let written = DefinePath {
-                root: DefineRoot::Global(name),
-                members: &[],
-            };
-            if found.binding == Binding::Free
-                && let Some(in_place) = self.names_in_place.iter().find(|it| it.path == written)
-                && let Some(at_hand) = self.find_name_in_place(scope, in_place, hir[ident].pos)
-            {
-                found = at_hand;
-            }
             if let Binding::Symbol(symbol) = found.binding
                 && taken_out_by_bundler.contains(&symbol)
                 && find_call_of_name(hir, bound, ident).is_none()
@@ -243,6 +279,13 @@ impl ReferencePass<'_, '_> {
             }
             if !bound.is_default_binding(ident, found.binding) {
                 self.references.ident_bindings.push((ident, found.binding));
+            }
+            if let Binding::Symbol(symbol) = found.binding
+                && binding_kinds.get(symbol.idx()) == Some(&BindingKind::FunctionName)
+                && let Some(&Decl::Fn(function)) = bound.symbols[symbol.idx()].decls.first()
+                && self.mentions_own_name.last() != Some(&function)
+            {
+                self.mentions_own_name.push(function);
             }
             if let Binding::Arguments(unit) = found.binding {
                 self.uses_arguments.push(unit);
@@ -267,7 +310,10 @@ impl ReferencePass<'_, '_> {
             if dynamic_scope.is_some() && self.lookup.find_container(found.binding).is_some() {
                 dynamic_scope = self.lookup.find_with_inside(scope, found.scope);
             }
-            if self.lookup.is_behind_eval_variables(&found, hir[ident].pos) {
+            if self
+                .lookup
+                .is_behind_eval_variables(&found, name, hir[ident].pos)
+            {
                 insert_bit(
                     &mut self.references.idents_behind_eval_variables,
                     ident.idx(),
@@ -320,12 +366,35 @@ impl ReferencePass<'_, '_> {
         }
     }
 
+    /// The variables of a script are properties of the global object.
+    fn resolve_vars_of_scripts(&mut self) {
+        let (hir, bound) = (self.lookup.hir, self.lookup.bound);
+        let mut codes = self.lookup.global_code.iter();
+        if codes.all(|it| it.1 != GlobalCode::Script) {
+            return;
+        }
+        for (index, decl) in hir.var_decls.iter().enumerate() {
+            let stmt = bound.var_stmt[index];
+            if decl.kind != VarKind::Var
+                || stmt.is_none()
+                || !hir.is_in_known_evaluation(decl.loc.pos)
+            {
+                continue;
+            }
+            let scope = bound.stmt_scope[stmt.idx()];
+            for_each_name(hir, decl.pat, |pat, name| {
+                if self.lookup.find_binding(scope, name) == Binding::Free {
+                    let bindings = &mut self.references.initialized_bindings;
+                    bindings.push((pat, Binding::Free));
+                }
+            });
+        }
+    }
+
     fn declared_var_symbol(&self, pat: PatId) -> SymbolId {
         let bound = self.lookup.bound;
         let symbol = bound.declared_pattern_symbol(pat).some();
-        symbol.map_or(SymbolId::NONE, |s| {
-            bound.export_symbol_of_value_symbol_if_exported(s)
-        })
+        symbol.map_or(SymbolId::NONE, |s| bound.exported_value(s))
     }
 
     fn find_redeclared_commonjs_variables(&mut self) {
@@ -338,7 +407,7 @@ impl ReferencePass<'_, '_> {
                 && self.lookup.scopes.is_scope_binding(bound, local)
                 && self.lookup.is_var(local)
             {
-                let symbol = bound.export_symbol_of_value_symbol_if_exported(local);
+                let symbol = bound.exported_value(local);
                 self.references
                     .redeclared_commonjs_variables
                     .push((symbol, variable));
@@ -452,6 +521,15 @@ impl ReferencePass<'_, '_> {
         self.references
             .initialized_bindings
             .dedup_by_key(|entry| entry.0);
+        let exported = self.references.exported_bindings.iter().map(|it| it.1);
+        let roots = self.references.entity_root_bindings.iter().map(|it| it.1);
+        let mut symbols = Vec::new();
+        for binding in exported.chain(roots) {
+            if let Binding::Symbol(symbol) = binding {
+                insert_bit(&mut symbols, symbol.idx());
+            }
+        }
+        self.references.symbols_named_by_exports = symbols;
     }
 }
 

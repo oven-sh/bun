@@ -37,7 +37,7 @@ type Case = {
 const timeout = 600_000;
 
 // docs/compiler/compatibility.mdx: such a file has globals, built-in modules, what lies on disk and what the program hands it.
-const refusal = "code that this executable loads from disk can't load the files that were compiled into it";
+const refusal = "code that is loaded from disk can't import files that were compiled into this executable";
 
 const tsconfig = JSON.stringify({
   compilerOptions: {
@@ -721,7 +721,7 @@ describe.skipIf(isHardened)("code from disk", () => {
         if (isLargest)
           files["program/build.ts"] = `const result = await Bun.build({
   entrypoints: ["./main.ts"],
-  compile: { aot: true, allowCodeFromDisk: true, outfile: process.argv[2] },
+  compile: { aot: true, aotAllowCodeFromDisk: true, outfile: process.argv[2] },
 });
 console.log(result.success, result.logs.filter(log => log.message.includes("TS100064")).length);
 `;

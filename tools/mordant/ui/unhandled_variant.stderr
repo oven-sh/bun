@@ -1,0 +1,16 @@
+warning: `from_name` has a way to return `Editor::Visual`, which panics here
+  --> $DIR/unhandled_variant.rs:33:27
+   |
+LL |         Editor::Visual => unreachable!(),
+   |                           ^^^^^^^^^^^^^^
+   |
+note: it is made here
+  --> $DIR/unhandled_variant.rs:14:13
+   |
+LL |             Editor::Visual
+   |             ^^^^^^^^^^^^^^
+   = help: handle the variant
+   = note: `#[warn(unhandled_variant)]` on by default
+
+warning: 1 warning emitted
+

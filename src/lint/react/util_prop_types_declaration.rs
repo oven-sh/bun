@@ -15,7 +15,7 @@
 //! upstream throws a `TypeError`, nothing is declared.
 
 use crate::util_ast::{find_return_statement, get_key_value, get_property_name, name_of_key};
-use crate::util_components_list::{Children, DeclaredPropType, DeclaredPropTypes, PropTypeKind};
+use crate::util_components_list::{DeclaredPropType, DeclaredPropTypes, PropTypeKind, Requirement};
 use crate::util_props::is_required_prop_type;
 use bun_lint::prelude::*;
 use bun_lint::types::IdSet;
@@ -209,12 +209,11 @@ impl<'a> ReactDeclarationTypes<'a, '_> {
                     children.insert(child_key.unwrap_or(Cow::Borrowed(UNDEFINED)), types);
                 }
                 let kind = match call_name {
-                    b"shape" => PropTypeKind::Shape,
-                    _ => PropTypeKind::Exact,
+                    b"shape" => PropTypeKind::Shape(children),
+                    _ => PropTypeKind::Exact(children),
                 };
                 DeclaredPropType {
-                    kind: Some(kind),
-                    children: Children::Named(children),
+                    kind,
                     ..DeclaredPropType::default()
                 }
             }
@@ -230,8 +229,7 @@ impl<'a> ReactDeclarationTypes<'a, '_> {
                 let mut children = DeclaredPropTypes::default();
                 children.insert(Cow::Borrowed(ANY_KEY), child);
                 DeclaredPropType {
-                    kind: Some(PropTypeKind::Object),
-                    children: Children::Named(children),
+                    kind: PropTypeKind::Object(children),
                     ..DeclaredPropType::default()
                 }
             }
@@ -241,8 +239,7 @@ impl<'a> ReactDeclarationTypes<'a, '_> {
                         .iter()
                         .map(|element| self.build(Some(element), parent_name));
                     DeclaredPropType {
-                        kind: Some(PropTypeKind::Union),
-                        children: Children::Union(children.collect()),
+                        kind: PropTypeKind::Union(children.collect()),
                         ..DeclaredPropType::default()
                     }
                 }
@@ -349,14 +346,21 @@ fn variable_declarations<'a>(
     found
 }
 
+/// `shouldSpecifyOptionalChildrenProps` and `shouldSpecifyClassNameProp`. Each includes those before.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum OptionalProps {
+    None,
+    Children,
+    ChildrenAndClassName,
+}
+
 /// `class DeclarePropTypesForTSTypeAnnotation`
 struct DeclarePropTypesForTsTypeAnnotation<'a, 'b> {
     declared_prop_types: DeclaredPropTypes<'a>,
     found_declared_properties_list: Vec<Member<'a>>,
     reference_name_map: FxHashSet<Name<'a>>,
     should_ignore_prop_types: bool,
-    should_specify_optional_children_props: bool,
-    should_specify_class_name_prop: bool,
+    should_specify: OptionalProps,
     root_node: Option<Node<'a>>,
     imports: &'b ReactTypeImports<'a>,
     custom_validators: &'b [Box<[u8]>],
@@ -407,12 +411,13 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
             && !node_type_arguments.is_empty()
         {
             let (left_most_name, right_most_name) = (left_most_name.name(), right_most_name.name());
-            self.should_specify_optional_children_props = true;
-            if left_most_name.is("React")
+            let optional_props = match left_most_name.is("React")
                 && right_most_name.is_any(&["HTMLAttributes", "HTMLElement", "HTMLProps"])
             {
-                self.should_specify_class_name_prop = true;
-            }
+                true => OptionalProps::ChildrenAndClassName,
+                false => OptionalProps::Children,
+            };
+            self.should_specify = self.should_specify.max(optional_props);
             let generic_type = match left_most_name != right_most_name {
                 true => Some(right_most_name.bytes()),
                 false => self.imports.imported(right_most_name.bytes()),
@@ -484,9 +489,10 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
                 is_typeof: true, ..
             }) => None,
             Some(TypeKind::Fn(it))
-                if it.kind() == FnKind::FunctionType && it.return_type().is_some() =>
+                if it.kind() == FnKind::FunctionType
+                    && let Some(returned) = it.return_type() =>
             {
-                self.visit_ts_node(it.return_type());
+                self.visit_ts_node(Some(returned));
                 return;
             }
             _ => {
@@ -561,7 +567,7 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
             full_name: key.clone(),
             name: key.clone(),
             node: Some(Node::Prop(prop_node)),
-            is_required: Some(is_required_prop_type(value)),
+            requirement: Requirement::of(value),
             ..built
         };
         self.declared_prop_types
@@ -573,17 +579,17 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
         let types = DeclaredPropType {
             full_name: Some(Cow::Borrowed(name)),
             name: Some(Cow::Borrowed(name)),
-            is_required: Some(false),
+            requirement: Requirement::Optional,
             ..DeclaredPropType::default()
         };
         self.declared_prop_types.insert(Cow::Borrowed(name), types);
     }
 
     fn end_and_struct_declared_prop_types(&mut self) {
-        if self.should_specify_optional_children_props {
+        if self.should_specify >= OptionalProps::Children {
             self.specify_optional_prop(b"children");
         }
-        if self.should_specify_class_name_prop {
+        if self.should_specify >= OptionalProps::ChildrenAndClassName {
             self.specify_optional_prop(b"className");
         }
         for ts_interface_body in std::mem::take(&mut self.found_declared_properties_list) {
@@ -601,7 +607,10 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
                 full_name: key.clone(),
                 name: key.clone(),
                 node: Some(Node::Member(ts_interface_body)),
-                is_required: Some(!ts_interface_body.flags().contains(Flags::OPTIONAL)),
+                requirement: match ts_interface_body.flags().contains(Flags::OPTIONAL) {
+                    true => Requirement::Optional,
+                    false => Requirement::Required,
+                },
                 ..DeclaredPropType::default()
             };
             self.declared_prop_types
@@ -631,8 +640,7 @@ pub(crate) fn declare_prop_types_for_ts_type_annotation<'a>(
         found_declared_properties_list: Vec::new(),
         reference_name_map: FxHashSet::default(),
         should_ignore_prop_types: false,
-        should_specify_optional_children_props: false,
-        should_specify_class_name_prop: false,
+        should_specify: OptionalProps::None,
         root_node,
         imports,
         custom_validators,

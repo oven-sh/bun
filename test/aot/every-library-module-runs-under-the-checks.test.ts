@@ -37,6 +37,7 @@ const heldByNoExecutable = new Set<string>([
   "internal:test/binding",
   "internal:test/environment",
   "internal:test/globals",
+  "internal:test/saved_properties",
   // Their names resolve only under a flag of the command line.
   "node:stream/iter",
   "node:zlib/iter",
@@ -88,8 +89,8 @@ for (const line of aotRunEveryLibraryModule()) console.log(line);
   expect(built.exitCode).toBe(0);
 
   const { stdout, stderr, exitCode } = await run([executable], cwd, env);
-  // "AOT: f12 at 34:5: what a variable holds is not of the type that the compiler has proven of it."
-  expect(stderr).not.toContain("AOT: f");
+  // "bun: internal AOT error: type check failed at node:path:34:5 (join)"
+  expect(stderr).not.toContain("internal AOT error");
   expect(exitCode).toBe(0);
   const ran = stdout.trimEnd().split("\n");
   expect(ran.filter(line => line.includes(" "))).toEqual([]);

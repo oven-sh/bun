@@ -163,9 +163,7 @@ let loads = 0;
 build.onLoad({ filter: /.*/, namespace: "one" }, (args: any) => ({ contents: "export const which = 'one " + ++loads + "';", loader: "js" }));
 build.onLoad({ filter: /.*/, namespace: "two" }, (args: any) => ({ contents: "export const which = 'two';", loader: "js" }));`,
     ],
-    prints: "one 1 one 1 one 1\n",
-    // Without `aot` a module is known by its path alone, and the second namespace gets the module of the first.
-    differs: { stdout: "one 1 two one 1\n" },
+    prints: "one 1 two one 1\n",
   },
   "onLoad for a package in node_modules": {
     files: {
@@ -260,6 +258,14 @@ build.onLoad({ filter: /data\\.json$/ }, (args: any) => { tell("onLoad", args); 
 build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: 'export default "not a number"; export const list = ["a", "b"];', loader: "js" }));`,
     ],
     prints: "string not a number 2 string\n",
+  },
+  "a type that names the loader of the file": {
+    files: {
+      "main.ts": `import a from "./data.json" with { type: "json" }; import b from "./data.json"; console.log(JSON.stringify([a, b]));`,
+      "data.json": `{ "n": 0 }`,
+    },
+    plugins: [`build.onLoad({ filter: /data\\.json$/ }, (args: any) => ({ contents: JSON.stringify(args.with) }));`],
+    prints: "[{},{}]\n",
   },
   "one file imported with two loaders": {
     files: {

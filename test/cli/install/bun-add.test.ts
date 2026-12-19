@@ -15,8 +15,6 @@ import {
   toBeWorkspaceLink,
   toHaveBins,
 } from "harness";
-import { createServer } from "http";
-import type { AddressInfo } from "net";
 import { basename, join, relative, resolve } from "path";
 import { pathToFileURL } from "url";
 import {
@@ -348,6 +346,11 @@ it.each(["add", "install"] as const)(
     });
   },
 );
+
+it("bun add --analyze goes on after a CSS rule that has no effect", async () => {
+  await writeFile(join(package_dir, "a.css"), `.a { &-b { top: 0 } }`);
+  expect(await analyze("add", `import "bar"; import "./a.css";`)).toEqual({ added: ["bar"], errors: [], exitCode: 0 });
+});
 
 it("bun add --analyze leaves out builtins, paths and aliases, with or without a subpath", async () => {
   expect(
@@ -3041,6 +3044,30 @@ describe("a relative local path typed from a directory below package.json", () =
     expect(exitCode).toBe(0);
   });
 
+  it("doubled backslashes in a relative path are written as slashes", async () => {
+    await makeNestedCwd();
+    await mkdir(join(package_dir, "v", "lib"), { recursive: true });
+    await writeFile(join(package_dir, "v", "lib", "package.json"), JSON.stringify({ name: "lib", version: "3.0.0" }));
+
+    const { stderr, exitCode } = await run(package_dir, "add", ".\\\\v\\\\lib");
+    expect(stderr).not.toContain("error:");
+    expect((await file(join(package_dir, "package.json")).json()).dependencies).toEqual({ lib: "./v/lib" });
+    expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(isWindows).each(["a\\b", "a\\\\b"])("an absolute path through a directory named %s", async name => {
+    const cwd = await makeNestedCwd();
+    const lib = join(add_dir, name);
+    await mkdir(lib);
+    await writeFile(join(lib, "package.json"), JSON.stringify({ name: "lib", version: "3.0.0" }));
+
+    const { stderr, exitCode } = await run(cwd, "add", lib);
+    expect(stderr).not.toContain("error:");
+    expect((await file(join(package_dir, "package.json")).json()).dependencies).toEqual({ lib });
+    expect((await file(join(package_dir, "node_modules", "lib", "package.json")).json()).version).toBe("3.0.0");
+    expect(exitCode).toBe(0);
+  });
+
   // A Windows command line cannot carry a path longer than the path buffer.
   it.skipIf(isWindows)("a path that does not fit a path buffer once joined with the cwd is an error", async () => {
     const cwd = await makeNestedCwd();
@@ -3053,7 +3080,8 @@ describe("a relative local path typed from a directory below package.json", () =
   });
 
   it.skipIf(isWindows)("a path whose re-spelled form does not fit a path buffer is an error", async () => {
-    const app = join(package_dir, "a", "b", "c", "d", "e", "f");
+    // Deep enough that the `../` segments make the relative path longer than the absolute one.
+    const app = join(package_dir, ...Array(Math.ceil(add_dir.length / 3) + 3).fill("a"));
     const cwd = join(app, "src");
     await mkdir(cwd, { recursive: true });
     await writeFile(join(app, "package.json"), JSON.stringify({ name: "app", version: "0.0.1" }));
@@ -3395,9 +3423,9 @@ describe("should add a tarball URL with a query string or fragment", () => {
     tarball = await new Bun.Archive(
       {
         "package/package.json": JSON.stringify({ name: "qs-pkg", version: "1.0.0" }),
-        // Incompressible padding so the drip-fed response below arrives in many socket reads, which
-        // is what commits the install to the streaming extractor.
-        "package/pad.bin": randomBytes(256 * 1024),
+        // More than one read of the client holds (LIBUS_RECV_BUFFER_LENGTH): a body that is all there at the first
+        // read is not streamed.
+        "package/pad.bin": randomBytes(1024 * 1024),
       },
       { compress: "gzip" },
     ).bytes();
@@ -3406,50 +3434,10 @@ describe("should add a tarball URL with a query string or fragment", () => {
   // The tarball is extracted either from the fully buffered response body or, when the body is
   // large enough and arrives in several reads, by the streaming extractor; both pick the extraction
   // directory name the same way.
-  async function serveTarball(mode: "buffered" | "streaming") {
-    if (mode === "buffered") {
-      const server = Bun.serve({
-        port: 0,
-        fetch: () => new Response(tarball),
-      });
-      return {
-        origin: server.url.origin,
-        [Symbol.asyncDispose]: () => server.stop(true),
-      };
-    }
-
-    // node:http so the response carries a Content-Length and can still be written 1 KiB at a time.
-    const server = createServer((req, res) => {
-      res.setHeader("Content-Type", "application/gzip");
-      res.setHeader("Content-Length", String(tarball.length));
-      req.socket.setNoDelay(true);
-      let offset = 0;
-      const step = () => {
-        if (offset >= tarball.length) {
-          res.end();
-          return;
-        }
-        res.write(tarball.subarray(offset, offset + 1024));
-        offset += 1024;
-        setImmediate(step);
-      };
-      step();
-    });
-    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address() as AddressInfo;
-    return {
-      origin: `http://127.0.0.1:${port}`,
-      [Symbol.asyncDispose]: () => {
-        server.closeAllConnections();
-        return new Promise<void>(resolve => server.close(() => resolve()));
-      },
-    };
-  }
-
   describe.each(["buffered", "streaming"] as const)("%s extraction", mode => {
     test.each(paths)("%s", async (_, path) => {
-      await using server = await serveTarball(mode);
-      const url = `${server.origin}${path}`;
+      await using server = Bun.serve({ port: 0, fetch: () => new Response(tarball) });
+      const url = `${server.url.origin}${path}`;
       await writeFile(join(package_dir, "package.json"), JSON.stringify({ name: "foo", version: "0.0.1" }));
 
       const { stdout, stderr, exited } = spawn({

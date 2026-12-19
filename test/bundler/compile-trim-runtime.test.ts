@@ -1,12 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isCI, isLinux, isMacOS, isWindows, readElf64ProgramHeaders } from "harness";
-import { closeSync, constants, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, constants, openSync, readFileSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
 import { sharedBuilds, sizeOf, type Build } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation as executablePath } from "../aot/harness/without-debug-information";
-import { canTrim, featureNamed, followedRequirements, probeTrim, textOf, trimFeatures } from "./compile-trim-features";
+import { expectFunctionTableWithout, isCutOrFilled, mostSectionsForDetours, readPe } from "../internal/trim/pe-file";
+import {
+  canTrim,
+  featureNamed,
+  followedRequirements,
+  probeTrim,
+  sizeLeftIn,
+  textOf,
+  trimFeatures,
+} from "./compile-trim-features";
 
 type Compile = Exclude<Bun.BuildConfig["compile"], boolean | string | undefined>;
 
@@ -64,6 +73,12 @@ const { folder, build } = sharedBuilds("compile-trim-runtime", {
     }
     console.log((await Bun.build({ entrypoints, target: "bun" })).success);
   `,
+  "calls-into-itself.ts": `
+    import { CFunction, dlopen, type Pointer } from "bun:ffi";
+    const { symbols } = dlopen("kernel32.dll", { GetModuleHandleW: { args: ["usize"], returns: "ptr" } });
+    const called = (Number(symbols.GetModuleHandleW(0)) + Number(process.argv[2])) as Pointer;
+    CFunction({ ptr: called, args: [], returns: "void" })();
+  `,
   "waits.ts": `console.log("ready"); for await (const _ of Bun.stdin.stream()) break;`,
   "preloaded.js": `console.log("preloaded");`,
   "prints-one-level/bunfig.toml": "[console]\ndepth = 1\n",
@@ -73,9 +88,9 @@ const saysHello = { stdout: "hello world\n", stderr: "", exitCode: 0 };
 
 function printedBy(trimmed: Build) {
   const [, size, removed] =
-    new RegExp(
-      ` compile +${trimmed.name}(?:\\.exe)? +(\\d+\\.\\d) MB \\((\\d+\\.\\d) MB of unused Bun APIs removed\\)(?:  compiled [^\\n]+)?\\n`,
-    ).exec(trimmed.stdout) ?? [];
+    new RegExp(` compile +${trimmed.name}(?:\\.exe)?  (\\d+\\.\\d) MB  \\((\\d+\\.\\d) MB trimmed\\)\\n`).exec(
+      trimmed.stdout,
+    ) ?? [];
   return { size, removed: Number(removed) };
 }
 
@@ -90,11 +105,13 @@ function buildWithApi(compile: Compile) {
       entrypoints: [join(folder, "hello.ts")],
       compile: { outfile, ...(executablePath && { executablePath }), ...compile },
     });
-    const bytes = readFileSync(outfile + (isWindows ? ".exe" : ""));
+    const path = outfile + (isWindows ? ".exe" : "");
+    const bytes = readFileSync(path);
     const messages = built.logs.map(log => log.message);
     const logged = messages.filter(message => message.startsWith("compile.trim: "));
     return {
       outfile,
+      path,
       messages,
       logged,
       removed: logged.slice(0, 1).flatMap(message => message.slice(message.lastIndexOf(": ") + 2).split(", ")),
@@ -177,6 +194,14 @@ test.concurrent("--trim requires --compile", async () => {
   expect(built.exitCode).not.toBe(0);
 });
 
+test("--trim-without suggests a name that it takes", async () => {
+  const command = [bunExe(), "build", "--compile", "--trim-without=sqlite", "hello.ts", "--outfile", "unknown"];
+  expect(await run(command, folder)).toMatchObject({
+    stderr: 'error: --trim-without: unknown feature "sqlite". Did you mean "Sqlite"?\n',
+    exitCode: 1,
+  });
+});
+
 (canTrim ? describe.concurrent : describe.skip)("--trim", () => {
   test("--trim-without rejects an unknown feature name", async () => {
     const built = await run(
@@ -221,14 +246,18 @@ test.concurrent("--trim requires --compile", async () => {
     test.skipIf(isAot && !!unsupported)(
       `${how}: the build prints the executable's size and how much was removed`,
       async () => {
-        expect((await build("hello.ts", ...flags)).stdout).not.toContain(" MB");
+        expect((await build("hello.ts", ...flags)).stdout).not.toContain("trimmed");
         const trimmed = await build("hello.ts", ...flags, "--trim");
         const { size, removed } = printedBy(trimmed);
         expect({ size, stdout: trimmed.stdout }).toEqual({
           size: (sizeOf(trimmed) / 1e6).toFixed(1),
           stdout: trimmed.stdout,
         });
-        expect(removed).toBeGreaterThan(30);
+        // The figure is how much smaller --trim made the file, and never more than that.
+        const smaller = (sizeOf(await build("hello.ts", ...flags)) - sizeOf(trimmed)) / 1e6;
+        expect(smaller).toBeGreaterThan(isAot ? 15 : 30);
+        expect(removed).toBeLessThanOrEqual(smaller + 0.1);
+        expect(removed).toBeGreaterThan(smaller * 0.8);
       },
     );
 
@@ -265,10 +294,50 @@ test.concurrent("--trim requires --compile", async () => {
       },
     );
 
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: the table by which Windows unwinds the stack lists the functions that are left`,
+      async () => {
+        const bun = readPe(executablePath ?? bunExe());
+        for (const more of isAot ? [[], ["--trim"]] : [["--trim"]]) {
+          const hello = readPe((await build("hello.ts", ...flags, ...more)).file);
+          const { before, after } = expectFunctionTableWithout(hello, bun, (address, isCode) =>
+            isCutOrFilled(hello, bun, address, isCode),
+          );
+          expect(after).toBeLessThan(before * 0.9);
+        }
+      },
+    );
+
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: most of what is removed leaves the file, although the sections are too few for all of it`,
+      async () => {
+        const hello = await build("hello.ts", ...flags, "--trim");
+        const cut = statSync(executablePath ?? bunExe()).size - sizeOf(hello);
+        expect(sizeOf(hello) - sizeLeftIn(hello.file)).toBeLessThan(cut / 3);
+      },
+    );
+
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: a call of code that was cut out of the file ends the program`,
+      async () => {
+        const built = await build("calls-into-itself.ts", ...flags, "--trim");
+        const { sections } = readPe(built.file);
+        const hole = sections.find(({ name }, index) => name === ".trimmed" && sections[index + 1]!.name === ".text")!;
+        const lastPage = hole.address + hole.virtualSize - 4096;
+        expect(await run([built.executable, String(lastPage)], folder)).toEqual({
+          stdout: "",
+          stderr: expect.stringContaining(", but the program needs it"),
+          exitCode: 70,
+        });
+      },
+    );
+
     test.skipIf(isWindows || (isAot && !!unsupported))(
       `${how}: using a removed feature ends the program even when file descriptor 2 takes no more bytes`,
       async () => {
         const hello = await build("hello.ts", ...flags, "--trim");
+        // Where macOS scans a new executable, the first start waits behind those of the other tests.
+        expect(await run([hello.executable], folder)).toEqual(saysHello);
         const pipe = join(folder, isAot ? "pipe-aot" : "pipe");
         expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
         const readerThatNeverReads = openSync(pipe, constants.O_RDWR | constants.O_NONBLOCK);
@@ -310,7 +379,8 @@ test.concurrent("--trim requires --compile", async () => {
     "--compile --aot --compile-inspector: near-removed-features: much is removed, and the executable prints what bun prints, also with --preload in BUN_OPTIONS",
     async () => {
       const trimmed = await build("near-removed-features.ts", "--aot", "--compile-inspector", "--trim");
-      expect(printedBy(trimmed).removed).toBeGreaterThan(15);
+      // An executable that admits the inspector leaves out the same with and without --trim, so the build's own figure is 0.
+      expect((statSync(executablePath ?? bunExe()).size - sizeOf(trimmed)) / 1e6).toBeGreaterThan(15);
       const plain = await run([bunExe(), "run", "near-removed-features.ts"], folder, inFolder);
       expect({ ...plain, stdout: plain.stdout.split("\n")[0] }).toEqual({ stdout: "true 1", stderr: "", exitCode: 0 });
       expect(await run([trimmed.executable], folder, inFolder)).toEqual(plain);
@@ -324,8 +394,8 @@ test.concurrent("--trim requires --compile", async () => {
     const asks = await build("asks-for-the-checker.ts", "--trim");
     expect(await run([asks.executable], folder, inFolder)).toEqual({
       stdout:
-        "check: this executable doesn't include the type checker\n" +
-        "compile.aot isn't available in this build of Bun\n" +
+        `check: this executable doesn't include the type checker. To keep the type checker, build it with trim: { allow: ["bundler", "check"] }\n` +
+        `compile.aot: this executable doesn't include the ahead-of-time compiler. To keep the ahead-of-time compiler, build it with trim: { allow: ["bundler", "aot"] }\n` +
         "true\n",
       stderr: "",
       exitCode: 0,
@@ -417,8 +487,21 @@ test.concurrent("--trim requires --compile", async () => {
         expect(namesCoveredBy(allowed.removed)).not.toContain(name);
         expect(namesCoveredBy(allowed.removed)).not.toContain(requiredName);
         expect(allowed.removed).toContain("html-rewriter");
-        expect(allowed.file.size).toBeGreaterThan(byUse.file.size);
+        expect(sizeLeftIn(allowed.path)).toBeGreaterThan(sizeLeftIn(byUse.path));
         expect(await started(allowed)).toEqual(await started(byUse));
+      },
+    );
+
+    test.skipIf(!isWindows || !!unsupported)(
+      "without aot, an executable that keeps the compiler has room for the sections of what it compiles",
+      async () => {
+        const template = await builtOnceWithApi({ trim: { allow: ["bundler", "aot"] } });
+        const built = await build("hello.ts", "--aot", "--compile-executable-path", template.path);
+        const { sections } = readPe(built.file);
+        expect(sections.map(({ name }) => name)).toContain(".trimmed");
+        expect(sections.length).toBeLessThanOrEqual(mostSectionsForDetours);
+        expect(sections.slice(-3).map(({ name }) => name)).toEqual([".bundata", ".buncode", ".bundata"]);
+        expect(await run([built.executable], folder)).toEqual(saysHello);
       },
     );
   });

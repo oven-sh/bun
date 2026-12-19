@@ -34,7 +34,7 @@ fn check_return<'a>(return_node: Expr<'a>, reporting_node: Span, cx: &Cx<'a, NoU
         _ => Span::new(reporting_node.start, reporting_node.start + "return".len() as u32),
     };
     // oxlint points at the returned expression.
-    let reporting_node = if cx.language().is_oxlint { return_node.outer_span() } else { reporting_node };
+    let reporting_node = if cx.language().is_oxlint() { return_node.outer_span() } else { reporting_node };
     let return_node_type = return_node.ty();
     let any_type = discriminate_any_type(return_node_type, return_node);
 
@@ -64,9 +64,9 @@ fn check_return<'a>(return_node: Expr<'a>, reporting_node: Span, cx: &Cx<'a, NoU
         }
         labels.push(keyword, "");
     };
-    let is_oxlint = cx.language().is_oxlint;
+    let tool = cx.language().tool();
     let has_return_type = function_node.return_type().is_some();
-    let call_signatures = match has_return_type || any_type != AnyType::Safe || is_oxlint {
+    let call_signatures = match has_return_type || any_type != AnyType::Safe || tool == Tool::Oxlint {
         true => get_call_signatures_of_type(function_type),
         false => Vec::new(),
     };
@@ -128,9 +128,9 @@ fn check_return<'a>(return_node: Expr<'a>, reporting_node: Span, cx: &Cx<'a, NoU
     }
 
     // tsgolint uses the first of the signatures collected from the constituents.
-    let (signature, sender_node) = match is_oxlint {
-        true => (call_signatures.first().copied(), Some(return_node)),
-        false => (function_type.get_call_signatures().first(), Some(return_node)),
+    let (signature, sender_node) = match tool {
+        Tool::Oxlint => (call_signatures.first().copied(), Some(return_node)),
+        Tool::Eslint => (function_type.get_call_signatures().first(), Some(return_node)),
     };
     let Some(signature) = signature else {
         return;

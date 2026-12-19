@@ -1,24 +1,28 @@
 mod changed_on_disk;
+mod factories_in_flight;
 mod keys_of_cache;
 #[cfg(test)]
 mod tests;
 
 use bun_paths::is_absolute;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::dirname;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Bound, Parent};
 use bun_sema::hir::{ExprId, File, NodeData};
 use bun_sema::program::{CodeAnswer, ComputedTargets, FileId, Files};
-use bun_sema::resolve::FinishedFile;
-use bun_sema::util::SharedSort;
+use bun_sema::resolve::{FinishedFile, parent_directory};
+use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::host::from_native;
 
 use self::changed_on_disk::{
-    ChangedOnDisk, FilesNamedWithQueries, find_file_in_front_of_query, names_file_with_query,
-    write_whole_start,
+    ChangedOnDisk, FilesNamedWithQueries, add_paths_with_query, find_file_in_front_of_query,
+    names_file_with_query, write_whole_start,
 };
-use self::keys_of_cache::{TextOfRun, find_library_modules_that_entries_may_answer, look_at_keys};
+use self::factories_in_flight::{
+    find_files_taken_out_behind_factories, look_at_factories_that_may_wait,
+};
+use self::keys_of_cache::{
+    KeysStored, TextOfRun, find_library_modules_that_entries_may_answer, look_at_keys,
+};
 use crate::builtins::resolve::{is_module_cache, is_table_of_loaders};
 use crate::builtins::{ResolvedBuiltins, RuntimeModule, table};
 use crate::diagnostic_codes::Code;
@@ -26,7 +30,8 @@ use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span, range_of_no
 use crate::load::sources::parsed_source;
 use crate::options::Options;
 use crate::test_run_report::{
-    say_entries_may_answer, say_file_changed_on_disk, say_why_every_file,
+    say_entries_may_answer, say_file_changed_on_disk, say_files_taken_out_behind_factories,
+    say_why_every_file,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -40,6 +45,7 @@ pub(crate) enum WhyEveryFile {
     NamesPlugin,
     LoadsFileUnderQuery,
     TakesOutUnderUnknownKey,
+    HandsEntryOnUnderUnknownKey,
     HandsTableOn,
     StoresLoader,
     ResetsModules,
@@ -53,6 +59,9 @@ impl WhyEveryFile {
             WhyEveryFile::TakesOutUnderUnknownKey => {
                 "takes a key out of require.cache that it does not spell"
             }
+            WhyEveryFile::HandsEntryOnUnderUnknownKey => {
+                "hands on an entry of require.cache under a key that it does not spell"
+            }
             WhyEveryFile::HandsTableOn => "hands require.cache on",
             WhyEveryFile::StoresLoader => "stores a loader into Module._extensions",
             WhyEveryFile::ResetsModules => "names resetModules of the test runner",
@@ -62,6 +71,7 @@ impl WhyEveryFile {
     pub(crate) fn takes_files_out(self) -> bool {
         match self {
             WhyEveryFile::TakesOutUnderUnknownKey
+            | WhyEveryFile::HandsEntryOnUnderUnknownKey
             | WhyEveryFile::HandsTableOn
             | WhyEveryFile::ResetsModules => true,
             WhyEveryFile::NamesPlugin
@@ -72,15 +82,18 @@ impl WhyEveryFile {
 
     fn notice(self) -> Option<&'static [u8]> {
         match self {
-            WhyEveryFile::NamesPlugin => Some(b"This names Bun.plugin"),
-            WhyEveryFile::LoadsFileUnderQuery => Some(b"This loads a file under a query"),
+            WhyEveryFile::NamesPlugin => Some(b"This uses Bun.plugin"),
+            WhyEveryFile::LoadsFileUnderQuery => Some(b"This loads a file with a query string"),
             WhyEveryFile::TakesOutUnderUnknownKey => Some(
-                b"This takes a module out of the table of loaded modules under a key that the build can't tell",
+                b"This deletes a module from require.cache under a key that the build can't work out",
+            ),
+            WhyEveryFile::HandsEntryOnUnderUnknownKey => Some(
+                b"This passes on an entry of require.cache under a key that the build can't work out",
             ),
             WhyEveryFile::HandsTableOn => Some(
-                b"This file hands the table of loaded modules on to code that may take anything out of it",
+                b"This file passes require.cache to code that may delete anything from it",
             ),
-            WhyEveryFile::StoresLoader => Some(b"This file may store a loader for a kind of file"),
+            WhyEveryFile::StoresLoader => Some(b"This file may register a loader for a file extension"),
             WhyEveryFile::ResetsModules => None,
         }
     }
@@ -96,6 +109,7 @@ pub(crate) struct LoadsOfFile {
     pub paths_in_front_of_queries: Vec<(Atom, u32)>,
     pub starts_of_keys_stored: Vec<(Atom, Option<Atom>)>,
     pub stores_under_key_nobody_reads: bool,
+    pub sites_mocked_by_factories_that_may_wait: Vec<u32>,
 }
 
 fn is_object_of_member(hir: &File<'_>, bound: &Bound<'_>, mut object: ExprId) -> bool {
@@ -169,13 +183,22 @@ pub(crate) fn look_at_loads_of_file(
     };
     look_at_what_goes_out_of_sight(request, builtins, &mut found);
     look_at_keys(request, builtins, &mut found);
+    look_at_factories_that_may_wait(request, &mut found);
     found
+}
+
+/// What holds for the files that no list names.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum AnyFile {
+    #[default]
+    LoadsOnce,
+    MayLoadAgain,
+    MayBeTakenOut,
 }
 
 #[derive(Default)]
 pub(crate) struct LoadsOfRun {
-    pub is_every_file: bool,
-    pub is_any_file_taken_out: bool,
+    any_file: AnyFile,
     pub files_taken_out: Vec<FileId>,
     pub files_changed_on_disk: Vec<FileId>,
     pub files_copied_under_queries: Vec<FileId>,
@@ -184,8 +207,16 @@ pub(crate) struct LoadsOfRun {
 }
 
 impl LoadsOfRun {
+    pub(crate) fn is_every_file(&self) -> bool {
+        self.any_file != AnyFile::LoadsOnce
+    }
+
+    pub(crate) fn is_any_file_taken_out(&self) -> bool {
+        self.any_file == AnyFile::MayBeTakenOut
+    }
+
     pub(crate) fn reads_files_from_disk(&self) -> bool {
-        self.is_every_file
+        self.is_every_file()
             || !self.files_taken_out.is_empty()
             || !self.files_changed_on_disk.is_empty()
             || !self.files_copied_under_queries.is_empty()
@@ -230,7 +261,7 @@ fn read_text_of_run(files: &Files<'_>, file: FileId, text: &TextOfRun) -> Option
             };
             files.module(named).file_name().to_vec()
         }
-        TextOfRun::Dirname(of) => dirname::<Posix>(&read_text_of_run(files, file, of)?).to_vec(),
+        TextOfRun::Dirname(of) => parent_directory(&read_text_of_run(files, file, of)?).to_vec(),
         TextOfRun::Concatenation(parts) => {
             let [first, second] = &**parts;
             let mut whole = read_text_of_run(files, file, first)?;
@@ -241,20 +272,35 @@ fn read_text_of_run(files: &Files<'_>, file: FileId, text: &TextOfRun) -> Option
     })
 }
 
+pub(crate) fn add_paths_read_under_queries(
+    files: &Files<'_>,
+    file: FileId,
+    loads: &LoadsOfFile,
+    paths: &mut FxHashSet<Vec<u8>>,
+) {
+    for &(text, _) in &loads.paths_in_front_of_queries {
+        add_paths_with_query(files, file, text, paths);
+    }
+}
+
 pub(crate) fn collect_loads_of_run(files: &Files<'_>, options: &Options<'_>) -> LoadsOfRun {
     let mut run = LoadsOfRun::default();
     let mut changed = ChangedOnDisk::default();
     let mut keys_stored: Vec<(Atom, Option<Atom>)> = Vec::new();
     let mut is_any_key_stored = false;
+    let mut mocked_by_factories_that_may_wait: Vec<FileId> = Vec::new();
     for &file in files.compiled_files() {
         let Some(source) = parsed_source(files, file) else {
-            run.is_every_file = true;
-            run.is_any_file_taken_out = true;
+            run.any_file = AnyFile::MayBeTakenOut;
             continue;
         };
         let loads = &source.of_run.loads;
         for &key in &loads.files_taken_out {
             add_files_of_key(files, file, key, &mut run.files_taken_out);
+        }
+        for &site in &loads.sites_mocked_by_factories_that_may_wait {
+            let mocked = &mut mocked_by_factories_that_may_wait;
+            add_files_of_key(files, file, FileOfKey::Site(site), mocked);
         }
         for &(start, end) in &loads.parts_of_keys_taken_out {
             let (start, end) = (
@@ -263,7 +309,7 @@ pub(crate) fn collect_loads_of_run(files: &Files<'_>, options: &Options<'_>) -> 
             );
             let start = match start {
                 [b'.', ..] => {
-                    write_whole_start(dirname::<Posix>(files.module(file).file_name()), start)
+                    write_whole_start(parent_directory(files.module(file).file_name()), start)
                 }
                 _ => start.to_vec(),
             };
@@ -314,17 +360,31 @@ pub(crate) fn collect_loads_of_run(files: &Files<'_>, options: &Options<'_>) -> 
         is_any_key_stored |= loads.stores_under_key_nobody_reads;
         changed.look_at_changed_paths(files, &options.code.working_directory, file);
     }
-    run.is_every_file |= !run.why_every_file.is_empty();
-    run.is_any_file_taken_out |= run.why_every_file.iter().any(|why| why.1.takes_files_out());
+    for &(_, why, _) in &run.why_every_file {
+        run.any_file = run.any_file.max(match why.takes_files_out() {
+            true => AnyFile::MayBeTakenOut,
+            false => AnyFile::MayLoadAgain,
+        });
+    }
     (run.why_every_file).shared_sort_unstable_by_key(|&(file, _, at)| (file, at));
+    mocked_by_factories_that_may_wait.shared_sort_unstable();
+    mocked_by_factories_that_may_wait.dedup();
+    let behind_factories =
+        find_files_taken_out_behind_factories(files, &mocked_by_factories_that_may_wait);
+    say_files_taken_out_behind_factories(behind_factories.len());
+    run.files_taken_out.extend(behind_factories);
     run.files_taken_out.retain(|&file| files.is_compiled(file));
     run.files_taken_out.shared_sort_unstable();
     run.files_taken_out.dedup();
     run.files_copied_under_queries.shared_sort_unstable();
     run.files_copied_under_queries.dedup();
     run.files_changed_on_disk = changed.find_files(files);
+    let keys_stored = match is_any_key_stored {
+        true => KeysStored::Any,
+        false => KeysStored::Listed(&keys_stored),
+    };
     run.library_modules_that_entries_may_answer =
-        find_library_modules_that_entries_may_answer(&files.atoms, &keys_stored, is_any_key_stored);
+        find_library_modules_that_entries_may_answer(&files.atoms, keys_stored);
     for &(file, why, _) in &run.why_every_file {
         say_why_every_file(files.module(file).file_name(), why.describe());
     }

@@ -175,15 +175,30 @@ impl<'a> Renderer<'a> {
 pub struct SpanDetail<'a> {
     pub href: &'a [u8],
     pub title: &'a [u8],
-    /// Standard autolink (angle-bracket): use writeUrlEscaped (no entity/escape processing)
-    pub autolink: bool,
-    /// Standard autolink is an email: prepend "mailto:" to href
-    pub autolink_email: bool,
-    /// Permissive autolink: use HTML-escaping for href (not URL-escaping)
-    pub permissive_autolink: bool,
-    /// Permissive www autolink: prepend "http://" to href
-    pub autolink_www: bool,
+    pub autolink: Option<AutolinkKind>,
     pub reference: Reference,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum AutolinkKind {
+    /// `<scheme:rest>`
+    Uri,
+    /// `<user@host>`
+    Email,
+    PermissiveUrl,
+    PermissiveEmail,
+    PermissiveWww,
+}
+
+impl AutolinkKind {
+    /// What `SpanDetail::href` lacks to be a URL.
+    pub(crate) fn href_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Uri | Self::PermissiveUrl => b"",
+            Self::Email | Self::PermissiveEmail => b"mailto:",
+            Self::PermissiveWww => b"http://",
+        }
+    }
 }
 
 /// How a link or an image says where it goes.
@@ -206,10 +221,7 @@ impl<'a> Default for SpanDetail<'a> {
         Self {
             href: b"",
             title: b"",
-            autolink: false,
-            autolink_email: false,
-            permissive_autolink: false,
-            autolink_www: false,
+            autolink: None,
             reference: Reference::None,
         }
     }
@@ -231,6 +243,25 @@ pub enum LineType {
     Text,
     Table,
     Tableunderline,
+}
+
+/// CommonMark's seven kinds of HTML block, named for what starts them.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum HtmlBlockType {
+    /// `<script`, `<pre`, `<style`, `<textarea`
+    RawTextTag,
+    Comment,
+    ProcessingInstruction,
+    Declaration,
+    Cdata,
+    BlockLevelTag,
+    CompleteTag,
+}
+
+impl HtmlBlockType {
+    pub(crate) fn ends_at_blank_line(self) -> bool {
+        matches!(self, Self::BlockLevelTag | Self::CompleteTag)
+    }
 }
 
 /// A line analysis result.
@@ -258,7 +289,6 @@ impl Default for Line {
 }
 
 /// A verbatim line (stores beg/end offsets plus indent for indented code).
-#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct VerbatimLine {
     pub beg: OFF,
@@ -266,19 +296,19 @@ pub struct VerbatimLine {
     /// The columns of white space before `beg` that belong to the block.
     pub indent: u32,
 }
-bun_core::impl_no_uninit!(VerbatimLine);
 
 /// Container types: blockquote or list item.
 #[derive(Copy, Clone, Default)]
 pub struct Container {
     pub(crate) ch: u8,
     pub(crate) is_loose: bool,
-    pub(crate) is_task: bool,
-    pub(crate) task_mark_off: OFF,
+    /// The byte between the brackets of a task list item.
+    pub(crate) task_mark: Option<u8>,
     pub(crate) start: u32,
     pub(crate) mark_indent: u32,
     pub(crate) contents_indent: u32,
-    pub(crate) block_byte_off: u32,
+    /// Index in `Parser.blocks` of a list's opener.
+    pub(crate) opener_index: u32,
     /// Where the marker of the container (of the current item of a list) is.
     pub(crate) mark_beg: OFF,
     pub(crate) mark_end: OFF,
@@ -308,6 +338,13 @@ pub const BLOCK_FOOTNOTE: u32 = 0x200;
 /// Reported as `Quote`: what is between `:::name` and `:::`.
 pub const BLOCK_DIRECTIVE: u32 = 0x400;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Strikethrough {
+    Off,
+    OneOrTwoTildes,
+    TwoTildes,
+}
+
 /// Parser flags controlling which extensions are enabled.
 #[derive(Copy, Clone)]
 pub struct Flags {
@@ -320,14 +357,13 @@ pub struct Flags {
     pub(crate) no_html_blocks: bool,
     pub(crate) no_html_spans: bool,
     pub(crate) tables: bool,
-    pub(crate) strikethrough: bool,
+    pub(crate) strikethrough: Strikethrough,
     pub(crate) tasklists: bool,
     pub(crate) latex_math: bool,
     pub(crate) wiki_links: bool,
     pub(crate) footnotes: bool,
     pub(crate) math_blocks: bool,
     pub(crate) directives: bool,
-    pub(crate) no_single_tilde: bool,
     pub(crate) micromark: bool,
     pub(crate) micromark_to_the_letter: bool,
     pub(crate) mdx: bool,

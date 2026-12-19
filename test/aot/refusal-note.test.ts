@@ -74,7 +74,7 @@ test.each([
     const { shown, all } = await linesOfTests(String(dir), ["--aot", ...flags]);
     expect(shown).toEqual(withNotes);
     expect(all).toContain("1 load of code that wasn't compiled failed during this run");
-    expect(all).toContain("1 compiled file ran from source in the interpreter during this run");
+    expect(all).toContain("1 file ran from source in the interpreter during this run");
     expect(all).toMatch(/^  src\/load\.js\?\d+: it was imported under a query, while tests\/c\.test\.js ran$/m);
   },
   300000,
@@ -124,7 +124,7 @@ test("the plugin answers for a package that exists", async () => {
   });
   const { shown, all } = await linesOfTests(String(dir), ["--aot"]);
   expect(shown).toEqual({ a: ["(pass) the plugin answers for a package that exists"] });
-  expect(all).toContain("1 compiled file ran from source in the interpreter during this run");
+  expect(all).toContain("1 file ran from source in the interpreter during this run");
   expect(all).toMatch(/^  src\/user\.js: a plugin answers for a name that it imports, while tests\/a\.test\.js ran$/m);
 }, 300000);
 
@@ -184,9 +184,12 @@ test("passes behind the write", () => {});`,
   expect(compiled.shown.a).toEqual(underFailingTest("the write", said));
   expect(compiled.shown.b).toEqual(underFailingTest("the path", saidOfPath));
   expect(compiled.all).toContain("1 load of a compiled file by a computed path failed during this run");
-  expect(compiled.all).toContain("lib.js': the build saw no import() or require() of a computed path, so compiled files answer only to the paths it saw.") // prettier-ignore
+  expect(compiled.all).toContain("lib.js': no import() or require() that the build saw can reach it by a dynamic path.") // prettier-ignore
   const ofPath = compiled.all.split("\n").filter(line => line.includes("lib.js'"));
-  expect(ofPath.join("\n")).not.toMatch(/this executable|to bun compile|--aot-allow-code-from-disk/);
+  expect(ofPath.join("\n")).not.toMatch(/this executable|to bun compile/);
+  expect(ofPath.join("\n")).toContain(
+    "by a dynamic path. Import the file by a constant path, or add --aot-allow-code-from-disk.",
+  );
   // The language refuses the write too.
   const plain = await linesOfTests(String(dir), []);
   expect(plain.shown.a).toEqual(underFailingTest("the write", said).toSpliced(2, 1));

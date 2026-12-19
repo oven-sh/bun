@@ -628,6 +628,19 @@ describe("TextEncoder latin1 ASCII fast path boundaries", () => {
     expect(Array.from(dest.subarray(8))).toEqual(new Array(8).fill(0xaa));
   });
 
+  it("encodeInto should fill a destination of any size with whole characters", () => {
+    const characters = [..."aé€😀\ud800b€é😀\udc00a"];
+    const all = encoder.encode(characters.join(""));
+    for (let size = 0; size <= all.length + 4; size++) {
+      const fitting = characters.findIndex((_, i) => encoder.encode(characters.slice(0, i + 1).join("")).length > size);
+      const read = characters.slice(0, fitting < 0 ? Infinity : fitting).join("");
+      const written = encoder.encode(read).length;
+      const dest = new Uint8Array(size + 4).fill(0xaa);
+      expect(encoder.encodeInto(characters.join(""), dest.subarray(0, size))).toEqual({ read: read.length, written });
+      expect([...dest]).toEqual([...all.subarray(0, written), ...Array(size + 4 - written).fill(0xaa)]);
+    }
+  });
+
   it("encodeInto should stop cleanly mid-ASCII-run when the destination is smaller than the input", () => {
     const text = flatten("a".repeat(150));
     const dest = new Uint8Array(200).fill(0xaa);
@@ -710,6 +723,85 @@ describe("TextEncoder UTF-16 exact-size path", () => {
         const expected = utf8Reference(text);
         expect(encoded.length).toBe(expected.length);
         expect(encoded).toEqual(expected);
+      }
+    }
+  });
+});
+
+describe("no more of a long string is read than fits", () => {
+  const encoder = new TextEncoder();
+  const rest = Buffer.alloc(32 * 1024 * 1024, "a").toString();
+
+  it.each([
+    ["UTF-16", "\u4e2d", 2, 1_000],
+    ["Latin-1", "\xe9", 3, 10_000],
+  ])("%s", (_, first, units, calls) => {
+    const text = first + rest;
+    const buffer = Buffer.alloc(4);
+    let [read, written] = [0, 0];
+    for (let i = 0; i < calls; i++) {
+      read += encoder.encodeInto(text, buffer).read;
+      written += buffer.write(text);
+    }
+    expect({ read, written }).toEqual({ read: calls * units, written: calls * 4 });
+  });
+
+  it.each([
+    ["abc\u{1f600}\u4e2d", 3, 3],
+    ["\u{1f600}\u4e2dabcd", 2, 4],
+    ["abcd\ud83d\u4e2d", 4, 4],
+    ["a\ud83d\u4e2dabcd", 2, 4],
+  ])("%j", (text, read, written) => {
+    expect(encoder.encodeInto(text, new Uint8Array(4))).toEqual({ read, written });
+    expect(Buffer.alloc(4).write(text)).toBe(written);
+  });
+
+  it("fill() cuts a surrogate pair at the end", () => {
+    expect([...Buffer.alloc(4).fill("abc\u{1f600}\u4e2d")]).toEqual([0x61, 0x62, 0x63, 0xf0]);
+  });
+});
+
+describe("encodeInto of Latin-1 text", () => {
+  const encoder = new TextEncoder();
+  const textWith = (length, places) =>
+    Array.from({ length }, (_, i) =>
+      places(i) ? String.fromCharCode(0xc0 + (i % 64)) : String.fromCharCode(32 + (i % 90)),
+    ).join("");
+  const kinds = {
+    "ASCII": () => false,
+    "an accent at the end": (i, length) => i === length - 1,
+    "an accent behind 70 characters": i => i === 70,
+    "an accent in ten characters": i => i % 10 === 9,
+    "accents only": () => true,
+  };
+
+  it.each(Object.entries(kinds))("%s", (_, isAccent) => {
+    for (const length of [1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 134, 135, 1024, 5000]) {
+      const text = textWith(length, i => isAccent(i, length));
+      const expected = Buffer.from(text, "utf8");
+      for (const size of [
+        0,
+        1,
+        length - 1,
+        length,
+        length + 1,
+        expected.length - 1,
+        expected.length,
+        length * 2 - 1,
+        length * 2,
+        length * 3,
+      ]) {
+        let written = Math.min(Math.max(size, 0), expected.length);
+        while (written < expected.length && (expected[written] & 0xc0) === 0x80) written--;
+        const read = expected.subarray(0, written).toString("utf8").length;
+        const bytes = new Uint8Array(size + 2).fill(0xff);
+        expect(encoder.encodeInto(text, bytes.subarray(1, size + 1))).toEqual({ read, written });
+        expect(Buffer.compare(bytes.subarray(1, written + 1), expected.subarray(0, written))).toBe(0);
+        expect([bytes[0], bytes[size + 1]]).toEqual([0xff, 0xff]);
+
+        const buffer = Buffer.alloc(size);
+        expect(buffer.write(text, "utf8")).toBe(written);
+        expect(Buffer.compare(buffer.subarray(0, written), expected.subarray(0, written))).toBe(0);
       }
     }
   });

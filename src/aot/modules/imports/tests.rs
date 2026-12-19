@@ -93,9 +93,12 @@ impl BoundProgram<'_, '_, '_> {
 
     fn exported(&self, name: RequiredName, export_name: &str, specifier: &str) -> RequiredName {
         RequiredName {
-            asked_by: Some(ExportStatement {
-                export_name: self.atom(export_name),
-                specifier: self.atom(specifier),
+            asked_by: Some(AskingExport::Named {
+                statement: ExportStatement {
+                    export_name: self.atom(export_name),
+                    specifier: self.atom(specifier),
+                },
+                drops_if_absent: false,
             }),
             ..name
         }
@@ -1321,6 +1324,90 @@ fn holder_used_as_a_value_holds_the_exports_object() {
         assert_eq!(program.graph.shape(program.module("c.cjs")), Shape::Value);
         assert_eq!(program.member("main.cjs", "x"), Some(Member::OnObject));
     });
+}
+
+const FILLED_BY_AN_EXPORT_HELPER: &str = r#"var __defProp = Object.defineProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var unread = () => lib_exports.early;
+var lib_exports = {};
+__export(lib_exports, { add: () => add, early: () => add, odd: () => add + 1, twice: () => add, twice: () => other });
+function add(a) { return a; }
+var other = 2;
+console.log(unread, lib_exports.add(1), lib_exports.odd, lib_exports.twice, lib_exports.none);
+"#;
+
+#[test]
+fn member_of_what_an_export_helper_fills_is_the_binding_behind_its_getter() {
+    with_program(&[("main.cjs", FILLED_BY_AN_EXPORT_HELPER)], |program| {
+        let file = program.file("main.cjs");
+        let id = symbol_named(program.input, file, "add");
+        let add = Member::Binding(Sym { file, id });
+        assert_eq!(program.member("main.cjs", "add"), Some(add));
+        for name in ["early", "odd", "twice", "none"] {
+            assert_eq!(program.member("main.cjs", name), None, "{name}");
+        }
+    });
+}
+
+const FILLED_BY_THE_EXPORT_HELPER_OF_BUN: &str = r#"var __defProp = Object.defineProperty;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
+};
+var lib_exports = {};
+__export(lib_exports, { add: () => add });
+function add(a) { return a; }
+console.log(lib_exports.add);
+"#;
+
+#[test]
+fn member_that_may_be_defined_again_is_the_binding_where_the_object_goes_nowhere() {
+    for (rest, is_bound) in [
+        ("", true),
+        (
+            "var { add: taken } = lib_exports; console.log(taken);",
+            false,
+        ),
+        ("console.log(lib_exports);", false),
+        ("const { ...rest } = lib_exports;", false),
+        ("lib_exports.other = 1;", false),
+        ("delete lib_exports.other;", false),
+        ("lib_exports.hasOwnProperty('add');", false),
+        ("export { lib_exports };", false),
+        ("console.log({ ...lib_exports });", true),
+        ("console.log({ ...lib_exports }, lib_exports);", false),
+    ] {
+        let text = format!("{FILLED_BY_THE_EXPORT_HELPER_OF_BUN}{rest}\nexport {{}};");
+        with_program(&[("main.mjs", &text)], |program| {
+            let member = program.member("main.mjs", "add");
+            assert_eq!(member.is_some(), is_bound, "{rest}");
+        });
+    }
+}
+
+#[test]
+fn member_of_what_an_export_helper_fills_stays_a_getter_beside_an_enum() {
+    let with_enum = format!("enum Color {{ Red }}\n{FILLED_BY_AN_EXPORT_HELPER}");
+    for (text, is_bound) in [
+        (FILLED_BY_AN_EXPORT_HELPER, true),
+        (with_enum.as_str(), false),
+    ] {
+        with_program(&[("main.ts", text)], |program| {
+            assert_eq!(program.member("main.ts", "add").is_some(), is_bound);
+        });
+    }
 }
 
 const TYPESCRIPT_IMPORT_HELPERS: &str = r#"var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {

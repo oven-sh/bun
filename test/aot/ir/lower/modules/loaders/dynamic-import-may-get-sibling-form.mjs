@@ -17,13 +17,14 @@
 // COMPUTED: module {{*}}path="{{*}}third.toml?toml" displayPath={{*}}exports=[{name="a"{{*}}{name="b"{{*}}{name="default"
 
 // RUN(JSON): link
-// JSON: module {{*}}path="{{*}}fourth.json?json" displayPath={{*}}exports=[{name="default"
+// JSON: module {{*}}path="{{*}}fourth.json?json" displayPath={{*}}exports=[{name="a" variable=[[whole]] isOmitted=true}, {name="b" variable=[[whole]] isOmitted=true}, {name="default" variable=[[whole]]}]
 
 // RUN(UNTYPED): link
-// UNTYPED: module {{*}}path="{{*}}fifth.toml" displayPath={{*}}exports=[{name="default"
+// UNTYPED: module {{*}}path="{{*}}fifth.toml" displayPath={{*}}exports=[{name="a" variable=[[whole]] isOmitted=true}, {name="b" variable=[[whole]] isOmitted=true}, {name="default" variable=[[whole]]}]
 
 // RUN(ALONE): link
-// ALONE: module {{*}}path="{{*}}alone.toml" displayPath={{*}}exports=[{name="default"
+// ALONE: module {{*}}path="{{*}}alone.toml" displayPath=
+// ALONE-NOT: name="sign"
 
 // RUN(MEMBERS): lower
 // MEMBERS-NOT: string="shared with a dynamic import"

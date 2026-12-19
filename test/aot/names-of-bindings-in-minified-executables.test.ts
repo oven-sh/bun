@@ -1,11 +1,12 @@
 // `bun build --minify-identifiers` renames functions, classes, variables, parameters and imports. An executable built with --aot has no text to rename, and it shows such a name in `name`, in a stack trace and in a message:
 // under the flag it shows a short one, and the executable does not hold what was written. Keys, strings, names of globals and what a direct eval can ask for stay. --keep-names keeps everything.
 import { expect } from "bun:test";
-import { readFileSync, rmSync } from "fs";
+import { rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { built, spawned } from "./harness/commands";
 import { afterAll } from "./harness/default-timeout";
+import { bytesAndStoredStrings } from "./harness/executable-bytes";
 import { buildFlags, compileCommand } from "./harness/flags";
 import { withoutDebugInformation } from "./harness/without-debug-information";
 // One by one: the runner gives this file a process of its own and eight cases at once, beside two more like it: too many builds for four cores.
@@ -50,12 +51,12 @@ function message(run: () => unknown): string {
   }
 }
 const arrowB10 = () => variableB11;
-const expressionB12 = function ownNameB13() {};
+const functionExpressionB12 = function ownNameB13() {};
 const classExpressionB14 = class {};
 console.log("function", importedFunctionB8.name);
 console.log("class", DeclaredClassB1.name);
 console.log("arrow", arrowB10.name);
-console.log("expression", expressionB12.name);
+console.log("expression", functionExpressionB12.name);
 console.log("class expression", classExpressionB14.name);
 console.log("method", new DeclaredClassB1().keptMethodB2.name);
 console.log("frame", new DeclaredClassB1().keptMethodB2());
@@ -83,7 +84,7 @@ const shortened = [
   "importedFunctionB8",
   "arrowB10",
   "variableB11",
-  "expressionB12",
+  "functionExpressionB12",
   "ownNameB13",
   "classExpressionB14",
   "TwinB18",
@@ -94,7 +95,7 @@ const shortened = [
   "assignedB23",
 ];
 // The name under which a class is imported is shown where the import is read in front of the class: "Cannot access 'FirstB19' before initialization".
-const neverShown = ["importedFunctionB8", "expressionB12"];
+const neverShown = ["importedFunctionB8", "functionExpressionB12"];
 const kept = [
   "keptMethodB2",
   "keptTextB3",
@@ -126,7 +127,7 @@ describe.each([
       ...flags,
     ];
     built(await spawned([...command, "./main.ts", "--outfile", executable], folder, bunEnv));
-    bytes = readFileSync(executable);
+    bytes = bytesAndStoredStrings(executable);
     const run = await spawned([executable], folder, bunEnv);
     expect({ stderr: run.stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     printed = {};

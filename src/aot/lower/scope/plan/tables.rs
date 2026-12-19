@@ -1,15 +1,14 @@
 use bun_sema::bind::{CodeUnit, ScopeId, SymbolId};
 use bun_sema::check::aot::ClassRef;
 use bun_sema::hir::{Flags, FnId, FnKind, MemberId, MemberKind};
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 
 use super::{Context, Parts, Placements};
 use crate::ir::FunctionKey;
 use crate::ir::generated::FunctionFlags;
 use crate::lower::captures::Capture;
 use crate::lower::scope::analysis::{
-    FunctionSummary, GroupedList, LoopStores, ScopeAnalysis, StoresUnderHandlers, find_by_key,
-    sort_unique,
+    FunctionSummary, GroupedList, LoopStores, ScopeAnalysis, StoresUnderHandlers, sort_unique,
 };
 use crate::lower::scope::walk::ArgumentRead;
 use crate::lower::scope::{
@@ -52,7 +51,24 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
     for &(symbol, _) in &walk.made_at_first_read {
         is_made_at_first_read[symbol.idx()] = true;
     }
+    let mut symbols_declared_at_module_level = Vec::new();
+    let mut bindings_declared_in_front_of_scopes = vec![0; context.input.bound.scopes.len() + 1];
+    for symbol in (0..parts.forms.len() as u32).map(SymbolId) {
+        let scope = context.declaring_scope(symbol).idx();
+        bindings_declared_in_front_of_scopes[scope + 1] += 1;
+        if context.is_module_level_scope[scope] {
+            symbols_declared_at_module_level.push(symbol);
+        }
+    }
+    let mut in_front = 0;
+    for declared in &mut bindings_declared_in_front_of_scopes {
+        in_front += *declared;
+        *declared = in_front;
+        in_front += 2;
+    }
     ScopeAnalysis {
+        symbols_declared_at_module_level,
+        bindings_declared_in_front_of_scopes,
         file: context.input.file,
         max_captures: context.input.max_captures,
         bindings: GroupedList::new(context.input.bound.scopes.len(), &bindings),
@@ -68,6 +84,7 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
         forms: parts.forms,
         use_counts: walk.use_counts.clone(),
         calls_by_name: walk.calls_by_name.clone(),
+        functions_calling_themselves: walk.functions_calling_themselves.clone(),
         made_at_first_read: walk.made_at_first_read.clone(),
         is_made_at_first_read,
         created_at_each_read: walk.created_at_each_read.clone(),
@@ -78,9 +95,10 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
         initial_functions: parts.placements.initial_functions,
         lexical_owners: parts.lexical_owners,
         arguments_objects: parts.arguments_objects,
+        functions_that_name_arguments_once: walk.functions_that_name_arguments_once.clone(),
         initialized_holders,
         registries: parts.registries,
-        has_wrapper_parameters: walk.has_wrapper_parameters,
+        wrapper: walk.wrapper,
     }
 }
 
@@ -241,7 +259,7 @@ fn compute_function_summaries(
             captures: start..captures.len() as u32,
         });
     }
-    summaries.sort_unstable_by_key(|summary| summary.key);
+    summaries.shared_sort_by_key(|summary| summary.key);
     debug_assert!(summaries.is_sorted_by(|first, second| first.key < second.key));
     (summaries, captures)
 }
@@ -260,8 +278,10 @@ fn index_source_functions(context: &Context<'_, '_>, summaries: &[FunctionSummar
 
 fn argument_reads(context: &Context<'_, '_>, function: FnId) -> impl Iterator<Item = ArgumentRead> {
     let walked = context.walk.function_of_fn[function.idx()];
-    let reads = context.walk.argument_reads.iter();
-    let reads = reads.filter(move |read| Some(read.0) == walked);
+    let reads = &context.walk.argument_reads[..];
+    let in_front = |walked| reads.partition_point(|read| read.0 < walked);
+    let reads = reads[walked.map_or(reads.len(), in_front)..].iter();
+    let reads = reads.take_while(move |read| Some(read.0) == walked);
     reads.map(|read| read.1)
 }
 
@@ -295,7 +315,7 @@ fn compute_entry_flags(
         FunctionKey::ModuleBody(_) => {
             let has = |slot: ScopeSlot| has_slot(&parts.placements, context.file_scope, slot);
             let mut flags = compute_arguments_entry_flags(parts, CodeUnit::File);
-            if has(ScopeSlot::This) && context.walk.has_wrapper_parameters {
+            if has(ScopeSlot::This) && context.walk.wrapper.has_parameters() {
                 flags |= FunctionFlags::HAS_THIS;
             }
             if has(ScopeSlot::Callee) {
@@ -304,7 +324,7 @@ fn compute_entry_flags(
             flags
         }
         FunctionKey::WrappedModuleBody(_)
-        | FunctionKey::FaceBody(_)
+        | FunctionKey::FacadeBody(_)
         | FunctionKey::CheckBody(_)
         | FunctionKey::Instantiation(_) => {
             unreachable!("the walk meets no function of this kind")

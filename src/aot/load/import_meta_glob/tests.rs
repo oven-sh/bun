@@ -6,7 +6,7 @@ use bun_sema::bind::Parent;
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::CodeAnswer;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::*;
 use crate::compile::testing::{
@@ -46,12 +46,13 @@ fn with_expanded<R>(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: true,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut tree = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
     tree.text = Cow::Borrowed(text.as_bytes());
-    let loader = match tree.is_js {
+    let loader = match tree.is_js() {
         true => Loader::Js,
         false => Loader::Ts,
     };
@@ -74,6 +75,7 @@ fn with_expanded<R>(
         &atoms,
         &mut request,
         &source,
+        None,
         &|_, _| {},
     );
     assert_eq!(change, TreeChange::Changed);
@@ -116,6 +118,54 @@ fn lazy_and_eager() {
                 head[..2],
                 [StmtKind::Import(_), StmtKind::Import(_)]
             ));
+        },
+    );
+}
+
+#[test]
+fn says_the_text_that_it_wrote() {
+    let text = "const pattern = \"./pages/*.ts\";\n\
+        export const lazy = () => import.meta.glob(\"./pages/a.ts\", { import: \"name\" });\n\
+        export const refused = () => import.meta.glob<string> /* ( */ (pattern as any);";
+    let main = ("main.ts", text);
+    with_expanded(
+        "glob_says_the_text_that_it_wrote",
+        main,
+        ModuleFormat::Esm,
+        |tree, atoms, _| {
+            let texts = &tree.texts_written_by_loader;
+            let written: Vec<(&[u8], &[u8])> = texts
+                .iter()
+                .map(|it| {
+                    let replaced = &tree.text[it.start as usize..it.end as usize];
+                    (replaced, atoms.bytes(it.text))
+                })
+                .collect();
+            let expected: [(&[u8], &[u8]); 2] = [
+                (
+                    b"import.meta.glob(\"./pages/a.ts\", { import: \"name\" })",
+                    b"({ \"./pages/a.ts\": () => import(\"./pages/a.ts\").then((m) => m.name) })",
+                ),
+                (
+                    b"import.meta.glob<string> /* ( */ ",
+                    b"(() => { throw new TypeError(\"Expected a glob pattern to be a string literal, but got identifier\"); })",
+                ),
+            ];
+            assert_eq!(written, expected);
+            let functions: Vec<&[u8]> = tree
+                .functions_written_by_loader
+                .iter()
+                .map(|it| {
+                    let text = atoms.bytes(texts[it.text as usize].text);
+                    &text[it.start_in_text as usize..it.end_in_text as usize]
+                })
+                .collect();
+            let expected: [&[u8]; 3] = [
+                b"(m) => m.name",
+                b"() => import(\"./pages/a.ts\").then((m) => m.name)",
+                b"() => { throw new TypeError(\"Expected a glob pattern to be a string literal, but got identifier\"); }",
+            ];
+            assert_eq!(functions, expected);
         },
     );
 }

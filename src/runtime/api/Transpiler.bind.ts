@@ -11,7 +11,7 @@ export const TranspilerExternal = b.union({
 });
 
 export const TranspilerMinifyOptions = b.dictionary(
-  { whitespace: flag, syntax: flag, identifiers: flag },
+  { whitespace: flag, syntax: flag, identifiers: flag, restructure: flag },
   { allowArray: true },
 );
 
@@ -66,7 +66,7 @@ export const Transpiler = b.class({
     capability: "js",
     throws: true,
     length: 0,
-    uses: { options: table.handedOver },
+    uses: { options: table.retainedByNativeCode },
   },
   proto: {
     scan: { ...method, args: { code, loader }, expected: expected("scan"), returns: listOfNames },

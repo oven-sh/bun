@@ -5,6 +5,7 @@ use core::fmt;
 use bun_alloc::Arena;
 use bun_ast as js_ast;
 use bun_ast::lexer_tables as tables;
+use bun_ast::trivia::{LegalComments, is_legal_comment, is_marked_comment};
 use bun_ast::{LexerLog, Loc, Log, Range, Source};
 use bun_core::Environment;
 use bun_core::fmt::hex_digit_value_u32;
@@ -97,6 +98,11 @@ pub enum StringLiteralRaw<'a> {
     NeedsDecode(&'a [u8]),
 }
 
+enum StringValue<'a> {
+    Utf8(&'a [u8]),
+    Utf16(&'a [u16]),
+}
+
 /// `packed struct(u8) { suffix_len: u2, needs_decode: bool, _padding: u5 = 0 }`
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
@@ -152,15 +158,15 @@ pub struct LexerSnapshot<'a> {
     pub(crate) token: T,
     pub(crate) has_newline_before: bool,
     pub(crate) has_pure_comment_before: bool,
+    pub(crate) has_no_side_effects_comment_before: bool,
     pub(crate) has_react_hooks_suppression_before: bool,
     pub(crate) has_react_hooks_block_suppression: bool,
-    pub(crate) preserve_all_comments_before: bool,
     pub(crate) is_legacy_octal_literal: bool,
+    pub(crate) legacy_html_comment: Loc,
     pub(crate) is_log_disabled: bool,
     pub(crate) code_point: CodePoint,
     pub(crate) identifier: &'a [u8],
     pub(crate) jsx_pragma: JSXPragma,
-    pub(crate) source_mapping_url: Option<js_ast::Span>,
     pub(crate) number: f64,
     pub(crate) rescan_close_brace_as_template_token: bool,
     pub(crate) prev_error_loc: Loc,
@@ -178,16 +184,9 @@ pub struct LexerSnapshot<'a> {
 
 /// `'a` is the lifetime of the source contents (arena/source-owned slices like
 /// `identifier` and `string_literal_raw` borrow from the source or from
-/// the parser arena). The `Log` is *not* tied to `'a`; see the `log` field doc.
-pub struct Lexer<'a> {
-    /// Raw pointer to the caller-owned `Log`. The parser holds a second
-    /// aliasing pointer to the same `Log`; Rust cannot store two `&mut Log`
-    /// to the same allocation (Stacked-Borrows UB), so both the lexer and the
-    /// parser keep `NonNull<Log>` and reborrow at use sites via `log()`. The
-    /// `init*` constructors take a plain `&mut Log` (not tied to `'a`); the
-    /// caller must keep the pointee alive for the lexer's lifetime — see
-    /// `init_without_reading`.
-    pub(crate) log: core::ptr::NonNull<Log>,
+/// the parser arena). `'log` is the lifetime of the `Log`, which the AST may outlive.
+pub struct Lexer<'a, 'log> {
+    pub(crate) log: &'log Log,
     pub(crate) source: &'a Source<'a>,
     /// Cached `source.contents()` slice. With `source: &'a Source` plus
     /// `Source.contents: Cow<'a,[u8]>`, every inlined `step()` was a
@@ -213,23 +212,26 @@ pub struct Lexer<'a> {
     pub token: T,
     pub(crate) has_newline_before: bool,
     pub(crate) has_pure_comment_before: bool,
+    pub(crate) has_no_side_effects_comment_before: bool,
     /// Set (and never cleared by `next()`) once an `eslint-disable[-next-line]`
     /// comment naming `react-hooks/rules-of-hooks` or `react-hooks/exhaustive-deps`
     /// has been scanned. The parser reads this at function-body close to set
-    /// `flags::Function::HasReactHooksSuppression` / `E::Arrow::has_react_hooks_suppression`.
+    /// `flags::Function::HasReactHooksSuppression` / `flags::Arrow::HasReactHooksSuppression`.
     pub(crate) has_react_hooks_suppression_before: bool,
     /// Sticky variant of the above: set when the suppression comment is a bare
     /// `eslint-disable` (no `-next-line` suffix). Never cleared by the
     /// parser, so it applies to every subsequent function in the file.
     pub(crate) has_react_hooks_block_suppression: bool,
-    pub(crate) preserve_all_comments_before: bool,
     pub(crate) is_legacy_octal_literal: bool,
+    /// The start of a string, and an escape in it that is an error if the code turns out strict. Sorted.
+    pub(crate) legacy_octal_escapes: Vec<(Loc, Loc)>,
+    pub(crate) legacy_html_comment: Loc,
     pub(crate) is_log_disabled: bool,
+    pub(crate) legal_comments: LegalComments,
     pub(crate) comments_to_preserve_before: Vec<js_ast::G::Comment>,
     pub(crate) code_point: CodePoint,
     pub(crate) identifier: &'a [u8],
     pub(crate) jsx_pragma: JSXPragma,
-    pub(crate) source_mapping_url: Option<js_ast::Span>,
     pub(crate) number: f64,
     pub(crate) rescan_close_brace_as_template_token: bool,
     pub(crate) prev_error_loc: Loc,
@@ -247,16 +249,11 @@ pub struct Lexer<'a> {
     pub(crate) all_comments: Vec<Range>,
 }
 
-impl<'a> LexerLog<'a> for Lexer<'a> {
+impl<'a> LexerLog<'a> for Lexer<'a, '_> {
     type Err = Error;
     #[inline]
-    fn log_mut(&mut self) -> &mut Log {
-        // SAFETY: `self.log` is a non-null raw handle stored by the `init*`
-        // constructors from a caller-supplied `&mut Log`; the caller must keep
-        // the pointee alive and unaliased for the lexer's lifetime (see the
-        // `log` field doc and `init_without_reading`). `&mut self` ensures no
-        // overlapping reborrow exists for this call.
-        unsafe { self.log.as_mut() }
+    fn log(&self) -> &Log {
+        self.log
     }
     #[inline]
     fn source(&self) -> &'a Source<'a> {
@@ -280,22 +277,7 @@ impl<'a> LexerLog<'a> for Lexer<'a> {
     }
 }
 
-impl<'a> Lexer<'a> {
-    /// Reborrow the shared `Log`. The `&self` receiver lets call sites pass
-    /// other `self.*` fields as arguments without a borrow-checker conflict;
-    /// callers must not hold two results of `log()` (or a result alongside the
-    /// parser's `P::log()`) live at once.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn log(&self) -> &mut Log {
-        // SAFETY: `self.log` is a non-null raw handle stored by the `init*`
-        // constructors from a caller-supplied `&mut Log`; the caller must keep
-        // the pointee alive and unaliased for the lexer's lifetime. Only one
-        // `&mut Log` is materialized at a time — every call site is
-        // `self.log().method(...)` with no overlap.
-        unsafe { &mut *self.log.as_ptr() }
-    }
-
+impl<'a, 'log> Lexer<'a, 'log> {
     #[inline]
     pub fn loc(&self) -> Loc {
         bun_ast::usize2loc(self.start)
@@ -307,12 +289,12 @@ impl<'a> Lexer<'a> {
         r: Range,
         args: fmt::Arguments<'_>,
         notes: &[bun_ast::Data],
-    ) -> Result<(), Error> {
+    ) {
         if self.is_log_disabled {
-            return Ok(());
+            return;
         }
         if self.prev_error_loc.eql(r.loc) {
-            return Ok(());
+            return;
         }
 
         // The Log API takes an owned `Box<[Data]>` here (error path only,
@@ -321,8 +303,6 @@ impl<'a> Lexer<'a> {
         self.log()
             .add_range_error_fmt_with_notes(Some(self.source), r, notes_owned, args);
         self.prev_error_loc = r.loc;
-
-        Ok(())
     }
 
     /// Capture a `Copy` snapshot of all backtrack-relevant state. See
@@ -337,15 +317,15 @@ impl<'a> Lexer<'a> {
             token: self.token,
             has_newline_before: self.has_newline_before,
             has_pure_comment_before: self.has_pure_comment_before,
+            has_no_side_effects_comment_before: self.has_no_side_effects_comment_before,
             has_react_hooks_suppression_before: self.has_react_hooks_suppression_before,
             has_react_hooks_block_suppression: self.has_react_hooks_block_suppression,
-            preserve_all_comments_before: self.preserve_all_comments_before,
             is_legacy_octal_literal: self.is_legacy_octal_literal,
+            legacy_html_comment: self.legacy_html_comment,
             is_log_disabled: self.is_log_disabled,
             code_point: self.code_point,
             identifier: self.identifier,
             jsx_pragma: self.jsx_pragma,
-            source_mapping_url: self.source_mapping_url,
             number: self.number,
             rescan_close_brace_as_template_token: self.rescan_close_brace_as_template_token,
             prev_error_loc: self.prev_error_loc,
@@ -374,15 +354,15 @@ impl<'a> Lexer<'a> {
         self.token = original.token;
         self.has_newline_before = original.has_newline_before;
         self.has_pure_comment_before = original.has_pure_comment_before;
+        self.has_no_side_effects_comment_before = original.has_no_side_effects_comment_before;
         self.has_react_hooks_suppression_before = original.has_react_hooks_suppression_before;
         self.has_react_hooks_block_suppression = original.has_react_hooks_block_suppression;
-        self.preserve_all_comments_before = original.preserve_all_comments_before;
         self.is_legacy_octal_literal = original.is_legacy_octal_literal;
+        self.legacy_html_comment = original.legacy_html_comment;
         self.is_log_disabled = original.is_log_disabled;
         self.code_point = original.code_point;
         self.identifier = original.identifier;
         self.jsx_pragma = original.jsx_pragma;
-        self.source_mapping_url = original.source_mapping_url;
         self.number = original.number;
         self.rescan_close_brace_as_template_token = original.rescan_close_brace_as_template_token;
         self.prev_error_loc = original.prev_error_loc;
@@ -485,77 +465,27 @@ impl<'a> Lexer<'a> {
                             continue;
                         }
 
-                        // legacy octal literals
+                        // 1-3 digit octal, below 256
                         0x30..=0x37 => {
-                            let octal_start = (iter.i as usize + width2 as usize).saturating_sub(2);
-
-                            // 1-3 digit octal
-                            let mut is_bad = false;
-                            let mut value: i64 = (c2 - 0x30) as i64;
-                            let mut prev = iter;
-
-                            if !iterator.next(&mut iter) {
-                                if value == 0 {
-                                    buf.push(0);
-                                    return Ok(());
-                                }
-                                self.syntax_error()?;
-                                return Ok(());
+                            // Strict mode forbids the rest too, but Bun runs modules that have "\033[1m" or "\33[1m"
+                            if let Some(
+                                [b'1'..=b'7']
+                                | [_, b'0'..=b'7']
+                                | [_, b'8' | b'9', ..]
+                                | [_, b'0'..=b'7', b'8' | b'9', ..],
+                            ) = text.get(iter.i as usize..)
+                            {
+                                self.mark_legacy_octal_escape(start + iter.i as usize - 1);
                             }
-
-                            let c3: CodePoint = iter.c;
-
-                            match c3 {
-                                0x30..=0x37 => {
-                                    value = value * 8 + (c3 - 0x30) as i64;
-                                    prev = iter;
-                                    if !iterator.next(&mut iter) {
-                                        return self.syntax_error();
+                            iter.c = c2 - 0x30;
+                            for _ in 0..2 {
+                                match text.get(iter.i as usize + 1) {
+                                    Some(digit @ b'0'..=b'7') if iter.c < 0o40 => {
+                                        iter.c = iter.c * 8 + CodePoint::from(digit - b'0');
+                                        iter.i += 1;
                                     }
-
-                                    let c4 = iter.c;
-                                    match c4 {
-                                        0x30..=0x37 => {
-                                            let temp = value * 8 + (c4 - 0x30) as i64;
-                                            if temp < 256 {
-                                                value = temp;
-                                            } else {
-                                                iter = prev;
-                                            }
-                                        }
-                                        0x38 | 0x39 => {
-                                            is_bad = true;
-                                        }
-                                        _ => {
-                                            iter = prev;
-                                        }
-                                    }
+                                    _ => break,
                                 }
-                                0x38 | 0x39 => {
-                                    is_bad = true;
-                                }
-                                _ => {
-                                    iter = prev;
-                                }
-                            }
-
-                            iter.c = i32::try_from(value).expect("int cast");
-                            if is_bad {
-                                // `octal_start` is text-relative like `iter.i`;
-                                // map back to absolute source position the same
-                                // way every sibling error path does (e.g.
-                                // `start + hex_start` in the `\u{}` branch).
-                                self.add_range_error(
-                                    Range {
-                                        loc: Loc {
-                                            start: i32::try_from(start + octal_start)
-                                                .expect("int cast"),
-                                        },
-                                        len: i32::try_from(iter.i as usize - octal_start).unwrap(),
-                                    },
-                                    format_args!("Invalid legacy octal literal"),
-                                )
-                                .expect("unreachable");
                             }
                         }
                         0x38 | 0x39 => {
@@ -915,13 +845,10 @@ impl<'a> Lexer<'a> {
     /// below, which loads `self.contents` once.
     #[inline(always)]
     fn next_codepoint_with(&mut self, contents: &[u8]) -> CodePoint {
-        let len = contents.len();
-        if self.current >= len {
-            self.end = len;
+        let Some(&first) = contents.get(self.current) else {
+            self.end = contents.len();
             return -1;
-        }
-        // SAFETY: `self.current < len` was checked immediately above.
-        let first = unsafe { *contents.get_unchecked(self.current) };
+        };
 
         self.end = self.current;
 
@@ -973,16 +900,6 @@ impl<'a> Lexer<'a> {
             self.expect(T::TSemicolon)?;
         }
         Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn add_unsupported_syntax_error(&mut self, msg: &[u8]) -> Result<(), Error> {
-        self.add_error(
-            self.end,
-            format_args!("Unsupported syntax: {}", bstr::BStr::new(msg)),
-        );
-        Err(Error::SyntaxError)
     }
 
     // This is an edge case that doesn't really exist in the wild, so it doesn't
@@ -1074,7 +991,7 @@ impl<'a> Lexer<'a> {
             &result.contents[1..]
         };
 
-        if !is_identifier(identifier) {
+        if !is_identifier_name(identifier) {
             self.add_range_error(
                 Range {
                     loc: bun_ast::usize2loc(self.start),
@@ -1140,7 +1057,7 @@ impl<'a> Lexer<'a> {
         self.next()
     }
 
-    pub(crate) fn maybe_expand_equals(&mut self) -> Result<(), Error> {
+    pub(crate) fn maybe_expand_equals(&mut self) {
         match self.code_point {
             0x3E => {
                 // "=" + ">" = "=>"
@@ -1160,7 +1077,6 @@ impl<'a> Lexer<'a> {
             }
             _ => {}
         }
-        Ok(())
     }
 
     pub(crate) fn expect_less_than<const IS_INSIDE_JSX_ELEMENT: bool>(
@@ -1177,7 +1093,7 @@ impl<'a> Lexer<'a> {
             T::TLessThanEquals => {
                 self.token = T::TEquals;
                 self.start += 1;
-                self.maybe_expand_equals()?;
+                self.maybe_expand_equals();
             }
             T::TLessThanLessThan => {
                 self.token = T::TLessThan;
@@ -1209,7 +1125,7 @@ impl<'a> Lexer<'a> {
             T::TGreaterThanEquals => {
                 self.token = T::TEquals;
                 self.start += 1;
-                self.maybe_expand_equals()?;
+                self.maybe_expand_equals();
             }
 
             T::TGreaterThanGreaterThanEquals => {
@@ -1259,6 +1175,7 @@ impl<'a> Lexer<'a> {
     pub fn next(&mut self) -> Result<(), Error> {
         self.has_newline_before = self.end == 0;
         self.has_pure_comment_before = false;
+        self.has_no_side_effects_comment_before = false;
         self.prev_token_was_await_keyword = false;
 
         // PERF: bind the source slice once so every inlined `step()` in the
@@ -1536,7 +1453,7 @@ impl<'a> Lexer<'a> {
                             if self.code_point == 0x3E && self.has_newline_before {
                                 // Genuinely almost-never taken — kept out of `next()`'s
                                 // body so it doesn't share I-cache with the hot arms.
-                                self.scan_legacy_html_close_comment();
+                                self.skip_legacy_html_comment();
                                 continue;
                             }
 
@@ -1652,10 +1569,9 @@ impl<'a> Lexer<'a> {
                         // Handle legacy HTML-style comments
                         0x21 => {
                             if self.peek("--".len()) == b"--" {
-                                self.add_unsupported_syntax_error(
-                                    b"Legacy HTML comments not implemented yet!",
-                                )?;
-                                return Ok(());
+                                self.legacy_html_comment = self.loc();
+                                self.skip_legacy_html_comment();
+                                continue;
                             }
 
                             self.token = T::TLessThan;
@@ -1884,7 +1800,7 @@ impl<'a> Lexer<'a> {
                 self.range(),
                 format_args!("\"await\" can only be used inside an \"async\" function"),
                 notes_ptr,
-            )?;
+            );
             return Ok(());
         }
         if self.contents.len() != self.start {
@@ -1906,7 +1822,8 @@ impl<'a> Lexer<'a> {
 
     fn scan_comment_text(&mut self, for_pragma: bool) {
         let text = &self.contents[self.start..self.end];
-        let has_legal_annotation = text.len() > 2 && text[2] == b'!';
+        let has_legal_annotation =
+            self.legal_comments.is_inline(is_marked_comment(text)) && is_legal_comment(text);
         let is_multiline_comment = text.len() > 1 && text[1] == b'*';
 
         if self.track_comments {
@@ -1951,11 +1868,7 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        if has_legal_annotation || self.preserve_all_comments_before {
-            if is_multiline_comment {
-                // text = lexer.removeMultilineCommentIndent(lexer.source.contents[0..lexer.start], text);
-            }
-
+        if has_legal_annotation {
             self.comments_to_preserve_before.push(js_ast::G::Comment {
                 text: text.into(),
                 loc: self.loc(),
@@ -1977,7 +1890,6 @@ impl<'a> Lexer<'a> {
                     let offset = self.scan_pragma(
                         self.start + i + (text.len() - rest.len()),
                         chunk,
-                        CommentKind::MultiLine,
                         PureAnnotation::Allow,
                     );
 
@@ -2046,23 +1958,27 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Handles the legacy `-->` HTML single-line close comment: emits the
-    /// warning and consumes the rest of the line. Entered with `self.code_point`
-    /// on the `>` of `-->`.
-    ///
-    /// PERF: this is essentially never taken in real code — keep it fully out of
-    /// `next()`'s body so it never costs the hot arms any I-cache.
+    #[cold]
+    fn mark_legacy_octal_escape(&mut self, backslash: usize) {
+        let string = self.loc();
+        let escapes = &mut self.legacy_octal_escapes;
+        if self.token != T::TStringLiteral {
+            self.add_error(
+                backslash,
+                format_args!("Legacy octal escape sequences cannot be used in template literals"),
+            );
+        } else if let Err(index) = escapes.binary_search_by_key(&string.start, |it| it.0.start) {
+            escapes.insert(index, (string, bun_ast::usize2loc(backslash)));
+        }
+    }
+
+    /// `<!--` or `-->`, and the rest of its line.
     #[cold]
     #[inline(never)]
-    fn scan_legacy_html_close_comment(&mut self) {
-        // Consume the `>` of `-->`.
-        self.step();
-        self.log().add_range_warning(
-            Some(self.source),
-            self.range(),
-            b"Treating \"-->\" as the start of a legacy HTML single-line comment",
-        );
-
+    fn skip_legacy_html_comment(&mut self) {
+        if self.legacy_html_comment.is_empty() {
+            self.legacy_html_comment = self.loc();
+        }
         loop {
             match self.code_point {
                 0x0D | 0x0A | 0x2028 | 0x2029 | -1 => break,
@@ -2116,12 +2032,7 @@ impl<'a> Lexer<'a> {
                         };
                         first_marker = false;
                         let chunk = js_ast::StoreStr::new(self.remaining());
-                        self.current += self.scan_pragma(
-                            pragma_trigger_pos,
-                            chunk.slice(),
-                            CommentKind::SingleLine,
-                            pure,
-                        );
+                        self.current += self.scan_pragma(pragma_trigger_pos, chunk.slice(), pure);
                         continue;
                     }
                     _ => {
@@ -2149,85 +2060,57 @@ impl<'a> Lexer<'a> {
         &mut self,
         offset_for_errors: usize,
         chunk: &[u8],
-        comment: CommentKind,
         pure: PureAnnotation,
     ) -> usize {
-        // A `//` comment ends at the line break, so a pragma argument stops there.
-        let allow_newline = comment == CommentKind::SingleLine;
-        if pure == PureAnnotation::Allow && !self.has_pure_comment_before {
+        // Most are JSDoc tags.
+        if !matches!(chunk, [b'_' | b'j' | b' ', ..]) {
+            return 0;
+        }
+
+        if pure == PureAnnotation::Allow {
             if strings::has_prefix_with_word_boundary(chunk, b"__PURE__") {
                 self.has_pure_comment_before = true;
                 return "__PURE__".len();
             }
+            // Unlike in esbuild, not in a legal comment: a bundler that removes the function leaves that in front of the next one.
+            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__")
+                && !is_legal_comment(self.raw())
+                // `raw` of a line comment ends here.
+                && !is_legal_comment(&chunk[..strings::index_of_any(chunk, b"\r\n").unwrap_or(chunk.len())])
+            {
+                self.has_no_side_effects_comment_before = true;
+                return "__NO_SIDE_EFFECTS__".len();
+            }
         }
 
         if strings::has_prefix_with_word_boundary(chunk, b"jsx") {
-            if let Some(span) =
-                PragmaArg::scan(self.start + offset_for_errors, b"jsx", chunk, allow_newline)
-            {
+            if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsx", chunk) {
                 self.jsx_pragma._jsx = span;
-                return "jsx".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsx".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxFrag") {
-            if let Some(span) = PragmaArg::scan(
-                self.start + offset_for_errors,
-                b"jsxFrag",
-                chunk,
-                allow_newline,
-            ) {
+            if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsxFrag", chunk) {
                 self.jsx_pragma._jsx_frag = span;
-                return "jsxFrag".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsxFrag".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxRuntime") {
-            if let Some(span) = PragmaArg::scan(
-                self.start + offset_for_errors,
-                b"jsxRuntime",
-                chunk,
-                allow_newline,
-            ) {
+            if let Some(span) =
+                PragmaArg::scan(self.start + offset_for_errors, b"jsxRuntime", chunk)
+            {
                 self.jsx_pragma._jsx_runtime = span;
-                return "jsxRuntime".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsxRuntime".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxImportSource") {
-            if let Some(span) = PragmaArg::scan(
-                self.start + offset_for_errors,
-                b"jsxImportSource",
-                chunk,
-                allow_newline,
-            ) {
+            if let Some(span) =
+                PragmaArg::scan(self.start + offset_for_errors, b"jsxImportSource", chunk)
+            {
                 self.jsx_pragma._jsx_import_source = span;
-                return "jsxImportSource".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsxImportSource".len() + span.text.len();
             }
-        } else if chunk.len() > " sourceMappingURL=".len()
-            && chunk.starts_with(b" sourceMappingURL=")
-        {
-            // Check includes space for prefix
-            return PragmaArg::scan_source_mapping_url_value(
-                self.start,
-                offset_for_errors,
-                chunk,
-                &mut self.source_mapping_url,
-            );
+        } else if let Some(url) = chunk.strip_prefix(b" sourceMappingURL=") {
+            // Nothing in the URL is a pragma. These can be extremely long, so we use SIMD.
+            let end = strings::index_of_space_or_newline_or_non_ascii(url, 0);
+            return chunk.len() - url.len() + end.map_or(url.len(), |end| end as usize);
         }
 
         0
@@ -2241,17 +2124,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// `log` is *not* tied to `'a`: the lexer stores it as `NonNull<Log>` (see
-    /// the `log` field doc) and the caller must keep the pointee alive for the
-    /// lexer's lifetime. The looser bound lets `'a` (which `Ast<'a>` borrows
-    /// through `arena`) outlive a stack-local scratch log.
-    pub fn init_without_reading(log: &mut Log, source: &'a Source<'a>, arena: &'a Arena) -> Self {
+    pub fn init_without_reading(log: &'log Log, source: &'a Source<'a>, arena: &'a Arena) -> Self {
         // Deref `Cow<'static,[u8]>` once; the resulting `&[u8]` borrows
         // `*source` (lifetime `'a`) regardless of Cow arm, so it is sound to
         // cache for the lexer's lifetime.
         let contents: &'a [u8] = source.contents();
         Self {
-            log: core::ptr::NonNull::from(log),
+            log,
             source,
             contents,
             current: 0,
@@ -2262,16 +2141,18 @@ impl<'a> Lexer<'a> {
             token: T::TEndOfFile,
             has_newline_before: false,
             has_pure_comment_before: false,
+            has_no_side_effects_comment_before: false,
             has_react_hooks_suppression_before: false,
             has_react_hooks_block_suppression: false,
-            preserve_all_comments_before: false,
             is_legacy_octal_literal: false,
+            legacy_octal_escapes: Vec::new(),
+            legacy_html_comment: Loc::EMPTY,
             is_log_disabled: false,
+            legal_comments: LegalComments::default(),
             comments_to_preserve_before: Vec::new(),
             code_point: -1,
             identifier: b"",
             jsx_pragma: JSXPragma::default(),
-            source_mapping_url: None,
             number: 0.0,
             rescan_close_brace_as_template_token: false,
             prev_error_loc: Loc::EMPTY,
@@ -2290,9 +2171,16 @@ impl<'a> Lexer<'a> {
     }
 
     pub(crate) fn to_e_string(&mut self) -> Result<js_ast::E::String, Error> {
+        Ok(match self.string_value()? {
+            StringValue::Utf8(utf8) => js_ast::E::String::init(utf8),
+            StringValue::Utf16(utf16) => js_ast::E::String::init_utf16(utf16),
+        })
+    }
+
+    fn string_value(&mut self) -> Result<StringValue<'a>, Error> {
         match self.string_literal_raw {
-            StringLiteralRaw::Ascii(raw) => Ok(js_ast::E::String::init(raw)),
-            StringLiteralRaw::Utf16(utf16) => Ok(js_ast::E::String::init_utf16(utf16)),
+            StringLiteralRaw::Ascii(raw) => Ok(StringValue::Utf8(raw)),
+            StringLiteralRaw::Utf16(utf16) => Ok(StringValue::Utf16(utf16)),
             StringLiteralRaw::NeedsDecode(raw) => {
                 // escape parsing may cause a syntax error.
                 debug_assert!(self.temp_buffer_u16.is_empty());
@@ -2312,12 +2200,11 @@ impl<'a> Lexer<'a> {
                 let first_non_ascii = strings::first_non_ascii16(&tmp);
                 // prefer to store an ascii e.string rather than a utf-16 one. ascii takes less memory, and `+` folding is not yet supported on utf-16.
                 let out = if first_non_ascii.is_some() {
-                    let dup = self.arena.alloc_slice_copy(&tmp);
-                    js_ast::E::String::init_utf16(dup)
+                    StringValue::Utf16(self.arena.alloc_slice_copy(&tmp))
                 } else {
                     let result = self.arena.alloc_slice_fill_default::<u8>(tmp.len());
                     strings::copy_utf16_into_utf8(result, &tmp);
-                    js_ast::E::String::init(result)
+                    StringValue::Utf8(result)
                 };
                 tmp.clear();
                 self.temp_buffer_u16 = tmp;
@@ -2326,16 +2213,34 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn to_utf8_e_string(&mut self) -> Result<js_ast::E::String, Error> {
-        let mut res = self.to_e_string()?;
-        res.to_utf8(self.arena)?;
-        Ok(res)
+    pub(crate) fn utf8_string_value(&mut self) -> Result<&'a [u8], Error> {
+        Ok(match self.string_value()? {
+            StringValue::Utf8(utf8) => utf8,
+            StringValue::Utf16(utf16) => {
+                self.arena.alloc_slice_copy(&strings::to_utf8_alloc(utf16))
+            }
+        })
     }
 
     pub(crate) fn scan_reg_exp(&mut self) -> Result<(), Error> {
         self.regex_flags_start = None;
+        let mut paren_depth = 0u32;
         loop {
             match self.code_point {
+                0x28 => {
+                    paren_depth += 1;
+                    self.step();
+                }
+                0x29 => {
+                    match paren_depth.checked_sub(1) {
+                        Some(depth) => paren_depth = depth,
+                        None => self.add_error(
+                            self.end,
+                            format_args!("Unexpected \")\" in regular expression"),
+                        ),
+                    }
+                    self.step();
+                }
                 0x2F => {
                     self.step();
 
@@ -2430,6 +2335,10 @@ impl<'a> Lexer<'a> {
                 0x2E => {
                     self.step();
                     self.token = T::TDot;
+                }
+                0x3A => {
+                    self.step();
+                    self.token = T::TColon;
                 }
                 0x3D => {
                     self.step();
@@ -2526,30 +2435,6 @@ impl<'a> Lexer<'a> {
                             self.step();
                         }
 
-                        // Parse JSX namespaces. These are not supported by React or TypeScript
-                        // but someone using JSX syntax in more obscure ways may find a use for
-                        // them. A namespaced name is just always turned into a string so you
-                        // can't use this feature to reference JavaScript identifiers.
-                        if self.code_point == 0x3A {
-                            self.step();
-
-                            if is_identifier_start(self.code_point) {
-                                while is_identifier_continue(self.code_point)
-                                    || self.code_point == 0x2D
-                                {
-                                    self.step();
-                                }
-                            } else {
-                                self.add_syntax_error(
-                                    self.range().end_i(),
-                                    format_args!(
-                                        "Expected identifier after \"{}\" in namespaced JSX name",
-                                        bstr::BStr::new(self.raw())
-                                    ),
-                                )?;
-                            }
-                        }
-
                         self.identifier = self.raw();
                         self.token = T::TIdentifier;
                         break;
@@ -2559,7 +2444,7 @@ impl<'a> Lexer<'a> {
                     self.token = T::TSyntaxError;
                     // Advance `code_point`/`current` past the bad byte so that a
                     // subsequent recovery `next()` (e.g. via `expect(...)` inside
-                    // `parse_jsx_prop_value_identifier`) dispatches on the *following*
+                    // `parse_jsx_attribute`) dispatches on the *following*
                     // byte instead of re-dispatching on the still-in-`code_point` bad
                     // byte. Without this step the recovery `next()` synthesises a
                     // zero-length token at the offset of the next byte, and the byte
@@ -2602,21 +2487,6 @@ impl<'a> Lexer<'a> {
                     };
                     self.step();
 
-                    // JSX string literals do not support escaping
-                    // They're "pre" escaped
-                    match self.code_point {
-                        c if c == 0x75
-                            || c == 0x0C
-                            || c == 0
-                            || c == 0x09
-                            || c == 0x0B // vertical tab
-                            || c == 0x08 =>
-                        {
-                            needs_decode = true;
-                        }
-                        _ => {}
-                    }
-
                     continue;
                 }
                 c if c == QUOTE as i32 => {
@@ -2646,12 +2516,7 @@ impl<'a> Lexer<'a> {
             debug_assert!(self.temp_buffer_u16.is_empty());
             let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
             tmp.reserve(raw_content_slice.len());
-            let res = self.fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
-            if let Err(e) = res {
-                tmp.clear();
-                self.temp_buffer_u16 = tmp;
-                return Err(e);
-            }
+            self.decode_jsx_entities(raw_content_slice, &mut tmp);
 
             self.string_literal_raw = StringLiteralRaw::Utf16(self.arena.alloc_slice_copy(&tmp));
             tmp.clear();
@@ -2672,88 +2537,75 @@ impl<'a> Lexer<'a> {
 
     pub(crate) fn next_jsx_element_child(&mut self) -> Result<(), Error> {
         self.has_newline_before = false;
-        let original_start = self.end;
+        self.start = self.end;
+        self.token = T::TEndOfFile;
 
-        loop {
-            self.start = self.end;
-            self.token = T::TEndOfFile;
+        match self.code_point {
+            -1 => {
+                self.token = T::TEndOfFile;
+            }
+            0x7B => {
+                self.step();
+                self.token = T::TOpenBrace;
+            }
+            0x3C => {
+                self.step();
+                self.token = T::TLessThan;
+            }
+            _ => {
+                let mut needs_fixing = false;
 
-            match self.code_point {
-                -1 => {
-                    self.token = T::TEndOfFile;
-                }
-                0x7B => {
-                    self.step();
-                    self.token = T::TOpenBrace;
-                }
-                0x3C => {
-                    self.step();
-                    self.token = T::TLessThan;
-                }
-                _ => {
-                    let mut needs_fixing = false;
-
-                    'string_literal: loop {
-                        match self.code_point {
-                            -1 => {
-                                self.syntax_error()?;
-                            }
-                            0x26 | 0x0D | 0x0A | 0x2028 | 0x2029 => {
-                                needs_fixing = true;
-                                self.step();
-                            }
-                            0x7B | 0x3C => {
-                                break 'string_literal;
-                            }
-                            _ => {
-                                // Non-ASCII strings need the slow path
-                                needs_fixing = needs_fixing || self.code_point >= 0x80;
-                                self.step();
-                            }
+                'string_literal: loop {
+                    match self.code_point {
+                        -1 => {
+                            self.syntax_error()?;
+                        }
+                        0x26 | 0x0D | 0x0A | 0x2028 | 0x2029 => {
+                            needs_fixing = true;
+                            self.step();
+                        }
+                        0x7B | 0x3C => {
+                            break 'string_literal;
+                        }
+                        _ => {
+                            // Non-ASCII strings need the slow path
+                            needs_fixing = needs_fixing || self.code_point >= 0x80;
+                            self.step();
                         }
                     }
+                }
 
-                    self.token = T::TStringLiteral;
-                    let raw_content_slice = &self.contents[original_start..self.end];
+                self.token = T::TStringLiteral;
+                let raw_content_slice = &self.contents[self.start..self.end];
 
-                    if needs_fixing {
-                        debug_assert!(self.temp_buffer_u16.is_empty());
-                        let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
-                        tmp.reserve(raw_content_slice.len());
-                        let res = self
-                            .fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
-                        if let Err(e) = res {
-                            tmp.clear();
-                            self.temp_buffer_u16 = tmp;
-                            return Err(e);
-                        }
-                        self.string_literal_raw =
-                            StringLiteralRaw::Utf16(self.arena.alloc_slice_copy(&tmp));
+                if needs_fixing {
+                    debug_assert!(self.temp_buffer_u16.is_empty());
+                    let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
+                    tmp.reserve(raw_content_slice.len());
+                    self.fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
+                    self.string_literal_raw =
+                        StringLiteralRaw::Utf16(self.arena.alloc_slice_copy(&tmp));
 
-                        let was_empty = tmp.is_empty();
-                        tmp.clear();
-                        self.temp_buffer_u16 = tmp;
-
-                        if was_empty {
-                            self.has_newline_before = true;
-                            continue;
-                        }
-                    } else {
-                        self.string_literal_raw = StringLiteralRaw::Ascii(raw_content_slice);
-                    }
+                    tmp.clear();
+                    self.temp_buffer_u16 = tmp;
+                } else {
+                    self.string_literal_raw = StringLiteralRaw::Ascii(raw_content_slice);
                 }
             }
-
-            break;
         }
+
         Ok(())
+    }
+
+    pub(crate) fn is_empty_jsx_text(&self) -> bool {
+        matches!(self.string_literal_raw, StringLiteralRaw::Utf16([]))
     }
 
     pub(crate) fn fix_whitespace_and_decode_jsx_entities(
         &mut self,
         text: &[u8],
         decoded: &mut Vec<u16>,
-    ) -> Result<(), Error> {
+    ) {
         let mut after_last_non_whitespace: Option<u32> = None;
 
         // Trim whitespace off the end of the first line
@@ -2774,7 +2626,7 @@ impl<'a> Lexer<'a> {
                         }
 
                         // Trim whitespace off the start and end of lines in the middle
-                        self.decode_jsx_entities(&text[start as usize..end as usize], decoded)?;
+                        self.decode_jsx_entities(&text[start as usize..end as usize], decoded);
                     }
 
                     // Reset for the next line
@@ -2798,9 +2650,8 @@ impl<'a> Lexer<'a> {
                 decoded.push(b' ' as u16);
             }
 
-            self.decode_jsx_entities(&text[start as usize..text.len()], decoded)?;
+            self.decode_jsx_entities(&text[start as usize..text.len()], decoded);
         }
-        Ok(())
     }
 
     fn maybe_decode_jsx_entity(&mut self, text: &[u8], cursor: &mut strings::Cursor) {
@@ -2828,7 +2679,9 @@ impl<'a> Lexer<'a> {
                 // (release builds would silently encode garbage surrogate pairs).
                 cursor.c = match bun_core::parse_int::<i32>(number, base) {
                     Ok(v) if (0..=0x10FFFF).contains(&v) => v,
-                    Ok(_) => {
+                    // Not an entity, so it is text
+                    Err(strings::ParseIntError::InvalidCharacter) => return,
+                    Ok(_) | Err(strings::ParseIntError::Overflow) => {
                         self.add_error(
                             self.start,
                             format_args!(
@@ -2836,30 +2689,6 @@ impl<'a> Lexer<'a> {
                                 bstr::BStr::new(entity)
                             ),
                         );
-                        strings::UNICODE_REPLACEMENT as CodePoint
-                    }
-                    Err(err) => {
-                        match err {
-                            strings::ParseIntError::InvalidCharacter => {
-                                self.add_error(
-                                    self.start,
-                                    format_args!(
-                                        "Invalid JSX entity escape: {}",
-                                        bstr::BStr::new(entity)
-                                    ),
-                                );
-                            }
-                            strings::ParseIntError::Overflow => {
-                                self.add_error(
-                                    self.start,
-                                    format_args!(
-                                        "JSX entity escape is too big: {}",
-                                        bstr::BStr::new(entity)
-                                    ),
-                                );
-                            }
-                        }
-
                         strings::UNICODE_REPLACEMENT as CodePoint
                     }
                 };
@@ -2873,11 +2702,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn decode_jsx_entities(
-        &mut self,
-        text: &[u8],
-        out: &mut Vec<u16>,
-    ) -> Result<(), Error> {
+    pub(crate) fn decode_jsx_entities(&mut self, text: &[u8], out: &mut Vec<u16>) {
         let iterator = CodepointIterator::init(text);
         let mut cursor = strings::Cursor::default();
 
@@ -2888,7 +2713,6 @@ impl<'a> Lexer<'a> {
 
             strings::push_codepoint_utf16(out, cursor.c as u32);
         }
-        Ok(())
     }
 
     pub(crate) fn expect_inside_jsx_element(&mut self, token: T) -> Result<(), Error> {
@@ -3297,11 +3121,12 @@ impl<'a> Lexer<'a> {
 
                 // Store bigints as text to avoid precision loss;
                 self.identifier = text;
-            } else if !has_dot_or_exponent && self.end - self.start < 10 {
-                // Parse a 32-bit integer (very fast path);
-                let mut number: u32 = 0;
+            } else if !has_dot_or_exponent && text.len() <= f64::DIGITS as usize {
+                // Parse an integer that a double holds exactly (very fast path). esbuild stops at
+                // 32 bits, which leaves timestamps in milliseconds to the slower float parser.
+                let mut number: i64 = 0;
                 for &c in text {
-                    number = number * 10 + u32::from(c - b'0');
+                    number = number * 10 + i64::from(c - b'0');
                 }
                 self.number = number as f64;
             } else {
@@ -3337,16 +3162,35 @@ impl<'a> Lexer<'a> {
     }
 }
 
+// These two accept more than `is_identifier`, which decides what is printed without quotes for any engine.
 #[inline]
 pub fn is_identifier_start(codepoint: i32) -> bool {
     js_identifier::is_identifier_start(codepoint)
+        || (codepoint > 0x7F && bun_core::lexer::is_recent_identifier_start(codepoint))
 }
 #[inline]
 pub fn is_identifier_continue(codepoint: i32) -> bool {
     js_identifier::is_identifier_part(codepoint)
+        || (codepoint > 0x7F
+            && (bun_core::lexer::is_type_script_identifier_part(codepoint)
+                || bun_core::lexer::is_recent_identifier_part(codepoint)))
 }
 
 pub use bun_core::identifier::{is_identifier, is_identifier_utf16};
+
+fn is_identifier_name(text: &[u8]) -> bool {
+    let iter = CodepointIterator::init(text);
+    let mut cursor = strings::Cursor::default();
+    if !iter.next(&mut cursor) || !is_identifier_start(cursor.c) {
+        return false;
+    }
+    while iter.next(&mut cursor) {
+        if !is_identifier_continue(cursor.c) {
+            return false;
+        }
+    }
+    true
+}
 
 pub fn range_of_identifier(source: &Source, loc: Loc) -> Range {
     let contents = &source.contents;
@@ -3418,20 +3262,22 @@ fn latin1_identifier_continue_length(name: &[u8]) -> usize {
 
 #[inline(always)]
 pub(crate) fn latin1_identifier_continue_length_scalar(name: &[u8]) -> usize {
+    static CONTINUES: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut c = 0u8;
+        while c < 0x80 {
+            table[c as usize] = matches!(c, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_');
+            c += 1;
+        }
+        table
+    };
     for (i, &c) in name.iter().enumerate() {
-        match c {
-            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_' => {}
-            _ => return i,
+        if !CONTINUES[c as usize] {
+            return i;
         }
     }
 
     name.len()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CommentKind {
-    SingleLine,
-    MultiLine,
 }
 
 /// Whether a `__PURE__` match at this position marks the next call.
@@ -3448,58 +3294,7 @@ impl PragmaArg {
         c == 0x0D || c == 0x0A || c == 0x2028 || c == 0x2029
     }
 
-    // These can be extremely long, so we use SIMD.
-    /// "//# sourceMappingURL=data:/adspaoksdpkz"
-    ///                       ^^^^^^^^^^^^^^^^^^
-    pub(crate) fn scan_source_mapping_url_value(
-        start: usize,
-        offset_for_errors: usize,
-        chunk: &[u8],
-        result: &mut Option<js_ast::Span>,
-    ) -> usize {
-        const PREFIX: u32 = " sourceMappingURL=".len() as u32;
-        let url_and_rest_of_code = &chunk[PREFIX as usize..]; // Slice containing only the potential argument
-
-        let url_len: usize = 'brk: {
-            if let Some(delimiter_pos_in_arg) =
-                strings::index_of_space_or_newline_or_non_ascii(url_and_rest_of_code, 0)
-            {
-                // SIMD found the delimiter at index 'delimiter_pos_in_arg' relative to url start.
-                // The argument's length is exactly this index.
-                break 'brk delimiter_pos_in_arg as usize;
-            } else {
-                // SIMD found no delimiter in the entire url.
-                // The argument is the whole chunk.
-                break 'brk url_and_rest_of_code.len();
-            }
-        };
-
-        // Now we have the correct argument length (url_len) and the argument text.
-        let url = &url_and_rest_of_code[0..url_len];
-
-        // Calculate absolute start location of the argument
-        let absolute_arg_start = start + offset_for_errors + PREFIX as usize;
-
-        *result = Some(js_ast::Span {
-            range: Range {
-                len: i32::try_from(url_len).expect("int cast"), // Correct length
-                loc: Loc {
-                    start: i32::try_from(absolute_arg_start).expect("int cast"),
-                }, // Correct start
-            },
-            text: js_ast::StoreStr::new(url),
-        });
-
-        // Return total length consumed from the start of the chunk
-        PREFIX as usize + url_len // Correct total length
-    }
-
-    pub(crate) fn scan(
-        offset_: usize,
-        pragma: &[u8],
-        text_: &[u8],
-        allow_newline: bool,
-    ) -> Option<js_ast::Span> {
+    pub(crate) fn scan(offset_: usize, pragma: &[u8], text_: &[u8]) -> Option<js_ast::Span> {
         let mut text = &text_[pragma.len()..];
         let mut iter = CodepointIterator::init(text);
 
@@ -3525,7 +3320,7 @@ impl PragmaArg {
         let _ = iter.next(&mut cursor);
 
         let mut i: usize = 0;
-        while !is_whitespace(cursor.c) && (!allow_newline || !Self::is_newline(cursor.c)) {
+        while !is_whitespace(cursor.c) && !Self::is_newline(cursor.c) {
             i += cursor.width as usize;
             if i >= text.len() {
                 break;

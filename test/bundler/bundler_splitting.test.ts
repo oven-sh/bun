@@ -1625,6 +1625,162 @@ describe("bundler", () => {
     run: { file: "/out/a.js", stdout: "a APP" },
   });
 
+  // x.js and y.js read each other at load, so no order serves both and the chunk stays with a.js.
+  itBundled("splitting/SharedChunkOwnerKeepsChunkWhenFilesReadEachOther", {
+    files: {
+      "/a.js": `import "./x.js"; console.log("a");`,
+      "/b.js": `import "./y.js"; console.log("b");`,
+      "/x.js": `import { y } from "./y.js"; export var x = String("x"); console.log("x reads", y);`,
+      "/y.js": `import { x } from "./x.js"; export var y = String("y"); console.log("y reads", x);`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/a.js", stdout: "y reads undefined\nx reads y\na" },
+      { file: "/out/b.js", stdout: "y reads undefined\nx reads y\nb" },
+    ],
+  });
+
+  // x.js reads y.js through functions that call each other, and y.js reads z.js.
+  // Only c.js and d.js enter the cycle at x.js, and c.js is first.
+  itBundled("splitting/SharedChunkOwnerIsFirstEntryPointWithSafeOrder", {
+    files: {
+      "/a.js": `import "./z.js"; console.log("a");`,
+      "/b.js": `import "./y.js"; console.log("b");`,
+      "/c.js": `import "./p.js"; import "./q.js"; import "./x.js"; console.log("c");`,
+      "/d.js": `import "./q.js"; import "./p.js"; import "./x.js"; console.log("d");`,
+      "/x.js": /* js */ `
+        import { getY } from "./y.js";
+        console.log("x reads", getY());
+        export const later = () => import("./later.js");
+      `,
+      "/y.js": /* js */ `
+        import { z } from "./z.js";
+        export var y = String("y");
+        export function getY(n) { return n ? again(n - 1) : y }
+        function again(n) { return getY(n) }
+        console.log("y reads", z);
+      `,
+      "/z.js": `import "./x.js"; import "./q.js"; import "./p.js"; export var z = String("z"); console.log("z");`,
+      "/p.js": `console.log("p");`,
+      "/q.js": `console.log("q");`,
+      "/later.js": `console.log("later");`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js", "/d.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/a.js", stdout: "p\nq\nz\ny reads z\nx reads y\na" },
+      { file: "/out/d.js", stdout: "p\nq\nz\ny reads z\nx reads y\nd" },
+    ],
+  });
+
+  // In the order of b.js, the require() in x.js puts y.js between two statements of x.js, and e.js can read w.
+  // f names both w and w2, so that the check of this order comes to f from x.js first.
+  itBundled("splitting/SharedChunkOwnerWithRequireInsideReadingFile", {
+    files: {
+      "/a.js": `import "./y.js"; console.log("a");`,
+      "/b.js": `import "./g.js"; console.log("b");`,
+      "/e.js": `import { w } from "./y.js"; console.log("e", typeof w); export const e = 1;`,
+      "/y.js": `import "./x.js"; export let w = String("w"); console.log("y");`,
+      "/g.js": /* js */ `
+        import { w2 } from "./x.js"; import { w } from "./y.js";
+        export function f(k) { return k ? w + w2 : 0 }
+        console.log("g");
+      `,
+      "/x.js": /* js */ `
+        import { f } from "./g.js";
+        console.log("x reads", f(globalThis.k));
+        console.log(require("./e.js").e);
+        export let w2 = String("w2");
+        console.log("x");
+      `,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/b.js", stdout: "x reads 0\ny\ne string\n1\nx\ng\nb" },
+  });
+
+  itBundled("splitting/SharedChunkOwnerLoadTimeReadOfVarDeclaredTwice", {
+    files: {
+      ...cycleWithLoadTimeRead,
+      "/m6.js": `import { v2 } from "./m2.js"; export const w6 = typeof v2; var v6 = "6"; export var v6 = "six";`,
+    },
+    entryPoints: ["/index.js", "/worker.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/index.js", stdout: "ok SIX" },
+      { file: "/out/worker.js", stdout: "worker" },
+    ],
+  });
+
+  // In the order of a.js, the require() in x.js puts y.js behind the call of s, which reads w, and ahead of the other s.
+  itBundled("splitting/SharedChunkOwnerWithRequireBetweenDeclarations", {
+    files: {
+      "/a.js": `import "./g.js"; console.log("a");`,
+      "/b.js": `globalThis.k = 1; import("./x.js").then(() => console.log("b"));`,
+      "/e.js": `import { w } from "./y.js"; export const e = typeof w;`,
+      "/y.js": `import "./x.js"; export let w = String("w");`,
+      "/g.js": /* js */ `
+        import "./x.js"; import { w } from "./y.js";
+        export function f(k) { return k ? w.toUpperCase() : 0 }
+      `,
+      "/x.js": /* js */ `
+        import { f } from "./g.js";
+        var s = () => f(globalThis.k);
+        console.log("x reads", s());
+        console.log(require("./e.js").e);
+        var s = () => 0;
+        var s = () => 1;
+      `,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/b.js", stdout: "x reads W\nstring\nb" },
+  });
+
+  // import("bun:wrap") makes the runtime an entry point. x.js and y.js fold into the chunk of the runtime.
+  itBundled("splitting/SharedChunkOwnerWithRuntimeAsEntryPoint", {
+    files: {
+      "/a.js": /* js */ `
+        import { vx } from "./x.js"; import c from "./c.cjs";
+        globalThis.z = () => import("bun:wrap");
+        globalThis.d = () => import("./d.js");
+        console.log("a", JSON.stringify(c), vx);
+      `,
+      "/b.js":
+        `import c from "./c2.cjs"; console.log("b", JSON.stringify(c));` +
+        Array.from({ length: 2000 }, (_, i) => `globalThis.q${i} = ${i};`).join("\n"),
+      "/d.js": `import { vx } from "./x.js"; console.log("d", vx);`,
+      "/x.js": `import { vy } from "./y.js"; export var vx = /* @__PURE__ */ String(vy);`,
+      "/y.js": `import { vx } from "./x.js"; export var vy = /* @__PURE__ */ String(vx);`,
+      "/c.cjs": `exports.x = 1;`,
+      "/c2.cjs": `exports.x = 2;`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    minChunkSize: 1000,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/a.js", stdout: 'a {"x":1} undefined' },
+      { file: "/out/b.js", stdout: 'b {"x":2}' },
+    ],
+  });
+
   // Ported from Rolldown's code_splitting/issue_5276_2.
   itBundled("splitting/NamespaceImportAndDynamicImportOfSameModule", {
     files: {
@@ -1750,6 +1906,88 @@ describe("bundler", () => {
     outdir: "/out",
     format: "esm",
     run: { file: "/out/e1.js", stdout: 'e1 ab ["b","a"]' },
+  });
+
+  for (const [name, code] of Object.entries({
+    Symbol: `export const key = Symbol(), seen = state`,
+    IIFE: `export const seen = (() => state)()`,
+    NoSideEffects: `/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read()`,
+    NoSideEffectsTag: "/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read``",
+  })) {
+    const options = {
+      files: {
+        "/eager.js": `import { seen } from "./snapshot.js"; import "./change.js"; console.log(seen)`,
+        "/lazy.js": `import "./snapshot.js"; import "./change.js"; import("./print.js")`,
+        "/other.js": `import "./change.js"`,
+        "/print.js": `import { seen } from "./snapshot.js"; console.log(seen)`,
+        "/snapshot.js": `import { state } from "./state.js"; ${code}`,
+        "/change.js": `import { change } from "./state.js"; change()`,
+        "/state.js": `export let state = "before"; export function change() { state = "after" }`,
+      },
+      entryPoints: ["/eager.js", "/lazy.js", "/other.js", "/print.js"],
+      splitting: true,
+      run: ["/out/eager.js", "/out/lazy.js"].map(file => ({ file, stdout: "before" })),
+    };
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}`, options);
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}Restructured`, {
+      ...options,
+      minifyRestructure: true,
+    });
+  }
+
+  itBundled("splitting/LastCallIsKeptRestructured", {
+    files: { "/entry.js": `function identity(x) { return x } identity("result")` },
+    splitting: true,
+    outdir: "/out",
+    minifyRestructure: true,
+    onAfterBundle(api) {
+      expect(new Function("code", "return eval(code)")(api.readFile("/out/entry.js"))).toBe("result");
+    },
+  });
+
+  itBundled("splitting/EvaluationOrderOfImporterOfDisabledModule", {
+    files: {
+      "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,
+      "/first.js": `export { native } from "./natives.js"`,
+      "/second.js": `import "./patch.js"`,
+      "/natives.js": `import { request } from "./node.js"; export const native = typeof fetch !== "undefined" ? fetch : request`,
+      "/patch.js": `globalThis.fetch = function patched() {}`,
+      "/node.js": `export let request`,
+      "/package.json": `{ "browser": { "./node.js": false } }`,
+    },
+    entryPoints: ["/both.js", "/first.js", "/second.js"],
+    splitting: true,
+    run: { file: "/out/both.js", stdout: "fetch" },
+  });
+
+  itBundled("splitting/EvaluationOrderOfWrappedImporterOfDisabledModule", {
+    files: {
+      "/first.js": `import { send } from "./wrapped.js"; import "./polyfill.js"; import "./app.js"; send()`,
+      "/second.js": `import "./polyfill.js"; import "./app.js"; require("./wrapped.js").send()`,
+      "/other.js": `import "./polyfill.js"`,
+      "/wrapped.js": `import { request } from "./node.js"; export const send = () => request`,
+      "/polyfill.js": `globalThis.registry = "ready"`,
+      "/app.js": `console.log(registry)`,
+      "/node.js": `export let request`,
+      "/package.json": `{ "browser": { "./node.js": false } }`,
+    },
+    entryPoints: ["/first.js", "/second.js", "/other.js"],
+    splitting: true,
+    run: { file: "/out/first.js", stdout: "ready" },
+  });
+
+  itBundled("splitting/EvaluationOrderOfEntryPointInSharedChunk", {
+    files: {
+      "/index.js": `export { x } from "./core.js"`,
+      "/core.js": `import "./polyfill.js"; import { z } from "./deps.js"; console.log(registry, z); export const x = 1`,
+      "/other.js": `import "./polyfill.js"`,
+      "/polyfill.js": `globalThis.registry = "ready"`,
+      "/deps.js": `export const z = 3; export * from "node:path"`,
+    },
+    entryPoints: ["/index.js", "/core.js", "/other.js"],
+    splitting: true,
+    target: "node",
+    run: ["/out/index.js", "/out/core.js"].map(file => ({ file, stdout: "ready 3" })),
   });
 
   // Removing a tree-shaken importer from a shared chunk must not discard its
@@ -3727,6 +3965,38 @@ describe("bundler", () => {
     run: { file: "/out/main.js", stdout: "side effect\n19.0.0 rendered" },
   });
 
+  for (const [name, load, rest, stdout] of [
+    ["Namespace", "require", `export default "default";`, "true default c"],
+    [
+      "ModuleExports",
+      "require",
+      `const own = { default: "own" }; export { own as "module.exports" };`,
+      "undefined own undefined",
+    ],
+    ["Cycle", "require", `import back from "./back.cjs"; export default back;`, "true object c"],
+    ["CycleBehindImport", "await import", `import back from "./back.cjs"; export default back;`, "undefined object c"],
+    ["CycleBeforeItRuns", "await import", `export { own as default } from "./early.mjs";`, "undefined object c"],
+  ]) {
+    itBundled(`splitting/SplitRequireOfExportStarFromCommonJS-${name}`, {
+      files: {
+        "/main.js": /* js */ `
+          const m = ${load}("./module.mjs");
+          console.log(m.__esModule, m.default, m.c);
+        `,
+        "/module.mjs": `export * from "./c.cjs"; ${rest}`,
+        "/c.cjs": `const c = { c: "c" }; module.exports = c;`,
+        "/back.cjs": `module.exports = typeof require("./module.mjs");`,
+        "/early.mjs": `export const own = typeof require("./module.mjs");`,
+      },
+      entryPoints: ["/main.js"],
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      format: "esm",
+      run: { file: "/out/main.js", stdout },
+    });
+  }
+
   // A top-level require() in a module that the required chunk imports back
   // (the registry ↔ tool shape): the chunk is evaluated while the entry is
   // still evaluating and sees the entry's hoisted functions through live
@@ -4910,5 +5180,56 @@ describe("bundler", () => {
       expect(readFileSync(join(String(dir), "out", "pages", "admin", "index.js"), "utf8")).toBe(inMemory.code);
       await expectUtilCallToBeMapped(onDisk.code, onDisk.map);
     });
+  });
+});
+
+describe("an import()ed module with the exports of a CommonJS module", () => {
+  for (const [name, module, read] of [
+    ["only", `export * from "./c.cjs";`, "c"],
+    [
+      "and-its-own",
+      `export * from "./c.cjs"; export const own = "own"; export default "default";`,
+      "c + m.own + m.default",
+    ],
+    ["through-another", `export * from "./through.mjs";`, "c"],
+    ["after-await", `export * from "./c.cjs"; await 0;`, "c"],
+  ]) {
+    itBundled(`splitting/ImportOfExportStarFromCommonJS-${name}`, {
+      files: {
+        "/entry.js": `
+          const m = await import("./module.mjs");
+          console.log(m.${read});
+          const other = await import("./other.mjs");
+          console.log(other.namespace.c, m === (await import("./module.mjs")));
+        `,
+        "/module.mjs": module,
+        "/through.mjs": `export * from "./c.cjs";`,
+        "/other.mjs": `export * as namespace from "./module.mjs";`,
+        "/c.cjs": `var exports = module.exports; exports.c = "c";`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      target: "bun",
+      format: "esm",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: `${name === "and-its-own" ? "cowndefault" : "c"}\nc true` },
+    });
+  }
+
+  itBundled("splitting/ImportOfExportStarFromCommonJSAndExternal", {
+    files: {
+      "/entry.js": `
+        const m = await import("./module.mjs");
+        console.log(m.c, typeof m.join);
+      `,
+      "/module.mjs": `export * from "./c.cjs"; export * from "node:path";`,
+      "/c.cjs": `const c = { c: "c" }; module.exports = c;`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    target: "bun",
+    format: "esm",
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "c function" },
   });
 });

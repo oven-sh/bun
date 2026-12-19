@@ -6,11 +6,13 @@ use core::ffi::{c_int, c_void};
 use core::mem::MaybeUninit;
 use core::net::IpAddr;
 use core::ptr;
+use std::borrow::Cow;
 use std::cell::Cell;
 
 pub use bun_boringssl_sys as boring;
-use bun_cares_sys as c_ares;
-use bun_core::strings;
+use bun_core::ffi::FfiSlice;
+use bun_core::ip_address::IpText;
+use bun_core::{CStrRef, strings};
 
 /// BoringSSL's translated C API
 pub use boring as c;
@@ -162,37 +164,6 @@ pub(crate) unsafe extern "C" fn OPENSSL_system_free(ptr: *mut c_void) {
     unsafe { bun_alloc::default_alloc::free(ptr) }
 }
 
-pub use bun_sys::posix::INET6_ADDRSTRLEN;
-
-// Canonical cross-platform AF_* surface — handles the Windows ws2def.h split.
-use bun_sys::posix::AF::{INET as AF_INET, INET6 as AF_INET6};
-
-/// Node.js's `canonicalizeIP`: the canonical text of the address that libuv's `uv_inet_pton` reads in `addr_str`, without the zone id of an IPv6 address. `None` for any other text.
-pub fn canonicalize_ip<'a>(
-    addr_str: &[u8],
-    out_ip: &'a mut [u8; INET6_ADDRSTRLEN + 1],
-) -> Option<&'a [u8]> {
-    match bun_core::ip_address::parse_uv_inet_pton(addr_str)? {
-        IpAddr::V4(ip) => canonical_ip_octets(&ip.octets(), out_ip),
-        IpAddr::V6(ip) => canonical_ip_octets(&ip.octets(), out_ip),
-    }
-}
-
-/// Canonical text form of raw IP address octets (4 or 16 bytes), e.g. `::1`.
-fn canonical_ip_octets<'a>(
-    octets: &[u8],
-    out_ip: &'a mut [u8; INET6_ADDRSTRLEN + 1],
-) -> Option<&'a [u8]> {
-    let af: c_int = match octets.len() {
-        4 => AF_INET,
-        16 => AF_INET6,
-        _ => return None,
-    };
-    // SAFETY: `octets` is readable for its checked 4/16-byte length and
-    // `out_ip` is INET6_ADDRSTRLEN + 1 bytes — `ntop`'s requirements.
-    unsafe { c_ares::ntop(af, octets.as_ptr().cast(), &mut out_ip[..]) }
-}
-
 /// Strips a single trailing `.` (the DNS root label). Mirrors Node.js
 /// `unfqdn()` in lib/tls.js.
 #[inline]
@@ -226,9 +197,6 @@ struct MatchOpts {
     /// A full-label `*` may span multiple host labels
     /// (OpenSSL `X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS`).
     pub multi_label_wildcards: bool,
-    /// Strip one trailing `.` from both the pattern and the host before
-    /// matching (Node.js `checkServerIdentity`).
-    pub strip_trailing_dot: bool,
 }
 
 impl MatchOpts {
@@ -237,7 +205,6 @@ impl MatchOpts {
     const TLS_CHECK: Self = Self {
         wildcards: Wildcards::Anywhere,
         multi_label_wildcards: false,
-        strip_trailing_dot: true,
     };
 }
 
@@ -278,17 +245,18 @@ fn openssl_valid_pattern(pattern: &[u8]) -> bool {
 /// share; [`MatchOpts`] selects between Node.js lib/tls.js `check()` semantics
 /// and OpenSSL `X509_check_host` semantics where they differ.
 fn match_hostname(pattern: &[u8], hostname: &[u8], opts: MatchOpts) -> bool {
-    let (pattern, hostname) = if opts.strip_trailing_dot {
-        (unfqdn(pattern), unfqdn(hostname))
-    } else {
+    // Only `Anywhere` is Node lib/tls.js check(); every other variant is
+    // reached from Bun__X509__checkHost and follows OpenSSL X509_check_host.
+    let openssl_mode = opts.wildcards != Wildcards::Anywhere;
+
+    let (pattern, hostname) = if openssl_mode {
         (pattern, hostname)
+    } else {
+        (unfqdn(pattern), unfqdn(hostname))
     };
     if pattern.is_empty() {
         return false;
     }
-    // Only `Anywhere` is Node lib/tls.js check(); every other variant is
-    // reached from Bun__X509__checkHost and follows OpenSSL X509_check_host.
-    let openssl_mode = opts.wildcards != Wildcards::Anywhere;
 
     // Pattern-side validation. OpenSSL `valid_star` falls through to
     // `equal_nocase` on any failure; Node lib/tls.js `check()` hard-rejects on
@@ -416,35 +384,41 @@ fn match_dns_name(pattern: &[u8], hostname: &[u8]) -> bool {
     match_hostname(pattern, hostname, MatchOpts::TLS_CHECK)
 }
 
-unsafe extern "C" {
-    /// UTS #46 ToASCII in NodeURL.cpp, with no URL host parse. `Tag::Dead` when `domain` does not convert.
-    safe fn Bun__idnaToASCII(domain: &bun_core::String) -> bun_core::String;
-}
-
 /// Letters, digits, `-`, `_` and `.`. Not in Node.js: a host with any other byte matches nothing, as in rustls and mozilla::pkix. `*.evil.test` would cover "localhost/.evil.test".
 fn is_hostname(host: &[u8]) -> bool {
     host.iter()
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-pub fn check_x509_server_identity(x509: &mut boring::X509, hostname: &[u8]) -> bool {
-    // As in Node.js, a host is an IP address only as typed, and only in the strict form of `net.isIP`: `ares_inet_pton` reads "127.1" as 127.1.0.0 and takes "1.2.3.4/8".
+/// https://github.com/nodejs/node/blob/v26.12.1/lib/tls.js#L461-L464. A name that only ends in a number (`db.1`) stays a name, unlike in Node.js.
+fn is_ipv4_shorthand(host: &[u8]) -> bool {
+    let mut labels = strings::split(unfqdn(host), b".");
+    let are_numbers = labels.by_ref().take(4).all(|label| match label {
+        [b'0', b'x' | b'X', hex @ ..] => hex.iter().all(u8::is_ascii_hexdigit),
+        _ => !label.is_empty() && label.iter().all(u8::is_ascii_digit),
+    });
+    are_numbers && labels.next().is_none()
+}
+
+/// `None` if `host` does not convert.
+pub fn idna_to_ascii(host: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if strings::first_non_ascii(host).is_none() {
+        return Some(Cow::Borrowed(host));
+    }
+    bun_core::idna::utf8_to_ascii(host).map(Cow::Owned)
+}
+
+pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool {
+    // As in Node.js, a host is an IP address only as typed, and only in the strict form of `net.isIP`.
     let typed = unfqdn(hostname);
     let mut host_ip = bun_core::ip_address::parse_strict(typed);
-    let ascii_hostname;
     // CVE-2026-48618: IDNA maps "。" to ".", so a non-ASCII host is matched on its UTS #46 form, as in `tls.checkServerIdentity`.
-    let hostname = if strings::first_non_ascii(hostname).is_some() {
-        let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(hostname));
-        if ascii.is_dead() {
-            return false;
-        }
-        ascii_hostname = ascii.to_owned_slice();
-        &ascii_hostname[..]
-    } else {
-        hostname
+    let Some(hostname) = idna_to_ascii(hostname) else {
+        return false;
     };
-    let hostname = unfqdn(hostname);
-    let host_is_dns_name = host_ip.is_none() && is_hostname(hostname);
+    let hostname = unfqdn(&hostname);
+    let host_is_dns_name =
+        host_ip.is_none() && is_hostname(hostname) && !is_ipv4_shorthand(hostname);
     if host_ip.is_none() && !host_is_dns_name {
         // `net.isIP` also takes an IPv6 address with a zone id (`fe80::1%eth0`), and a certificate names the address alone. No hostname has a `%`, so only a host that is neither pays for the search.
         host_ip = bun_core::ip_address::parse_zoned_ipv6_host(typed).map(IpAddr::V6);
@@ -490,6 +464,12 @@ pub fn check_x509_server_identity(x509: &mut boring::X509, hostname: &[u8]) -> b
     false
 }
 
+/// [`check_x509_server_identity`] for the HTTP/3 client in quic.cpp.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__X509__checkServerIdentity(x509: &boring::X509, host: CStrRef<'_>) -> bool {
+    check_x509_server_identity(x509, host.to_cstr().to_bytes())
+}
+
 /// OpenSSL `X509_CHECK_FLAG_*` values. BoringSSL defines four of these as `0`
 /// (the behaviour was removed), so `X509Certificate#checkHost` keeps its own
 /// copy and calls [`Bun__X509__checkHost`] instead of `X509_check_host`.
@@ -506,14 +486,14 @@ pub mod host_check {
 /// with that suffix; `SINGLE_LABEL_SUBDOMAINS` restricts the stripped prefix to
 /// a single label.
 fn match_dot_subdomain(pattern: &[u8], host: &[u8], single_label: bool) -> bool {
-    if pattern.len() < host.len() || strings::index_of_char(pattern, 0).is_some() {
-        return false;
-    }
-    let skip = &pattern[..pattern.len() - host.len()];
+    let (skip, suffix) = match pattern.len().checked_sub(host.len()) {
+        Some(at) if strings::index_of_char(pattern, 0).is_none() => pattern.split_at(at),
+        _ => return false,
+    };
     if single_label && strings::index_of_char(skip, b'.').is_some() {
         return false;
     }
-    eq_nocase(&pattern[skip.len()..], host)
+    eq_nocase(suffix, host)
 }
 
 fn set_peer(name: &[u8], out_peer: Option<&mut MaybeUninit<bun_core::String>>) {
@@ -530,26 +510,17 @@ fn set_peer(name: &[u8], out_peer: Option<&mut MaybeUninit<bun_core::String>>) {
 ///
 /// Returns `1` (match), `0` (no match) or `-2` (invalid `host`). On match,
 /// `*out_peer` receives the matched certificate name.
-///
-/// # Safety
-/// `x509` must be a live BoringSSL certificate, `host_ptr[..host_len]` must be
-/// readable, and `out_peer` must be null or point to an empty string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__X509__checkHost(
-    x509: Option<&mut boring::X509>,
-    host_ptr: *const u8,
-    host_len: usize,
+extern "C" fn Bun__X509__checkHost(
+    x509: Option<&boring::X509>,
+    host: FfiSlice<'_>,
     flags: u32,
     out_peer: Option<&mut MaybeUninit<bun_core::String>>,
 ) -> c_int {
     let Some(x509) = x509 else {
         return 0;
     };
-    if host_ptr.is_null() {
-        return -2;
-    }
-    // SAFETY: caller contract — `host_ptr[..host_len]` is readable.
-    let host = unsafe { core::slice::from_raw_parts(host_ptr, host_len) };
+    let host = host.as_slice();
     if host.is_empty() || strings::index_of_char(host, 0).is_some() {
         return -2;
     }
@@ -563,9 +534,8 @@ pub unsafe extern "C" fn Bun__X509__checkHost(
             Wildcards::EdgePartial
         },
         multi_label_wildcards: flags & host_check::MULTI_LABEL_WILDCARDS != 0,
-        strip_trailing_dot: false,
     };
-    let dot_host = host.len() > 1 && host[0] == b'.';
+    let dot_host = matches!(host, [b'.', _, ..]);
     let single_label = flags & host_check::SINGLE_LABEL_SUBDOMAINS != 0;
 
     let matches = |name: &[u8]| {
@@ -720,17 +690,19 @@ struct CanonicalIpList<'a>(Option<&'a boring::GeneralNames>);
 impl core::fmt::Display for CanonicalIpList<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Some(names) = self.0 else { return Ok(()) };
-        let mut buf = [0u8; INET6_ADDRSTRLEN + 1];
         let mut first = true;
         for entry in names.subject_alt_names() {
-            if let boring::SubjectAltName::Ip(octets) = entry {
-                if let Some(ip) = canonical_ip_octets(octets, &mut buf) {
-                    if !core::mem::take(&mut first) {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{}", NameBytes(ip))?;
-                }
+            let boring::SubjectAltName::Ip(octets) = entry else {
+                continue;
+            };
+            let v4 = <[u8; 4]>::try_from(octets).map(IpAddr::from);
+            let Ok(ip) = v4.or_else(|_| <[u8; 16]>::try_from(octets).map(IpAddr::from)) else {
+                continue;
+            };
+            if !core::mem::take(&mut first) {
+                f.write_str(", ")?;
             }
+            write!(f, "{}", IpText::new(ip))?;
         }
         Ok(())
     }
@@ -744,6 +716,8 @@ pub fn write_server_identity_mismatch_reason(
     out: &mut dyn core::fmt::Write,
 ) -> core::fmt::Result {
     const NO_DNS: &str = "Cert does not contain a DNS name";
+    let is_shorthand =
+        idna_to_ascii(hostname).is_some_and(|ascii| is_ipv4_shorthand(unfqdn(&ascii)));
     let hostname = unfqdn(hostname);
     let host = HostName(hostname);
     let host_is_ip = bun_core::ip_address::is_ip_host(hostname);
@@ -763,6 +737,9 @@ pub fn write_server_identity_mismatch_reason(
             CanonicalIpList(names.as_ref())
         );
     }
+    if is_shorthand {
+        return out.write_str("Host is a non-canonical IP address");
+    }
     if let Some(names) = &names {
         if names
             .subject_alt_names()
@@ -781,6 +758,45 @@ pub fn write_server_identity_mismatch_reason(
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AlpnOffer {
+    H1,
+    H2Only,
+    H1OrH2,
+}
+
+/// Sets SNI (when `hostname` is non-empty), the legacy-server-connect option,
+/// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
+/// before a TLS socket's first handshake. It must run even when the hostname is an
+/// IP literal (with empty SNI) so ALPN is still advertised.
+pub fn configure_http_client_with_alpn(
+    ssl: &boring::SSL,
+    hostname: Option<bun_core::CStrRef<'_>>,
+    offer: AlpnOffer,
+) {
+    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
+        boring::SSL_set_tlsext_host_name(ssl, hostname);
+    }
+    boring::SSL_clear_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+    boring::SSL_set_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+
+    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
+    const ALPN_H2_H1: &[u8] = &[
+        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let alpns: &'static [u8] = match offer {
+        AlpnOffer::H1 => ALPN_H1,
+        AlpnOffer::H1OrH2 => ALPN_H2_H1,
+        AlpnOffer::H2Only => ALPN_H2,
+    };
+    let accepted = ssl.set_alpn_protos(alpns);
+    debug_assert!(accepted);
+
+    boring::SSL_enable_signed_cert_timestamps(ssl);
+    boring::SSL_enable_ocsp_stapling(ssl);
+}
+
 pub fn check_server_identity(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> bool {
     ssl_ptr
         .peer_leaf_certificate()
@@ -795,7 +811,7 @@ pub fn server_identity_mismatch_message(ssl_ptr: &mut boring::SSL, hostname: &[u
     message
 }
 
-/// What a client says about the name on the server's certificate, inside the handshake. openssl.c's `US_IDENTITY_*`.
+/// What a client says about the name on the server's certificate, inside the handshake. openssl.cpp's `US_IDENTITY_*`.
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ServerIdentity {

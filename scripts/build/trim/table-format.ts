@@ -26,7 +26,9 @@ export type SectionName =
   | "icuRuns"
   | "icuLanguages"
   | "moduleTexts"
-  | "entryPointNeeds";
+  | "entryPointNeeds"
+  | "functionGroups"
+  | "groupFunctions";
 
 export interface Section {
   /** The record in Rust. Without one, src/trim/table.rs reads the section by hand. */
@@ -95,6 +97,8 @@ export const sections: Readonly<Record<SectionName, Section>> = {
     malformed: "EntryPointNeeds",
     fields: { range: "range", own: "set", always: "optionalSet", sometimes: "optionalSet", reserved: "reserved16" },
   },
+  functionGroups: { malformed: "FunctionGroups", fields: { functions: { tiles: "groupFunctions" } } },
+  groupFunctions: { malformed: "FunctionGroups", fields: { builtin: "u32" } },
 };
 
 export const sectionNames = Object.keys(sections) as SectionName[];
@@ -253,6 +257,8 @@ function rustSections(): string[] {
     `pub const TABLE_HEADER_BYTES: usize = ${32 + 8 * sectionNames.length};`,
     `const FEATURE_SET_RECORD_BYTES: usize = ${recordBytes("featureSets")};`,
     `const SET_MEMBER_RECORD_BYTES: usize = ${recordBytes("setMembers")};`,
+    `const FUNCTION_GROUP_RECORD_BYTES: usize = ${recordBytes("functionGroups")};`,
+    `const GROUP_FUNCTION_RECORD_BYTES: usize = ${recordBytes("groupFunctions")};`,
   ];
 }
 

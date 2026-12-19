@@ -7,7 +7,6 @@
 //! reporting on. That second run produces the error's code, node and text (`relation_diagnostic`).
 //! If it succeeds, no error is reported. None of its results are written to the relation cache.
 
-use super::aot::DiagnosticSubject;
 use super::explain::Line;
 use super::explain::NOWHERE;
 use super::relate::{REC_BOTH, Relater, Relation, STATE_NONE, Ternary};
@@ -20,8 +19,6 @@ pub(super) struct ErrorChain {
     next: Chain,
     code: u32,
     args: Box<[Box<[u8]>]>,
-    /// What the arguments named while they still were types, symbols and signatures.
-    subject: DiagnosticSubject,
 }
 
 /// The most recently reported line comes first because it's the outermost.
@@ -59,18 +56,6 @@ impl Relater {
         at
     }
 
-    /// The subject of the first `count` lines of `errorChain`.
-    fn subject_of_first(&self, count: usize) -> DiagnosticSubject {
-        let mut subject = DiagnosticSubject::None;
-        let mut at = self.error_chain.as_ref();
-        for _ in 0..count {
-            let Some(entry) = at else { break };
-            subject = subject.or(entry.subject);
-            at = entry.next.as_ref();
-        }
-        subject
-    }
-
     /// `getChainMessage`
     fn get_chain_message(&self, index: usize) -> Option<u32> {
         self.chain_after(index).map(|entry| entry.code)
@@ -90,22 +75,7 @@ impl Relater {
 
 impl Checker<'_, '_> {
     /// `reportError`
-    pub(super) fn report_error(&mut self, r: &mut Relater, code: u32, args: &[Arg<'_>]) {
-        self.report_error_about(r, code, args, &[]);
-    }
-
-    /// `reportError` for a message whose arguments are the names of `types`, printed ahead of it.
-    fn report_error_about(
-        &mut self,
-        r: &mut Relater,
-        mut code: u32,
-        args: &[Arg<'_>],
-        types: &[TypeId],
-    ) {
-        let mut subject = self.subject_of_arguments(args);
-        for &ty in types {
-            subject = subject.or(self.subject_of_arguments(&[Arg::Type(ty)]));
-        }
+    pub(super) fn report_error(&mut self, r: &mut Relater, mut code: u32, args: &[Arg<'_>]) {
         let mut args = self.stringify_args(args);
         if code == 2326 {
             if matches!(r.get_chain_message(0), Some(2353 | 2561)) {
@@ -123,7 +93,6 @@ impl Checker<'_, '_> {
             if let Some(returned_by) = returned_by {
                 code = 2201;
                 args[0] = returned_by.concat().into();
-                subject = subject.or(r.subject_of_first(2));
                 r.error_chain = r.chain_after(2);
             }
             // 'x', some elaboration and 'y' become 'x.y'.
@@ -134,7 +103,6 @@ impl Checker<'_, '_> {
                     .and_then(|entry| entry.args.first().cloned())
                     .unwrap_or_default();
                 let tail = property_name_arg(&tail);
-                subject = subject.or(r.subject_of_first(2));
                 r.error_chain = r.chain_after(2);
                 if code == 2326 {
                     code = 2200;
@@ -146,7 +114,6 @@ impl Checker<'_, '_> {
             next: r.error_chain.take(),
             code,
             args,
-            subject,
         }));
     }
 }
@@ -188,17 +155,6 @@ fn lines_of(chain: &Chain, level: u32) -> Vec<Line> {
         at = entry.next.as_ref();
     }
     lines
-}
-
-/// The subject of the whole chain, the lines that are not shown among them.
-fn subject_of(chain: &Chain) -> DiagnosticSubject {
-    let mut subject = DiagnosticSubject::None;
-    let mut at = chain.as_ref();
-    while let Some(entry) = at {
-        subject = subject.or(entry.subject);
-        at = entry.next.as_ref();
-    }
-    subject
 }
 
 /// `getPropertyNameArg`
@@ -255,7 +211,12 @@ pub(super) struct RelationDiagnostic {
     /// The first line, at level 0, is the main message.
     pub(super) lines: Vec<Line>,
     pub(super) related: Vec<Reported>,
-    pub(super) subject: DiagnosticSubject,
+}
+
+/// The result of `Checker::relation_diagnostic`.
+pub(super) enum ExplainedRelation {
+    Related,
+    Unrelated(Option<RelationDiagnostic>),
 }
 
 impl RelationDiagnostic {
@@ -267,7 +228,6 @@ impl RelationDiagnostic {
             diagnostic = Some(outer);
         }
         let mut diagnostic = diagnostic?;
-        diagnostic.subject = self.subject;
         let related = self.related.into_iter();
         diagnostic.related_information = related
             .filter(|related| related.file != NOWHERE.0)
@@ -335,36 +295,46 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> bool {
         let is_outermost = self.begin_comparison(error_node);
         // `isRelatedToEx` calls `getNormalizedType` before any of the rules `isTypeRelatedTo`
-        // starts with, and `getReducedType` resolves property types.
+        // starts with, and it resolves property types and base types.
         if source != target {
-            self.reduced(source);
-            self.reduced(target);
+            self.normalize_for_comparison(source, target);
         }
         let is_trial = error_node.is_some();
         let is_related = self.try_is_type_related_to(source, target, relation, is_trial);
-        let (is_related, diagnostic) = match (is_related, error_node) {
+        let diagnostic = match (is_related, error_node) {
             (Ok(true), _) | (_, None) => {
                 self.end_comparison(is_outermost);
                 return is_related == Ok(true);
             }
             (Err(code), Some(at)) => {
                 let args = [Arg::Type(source), Arg::Type(target)];
-                (false, Some(self.new_diagnostic(at, code, &args)))
+                Some(self.new_diagnostic(at, code, &args))
             }
             (Ok(false), Some(at)) => {
-                let (is_related, diagnostic) =
-                    self.relation_diagnostic(source, target, relation, at, head_message);
-                (
-                    is_related,
-                    diagnostic.and_then(RelationDiagnostic::into_reported),
-                )
+                match self.relation_diagnostic(source, target, relation, at, head_message) {
+                    ExplainedRelation::Related => {
+                        self.end_comparison(is_outermost);
+                        return true;
+                    }
+                    ExplainedRelation::Unrelated(diagnostic) => {
+                        diagnostic.and_then(RelationDiagnostic::into_reported)
+                    }
+                }
             }
         };
         if let Some(diagnostic) = diagnostic {
             self.report_diagnostic(diagnostic, diagnostic_output);
         }
         self.end_comparison(is_outermost);
-        is_related
+        false
+    }
+
+    /// The two calls of `getNormalizedType` in `isRelatedToEx`.
+    fn normalize_for_comparison(&mut self, source: TypeId, target: TypeId) {
+        if !self.is_object_type(source) || !self.has_primitive_flag(target) {
+            self.normalized(source, false);
+            self.normalized(target, true);
+        }
     }
 
     /// `isTypeRelatedTo`. Returns `Err(2859)` if the comparison overflowed (`r.overflow`).
@@ -401,8 +371,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The `reportErrors` run of `checkTypeRelatedToEx`. Returns whether the two types are related,
-    /// and the diagnostic if they aren't. `head` is `headMessage`'s code.
+    /// The `reportErrors` run of `checkTypeRelatedToEx`. `head` is `headMessage`'s code.
     pub(super) fn relation_diagnostic(
         &mut self,
         source: TypeId,
@@ -410,8 +379,8 @@ impl<'p, 's> Checker<'p, 's> {
         relation: Relation,
         error_node: FileSpan,
         head: Option<u32>,
-    ) -> (bool, Option<RelationDiagnostic>) {
-        let mut r = Relater::new(relation, self.cycles);
+    ) -> ExplainedRelation {
+        let mut r = Relater::new(relation, self.cycles, self.scopes_begun);
         r.error_node = error_node;
         r.set_relation_count(self.initial_relation_count(relation));
         let is_outermost = self.begin_comparison(Some(error_node).filter(|at| at.2 != 0));
@@ -452,7 +421,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.relation_too_complex = too_complex;
         self.reliability = reliability;
-        let (lines, subject) = match overflow {
+        let lines = match overflow {
             Some(code) => {
                 let types = vec![self.type_to_string(source), self.type_to_string(target)];
                 let line = Line {
@@ -460,37 +429,19 @@ impl<'p, 's> Checker<'p, 's> {
                     args: super::sink::held(types),
                     level: 0,
                 };
-                let subject = self.subject_of_arguments(&[Arg::Type(source), Arg::Type(target)]);
-                (vec![line], subject)
+                vec![line]
             }
-            None => (lines_of(&r.error_chain, 0), subject_of(&r.error_chain)),
+            None => lines_of(&r.error_chain, 0),
         };
-        let diagnostic = (!result.holds() && !lines.is_empty()).then_some(RelationDiagnostic {
+        self.end_comparison(is_outermost);
+        if result.holds() {
+            return ExplainedRelation::Related;
+        }
+        ExplainedRelation::Unrelated((!lines.is_empty()).then_some(RelationDiagnostic {
             at: r.error_node,
             lines,
             related: r.related_info,
-            subject,
-        });
-        self.end_comparison(is_outermost);
-        (result.holds(), diagnostic)
-    }
-
-    /// Returns the message `reportErrorResults` reports for the pair itself under 2684, without elaboration.
-    pub(super) fn relation_error_without_elaboration(
-        &mut self,
-        source: TypeId,
-        target: TypeId,
-        error_node: FileSpan,
-    ) -> RelationDiagnostic {
-        let mut r = Relater::new(Relation::Assignable, self.cycles);
-        r.error_node = error_node;
-        self.report_error_results_for_pair(&mut r, source, target, Some(2684));
-        RelationDiagnostic {
-            at: error_node,
-            lines: lines_of(&r.error_chain, 0),
-            subject: subject_of(&r.error_chain),
-            related: r.related_info,
-        }
+        }))
     }
 
     fn report_error_results_for_pair(
@@ -508,7 +459,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Returns every line of the error that
     /// `checkTypeRelatedToEx(source, target, assignableRelation, node, head)` reports, the first at `level`,
-    /// plus its `relatedInfo` and what the lines name. `head` is `headMessage`'s code. Returns nothing if the two are
+    /// plus its `relatedInfo`. `head` is `headMessage`'s code. Returns nothing if the two are
     /// related or the comparison overflows.
     pub(super) fn relation_lines_with_related(
         &mut self,
@@ -516,17 +467,19 @@ impl<'p, 's> Checker<'p, 's> {
         target: TypeId,
         head: Option<u32>,
         level: u32,
-    ) -> (Vec<Line>, Vec<Reported>, DiagnosticSubject) {
+    ) -> (Vec<Line>, Vec<Reported>) {
         // There's no node because the caller only wants the lines.
         let nowhere = (self.task.file.unwrap_or(FileId(0)), 0, 0);
         match self.relation_diagnostic(source, target, Relation::Assignable, nowhere, head) {
-            (_, Some(mut diagnostic)) => {
+            ExplainedRelation::Unrelated(Some(mut diagnostic)) => {
                 for line in &mut diagnostic.lines {
                     line.level += level;
                 }
-                (diagnostic.lines, diagnostic.related, diagnostic.subject)
+                (diagnostic.lines, diagnostic.related)
             }
-            _ => (Vec::new(), Vec::new(), DiagnosticSubject::None),
+            ExplainedRelation::Related | ExplainedRelation::Unrelated(None) => {
+                (Vec::new(), Vec::new())
+            }
         }
     }
 }
@@ -580,7 +533,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             name => name,
         };
-        let param_count = params.len() - usize::from(params.last().is_some_and(|p| p.rest));
+        let param_count = params.len() - usize::from(params.last().is_some_and(|p| p.is_rest()));
         if pos < param_count {
             return name_of(pos);
         }
@@ -593,8 +546,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `getTupleElementLabel`
         let index = pos - param_count;
         let element_flags = flags.get(index).copied().unwrap_or_default();
-        if element_flags.label().is_some() {
-            return element_flags.label();
+        if let Some(label) = element_flags.label().some() {
+            return label;
         }
         match declaration {
             Some((file, func)) if rest_parameter.declaration.is_some() => {
@@ -777,7 +730,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (mut has_heritage_clause, mut extends_entity_name, mut has_members) =
             (false, true, false);
         for &(file, decl) in self.files().decls_of(target).iter() {
-            let hir = self.hir(file);
+            let hir = &self.trees_of_any_file(file).hir;
             match decl {
                 Decl::Class(c) => {
                     let class = &hir[c];
@@ -910,7 +863,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             let intersection = self.type_to_string_without_reduction(original_target);
             let args = [Arg::Bytes(&intersection), Arg::Prop(prop)];
-            self.report_error_about(r, code, &args, &[original_target]);
+            self.report_error(r, code, &args);
         }
         self.report_relation_error(r, head, source, target);
         if let TypeData::TypeParam(file, tp, _) = *self.data(source)
@@ -1113,20 +1066,27 @@ impl<'p, 's> Checker<'p, 's> {
             && target != TypeId::MARKER_SUPER_FOR_CHECK
             && target != TypeId::MARKER_SUB_FOR_CHECK
         {
-            match self.base_constraint_of(target) {
+            let base_constraint = self.base_constraint_of(target);
+            let non_distributed = self.non_distributed(target);
+            match base_constraint {
+                _ if non_distributed != target
+                    && self.is_assignable(generalized_source, non_distributed) =>
+                {
+                    self.report_error(r, 5113, &[generalized_source_name, target_name]);
+                }
                 Some(constraint) if self.is_assignable(generalized_source, constraint) => {
                     let args = [generalized_source_name, target_name, Arg::Type(constraint)];
-                    self.report_error_about(r, 5075, &args, &[source, target]);
+                    self.report_error(r, 5075, &args);
                 }
                 Some(constraint) if self.is_assignable(source, constraint) => {
                     let args = [source_name, target_name, Arg::Type(constraint)];
-                    self.report_error_about(r, 5075, &args, &[source, target]);
+                    self.report_error(r, 5075, &args);
                 }
                 _ => {
                     // This replaces everything reported so far.
                     r.error_chain = None;
                     let args = [target_name, generalized_source_name];
-                    self.report_error_about(r, 5082, &args, &[source, target]);
+                    self.report_error(r, 5082, &args);
                 }
             }
         }
@@ -1139,7 +1099,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && let Some(suggested) = self.suggested_string_literal_type(source, target)
                 {
                     let args = [generalized_source_name, target_name, Arg::Type(suggested)];
-                    self.report_error_about(r, 2820, &args, &[source, target]);
+                    self.report_error(r, 2820, &args);
                     return;
                 }
                 2322
@@ -1158,7 +1118,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         if !is_already_reported {
             let args = [generalized_source_name, target_name];
-            self.report_error_about(r, message, &args, &[source, target]);
+            self.report_error(r, message, &args);
         }
     }
 
@@ -1252,11 +1212,13 @@ impl<'p, 's> Checker<'p, 's> {
         unmatched: &[&Prop],
     ) {
         let first = unmatched[0];
-        let reported_before = chain_depth(&r.error_chain);
-        // Two `#x` with the same spelling are distinct members.
+        // Two `#x` with the same spelling are distinct members. `getSymbolNameForPrivateIdentifier` has the id of the
+        // class's symbol, which isn't the binder's if a declaration in another file merges with it.
         if self.atoms().is_private_name(first.name)
             && let TypeData::Ref { target: class, .. } = *self.data(source)
-            && self.files().flags(class).contains(SymFlags::CLASS)
+            && let class_flags = self.files().flags(class)
+            && class_flags.contains(SymFlags::CLASS)
+            && !class_flags.contains(SymFlags::TRANSIENT)
         {
             let private_text = self.written_name(first.name);
             let declares_same_private_name = sm.shape().props.iter().any(|p| {
@@ -1283,7 +1245,7 @@ impl<'p, 's> Checker<'p, 's> {
             let (source_type, target_type) = self.type_names_for_error_display(source, target);
             let name = self.prop_to_string(only);
             let args = [&name, &source_type, &target_type].map(|arg| Arg::Bytes(arg));
-            self.report_error_about(r, 2741, &args, &[source, target]);
+            self.report_error(r, 2741, &args);
             if let Some(declaration_span) = self.span_of_first_prop_declaration(only) {
                 r.related_info
                     .push(self.declared_here(declaration_span, name));
@@ -1304,16 +1266,10 @@ impl<'p, 's> Checker<'p, 's> {
             if unmatched.len() > 5 {
                 let more = Arg::Number(unmatched.len() - 4);
                 let args = [args[0], args[1], args[2], more];
-                self.report_error_about(r, 2740, &args, &[source, target]);
+                self.report_error(r, 2740, &args);
             } else {
-                self.report_error_about(r, 2739, &args, &[source, target]);
+                self.report_error(r, 2739, &args);
             }
-        }
-        if chain_depth(&r.error_chain) > reported_before
-            && unmatched.iter().all(|prop| self.is_prop_brought(prop))
-            && let Some(line) = r.error_chain.as_mut().and_then(Rc::get_mut)
-        {
-            line.subject = DiagnosticSubject::BroughtDeclaration;
         }
     }
 }

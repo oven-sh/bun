@@ -2,7 +2,6 @@ use core::ffi::c_void;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::host_fn::DomCall;
 use bun_jsc::{self as jsc, ArrayBuffer, JSFunction, JSGlobalObject, JSObject, JSValue, JsResult};
 
 use crate::generated_bindgen::{ffi, ffi_object};
@@ -10,39 +9,31 @@ use crate::generated_bindgen::{ffi, ffi_object};
 /// Reinterpret a user-supplied raw address (from `bun:ffi` JS land) as a
 /// JSC typed-array bytes deallocator. Centralized so the `usize → fn ptr`
 /// reinterpretation lives in one place.
-///
-/// # Safety
-/// `addr` must be either `0` or the address of a function with signature
-/// `extern "C" fn(*mut c_void, *mut c_void)`. This is user-supplied via
-/// `bun:ffi`; a bad value will crash when JSC invokes it.
 #[inline(always)]
-unsafe fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
+fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
     // SAFETY: `JSTypedArrayBytesDeallocator` is
     // `Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>`, which under
     // the null-pointer optimisation is layout-compatible with a single
     // pointer-sized word — exactly `usize` here. `0` round-trips to `None`.
+    // Any other word is a valid `unsafe fn` pointer.
     unsafe { core::mem::transmute::<usize, jsc::JSTypedArrayBytesDeallocator>(addr) }
 }
 
-/// Frees nothing. `JSBuffer__bufferFromPointerAndLengthAndDeinit` asserts a non-null
-/// deallocator for `len > 0`, so a borrowed view supplies this instead of `None`.
-extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
-
 // ── Put helpers from ZigGeneratedCode.cpp; each installs a host fn over its `*__slowpath` export ──
 unsafe extern "C" {
-    fn FFI__ptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u8__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u16__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__ptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i8__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i16__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i64__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u64__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__intptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__f32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__f64__put(global: *mut JSGlobalObject, value: JSValue);
+    safe fn FFI__ptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u8__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u16__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__ptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i8__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i16__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i64__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u64__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__intptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__f32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__f64__put(global: &JSGlobalObject, object: &JSObject);
 }
 
 fn new_cstring(
@@ -74,12 +65,6 @@ unsafe extern "C" {
     safe fn Bun__FFI__CStringConstructor(global: &JSGlobalObject) -> JSValue;
 }
 
-const DOM_CALL: DomCall = DomCall {
-    class_name: "FFI",
-    function_name: "ptr",
-    put: FFI__ptr__put,
-};
-
 pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
     let fields: [(&str, jsc::JSHostFn); 8] = [
         ("viewSource", ffi::Bun__FFI__viewSource),
@@ -91,7 +76,8 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         ("closeCallback", ffi::Bun__FFI__closeCallback),
         ("cfunction", ffi::Bun__FFI__cfunction),
     ];
-    let object = JSValue::create_empty_object(global_object, fields.len() + 3);
+    let cell = JSObject::create_empty(global_object, fields.len() + 3);
+    let object = cell.to_js();
 
     for &(name, func) in &fields {
         object.put(
@@ -107,8 +93,7 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         Bun__FFI__CStringConstructor(global_object),
     );
 
-    // SAFETY: `put` is the C++-side `FFI__ptr__put` helper; global_object is live.
-    unsafe { (DOM_CALL.put)(std::ptr::from_ref(global_object).cast_mut(), object) };
+    FFI__ptr__put(global_object, cell);
     object.put(global_object, b"read", reader::to_js(global_object));
 
     object
@@ -117,133 +102,49 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
 pub(crate) mod reader {
     use super::*;
 
-    // Same shape as `DOM_CALL` above: the descriptor only needs the `put` extern.
-    const DOM_CALLS: &[(&str, DomCall)] = &[
-        (
-            "u8",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u8",
-                put: super::Reader__u8__put,
-            },
-        ),
-        (
-            "u16",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u16",
-                put: super::Reader__u16__put,
-            },
-        ),
-        (
-            "u32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u32",
-                put: super::Reader__u32__put,
-            },
-        ),
-        (
-            "ptr",
-            DomCall {
-                class_name: "Reader",
-                function_name: "ptr",
-                put: super::Reader__ptr__put,
-            },
-        ),
-        (
-            "i8",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i8",
-                put: super::Reader__i8__put,
-            },
-        ),
-        (
-            "i16",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i16",
-                put: super::Reader__i16__put,
-            },
-        ),
-        (
-            "i32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i32",
-                put: super::Reader__i32__put,
-            },
-        ),
-        (
-            "i64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i64",
-                put: super::Reader__i64__put,
-            },
-        ),
-        (
-            "u64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u64",
-                put: super::Reader__u64__put,
-            },
-        ),
-        (
-            "intptr",
-            DomCall {
-                class_name: "Reader",
-                function_name: "intptr",
-                put: super::Reader__intptr__put,
-            },
-        ),
-        (
-            "f32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "f32",
-                put: super::Reader__f32__put,
-            },
-        ),
-        (
-            "f64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "f64",
-                put: super::Reader__f64__put,
-            },
-        ),
+    const PUT_FNS: [extern "C" fn(&JSGlobalObject, &JSObject); 12] = [
+        Reader__u8__put,
+        Reader__u16__put,
+        Reader__u32__put,
+        Reader__ptr__put,
+        Reader__i8__put,
+        Reader__i16__put,
+        Reader__i32__put,
+        Reader__i64__put,
+        Reader__u64__put,
+        Reader__intptr__put,
+        Reader__f32__put,
+        Reader__f64__put,
     ];
 
     pub(crate) fn to_js(global_this: &JSGlobalObject) -> JSValue {
-        let obj = JSValue::create_empty_object(global_this, DOM_CALLS.len());
-        for (_, dc) in DOM_CALLS {
-            // SAFETY: `put` is a C++-side helper; global_this is live for the call.
-            unsafe { (dc.put)(std::ptr::from_ref(global_this).cast_mut(), obj) };
+        let object = JSObject::create_empty(global_this, PUT_FNS.len());
+        for put in PUT_FNS {
+            put(global_this, object);
         }
-        obj
+        object.to_js()
     }
 
     // ── slow-path (type-checked) readers ──────────────────────────────────────
 
     #[inline(always)]
     fn addr_from_args(global_object: &JSGlobalObject, arguments: &[JSValue]) -> JsResult<usize> {
-        let base = if !arguments.is_empty() && arguments[0].is_number() {
-            arguments[0].as_ptr_address()
-        } else if !arguments.is_empty()
-            && arguments[0].is_big_int()
-            && arguments[0].is_big_int_in_uint64_range(1, usize::MAX as u64)
+        let base = if let [first, ..] = *arguments
+            && first.is_number()
         {
-            arguments[0].to_uint64_no_truncate() as usize
+            first.as_ptr_address()
+        } else if let [first, ..] = *arguments
+            && first.is_big_int()
+            && first.is_big_int_in_uint64_range(1, usize::MAX as u64)
+        {
+            first.to_uint64_no_truncate() as usize
         } else {
             return Err(global_object.throw_invalid_arguments(format_args!("Expected a pointer")));
         };
         let mut addr = base;
         if let Some(off_value) = arguments.get(1) {
-            if off_value.is_number() {
-                if !off_value.as_number().is_finite() {
+            if let Some(number) = off_value.get_number() {
+                if !number.is_finite() {
                     return Err(global_object.throw_invalid_arguments(format_args!(
                         "byteOffset must be a finite number"
                     )));
@@ -410,10 +311,10 @@ pub(crate) mod reader {
 }
 
 pub(crate) fn ptr(global_this: &JSGlobalObject, _: JSValue, arguments: &[JSValue]) -> JSValue {
-    match arguments.len() {
-        0 => ptr_(global_this, JSValue::ZERO, None),
-        1 => ptr_(global_this, arguments[0], None),
-        _ => ptr_(global_this, arguments[0], Some(arguments[1])),
+    match *arguments {
+        [] => ptr_(global_this, JSValue::ZERO, None),
+        [value] => ptr_(global_this, value, None),
+        [value, byte_offset, ..] => ptr_(global_this, value, Some(byte_offset)),
     }
 }
 
@@ -490,7 +391,7 @@ fn get_ptr_slice(
         }
         value.to_uint64_no_truncate() as usize
     } else {
-        if !value.is_number() || value.as_number() < 0.0 || value.as_number() > usize::MAX as f64 {
+        if (value.get_number()).is_none_or(|it| it < 0.0 || it > usize::MAX as f64) {
             return Err(global_this.throw_invalid_arguments(format_args!("ptr must be a number.")));
         }
         value.as_ptr_address()
@@ -504,7 +405,7 @@ fn get_ptr_slice(
     let mut addr: usize = num;
 
     if let Some(byte_off) = byte_offset {
-        if byte_off.is_number() {
+        if let Some(number) = byte_off.get_number() {
             let off = byte_off.to_int64();
             if off < 0 {
                 addr =
@@ -519,7 +420,7 @@ fn get_ptr_slice(
                 )));
             }
 
-            if !byte_off.as_number().is_finite() {
+            if !number.is_finite() {
                 return Err(global_this
                     .throw_invalid_arguments(format_args!("ptr must be a finite number.")));
             }
@@ -545,20 +446,18 @@ fn get_ptr_slice(
             }
 
             // NaN and every value in (-1, 1) truncate to 0 and fail this check too.
-            let length_i = value_length.to_int64();
-            if length_i <= 0 {
+            let Ok(length @ 1..) = usize::try_from(value_length.to_int64()) else {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "length must be > 0. This usually means a bug in your code."
                 )));
-            }
+            };
 
-            if length_i > i64::try_from(MAX_ADDRESSABLE_MEMORY).expect("int cast") {
+            if length > MAX_ADDRESSABLE_MEMORY {
                 return Err(global_this.throw_invalid_arguments(format_args!(
                     "length exceeds max addressable memory. This usually means a bug in your code."
                 )));
             }
 
-            let length = usize::try_from(length_i).expect("int cast");
             return Ok((addr as *mut u8, length));
         }
     }
@@ -606,8 +505,7 @@ pub(crate) fn to_array_buffer<'a>(
     let mut ctx: Option<*mut c_void> = None;
     if let Some(callback_value) = deallocator.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
 
             if let Some(ctx_value) = deallocator_context.map(JsLocal::to_js) {
                 if let Some(ctx_ptr) = get_cptr(ctx_value) {
@@ -625,8 +523,7 @@ pub(crate) fn to_array_buffer<'a>(
         }
     } else if let Some(callback_value) = deallocator_context.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
         } else if !callback_value.is_empty_or_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Expected callback to be a C pointer (number or BigInt)"
@@ -660,7 +557,7 @@ pub(crate) fn to_buffer<'a>(
     deallocator: Option<JsLocal<'a>>,
 ) -> JsResult<JSValue> {
     unsafe extern "C" {
-        fn JSBuffer__bufferFromPointerAndLengthAndDeinit(
+        fn JSBuffer__bufferFromPointerInPlace(
             global: *const JSGlobalObject,
             ptr: *mut u8,
             len: usize,
@@ -679,8 +576,7 @@ pub(crate) fn to_buffer<'a>(
     let mut ctx: Option<*mut c_void> = None;
     if let Some(callback_value) = deallocator.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
 
             if let Some(ctx_value) = deallocator_context.map(JsLocal::to_js) {
                 if let Some(ctx_ptr) = get_cptr(ctx_value) {
@@ -698,8 +594,7 @@ pub(crate) fn to_buffer<'a>(
         }
     } else if let Some(callback_value) = deallocator_context.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
         } else if !callback_value.is_empty_or_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Expected callback to be a C pointer (number or BigInt)"
@@ -707,14 +602,13 @@ pub(crate) fn to_buffer<'a>(
         }
     }
 
-    // No finalizer means borrow: the noop deallocator keeps GC from freeing
-    // caller-owned storage (oven-sh/bun#35405).
-    let callback = callback.or(Some(noop_bytes_deallocator));
+    // No finalizer means borrow: GC never frees caller-owned storage (oven-sh/bun#35405).
     // SAFETY: ptr/len came from get_ptr_slice; the `bun:ffi` user asserts that this
     // caller-owned FFI memory stays valid for the Buffer's lifetime. `callback`
-    // controls disposal (a no-op when the storage stays caller-owned).
+    // controls disposal (`None` when the storage stays caller-owned).
+    // The user also asserts that their callback is sound to invoke once with `ctx`.
     jsc::call_zero_is_throw(global_this, || unsafe {
-        JSBuffer__bufferFromPointerAndLengthAndDeinit(
+        JSBuffer__bufferFromPointerInPlace(
             global_this,
             ptr,
             len,

@@ -6,11 +6,11 @@ use smallvec::SmallVec;
 
 use super::FunctionLowering;
 use super::call::{self};
-use super::control::{CleanupLanding, CleanupPath};
+use super::member::PropertyName;
 use super::statement::statements_behind;
 use crate::builtins::id::BuiltinId;
-use crate::ir::generated::BlockRole;
-use crate::ir::{Edge, LocalVariable, ValueId};
+use crate::ir::generated::RuntimeErrorKind;
+use crate::ir::{Edge, HandlerRole, LocalVariable, TypeTable, ValueId, WellKnownSymbol};
 
 const HAS_AWAIT_STATE: &str = "a scope with an asynchronous resource has its await state";
 
@@ -79,6 +79,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         for (index, statement) in (0..).zip(hir.ids(statements)) {
             if decisions.is_dead_stmt(statement) {
                 self.count_statement(statement);
+                continue;
+            }
+            if self.lower_store_at_birth(statement) {
                 continue;
             }
             let Some(declarations) = find_resource_declarations(hir, statement) else {
@@ -161,20 +164,44 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         add_resource(self, scope, declaration, value, Some(initializer));
     }
 
+    // GetDisposeMethod, with the engine's messages. A read in the program's own code is resolved like any other.
+    fn lower_dispose_method(&mut self, value: ValueId) -> ValueId {
+        let found = self.create_block();
+        let method = self.builder.add_parameter(found, None);
+        let nothing = self.create_block();
+        let present = self.branch_if_nullish(value, nothing);
+
+        let error = RuntimeErrorKind::ResourceNotObject;
+        let object = self.builder.require_object(present, error);
+        let key = self.file.symbol_key(WellKnownSymbol::Dispose);
+        let read = self.emit_get(object, PropertyName::Constant(key));
+
+        let functions = self.split_on_type(read, TypeTable::FUNCTION);
+        self.builder.switch_to(functions.not_taken);
+        let absent = self.create_block();
+        self.branch_if_nullish(functions.not_taken_value, absent);
+        self.emit_throw_runtime_error(RuntimeErrorKind::DisposeMethodNotCallable, None);
+        self.continue_in(absent);
+        self.emit_throw_runtime_error(RuntimeErrorKind::DisposeMethodAbsent, None);
+        self.builder.switch_to(functions.taken);
+        self.jump_with(found, &[functions.taken_value]);
+
+        self.continue_in(nothing);
+        let undefined = self.builder.undefined();
+        self.jump_with(found, &[undefined]);
+        self.continue_in(found);
+        method
+    }
+
     fn emit_disposal(
         &mut self,
         resource: Resource,
         awaits: Option<AwaitState>,
         follows_async_resource: bool,
         is_last: bool,
-        path: CleanupPath,
+        pending: Option<ValueId>,
     ) {
         self.set_position(resource.position);
-        let pending = match path {
-            CleanupPath::Normal => None,
-            CleanupPath::Throw { thrown } => Some(thrown),
-            CleanupPath::Rethrow => unreachable!("a resource scope takes the thrown value"),
-        };
         let trailing = match resource.hint {
             DisposeHint::Async if is_last => awaits,
             DisposeHint::Async | DisposeHint::Sync => None,
@@ -186,7 +213,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let done = self.create_block();
         let skipped = self.create_block();
         let method = self.branch_if_undefined(resource.method, skipped);
-        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let handler = self.begin_handler();
         let this = Some(resource.value);
         let result = call::emit_call(self, method, this, &[]);
         if resource.hint == DisposeHint::Async {
@@ -259,12 +286,14 @@ fn add_resource(
     let Some(hint) = get_dispose_hint(decl.kind) else {
         unreachable!("add_resource takes a using declaration");
     };
-    let helper = match hint {
-        DisposeHint::Sync => BuiltinId::CompilerHelpersGetDisposeMethod,
-        DisposeHint::Async => BuiltinId::CompilerHelpersGetAsyncDisposeMethod,
+    let method = match hint {
+        DisposeHint::Sync => lowering.lower_dispose_method(value),
+        DisposeHint::Async => {
+            let helper = BuiltinId::CompilerHelpersGetAsyncDisposeMethod;
+            lowering.emit_builtin_call(helper, &[value])
+        }
     };
-    let method = lowering.emit_builtin_call(helper, &[value]);
-    lowering.begin_cleanup(BlockRole::DisposalCleanup, Some(value));
+    lowering.begin_cleanup(HandlerRole::DisposalCleanup(value));
     scope.resources.push(Resource {
         value,
         method,
@@ -279,8 +308,8 @@ fn end_resource_scope(lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>, scope
     let mut follows_async_resource = false;
     for (index, &resource) in scope.resources.iter().enumerate().rev() {
         let (awaits, is_last) = (scope.awaits, index == 0);
-        lowering.end_cleanup_per_exit(CleanupLanding::TakesValue, &mut |lowering, path| {
-            lowering.emit_disposal(resource, awaits, follows_async_resource, is_last, path);
+        lowering.end_cleanup_taking_thrown_value(&mut |lowering, thrown| {
+            lowering.emit_disposal(resource, awaits, follows_async_resource, is_last, thrown);
         });
         follows_async_resource |= resource.hint == DisposeHint::Async;
     }

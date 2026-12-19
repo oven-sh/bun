@@ -5,10 +5,16 @@
 //! immutable from then on. Positions are byte offsets into the source.
 
 use crate::atom::Atom;
-pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
-use crate::session::{Arena, ArenaBox, ArenaHashMap, ArenaVec, Session};
-use crate::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_alloc::ChunkOfBlocks;
+use crate::check::services::SignatureKind;
+pub use crate::node::{
+    IncludeArrowFunctions, IncludeClassComputedPropertyName, Kind, Node, NodeBases, NodeData, Part,
+    RangeSet, ToNode,
+};
+use crate::resolve::ScriptKind;
+use crate::session::{Arena, ArenaBox, ArenaVec, Session};
+use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
+use bun_alloc::BlockChunk;
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::hint::cold_path;
 use std::marker::PhantomData;
@@ -20,15 +26,21 @@ use std::sync::atomic::AtomicU16;
 mod expr_flags;
 mod module_syntax;
 mod runtime_syntax;
+mod stretch;
 #[cfg(test)]
 mod tests;
+mod trimmable;
 
 pub use crate::check::aot::DiagnosticClass;
 pub use expr_flags::{ExprFlags, MemberKey, TemplatePart, kind_flags};
 pub use runtime_syntax::{
     find_runtime_constructor, find_super_call_statement, find_transpiled_mark, has_runtime_member,
-    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, parameter_properties,
+    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, may_name_lexical_binding,
+    parameter_properties,
 };
+pub use stretch::Stretch;
+pub(crate) use trimmable::Run;
+pub use trimmable::{Items, Trimmable};
 
 macro_rules! define_id {
     ($($name:ident),* $(,)?) => {$(
@@ -48,6 +60,7 @@ macro_rules! define_id {
         impl Default for $name { #[inline] fn default() -> Self { Self::NONE } }
         impl From<u32> for $name { #[inline] fn from(v: u32) -> Self { $name(v) } }
         impl From<$name> for u32 { #[inline] fn from(v: $name) -> u32 { v.0 } }
+        bun_sort::id_key! { $name, |it| it.0, |number| $name(number); }
     )*};
 }
 pub(crate) use define_id;
@@ -86,6 +99,7 @@ define_id!(
     ParenId,
 );
 
+bun_sort::id_key! { Atom, |it| it.0, |number| Atom(number); }
 impl From<Atom> for u32 {
     #[inline]
     fn from(v: Atom) -> u32 {
@@ -228,10 +242,12 @@ impl BranchesAt {
     /// `ids` must be the file's [`File::ids`].
     #[inline]
     pub fn of(self, ids: &[u32]) -> Branches {
-        let at = self.0 as usize;
-        Branches {
-            yes: ExprId(ids[at]),
-            no: ExprId(ids[at + 1]),
+        match ids[..].get(self.0 as usize..) {
+            Some(&[yes, no, ..]) => Branches {
+                yes: ExprId(yes),
+                no: ExprId(no),
+            },
+            _ => out_of_bounds(),
         }
     }
 }
@@ -301,11 +317,16 @@ impl<T> Default for ArenaFew<'_, T> {
     }
 }
 
+#[inline(never)]
+fn free_elements<T>(list: &mut ArenaVec<'_, T>) {
+    *list = ArenaVec::new_in(list.allocator());
+}
+
 impl<T> Drop for ArenaFew<'_, T> {
     /// Frees the elements. The three words of the list header stay in the arena.
     fn drop(&mut self) {
         if let Some(list) = self.0.take() {
-            *list = ArenaVec::new_in(list.allocator());
+            free_elements(list);
         }
     }
 }
@@ -414,11 +435,12 @@ pub trait Storage {
     type Symbols: crate::bind::SymbolList;
     /// A list of nodes of a `FileIn`.
     type Nodes<T: 'static>: DerefMut<Target = [T]>;
+    /// A list that is mostly about function bodies.
+    type Trimmable<T: 'static>: Items<T>;
     /// A `BoundIn` list of ids that is only read by index.
     type Ids<T: Id>: Ids<T> + Default;
     /// A list that is empty in most files.
     type Few<T: 'static>: DerefMut<Target = [T]> + Default;
-    type Map<K: 'static, V: 'static>;
     /// A map that is empty in most files.
     type FewMap<K: 'static, V: 'static>;
     /// A set that is empty in most files.
@@ -443,9 +465,9 @@ impl Storage for Growable {
     type List<T: 'static> = Vec<T>;
     type Symbols = Vec<crate::bind::GrowingSymbol>;
     type Nodes<T: 'static> = Vec<T>;
+    type Trimmable<T: 'static> = Vec<T>;
     type Ids<T: Id> = Vec<T>;
     type Few<T: 'static> = Vec<T>;
-    type Map<K: 'static, V: 'static> = FxHashMap<K, V>;
     type FewMap<K: 'static, V: 'static> = FxHashMap<K, V>;
     type FewSet<K: 'static> = FxHashSet<K>;
     type Owning<T: Clone + 'static> = Vec<T>;
@@ -463,9 +485,9 @@ impl<'s> Storage for InArena<'s> {
     type List<T: 'static> = Fixed<'s, T>;
     type Symbols = crate::bind::Symbols<'s>;
     type Nodes<T: 'static> = Fixed<'s, T>;
+    type Trimmable<T: 'static> = Trimmable<'s, T>;
     type Ids<T: Id> = Narrow<'s, T>;
     type Few<T: 'static> = ArenaFew<'s, T>;
-    type Map<K: 'static, V: 'static> = FixedMap<'s, K, V>;
     type FewMap<K: 'static, V: 'static> = ArenaFewMap<'s, K, V>;
     type FewSet<K: 'static> = ArenaFewMap<'s, K, ()>;
     /// Owned until the program is loaded. A program's files are never dropped, so `Files::load` hands the list to
@@ -476,23 +498,6 @@ impl<'s> Storage for InArena<'s> {
     type Lazy = Lazy<'s>;
     type Boxed<T> = ArenaBox<'s, T>;
     type Block = ListBlock<'s>;
-}
-
-/// A map that nothing writes to. It either owns its arena block or belongs to a file that several programs share.
-pub enum FixedMap<'s, K, V> {
-    Arena(ArenaHashMap<'s, K, V>),
-    Shared(&'s ArenaHashMap<'s, K, V>),
-}
-
-impl<'s, K, V> Deref for FixedMap<'s, K, V> {
-    type Target = ArenaHashMap<'s, K, V>;
-    #[inline(always)]
-    fn deref(&self) -> &ArenaHashMap<'s, K, V> {
-        match self {
-            FixedMap::Arena(map) => map,
-            FixedMap::Shared(map) => map,
-        }
-    }
 }
 
 /// A list that neither grows nor shrinks. It either owns an arena block, which it frees when dropped, or borrows from
@@ -517,6 +522,8 @@ enum FixedOwner {
     Lent,
     /// A `&[T]`.
     Shared,
+    /// An empty slice, whose pointer only means something to `Trimmable`.
+    Trimmed,
 }
 
 /// What a `Fixed` stands for.
@@ -576,11 +583,7 @@ impl<'s, T> Fixed<'s, T> {
     }
 
     fn owning(list: ArenaBox<'s, [T]>) -> Self {
-        // SAFETY: a box is never null.
-        Fixed::new(
-            unsafe { NonNull::new_unchecked(list.into_raw()) },
-            FixedOwner::Arena,
-        )
+        Fixed::new(list.into_non_null(), FixedOwner::Arena)
     }
 
     #[inline]
@@ -600,8 +603,8 @@ pub struct ListBlock<'s> {
     /// In bytes.
     size: usize,
     used: usize,
-    /// `Arena::lay`. Null: the block lies by itself.
-    chunk: *mut ChunkOfBlocks,
+    /// The chunk of `Arena::alloc_block`. Null: the block has an allocation of its own.
+    chunk: *mut BlockChunk,
     arena: PhantomData<&'s Arena>,
 }
 
@@ -635,7 +638,11 @@ impl<'s> ListBlock<'s> {
         if size == 0 {
             return ListBlock::default();
         }
-        if let Some((first, chunk)) = arena.lay(size) {
+        if let Some((first, chunk)) = arena.alloc_block(size) {
+            // SAFETY: the block is that long, and new.
+            bun_alloc::prefault::<u8>(unsafe {
+                std::slice::from_raw_parts_mut(first.as_ptr().cast(), size)
+            });
             return ListBlock {
                 first: first.as_ptr().cast(),
                 size,
@@ -644,9 +651,10 @@ impl<'s> ListBlock<'s> {
                 arena: PhantomData,
             };
         }
-        let words = Box::<[u128], _>::new_uninit_slice_in(size / ListBlock::ALIGNMENT, arena);
+        let mut words = Box::<[u128], _>::new_uninit_slice_in(size / ListBlock::ALIGNMENT, arena);
+        crate::util::prefault(&mut words);
         ListBlock {
-            first: ArenaBox::from_box(words).into_raw().cast(),
+            first: ArenaBox::from_box(words).into_non_null().as_ptr().cast(),
             size,
             used: 0,
             chunk: std::ptr::null_mut(),
@@ -718,6 +726,7 @@ impl<'s> ListBlock<'s> {
         self.take_items(list, arena)
     }
 
+    #[inline(never)]
     fn take_items<T: Copy>(&mut self, list: &mut Vec<T>, arena: &'s Arena) -> Fixed<'s, T> {
         let exact = self.copy(list, arena);
         list.clear();
@@ -730,9 +739,9 @@ impl Drop for ListBlock<'_> {
         if self.first.is_null() {
             return;
         }
-        if let Some(chunk) = NonNull::new(self.chunk) {
+        if let (Some(chunk), Some(first)) = (NonNull::new(self.chunk), NonNull::new(self.first)) {
             // SAFETY: `new_in` has laid the block in it, and the arena outlives `'s`.
-            return unsafe { ChunkOfBlocks::stop_using(chunk) };
+            return unsafe { BlockChunk::free_block(chunk, first.cast(), self.size) };
         }
         let words = self.size / ListBlock::ALIGNMENT;
         // SAFETY: it is the block of `new_in`.
@@ -791,7 +800,7 @@ impl<T: Copy> Ids<T> for Vec<T> {
 /// `u32` otherwise.
 pub struct Narrow<'s, T> {
     /// Each id plus one, so `NONE` is 0. Empty if some id doesn't fit.
-    short: Fixed<'s, u16>,
+    pub(crate) short: Trimmable<'s, u16>,
     /// Empty if `short` is used.
     long: Fixed<'s, T>,
 }
@@ -799,7 +808,7 @@ pub struct Narrow<'s, T> {
 impl<T> Default for Narrow<'_, T> {
     fn default() -> Self {
         Narrow {
-            short: Fixed::default(),
+            short: Trimmable::default(),
             long: Fixed::default(),
         }
     }
@@ -822,7 +831,7 @@ impl<'s, T: Id> Narrow<'s, T> {
             |found: bool, &id: &T| found & (id.into().wrapping_add(1) <= u32::from(u16::MAX));
         if !list.iter().fold(true, all_fit) {
             return Narrow {
-                short: Fixed::default(),
+                short: Trimmable::default(),
                 long: copy_to_arena(list, arena),
             };
         }
@@ -830,7 +839,7 @@ impl<'s, T: Id> Narrow<'s, T> {
         let short = Fixed::owning(ArenaBox::from_iter_in(short, arena));
         list.clear();
         Narrow {
-            short,
+            short: short.into(),
             long: Fixed::default(),
         }
     }
@@ -856,7 +865,7 @@ impl<'s, T: Id> Narrow<'s, T> {
     ) -> Self {
         if !Self::all_fit(list) {
             return Narrow {
-                short: Fixed::default(),
+                short: Trimmable::default(),
                 long: block.take(list, arena),
             };
         }
@@ -864,14 +873,14 @@ impl<'s, T: Id> Narrow<'s, T> {
         let short = block.collect(short, arena);
         list.clear();
         Narrow {
-            short,
+            short: short.into(),
             long: Fixed::default(),
         }
     }
 
     pub(crate) fn shared(&'s self) -> Self {
         Narrow {
-            short: Fixed::shared(&self.short),
+            short: Fixed::shared(&self.short).into(),
             long: Fixed::shared(&self.long),
         }
     }
@@ -890,12 +899,27 @@ impl<'s, T: Id> Narrow<'s, T> {
 
 /// `FileIn::lazy` of a loaded file.
 pub struct Lazy<'s> {
-    pub(crate) session: &'s Session,
     /// `File::arena`
     pub(crate) arena: &'s Arena,
-    pub(crate) cells: &'s LazyCells,
+    pub(crate) cells: LazyCellsRef<'s>,
     /// Holds the long lists of a file that owns them.
     pub(crate) block: ListBlock<'s>,
+}
+
+pub(crate) enum LazyCellsRef<'s> {
+    Unique(&'s mut LazyCells),
+    Shared(&'s LazyCells),
+}
+
+impl Deref for LazyCellsRef<'_> {
+    type Target = LazyCells;
+    #[inline]
+    fn deref(&self) -> &LazyCells {
+        match self {
+            LazyCellsRef::Unique(cells) => cells,
+            LazyCellsRef::Shared(cells) => cells,
+        }
+    }
 }
 
 /// Data computed from a loaded file on demand, by the first thread that needs it.
@@ -906,71 +930,50 @@ pub struct Lazy<'s> {
 #[derive(Default)]
 pub struct LazyCells {
     /// `node.Parent`, by `Node`: `File::parent`.
-    pub(crate) parents: LazyCell<crate::node::Parents>,
+    pub(crate) parents: OnceLock<crate::node::Parents>,
+    /// `File::nearest_holder`
+    pub(crate) nearest_holders: OnceLock<Box<[crate::node::Node]>>,
     /// `File::kind`
-    pub(crate) kinds: LazyCell<Box<[AtomicU16]>>,
+    pub(crate) kinds: OnceLock<Box<[AtomicU16]>>,
     /// `FnId::to_node`, `ClassId::to_node`
-    pub(crate) owners: LazyCell<crate::node::Owners>,
+    pub(crate) owners: OnceLock<crate::node::Owners>,
     /// `File::is_in_ambient_or_type_node`
-    pub(crate) ambient_or_type_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
+    pub(crate) ambient_or_type_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::is_in_type_query`
-    pub(crate) type_query_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
+    pub(crate) type_query_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::is_in_class_extends`
-    pub(crate) class_extends_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
+    pub(crate) class_extends_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
+    /// `File::unchecked_jsdoc_types`
+    pub(crate) unchecked_jsdoc_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::keyword_identifiers`
-    pub(crate) keyword_identifiers: LazyCell<Box<[Node]>>,
-    pub(crate) has_ambient_nodes: LazyCell<bool>,
-}
-
-/// A `OnceLock` that can be emptied while nothing reads the file.
-pub(crate) struct LazyCell<T>(std::cell::UnsafeCell<OnceLock<T>>);
-
-// SAFETY: it is a `OnceLock` but for `clear`, whose caller is alone.
-unsafe impl<T: Send + Sync> Sync for LazyCell<T> {}
-
-impl<T> Default for LazyCell<T> {
-    #[inline]
-    fn default() -> Self {
-        LazyCell::new()
-    }
-}
-
-impl<T> LazyCell<T> {
-    #[inline]
-    const fn new() -> LazyCell<T> {
-        LazyCell(std::cell::UnsafeCell::new(OnceLock::new()))
-    }
-
-    #[inline]
-    pub(crate) fn get_or_init(&self, compute: impl FnOnce() -> T) -> &T {
-        // SAFETY: nothing clears it while the file is read.
-        unsafe { &*self.0.get() }.get_or_init(compute)
-    }
-
-    #[inline]
-    pub(crate) fn get(&self) -> Option<&T> {
-        // SAFETY: nothing clears it while the file is read.
-        unsafe { &*self.0.get() }.get()
-    }
-
-    /// # Safety
-    /// No reference to the value is alive, and no other thread uses the cell.
-    unsafe fn clear(&self) {
-        // SAFETY: caller contract.
-        unsafe { *self.0.get() = OnceLock::new() };
-    }
+    pub(crate) keyword_identifiers: OnceLock<Box<[Node]>>,
+    pub(crate) has_ambient_nodes: OnceLock<bool>,
+    pub(crate) ambient_ranges_hold_every_ambient_node: OnceLock<bool>,
+    pub(crate) names_that_hold_own_requires: OnceLock<Box<[(crate::bind::SymbolId, bool)]>>,
+    pub(crate) names_used_otherwise_than_called:
+        OnceLock<Box<[(crate::bind::SymbolId, crate::import_sites::OtherUse)]>>,
+    pub(crate) identifiers_by_name: OnceLock<Box<[(Atom, ExprId)]>>,
+    /// `File::is_valid_evaluation`
+    pub(crate) early_errors_in_evaluations: OnceLock<Box<[u32]>>,
 }
 
 /// The cells of every file without nodes. What's computed from such a file is the same for all of them.
 static EMPTY_FILE_CELLS: LazyCells = LazyCells {
-    parents: LazyCell::new(),
-    kinds: LazyCell::new(),
-    owners: LazyCell::new(),
-    ambient_or_type_ranges: LazyCell::new(),
-    type_query_ranges: LazyCell::new(),
-    class_extends_ranges: LazyCell::new(),
-    keyword_identifiers: LazyCell::new(),
-    has_ambient_nodes: LazyCell::new(),
+    parents: OnceLock::new(),
+    nearest_holders: OnceLock::new(),
+    kinds: OnceLock::new(),
+    owners: OnceLock::new(),
+    ambient_or_type_ranges: OnceLock::new(),
+    type_query_ranges: OnceLock::new(),
+    class_extends_ranges: OnceLock::new(),
+    unchecked_jsdoc_ranges: OnceLock::new(),
+    keyword_identifiers: OnceLock::new(),
+    has_ambient_nodes: OnceLock::new(),
+    ambient_ranges_hold_every_ambient_node: OnceLock::new(),
+    names_that_hold_own_requires: OnceLock::new(),
+    names_used_otherwise_than_called: OnceLock::new(),
+    identifiers_by_name: OnceLock::new(),
+    early_errors_in_evaluations: OnceLock::new(),
 };
 
 /// Copies `list` to a block of exactly its size in `arena` and clears it. `list` keeps its capacity.
@@ -984,11 +987,31 @@ pub(crate) fn copy_to_arena<'s, T: Copy>(list: &mut Vec<T>, arena: &'s Arena) ->
     exact
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn few_to_arena<'s, T>(list: Vec<T>, arena: &'s Arena) -> ArenaFew<'s, T> {
     match list.is_empty() {
         true => ArenaFew::default(),
         false => ArenaFew::from_iter_in(list.into_iter(), arena),
+    }
+}
+
+/// Selects the instance or static members of a declaration. Only a class has a static side
+/// (`declareClassMember`).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum ClassSide {
+    Instance,
+    Static,
+}
+
+impl ClassSide {
+    /// The side of a member with these modifiers.
+    #[inline]
+    pub fn of(flags: Flags) -> ClassSide {
+        match flags.contains(Flags::STATIC) {
+            true => ClassSide::Static,
+            false => ClassSide::Instance,
+        }
     }
 }
 
@@ -1039,6 +1062,8 @@ bitflags::bitflags! {
         const CLASS_ELEMENT = 1 << 27;
         /// A function whose parameters and body a build has written in place of the program's: the output of the React Compiler.
         const REPLACED_BODY = 1 << 28;
+        /// A constant that a build has made of a variable, which nothing reads ahead of its declaration.
+        const INITIALIZED_FIRST = 1 << 29;
     }
 }
 
@@ -1197,6 +1222,8 @@ pub enum ExprKind {
     /// none. Type arguments are an error (1326). See [`File::type_args_of_import_call`].
     ImportCall {
         args: IdList<ExprId>,
+        /// `import.defer(..)`, `import.source(..)`
+        phase: ImportPhase,
     },
     ImportMeta,
     /// `new.target`, with the name as written in the source, because any word forms a meta property.
@@ -1229,7 +1256,12 @@ pub fn template_in(tagged_templates: &[(CallId, ExprId)], call: CallId) -> ExprI
 /// [`FileIn::name_pos`] for callers that only have the file's lists.
 #[inline]
 pub fn name_pos_in(exprs: &[Expr], far_names: &[(ExprId, u32)], e: ExprId) -> u32 {
-    match exprs.get(e.idx()) {
+    name_pos_of(exprs.get(e.idx()), far_names, e)
+}
+
+#[inline]
+fn name_pos_of(expr: Option<&Expr>, far_names: &[(ExprId, u32)], e: ExprId) -> u32 {
+    match expr {
         Some(&Expr {
             kind: ExprKind::Dot {
                 name_before_end, ..
@@ -1504,7 +1536,7 @@ pub struct Call {
 /// [`Call::close_pos`] of a tagged template whose last piece of text is missing or unterminated (`callIsIncomplete`).
 pub const INCOMPLETE_TEMPLATE: u32 = u32::MAX - 1;
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum PropKey {
     None,
     /// An identifier, a string, or a number formatted like `String(n)`. Also `["a"]` and `[0]`.
@@ -1546,7 +1578,9 @@ pub enum NameKind {
     ComputedString,
     /// `[0]`
     ComputedNumber,
-    /// The name of a JSX attribute: `a`, `a-b`, `a:b`. A spread attribute has this kind too.
+    /// The name of a JSX attribute: `a`, `a-b`, `a:b`. A missing identifier has no text, also on either side of the
+    /// `:`, and `parseJsxIdentifierName` makes one of a `#name`: the name of `#a` is empty, and that of `a:#b` is
+    /// `a:`. A spread attribute has this kind too.
     Jsx,
 }
 
@@ -1557,8 +1591,9 @@ pub struct Prop {
     pub key: PropKey,
     pub name_kind: NameKind,
     pub value: ExprId,
+    /// Position of the name. A JSX attribute's name that is a missing identifier is where the `#name` before it ends.
     pub pos: u32,
-    /// Position of its first token: a modifier, `get`, `set`, `*`, `...`, or `pos`.
+    /// Position of its first token: a modifier, `get`, `set`, `*`, `...`, that `#name`, or `pos`.
     pub start: u32,
     /// `node.End()`. 0 if the parser didn't record it.
     pub end: u32,
@@ -1574,7 +1609,7 @@ pub fn is_intrinsic_jsx_name(name: &[u8]) -> bool {
 #[derive(Copy, Clone, Debug)]
 pub struct Jsx {
     /// `TagName` of the opening element. `NONE` for a fragment. A name that isn't an identifier outside JSX is a
-    /// `String`: `a-b`, `a:b`.
+    /// `String`: `a-b`, `a:b`. In a `String` with a `:`, a missing identifier has no text, as in `NameKind::Jsx`.
     pub tag: ExprId,
     /// `TagName` of the `JsxClosingElement`. `NONE` for `<tag />` and for a fragment. A missing
     /// expression if the name or the whole tag is missing. After a syntax error the two names may
@@ -1715,6 +1750,9 @@ pub mod rare {
     pub const IMPORT_META: u32 = 1 << 28;
     /// `010`, `08`, `"\1"` or `"\8"`, which only sloppy code allows. Only set for text that is compiled.
     pub const LEGACY_OCTAL: u32 = 1 << 29;
+    /// The text was read in a short form, and a part of it was not parsed: the blocks of functions, or what follows the
+    /// `import` and `export` statements at its head.
+    pub const LEFT_OUT: u32 = 1 << 30;
     /// The bits that the parser only sets for oxc's dialect. In another dialect a clear bit means nothing.
     pub const ONLY_IN_OXC_DIALECT: u32 = NESTED_MODULE_SYNTAX | MAY_REDECLARE | ODD_EXPORT;
 }
@@ -1776,8 +1814,8 @@ pub enum DiagnosticKind {
     Grammar,
     /// `c.error`. Not suppressed by parse diagnostics.
     Checker,
-    /// An error from oxc's parser that TypeScript leaves to its checker. Only `Dialect::oxc` has these, and only `bun
-    /// lint` reads them. `bun_sema_parser`'s `oxc.rs` documents the fields.
+    /// An error from oxc's parser that TypeScript leaves to its checker. Only `ParserFamily::Oxc` has these, and only
+    /// `bun lint` reads them. `bun_sema_parser`'s `oxc.rs` documents the fields.
     Oxc,
     /// Like `Oxc`, for an error where oxc's parser gives up.
     OxcFatal,
@@ -2012,6 +2050,16 @@ pub enum FnBody {
     Expr(ExprId),
 }
 
+/// What makes code strict mode code. `File::set_strict` and `File::reset_strict` change it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum Strictness {
+    #[default]
+    Sloppy,
+    ByModuleFormat,
+    /// A `"use strict"` directive of the code, of a function around it or of the file, a class around it, or a module declaration in the file.
+    BySyntax,
+}
+
 /// Anything with parameters and a return type.
 #[derive(Copy, Clone, Debug)]
 pub struct Func {
@@ -2035,13 +2083,15 @@ pub struct Func {
     pub start: u32,
     /// Position of the first token of the ECMAScript production: `async` if written, else `function`, `get`, `set`, `*` or the key.
     pub text_start: u32,
-    /// Its code is strict mode code. `File::set_strict` and `File::reset_strict` change it.
-    pub is_strict: bool,
-    /// The same as far as the file's own syntax says: a `"use strict"` directive of it, of a function around it or of the file, a class around it, or a module declaration in the file.
-    pub is_strict_by_syntax: bool,
+    pub strictness: Strictness,
 }
 
 impl Func {
+    #[inline]
+    pub fn is_strict(&self) -> bool {
+        self.strictness != Strictness::Sloppy
+    }
+
     /// The type annotation of the `this` parameter.
     #[inline]
     pub fn this_ty<S: Storage>(&self, hir: &FileIn<S>) -> TypeNodeId {
@@ -2153,7 +2203,7 @@ pub struct Class {
     pub name_pos: u32,
     pub flags: Flags,
     pub type_params: Span<TypeParamId>,
-    /// `GetExtendsHeritageClauseElement`: the first element of the first `extends` clause.
+    /// `GetClassExtendsHeritageElement`: the first element of the first `extends` clause.
     pub extends: ExprId,
     pub extends_args: IdList<TypeNodeId>,
     /// The other elements of `extends` clauses, which are an error and which the checker never
@@ -2170,6 +2220,16 @@ pub struct Class {
     pub text_start: u32,
     /// `node.Modifiers()`. For a declaration, its statement's list.
     pub modifiers: Span<ModifierId>,
+}
+
+/// `JSDocAugmentsTag`
+#[derive(Copy, Clone, Debug)]
+pub struct AugmentsTag {
+    pub class: ClassId,
+    /// `tag.ClassName()`. Only `getTypeFromTypeNode` is called for it.
+    pub class_name: TypeNodeId,
+    /// `tag.TagName()`
+    pub tag_name: Atom,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -2213,7 +2273,7 @@ pub struct EnumMember {
     pub name: Atom,
     pub name_kind: NameKind,
     /// The `e` of `[e]` (`HasDynamicName`). `name` is `NONE` then. The checker reports such a name
-    /// as an error and never checks `e`.
+    /// as an error.
     pub computed_name: ExprId,
     pub init: ExprId,
     pub pos: u32,
@@ -2235,6 +2295,8 @@ pub struct Module {
     pub name: ModuleName,
     pub name_pos: u32,
     pub flags: Flags,
+    /// The `{ type: "css" }` of `declare module "*.css" with { type: "css" } { }`, a `TypeNodeKind::Object`.
+    pub attributes: TypeNodeId,
     pub body: IdList<StmtId>,
     /// `declare module "m";` has none.
     pub has_body: bool,
@@ -2256,6 +2318,15 @@ pub enum ResolutionMode {
     Require,
 }
 
+/// `importClause.PhaseModifier` other than `type`, or the name after the dot in `import.defer(..)`.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum ImportPhase {
+    #[default]
+    Evaluation,
+    Defer,
+    Source,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum SpecifierKind {
     /// `import x from "m"`, `export x from "m"`
@@ -2266,23 +2337,38 @@ pub enum SpecifierKind {
     SideEffect,
     /// `import("m").T`
     ImportType,
+    /// `import("m").T` in a JSDoc tag that isn't reparsed. It adds a file to the program, and the checker never sees it.
+    IgnoredImportType,
     /// `import("m")`
     ImportCall,
     /// `require("m")`, in JavaScript
     RequireCall,
+    /// `import source x from "m"`
+    SourceImport,
+    /// `import.source("m")`
+    SourceImportCall,
 }
 
 impl SpecifierKind {
     /// True if it's the argument of a call expression.
     #[inline]
     pub fn is_call(self) -> bool {
-        matches!(self, SpecifierKind::ImportCall | SpecifierKind::RequireCall)
+        use SpecifierKind::*;
+        matches!(self, ImportCall | RequireCall | SourceImportCall)
+    }
+
+    /// `IsSourcePhaseImport`: the specifier is never resolved.
+    #[inline]
+    pub fn is_source_phase(self) -> bool {
+        use SpecifierKind::*;
+        matches!(self, SourceImport | SourceImportCall)
     }
 
     /// `ForEachDynamicImportOrRequireCall`: in `file.Imports()` these come after the statements' specifiers.
     #[inline]
     pub fn is_dynamic(self) -> bool {
-        self.is_call() || self == SpecifierKind::ImportType
+        use SpecifierKind::*;
+        self.is_call() || matches!(self, ImportType | IgnoredImportType)
     }
 }
 
@@ -2313,8 +2399,8 @@ pub struct Import {
     /// `importClause.NamedBindings` is a `NamedImports`. `named` can still be empty.
     pub has_named_imports: bool,
     pub type_only: bool,
-    /// `importClause.PhaseModifier` is `defer`.
-    pub is_deferred: bool,
+    /// With a phase, the clause can be the modifier only: `import defer "m"`.
+    pub phase: ImportPhase,
     /// As in [`SpecifierUse`].
     pub mode: ResolutionMode,
     /// The statement node of this declaration.
@@ -2458,11 +2544,33 @@ pub struct TypeNode {
     pub end: u32,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+/// Ordered like the result of `getMappedTypeOptionality`.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum MappedModifier {
+    Remove,
     None,
     Add,
-    Remove,
+}
+
+/// How `readonly` or `?` is written in a mapped type.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MappedToken {
+    None,
+    Bare,
+    /// `+readonly` or `+?`. It means the same as `Bare`.
+    Plus,
+    Minus,
+}
+
+impl MappedToken {
+    #[inline]
+    fn modifier(self) -> MappedModifier {
+        match self {
+            MappedToken::None => MappedModifier::None,
+            MappedToken::Bare | MappedToken::Plus => MappedModifier::Add,
+            MappedToken::Minus => MappedModifier::Remove,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -2470,34 +2578,40 @@ pub struct Mapped {
     pub param: TypeParamId,
     pub name_ty: TypeNodeId,
     pub ty: TypeNodeId,
-    pub readonly: MappedModifier,
-    pub optional: MappedModifier,
-    /// `ReadonlyToken` is `+`: `+readonly`. It means the same as `readonly`.
-    pub is_readonly_with_plus: bool,
-    /// `QuestionToken` is `+`: `+?`
-    pub is_optional_with_plus: bool,
+    pub readonly_token: MappedToken,
+    pub question_token: MappedToken,
     /// The members after `[K in T]: X`, which are an error and which the checker never visits.
     pub members: Span<MemberId>,
 }
 
 impl Mapped {
+    #[inline]
+    pub fn readonly(&self) -> MappedModifier {
+        self.readonly_token.modifier()
+    }
+
+    #[inline]
+    pub fn optional(&self) -> MappedModifier {
+        self.question_token.modifier()
+    }
+
     /// `ReadonlyToken` as the node builder prints it. It copies the declaration's token.
     pub fn readonly_text(&self) -> &'static [u8] {
-        match self.readonly {
-            MappedModifier::None => b"",
-            MappedModifier::Add if self.is_readonly_with_plus => b"+readonly ",
-            MappedModifier::Add => b"readonly ",
-            MappedModifier::Remove => b"-readonly ",
+        match self.readonly_token {
+            MappedToken::None => b"",
+            MappedToken::Bare => b"readonly ",
+            MappedToken::Plus => b"+readonly ",
+            MappedToken::Minus => b"-readonly ",
         }
     }
 
     /// `QuestionToken`, likewise.
     pub fn question_text(&self) -> &'static [u8] {
-        match self.optional {
-            MappedModifier::None => b"",
-            MappedModifier::Add if self.is_optional_with_plus => b"+?",
-            MappedModifier::Add => b"?",
-            MappedModifier::Remove => b"-?",
+        match self.question_token {
+            MappedToken::None => b"",
+            MappedToken::Bare => b"?",
+            MappedToken::Plus => b"+?",
+            MappedToken::Minus => b"-?",
         }
     }
 }
@@ -2537,6 +2651,16 @@ pub enum TupleMemberType {
     Optional,
 }
 
+/// The `...` that a tuple element starts with, and its `?`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TupleElemForm {
+    Required,
+    Optional,
+    Rest,
+    /// `...name?: T`, which isn't a rest element (`getTupleElementFlags`).
+    OptionalAfterDots,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct TupleElem {
     pub ty: TypeNodeId,
@@ -2546,14 +2670,34 @@ pub struct TupleElem {
     pub written: TypeNodeId,
     pub member_type: TupleMemberType,
     pub name: Atom,
-    pub optional: bool,
-    pub rest: bool,
-    /// It starts with `...`. `...name?: T` does but isn't `rest` (`getTupleElementFlags`).
-    pub has_dots: bool,
+    pub form: TupleElemForm,
     /// Position of its first token: the `...`, the name, or the type.
     pub start: u32,
     /// `node.End()`
     pub end: u32,
+}
+
+impl TupleElem {
+    #[inline]
+    pub fn is_rest(&self) -> bool {
+        self.form == TupleElemForm::Rest
+    }
+
+    #[inline]
+    pub fn is_optional(&self) -> bool {
+        matches!(
+            self.form,
+            TupleElemForm::Optional | TupleElemForm::OptionalAfterDots
+        )
+    }
+
+    #[inline]
+    pub fn has_dots(&self) -> bool {
+        matches!(
+            self.form,
+            TupleElemForm::Rest | TupleElemForm::OptionalAfterDots
+        )
+    }
 }
 
 /// `Attributes` of an `ImportTypeNode`, by their `Token`.
@@ -2577,6 +2721,13 @@ pub enum JSDocTypeKind {
     Optional,
     /// `...T`: a `JSDocVariadicType`. Only in a comment.
     Variadic,
+}
+
+/// The side of the type that the mark of a JSDoc type is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixity {
+    Prefix,
+    Postfix,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -2633,7 +2784,7 @@ pub enum TypeNodeKind {
     JSDoc {
         ty: TypeNodeId,
         kind: JSDocTypeKind,
-        is_postfix: bool,
+        fixity: Fixity,
     },
     /// `typeof a.b.c<Args>`. `expr` is `name` as an expression, because its type at that position depends on narrowing
     /// by the preceding tests.
@@ -2674,6 +2825,8 @@ pub enum JsDocTypeOwner {
     Assign(ExprId),
     /// `export default e`, `export = e`
     Export(StmtId),
+    /// The `arguments` of a function: the type of its last `@param` tag, if no parameter has the tag's name.
+    Arguments(FnId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -2683,23 +2836,43 @@ pub enum ReferenceKind {
     Lib,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FileKind {
-    #[default]
-    Ts,
-    Tsx,
+    /// What the text is parsed as: `.js`, `.mjs` and `.cjs` are `Jsx` too.
+    Code(ScriptKind),
     /// `.d.ts`, `.d.mts`, `.d.cts`, `.d.*.ts`
     Declaration,
     Json,
 }
 
+impl Default for FileKind {
+    fn default() -> Self {
+        FileKind::Code(ScriptKind::Ts)
+    }
+}
+
+impl FileKind {
+    /// `.js`, `.jsx`, `.mjs`, `.cjs`. Parsed like `.tsx`: TypeScript-only syntax is accepted and reported as an error
+    /// afterwards.
+    #[inline(always)]
+    pub fn is_js(self) -> bool {
+        matches!(self, FileKind::Code(ScriptKind::Js | ScriptKind::Jsx))
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JsxRuntimePragma {
+    Classic,
+    Automatic {
+        /// `@jsxRuntime react-jsxdev`: `Some(true)`. `@jsxRuntime react-jsx`: `Some(false)`. Only `bun run` reads the two.
+        is_development: Option<bool>,
+    },
+}
+
 /// `/* @jsxRuntime classic */`, `/* @jsx h */`, `/* @jsxImportSource preact */`
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct JsxPragmas {
-    /// `Some(true)`: classic. `Some(false)`: automatic.
-    pub classic: Option<bool>,
-    /// `@jsxRuntime react-jsxdev`: `Some(true)`. `@jsxRuntime react-jsx`: `Some(false)`. Only `bun run` reads the two.
-    pub is_development: Option<bool>,
+    pub runtime: Option<JsxRuntimePragma>,
     pub factory: Atom,
     /// `@jsxFrag`
     pub fragment_factory: Atom,
@@ -2709,13 +2882,21 @@ pub struct JsxPragmas {
 impl Default for JsxPragmas {
     fn default() -> Self {
         JsxPragmas {
-            classic: None,
-            is_development: None,
+            runtime: None,
             factory: Atom::NONE,
             fragment_factory: Atom::NONE,
             import_source: Atom::NONE,
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CommentForm {
+    /// `// comment`, `<!-- comment` or `--> comment`
+    Line,
+    /// `/* comment */` on one line
+    Block,
+    MultilineBlock,
 }
 
 /// A `//` or `/* */` comment. Its index in [`File::comments`] is its id.
@@ -2727,10 +2908,7 @@ pub struct Comment {
     pub prev_token_end: u32,
     /// Start of the next token, or the length of the text if the comment comes after the last token.
     pub next_token_start: u32,
-    /// `/* */` instead of `//`.
-    pub is_block: bool,
-    /// A block comment that spans more than one line.
-    pub is_multiline: bool,
+    pub form: CommentForm,
     /// There's a line break between the comment and the token or comment before it, or nothing but whitespace before it
     /// in the file.
     pub has_newline_before: bool,
@@ -2766,6 +2944,10 @@ pub struct JsDocHost {
     pub first_satisfies_tag: u32,
 }
 
+/// `// bun-ignore TS100064` silences warnings of `bun compile` on one line.
+/// Not `@bun-ignore`: a first line that begins with `// @bun` says that Bun has transpiled the file already.
+pub const IGNORE_COMMENT_MARKER: &[u8] = b"bun-ignore";
+
 /// `ast.CommentDirective`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CommentDirective {
@@ -2792,14 +2974,22 @@ pub enum OtherValues {
     /// `given || require`
     Any,
 }
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RequireOrigin {
+    /// It is the file's own.
+    OfFile,
+    /// `createRequire` made it for the file.
+    Made,
+}
+
 /// `import { export } from "specifier"` binds the `require` of the file at `path`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ImportedRequire {
     pub specifier: Atom,
     pub export: Atom,
     pub path: Atom,
-    /// `createRequire` made it for that file. Otherwise it is the file's own.
-    pub is_made: bool,
+    pub origin: RequireOrigin,
     /// Of what the export holds.
     pub other_values: OtherValues,
 }
@@ -2894,18 +3084,115 @@ pub struct TextOfDataFile {
     pub text: Atom,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct TextWrittenByLoader {
+    pub start: u32,
+    pub end: u32,
+    pub text: Atom,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct FunctionWrittenByLoader {
+    pub function: FnId,
+    pub text: u32,
+    pub start_in_text: u32,
+    pub end_in_text: u32,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ReplacedEvaluation {
+    pub expression: ExprId,
+    pub invocation: SignatureKind,
+    pub arguments: IdList<Atom>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum EvaluatingKind {
+    DirectEval,
+    Function,
+    /// The text is the body of the function, and what the function returns is what the eval returns.
+    IndirectEval,
+}
+
+/// `call` evaluates `arguments`, as far as the build can tell, which gives `function`. The functions of a call follow its
+/// written arguments. Their texts follow the written text of the file. Set by the loader.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct KnownEvaluation {
+    pub call: CallId,
+    pub function: ExprId,
+    /// The expressions from this one to `function` are in the text.
+    pub first_expression: ExprId,
+    /// The text of an eval. The parameters and the body that `Function` takes.
+    pub arguments: IdList<Atom>,
+    /// Where the text of the function is in the text of the file.
+    pub start: u32,
+    pub end: u32,
+    /// Where the evaluated text begins. The loader writes an arrow function around a direct eval's call.
+    pub text_start: u32,
+    pub kind: EvaluatingKind,
+}
+
+impl KnownEvaluation {
+    /// The evaluation gives what the function returns.
+    pub fn is_called(&self) -> bool {
+        self.text_start != self.start
+    }
+
+    /// `Function` and an indirect eval see the global scope alone.
+    pub fn is_in_global_scope(&self) -> bool {
+        self.kind != EvaluatingKind::DirectEval
+    }
+}
+
+/// How the code of a function sees names that it doesn't declare.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum GlobalCode {
+    /// They are in the global scope.
+    Function,
+    /// So are the variables and the functions that it declares.
+    Script,
+    /// Its variables and functions are its own.
+    StrictScript,
+}
+
+impl GlobalCode {
+    /// Names `arguments` as it names any other global.
+    pub fn is_script(self) -> bool {
+        self != GlobalCode::Function
+    }
+}
+
+/// `call` enters `function`, a copy of `factory` with all that is in it, where its callee is a closure of `factory`. `sequence`
+/// is the copy and then the call. The text of the copy follows the text of the file. Set by the loader.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct CopiedFactory {
+    pub sequence: ExprId,
+    pub call: CallId,
+    pub function: ExprId,
+    pub factory: FnId,
+    /// Where the copy is in the text of the file.
+    pub start: u32,
+    pub end: u32,
+    /// Where `factory` is.
+    pub written_start: u32,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ScriptContent {
+    Code,
+    /// What `bun run` drops of it stays global.
+    CodeAndDeclarations,
+}
+
 /// The parser's output for one source file.
 #[derive(Default)]
 pub struct FileIn<S: Storage> {
-    pub exprs: S::Nodes<Expr>,
-    pub stmts: S::Nodes<Stmt>,
+    pub exprs: S::Trimmable<Expr>,
+    pub stmts: S::Trimmable<Stmt>,
     pub types: S::Nodes<TypeNode>,
     pub fns: S::Nodes<Func>,
     pub members: S::Nodes<Member>,
     pub kind: FileKind,
-    /// `.js`, `.jsx`, `.mjs`, `.cjs`. Parsed like `.tsx`: TypeScript-only syntax is accepted and reported as an error
-    /// afterwards.
-    pub is_js: bool,
     /// The file is parsed as Flow (`Dialect::flow`). Flow syntax that TypeScript lacks is represented with TypeScript's
     /// nodes. `bun_sema_parser`'s `flow.rs` explains how. Only a formatter gets such a file.
     pub is_flow: bool,
@@ -2915,10 +3202,9 @@ pub struct FileIn<S: Storage> {
     /// file to be a module. Such a file can still be a CommonJS module.
     pub is_forced_module: bool,
     /// A script for its project that a build runs as a module. Set by the loader.
-    pub is_script_for_project: bool,
-    /// `is_script_for_project`, and what `bun run` drops of it stays global. Set by the loader.
-    pub is_script_with_code: bool,
+    pub script_for_project: Option<ScriptContent>,
     pub runs_beside_loader: bool,
+    pub unknown_imports_of_texts: S::Few<ImportedName>,
     /// The imports that bind the `require` of another file. Set by the loader.
     pub imported_requires: S::Few<ImportedRequire>,
     pub places_of_imported_requires: S::Few<u32>,
@@ -2927,8 +3213,17 @@ pub struct FileIn<S: Storage> {
     pub texts_of_data_files: S::Few<TextOfDataFile>,
     /// Set by the loader.
     pub imported_file_changers: S::Few<ImportedFileChanger>,
-    /// Among those that `FileAnalysis::asked_of_other_files` names. Set by the loader.
+    /// Among those that `FileAnalysis::other_file_queries` names. Set by the loader.
     pub texts_of_other_files: S::Few<TextOfOtherFile>,
+    pub exports_that_others_touch: S::Few<Atom>,
+    pub texts_written_by_loader: S::Few<TextWrittenByLoader>,
+    pub functions_written_by_loader: S::Few<FunctionWrittenByLoader>,
+    pub replaced_evaluations: S::Few<ReplacedEvaluation>,
+    /// Sorted by call and by start.
+    pub known_evaluations: S::Few<KnownEvaluation>,
+    pub settled_evals: S::Few<CallId>,
+    /// Sorted by sequence and by start.
+    pub copied_factories: S::Few<CopiedFactory>,
     /// Has a top-level `import` or `export`.
     pub has_module_syntax: bool,
     /// The parser rejected the file, so the HIR is partial or empty. Only parse errors are reported for it.
@@ -2966,6 +3261,9 @@ pub struct FileIn<S: Storage> {
     pub references: S::Few<(ReferenceKind, Atom, u32, ResolutionMode)>,
     /// `CommentDirectives`, in order.
     pub comment_directives: S::Few<CommentDirective>,
+    /// Each comment that begins with [`IGNORE_COMMENT_MARKER`], in order: where the marker starts and where the comment
+    /// ends. They are kept where `comments` is dropped. The type checker doesn't read them.
+    pub ignore_comments: S::Few<(u32, u32)>,
     /// Every `//` and `/* */` comment, in order. Not a `#!` line. The HTML-like comments of a script (`<!--`, `-->`)
     /// are only included if the parser was asked to attach comments.
     pub comments: S::Nodes<Comment>,
@@ -3001,8 +3299,6 @@ pub struct FileIn<S: Storage> {
     /// The occurrences of module specifiers, except those of `import()`, which are expressions.
     pub specifier_uses: S::Nodes<SpecifierUse>,
 
-    /// The specifier of each `import.defer(..)`, and the position of the `)` of the call.
-    pub deferred_import_calls: S::Few<(ExprId, u32)>,
     /// The specifier of each `import<T>(..)`, and the type arguments.
     pub import_call_type_args: S::Few<(ExprId, IdList<TypeNodeId>)>,
     /// `with { .. }` of imports, exports and import types, in source order: the start of `with` or of the token that
@@ -3048,15 +3344,16 @@ pub struct FileIn<S: Storage> {
     /// type literal is synthesized from (`GetTextOfJSDocComment`). Sorted.
     pub jsdoc_member_comments: S::Owning<(MemberId, Box<[u8]>)>,
     /// `checkUnmatchedJSDocParameters`, the part that only needs syntax: the function and the diagnostic for the name
-    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does.
+    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does and
+    /// the tag's type isn't an array (`JsDocTypeOwner::Arguments`).
     pub jsdoc_param_errors: S::Owning<(FnId, Diagnostic)>,
     /// The functions whose JSDoc comment has a `@param` tag with a name. `checkUnmatchedJSDocParameters` calls
     /// `containsArgumentsReference` for each of them. The functions in `jsdoc_param_errors` are among them, in the same
     /// order.
     pub functions_with_param_tags: S::Few<FnId>,
-    /// `checkGrammarClassDeclarationHeritageClauses`: the classes with an `@augments` tag that doesn't name the class
-    /// in the `extends` clause, and the start of the 8023 in `diagnostics`.
-    pub unmatched_augments_tags: S::Few<(ClassId, u32)>,
+    /// The `@augments` and `@extends` tags of the classes that have an `extends` clause, in a JavaScript file. Sorted by
+    /// class, then in source order.
+    pub augments_tags: S::Few<AugmentsTag>,
 
     pub ids: S::Nodes<u32>,
     pub numbers: S::Nodes<f64>,
@@ -3071,9 +3368,9 @@ pub struct FileIn<S: Storage> {
     pub enums: S::Few<Enum>,
     pub enum_members: S::Few<EnumMember>,
     pub modules: S::Few<Module>,
-    pub props: S::Nodes<Prop>,
+    pub props: S::Trimmable<Prop>,
     pub var_decls: S::Nodes<VarDecl>,
-    pub calls: S::Nodes<Call>,
+    pub calls: S::Trimmable<Call>,
     pub cases: S::Nodes<Case>,
     pub jsx: S::Few<Jsx>,
     pub imports: S::Nodes<Import>,
@@ -3092,7 +3389,7 @@ pub struct FileIn<S: Storage> {
     /// node. In the order the parser encountered them, including those in syntax it abandoned.
     pub keyword_identifier_positions: S::Few<u32>,
     /// Parallel to `exprs`. Read it with `expr_flags`.
-    pub expr_flags: S::Nodes<ExprFlags>,
+    pub expr_flags: S::Trimmable<ExprFlags>,
     /// The parts of one template are contiguous. Read them with `template_parts`.
     pub template_parts: S::Nodes<TemplatePart>,
     /// Each `Template`, and each `String` that is the template of a tagged template, with the index of its first part.
@@ -3103,10 +3400,7 @@ pub struct FileIn<S: Storage> {
     pub export_star_attributes: S::Few<(StmtId, ExprId)>,
     /// The position of each BigInt literal that is the name of a property, a class member or a binding element, and the name of the property at run time: `1` for `1n`, `16` for `0x10n`.
     pub bigint_names: S::Few<(u32, Atom)>,
-    /// The code of the file is strict mode code. `set_strict` and `reset_strict` change it.
-    pub is_strict: bool,
-    /// The same as far as the file's own syntax says: a `"use strict"` directive or a module declaration.
-    pub is_strict_by_syntax: bool,
+    pub strictness: Strictness,
 }
 
 /// The HIR of a file that has been loaded.
@@ -3115,7 +3409,18 @@ pub type File<'s> = FileIn<InArena<'s>>;
 pub type FileBuilder = FileIn<Growable>;
 
 macro_rules! arenas {
-    ($($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
+    (@node $list:expr, $index:expr) => {
+        match $list[..].get($index) {
+            Some(node) => node,
+            None => out_of_bounds(),
+        }
+    };
+    (@node $list:expr, $index:expr, trimmable) => {
+        &$list[$index]
+    };
+    ($(
+        $field:ident: $node:ident => $id:ident $([$trimmable:ident])? $(, $add:ident, $add_all:ident)?;
+    )*) => {
         impl FileBuilder {
             $($(
                 #[inline]
@@ -3138,7 +3443,7 @@ macro_rules! arenas {
                 type Output = $node;
                 #[inline]
                 fn index(&self, id: $id) -> &$node {
-                    &self.$field[id.idx()]
+                    arenas!(@node self.$field, id.idx() $(, $trimmable)?)
                 }
             }
             impl<S: Storage> std::ops::IndexMut<$id> for FileIn<S> {
@@ -3152,8 +3457,8 @@ macro_rules! arenas {
 }
 
 arenas! {
-    exprs: Expr => ExprId;
-    stmts: Stmt => StmtId, add_stmt_node, add_stmt_nodes;
+    exprs: Expr => ExprId [trimmable];
+    stmts: Stmt => StmtId [trimmable], add_stmt_node, add_stmt_nodes;
     types: TypeNode => TypeNodeId, add_type_node, add_type_nodes;
     pats: Pat => PatId, add_pat_node, add_pat_nodes;
     pat_props: PatProp => PatPropId, add_pat_prop, add_pat_props;
@@ -3168,9 +3473,9 @@ arenas! {
     enum_members: EnumMember => EnumMemberId, add_enum_member, add_enum_members;
     modules: Module => ModuleId, add_module, add_modules;
     members: Member => MemberId, add_member, add_members;
-    props: Prop => PropId, add_prop, add_props;
+    props: Prop => PropId [trimmable], add_prop, add_props;
     var_decls: VarDecl => VarDeclId, add_var_decl, add_var_decls;
-    calls: Call => CallId, add_call, add_calls;
+    calls: Call => CallId [trimmable], add_call, add_calls;
     cases: Case => CaseId, add_case, add_cases;
     jsx: Jsx => JsxId, add_jsx, add_jsxs;
     imports: Import => ImportId, add_import, add_imports;
@@ -3223,7 +3528,7 @@ impl<S: Storage> FileIn<S> {
     /// Returns `node.Modifiers()` of the statement `s`.
     #[inline]
     pub fn stmt_modifiers(&self, s: StmtId) -> Span<ModifierId> {
-        match self.stmts.get(s.idx()) {
+        match self.stmts.item(s.idx()) {
             Some(statement) if statement.kind.may_have_modifiers() => self.find_stmt_modifiers(s),
             _ => Span::EMPTY,
         }
@@ -3274,6 +3579,24 @@ impl<S: Storage> FileIn<S> {
         let mut all = self.import_attributes.iter();
         all.find(|of| of.0 > argument_end).map(|of| of.1)
     }
+    /// `GetImportAttributes` for the import or export declaration `s`, an `ExprKind::Object`.
+    pub fn attributes_of_statement(&self, s: StmtId) -> Option<ExprId> {
+        let within = self[s].loc;
+        let mut all = self.import_attributes.iter();
+        all.find(|of| (within.pos..within.end).contains(&of.0))
+            .map(|of| of.1)
+    }
+    /// `GetImportAttributes` for the declaration or the import type whose module specifier is at `pos`. Its attributes
+    /// come after that specifier and before the next one.
+    pub fn attributes_after_specifier(&self, pos: u32) -> Option<ExprId> {
+        if self.import_attributes.is_empty() {
+            return None;
+        }
+        let later = self.specifier_uses.iter().map(|it| it.pos);
+        let end = later.filter(|&it| it > pos).min().unwrap_or(u32::MAX);
+        let mut all = self.import_attributes.iter();
+        all.find(|of| (pos..end).contains(&of.0)).map(|of| of.1)
+    }
     /// Sets the kind of `stmt` to `kind`, and records `stmt` in the declaration it holds.
     pub fn set_stmt_kind(&mut self, stmt: StmtId, kind: StmtKind) {
         self[stmt].kind = kind;
@@ -3308,6 +3631,11 @@ impl<S: Storage> FileIn<S> {
             .find(|modifier| modifier.kind == ModifierKind::Keyword(flag))
             .map(|modifier| modifier.pos)
     }
+    /// [`FileKind::is_js`]
+    #[inline(always)]
+    pub fn is_js(&self) -> bool {
+        self.kind.is_js()
+    }
     /// True if the file has a `Parse` or a `Grammar` diagnostic.
     pub fn has_parse_or_grammar_diagnostics(&self) -> bool {
         use DiagnosticKind::{Grammar, Parse};
@@ -3317,7 +3645,7 @@ impl<S: Storage> FileIn<S> {
     /// or one from `getAdditionalJSSyntacticDiagnostics`, which are about decorators.
     pub fn may_have_javascript_diagnostics(&self) -> bool {
         let mut diagnostics = self.diagnostics.iter();
-        self.is_js
+        self.is_js()
             && (!self.decorators.is_empty() || diagnostics.any(|d| d.kind == DiagnosticKind::Js))
     }
     /// True if a diagnostic with `code` starts at `start`.
@@ -3348,6 +3676,156 @@ impl<S: Storage> FileIn<S> {
         self.with_bodies
             .iter()
             .any(|&(start, end)| (start..end).contains(&pos))
+    }
+
+    /// Where the text that was read ends. The texts of `known_evaluations` and of `copied_factories` follow it.
+    pub fn written_text_end(&self) -> u32 {
+        match self.known_evaluations.is_empty() && self.copied_factories.is_empty() {
+            true => self.text.len() as u32,
+            false => self.source_len,
+        }
+    }
+
+    /// The build replaces no names there: the program evaluates the text as it is.
+    #[inline]
+    pub fn is_in_known_evaluation(&self, pos: u32) -> bool {
+        !self.known_evaluations.is_empty()
+            && pos > self.source_len
+            && !self.is_in_copied_factory(pos)
+    }
+
+    #[inline]
+    pub fn is_in_copied_factory(&self, pos: u32) -> bool {
+        (self.copied_factories.first()).is_some_and(|first| pos >= first.start)
+    }
+
+    /// The program enters copies of the factory that is written there.
+    pub fn is_in_factory_with_copies(&self, pos: u32) -> bool {
+        (self.copied_factories.iter())
+            .any(|it| (it.written_start..it.written_start + (it.end - it.start)).contains(&pos))
+    }
+
+    fn copied_factory_at(&self, pos: u32) -> Option<&CopiedFactory> {
+        let all = &self.copied_factories[..];
+        all[..all.partition_point(|it| it.start <= pos)].last()
+    }
+
+    /// Where the file has what is at `pos`, if that is in a copy.
+    #[inline]
+    pub fn written_position(&self, pos: u32) -> u32 {
+        match self.copied_factories.is_empty() {
+            true => pos,
+            false => self.find_written_position(pos),
+        }
+    }
+
+    #[inline(never)]
+    fn find_written_position(&self, pos: u32) -> u32 {
+        let copied = self.copied_factory_at(pos);
+        copied.map_or(pos, |it| pos - it.start + it.written_start)
+    }
+
+    #[inline]
+    pub fn copied_factory_of(&self, sequence: ExprId) -> Option<&CopiedFactory> {
+        let all = &self.copied_factories[..];
+        match all.is_empty() {
+            true => None,
+            false => {
+                let found = all.binary_search_by_key(&sequence, |it| it.sequence);
+                found.ok().map(|index| &all[index])
+            }
+        }
+    }
+
+    /// Whether the loader wrote the import() or the function at `pos` in place of a call that evaluates a string.
+    pub fn replaces_evaluation(&self, pos: u32) -> bool {
+        !self.texts_written_by_loader.is_empty()
+            && !self
+                .text
+                .get(pos as usize..)
+                .is_some_and(|text| text.starts_with(b"import"))
+    }
+
+    /// Where `eval` or `Function` is written in the call that the loader replaced at `pos`.
+    pub fn replaced_callee_position(&self, pos: u32) -> u32 {
+        let text = self.text.get(pos as usize..).unwrap_or_default();
+        let text = &text[..text.len().min(64)];
+        let is_callee =
+            |at: &usize| text[*at..].starts_with(b"eval") || text[*at..].starts_with(b"Function");
+        pos + (0..text.len()).find(is_callee).unwrap_or(0) as u32
+    }
+
+    /// Whether the loader wrote `function` in place of a call of `Function`.
+    pub fn is_evaluated_function(&self, function: FnId) -> bool {
+        let mut written = self.functions_written_by_loader.iter();
+        written.any(|it| it.function == function) && self.replaces_evaluation(self[function].start)
+    }
+
+    pub fn replaced_evaluation(&self, expression: ExprId) -> Option<&ReplacedEvaluation> {
+        let mut all = self.replaced_evaluations.iter();
+        all.find(|it| it.expression == expression)
+    }
+
+    pub fn replaced_evaluation_of(&self, function: FnId) -> Option<&ReplacedEvaluation> {
+        let mut all = self.replaced_evaluations.iter();
+        all.find(
+            |it| matches!(self[it.expression].kind, ExprKind::Fn(written) if written == function),
+        )
+    }
+
+    /// Where the call is that evaluates what is at `pos`, or enters the copy there. `pos` itself in the text that was read.
+    pub fn position_of_evaluation(&self, pos: u32) -> u32 {
+        if let Some(copied) = self.copied_factory_at(pos) {
+            return self[self[copied.call].callee].pos;
+        }
+        let all = &self.known_evaluations[..];
+        match all.partition_point(|it| it.start <= pos) {
+            0 => pos,
+            count => self[self[all[count - 1].call].callee].pos,
+        }
+    }
+
+    /// The functions of `known_evaluations` that see the global scope alone, sorted.
+    pub fn global_code(&self) -> Vec<(FnId, GlobalCode)> {
+        let evaluations = self.known_evaluations.iter();
+        let mut found: Vec<(FnId, GlobalCode)> = evaluations
+            .filter(|it| it.is_in_global_scope())
+            .filter_map(|it| {
+                let root = self.skip_type_assertions(it.function);
+                let ExprKind::Fn(function) = self[root].kind else {
+                    return None;
+                };
+                let code = match (it.kind, self[function].is_strict()) {
+                    (EvaluatingKind::DirectEval | EvaluatingKind::Function, _) => {
+                        GlobalCode::Function
+                    }
+                    (EvaluatingKind::IndirectEval, false) => GlobalCode::Script,
+                    (EvaluatingKind::IndirectEval, true) => GlobalCode::StrictScript,
+                };
+                Some((function, code))
+            })
+            .collect();
+        found.sort_by_number(|it| it.0.0);
+        found
+    }
+
+    pub fn known_evaluations_of(&self, call: CallId) -> &[KnownEvaluation] {
+        let all = &self.known_evaluations[..];
+        let first = all.partition_point(|it| it.call < call);
+        let count = all[first..].partition_point(|it| it.call == call);
+        &all[first..first + count]
+    }
+
+    #[inline]
+    pub fn is_settled_eval(&self, call: CallId) -> bool {
+        !self.settled_evals.is_empty() && self.settled_evals.binary_search(&call).is_ok()
+    }
+
+    /// The arguments of `call` that the program writes.
+    pub fn written_args(&self, call: CallId) -> IdList<ExprId> {
+        let args = self[call].args;
+        let known = self.known_evaluations_of(call).len() as u32;
+        IdList::new(args.start, args.len - known)
     }
 
     /// `NodeFlagsJSDoc`, `NodeFlagsReparsed` for the node at `pos`: true if it's in a JSDoc comment of a JavaScript
@@ -3394,6 +3872,13 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
+    /// Returns the `@augments` and `@extends` tags of `class`.
+    pub fn augments_tags_of(&self, class: ClassId) -> &[AugmentsTag] {
+        let start = self.augments_tags.partition_point(|tag| tag.class < class);
+        let rest = &self.augments_tags[start..];
+        &rest[..rest.partition_point(|tag| tag.class == class)]
+    }
+
     /// Returns the member `m`'s entry in `jsdoc_member_comments`, or an empty text if there is none.
     pub fn jsdoc_comment_of_member(&self, m: MemberId) -> &[u8] {
         match self
@@ -3418,7 +3903,11 @@ impl<S: Storage> FileIn<S> {
         &self,
         list: IdList<T>,
     ) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator + Clone + '_ {
-        self.ids[list.range()].iter().map(|&i| T::from(i))
+        let ids = match self.ids[..].get(list.range()) {
+            Some(ids) => ids,
+            None => out_of_bounds(),
+        };
+        ids.iter().map(|&i| T::from(i))
     }
 
     /// Returns the texts of an entity name's names.
@@ -3448,13 +3937,16 @@ impl<S: Storage> FileIn<S> {
     /// Returns the position of the name in the `Dot` expression `e`.
     #[inline]
     pub fn name_pos(&self, e: ExprId) -> u32 {
-        name_pos_in(&self.exprs, &self.far_names, e)
+        name_pos_of(self.exprs.item(e.idx()), &self.far_names, e)
     }
 
     #[inline]
     pub fn id_at<T: From<u32>>(&self, list: IdList<T>, i: usize) -> T {
         debug_assert!(i < list.len());
-        T::from(self.ids[list.start as usize + i])
+        match self.ids[..].get(list.start as usize + i) {
+            Some(&id) => T::from(id),
+            None => out_of_bounds(),
+        }
     }
 }
 
@@ -3531,6 +4023,7 @@ impl FileBuilder {
         let near = before_end.and_then(|it| u16::try_from(it).ok());
         let is_near = |&it: &u16| it < FAR_IN_BRACKETS;
         let name_before_end = near.filter(is_near).unwrap_or_else(|| {
+            cold_path();
             let next = ExprId(self.exprs.len() as u32);
             self.far_names.push((next, name_pos));
             FAR
@@ -3615,12 +4108,11 @@ macro_rules! long_lists {
 /// list that's empty in most files (`$few`), a list whose elements own memory (`$owning`), and the text
 /// (`$source_text`).
 macro_rules! file_in_arena {
-    ($this:ident, $arena:ident, $session:ident, $cells:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
+    ($this:ident, $arena:ident, $cells:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
         file_in_storage!(
             File,
             $this,
             Lazy {
-                session: $session,
                 arena: $arena,
                 cells: $cells,
                 block: ListBlock::default(),
@@ -3638,19 +4130,25 @@ macro_rules! file_in_storage {
     ($file:ident, $this:ident, $lazy:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
         $file {
             kind: $this.kind,
-            is_js: $this.is_js,
             is_flow: $this.is_flow,
             check_directive: $this.check_directive,
             is_forced_module: $this.is_forced_module,
-            is_script_for_project: $this.is_script_for_project,
-            is_script_with_code: $this.is_script_with_code,
+            script_for_project: $this.script_for_project,
             runs_beside_loader: $this.runs_beside_loader,
+            unknown_imports_of_texts: $few!($this.unknown_imports_of_texts),
             imported_requires: $few!($this.imported_requires),
             places_of_imported_requires: $few!($this.places_of_imported_requires),
             imported_constants: $few!($this.imported_constants),
             texts_of_data_files: $few!($this.texts_of_data_files),
             imported_file_changers: $few!($this.imported_file_changers),
             texts_of_other_files: $few!($this.texts_of_other_files),
+            exports_that_others_touch: $few!($this.exports_that_others_touch),
+            texts_written_by_loader: $few!($this.texts_written_by_loader),
+            functions_written_by_loader: $few!($this.functions_written_by_loader),
+            replaced_evaluations: $few!($this.replaced_evaluations),
+            known_evaluations: $few!($this.known_evaluations),
+            settled_evals: $few!($this.settled_evals),
+            copied_factories: $few!($this.copied_factories),
             has_module_syntax: $this.has_module_syntax,
             has_errors: $this.has_errors,
             ran_out_of_stack: $this.ran_out_of_stack,
@@ -3667,6 +4165,7 @@ macro_rules! file_in_storage {
             body: $this.body,
             references: $few!($this.references),
             comment_directives: $few!($this.comment_directives),
+            ignore_comments: $few!($this.ignore_comments),
             comments: $long!($this.comments),
             mentioned: $long!($this.mentioned),
             with_bodies: $few!($this.with_bodies),
@@ -3679,7 +4178,6 @@ macro_rules! file_in_storage {
             unclosed_literals: $few!($this.unclosed_literals),
             stray_decorators: $few!($this.stray_decorators),
             specifier_uses: $long!($this.specifier_uses),
-            deferred_import_calls: $few!($this.deferred_import_calls),
             import_call_type_args: $few!($this.import_call_type_args),
             import_attributes: $few!($this.import_attributes),
             specifier_expressions: $few!($this.specifier_expressions),
@@ -3698,11 +4196,9 @@ macro_rules! file_in_storage {
             jsdoc_member_comments: $owning!($this.jsdoc_member_comments),
             jsdoc_param_errors: $owning!($this.jsdoc_param_errors),
             functions_with_param_tags: $few!($this.functions_with_param_tags),
-            unmatched_augments_tags: $few!($this.unmatched_augments_tags),
+            augments_tags: $few!($this.augments_tags),
             ids: $long!($this.ids),
             numbers: $long!($this.numbers),
-            exprs: $long!($this.exprs),
-            stmts: $long!($this.stmts),
             types: $long!($this.types),
             pats: $long!($this.pats),
             pat_props: $long!($this.pat_props),
@@ -3717,9 +4213,7 @@ macro_rules! file_in_storage {
             enum_members: $few!($this.enum_members),
             modules: $few!($this.modules),
             members: $long!($this.members),
-            props: $long!($this.props),
             var_decls: $long!($this.var_decls),
-            calls: $long!($this.calls),
             cases: $long!($this.cases),
             jsx: $few!($this.jsx),
             imports: $long!($this.imports),
@@ -3734,14 +4228,18 @@ macro_rules! file_in_storage {
             bases: $this.bases,
             lazy: $lazy,
             keyword_identifier_positions: $few!($this.keyword_identifier_positions),
-            expr_flags: $long!($this.expr_flags),
             template_parts: $long!($this.template_parts),
             template_part_starts: $few!($this.template_part_starts),
             jsx_attribute_texts: $few!($this.jsx_attribute_texts),
             export_star_attributes: $few!($this.export_star_attributes),
             bigint_names: $few!($this.bigint_names),
-            is_strict: $this.is_strict,
-            is_strict_by_syntax: $this.is_strict_by_syntax,
+            strictness: $this.strictness,
+            // Last in the block, next to the binder's, so that `Files::trim_bodies` frees whole pages.
+            exprs: $long!($this.exprs).into(),
+            stmts: $long!($this.stmts).into(),
+            props: $long!($this.props).into(),
+            calls: $long!($this.calls).into(),
+            expr_flags: $long!($this.expr_flags).into(),
         }
     };
 }
@@ -3788,19 +4286,25 @@ impl FileBuilder {
             fns,
             members,
             kind,
-            is_js,
             is_flow,
             check_directive,
             is_forced_module,
-            is_script_for_project,
-            is_script_with_code,
+            script_for_project,
             runs_beside_loader,
+            unknown_imports_of_texts,
             imported_requires,
             places_of_imported_requires,
             imported_constants,
             texts_of_data_files,
             imported_file_changers,
             texts_of_other_files,
+            exports_that_others_touch,
+            texts_written_by_loader,
+            functions_written_by_loader,
+            replaced_evaluations,
+            known_evaluations,
+            settled_evals,
+            copied_factories,
             has_module_syntax,
             has_errors,
             ran_out_of_stack,
@@ -3817,6 +4321,7 @@ impl FileBuilder {
             body,
             references,
             comment_directives,
+            ignore_comments,
             comments,
             mentioned,
             with_bodies,
@@ -3829,7 +4334,6 @@ impl FileBuilder {
             unclosed_literals,
             stray_decorators,
             specifier_uses,
-            deferred_import_calls,
             import_call_type_args,
             import_attributes,
             specifier_expressions,
@@ -3848,7 +4352,7 @@ impl FileBuilder {
             jsdoc_member_comments,
             jsdoc_param_errors,
             functions_with_param_tags,
-            unmatched_augments_tags,
+            augments_tags,
             ids,
             numbers,
             pats,
@@ -3885,8 +4389,7 @@ impl FileBuilder {
             jsx_attribute_texts,
             export_star_attributes,
             bigint_names,
-            is_strict,
-            is_strict_by_syntax,
+            strictness,
         } = self;
         exprs.clear();
         stmts.clear();
@@ -3894,19 +4397,25 @@ impl FileBuilder {
         fns.clear();
         members.clear();
         *kind = Default::default();
-        *is_js = Default::default();
         *is_flow = Default::default();
         *check_directive = Default::default();
         *is_forced_module = Default::default();
-        *is_script_for_project = Default::default();
-        *is_script_with_code = Default::default();
+        *script_for_project = Default::default();
         *runs_beside_loader = Default::default();
+        unknown_imports_of_texts.clear();
         imported_requires.clear();
         places_of_imported_requires.clear();
         imported_constants.clear();
         texts_of_data_files.clear();
         imported_file_changers.clear();
         texts_of_other_files.clear();
+        exports_that_others_touch.clear();
+        texts_written_by_loader.clear();
+        functions_written_by_loader.clear();
+        replaced_evaluations.clear();
+        known_evaluations.clear();
+        settled_evals.clear();
+        copied_factories.clear();
         *has_module_syntax = Default::default();
         *has_errors = Default::default();
         *ran_out_of_stack = Default::default();
@@ -3923,6 +4432,7 @@ impl FileBuilder {
         *body = Default::default();
         references.clear();
         comment_directives.clear();
+        ignore_comments.clear();
         comments.clear();
         mentioned.clear();
         with_bodies.clear();
@@ -3935,7 +4445,6 @@ impl FileBuilder {
         unclosed_literals.clear();
         stray_decorators.clear();
         specifier_uses.clear();
-        deferred_import_calls.clear();
         import_call_type_args.clear();
         import_attributes.clear();
         specifier_expressions.clear();
@@ -3954,7 +4463,7 @@ impl FileBuilder {
         jsdoc_member_comments.clear();
         jsdoc_param_errors.clear();
         functions_with_param_tags.clear();
-        unmatched_augments_tags.clear();
+        augments_tags.clear();
         ids.clear();
         numbers.clear();
         pats.clear();
@@ -3991,8 +4500,7 @@ impl FileBuilder {
         jsx_attribute_texts.clear();
         export_star_attributes.clear();
         bigint_names.clear();
-        *is_strict = Default::default();
-        *is_strict_by_syntax = Default::default();
+        *strictness = Default::default();
     }
 
     /// Returns the file with every list at its final size in `arena`, which belongs to `session`. Also returns the long
@@ -4007,15 +4515,11 @@ impl FileBuilder {
     }
 
     pub fn move_to_arena<'s>(&mut self, arena: &'s Arena, session: &'s Session) -> File<'s> {
-        self.move_to_arena_with(arena, session, session.keep(LazyCells::default()))
+        let cells = LazyCellsRef::Unique(session.keep(LazyCells::default()));
+        self.move_to_arena_with(arena, cells)
     }
 
-    fn move_to_arena_with<'s>(
-        &mut self,
-        arena: &'s Arena,
-        session: &'s Session,
-        cells: &'s LazyCells,
-    ) -> File<'s> {
+    fn move_to_arena_with<'s>(&mut self, arena: &'s Arena, cells: LazyCellsRef<'s>) -> File<'s> {
         // Most callers drop the comments at once, so they get a block of their own.
         let mut comments = std::mem::take(&mut self.comments);
         let mut room = 0;
@@ -4031,16 +4535,7 @@ impl FileBuilder {
             };
         }
         moved_lists!(arena);
-        let mut file = file_in_arena!(
-            self,
-            arena,
-            session,
-            cells,
-            copied,
-            few,
-            owning,
-            source_text
-        );
+        let mut file = file_in_arena!(self, arena, cells, copied, few, owning, source_text);
         file.lazy.block = block;
         file.comments = Fixed::copied_in(arena, &comments);
         comments.clear();
@@ -4049,8 +4544,8 @@ impl FileBuilder {
     }
 
     /// Returns a file that's valid as long as `self` isn't touched. The long lists stay where they are. Everything else
-    /// in the `File` is in `arena`, which belongs to `session`.
-    pub fn lend<'s>(&'s mut self, arena: &'s Arena, session: &'s Session) -> File<'s> {
+    /// in the `File` is in `arena`.
+    pub fn lend<'s>(&'s mut self, arena: &'s Arena) -> File<'s> {
         self.lazy = LazyCells::default();
         macro_rules! lent {
             ($list:expr) => {
@@ -4061,8 +4556,7 @@ impl FileBuilder {
         file_in_arena!(
             self,
             arena,
-            session,
-            &self.lazy,
+            LazyCellsRef::Shared(&self.lazy),
             lent,
             few,
             owning,
@@ -4095,10 +4589,25 @@ impl FileBuilder {
 }
 
 impl File<'_> {
+    /// Takes the positions of the early errors in the texts of `known_evaluations`.
+    pub fn set_early_errors_in_evaluations(&self, positions: Box<[u32]>) {
+        let cell = &self.lazy.cells.early_errors_in_evaluations;
+        cell.get_or_init(|| positions);
+    }
+
+    /// The text is JavaScript. False before the early errors of the file are known.
+    pub fn is_valid_evaluation(&self, evaluation: &KnownEvaluation) -> bool {
+        let Some(errors) = self.lazy.cells.early_errors_in_evaluations.get() else {
+            return false;
+        };
+        errors
+            .iter()
+            .all(|at| !(evaluation.start..=evaluation.end).contains(at))
+    }
+
     /// Returns the same file for a program that shares it with others. The lists of nodes stay where they are, and
-    /// on-demand data is computed once for all programs. Everything else in the `File` is in `arena`, which belongs to
-    /// `session`.
-    pub fn share<'s>(&'s self, arena: &'s Arena, session: &'s Session) -> File<'s> {
+    /// on-demand data is computed once for all programs. Everything else in the `File` is in `arena`.
+    pub fn share<'s>(&'s self, arena: &'s Arena) -> File<'s> {
         macro_rules! shared {
             ($list:expr) => {
                 Fixed::shared(&$list[..])
@@ -4122,8 +4631,7 @@ impl File<'_> {
         file_in_arena!(
             self,
             arena,
-            session,
-            self.lazy.cells,
+            LazyCellsRef::Shared(&self.lazy.cells),
             shared,
             few,
             owning,
@@ -4135,9 +4643,9 @@ impl File<'_> {
 impl<'s> File<'s> {
     /// Returns a file without nodes. It allocates nothing, so any thread can create one for another thread's arena
     /// (`Files::free_tree`). Only the thread that owns an arena can allocate in it.
-    pub fn empty_in(arena: &'s Arena, session: &'s Session) -> File<'s> {
+    pub fn empty_in(arena: &'s Arena) -> File<'s> {
         let mut no_nodes = FileBuilder::default();
-        no_nodes.move_to_arena_with(arena, session, &EMPTY_FILE_CELLS)
+        no_nodes.move_to_arena_with(arena, LazyCellsRef::Shared(&EMPTY_FILE_CELLS))
     }
 
     /// The arena that holds the lists.
@@ -4150,31 +4658,22 @@ impl<'s> File<'s> {
         !self.lazy.block.is_empty()
     }
 
-    /// Frees the long lists, which is most of the file, and leaves them empty.
+    /// Frees the caches and the long lists, which are most of the file, and leaves them empty.
     pub(crate) fn free_long_lists(&mut self) {
+        self.clear_caches();
         macro_rules! empty {
-            ($($list:ident),*) => { $(self.$list = Fixed::default();)* };
+            ($($list:ident),*) => { $(self.$list = Default::default();)* };
         }
         long_lists!(empty);
         self.lazy.block = ListBlock::default();
     }
 
-    /// Drops what was computed from the file on demand.
-    ///
-    /// # Safety
-    /// No other file shares the cells, and nothing reads the file.
-    pub(crate) unsafe fn clear_caches(&self) {
-        let cells = self.lazy.cells;
-        // SAFETY: caller contract.
-        unsafe {
-            cells.parents.clear();
-            cells.kinds.clear();
-            cells.owners.clear();
-            cells.ambient_or_type_ranges.clear();
-            cells.type_query_ranges.clear();
-            cells.class_extends_ranges.clear();
-            cells.keyword_identifiers.clear();
-            cells.has_ambient_nodes.clear();
+    /// Drops what was computed on demand from a file that owns its lists.
+    pub(crate) fn clear_caches(&mut self) {
+        if self.owns_its_lists()
+            && let LazyCellsRef::Unique(cells) = &mut self.lazy.cells
+        {
+            **cells = LazyCells::default();
         }
     }
 }
@@ -4240,7 +4739,10 @@ pub fn start_of(hir: &File, e: ExprId) -> u32 {
 pub fn start_inside_parentheses(hir: &File, e: ExprId) -> u32 {
     match hir[e].kind {
         // A class's decorators are part of it.
-        ExprKind::Class(c) => hir[c].start,
+        ExprKind::Class(c) => {
+            cold_path();
+            hir[c].start
+        }
         _ => hir[e].pos,
     }
 }

@@ -24,6 +24,7 @@
 
 #include "JavaScriptCore/BytecodeIndex.h"
 #include "JavaScriptCore/CodeBlock.h"
+#include "JavaScriptCore/DeferGCInlines.h"
 #include "JavaScriptCore/ErrorInstance.h"
 #include "JavaScriptCore/ErrorInstanceInlines.h"
 #include "JavaScriptCore/ExceptionScope.h"
@@ -82,8 +83,7 @@ static void populateStackFrameMetadata(JSC::VM& vm, const JSC::StackFrame& stack
         return;
     }
 
-    auto sourceURL = Zig::sourceURL(vm, stackFrame);
-    frame.source_url = Bun::toStringRef(sourceURL);
+    frame.source_url = Bun::toStringRef(Zig::displayPath(vm, stackFrame));
     auto m_codeBlock = stackFrame.codeBlock();
     if (m_codeBlock) {
         switch (m_codeBlock->codeType()) {
@@ -121,6 +121,8 @@ static void populateStackFrameMetadata(JSC::VM& vm, const JSC::StackFrame& stack
             frame.code_type = !stackFrame.isConstructor() ? ZigStackFrameCodeFunction : ZigStackFrameCodeConstructor;
             break;
         }
+    } else if (Zig::suspendedFunctionWithoutCode(stackFrame)) [[unlikely]] {
+        frame.code_type = ZigStackFrameCodeFunction;
     }
 
     WTF::String functionName = Zig::functionName(vm, stackFrame, nullptr);
@@ -130,9 +132,9 @@ static void populateStackFrameMetadata(JSC::VM& vm, const JSC::StackFrame& stack
     frame.is_async = stackFrame.isAsyncFrame();
 }
 
-static void populateStackFramePosition(const JSC::StackFrame& stackFrame, BunString* source_lines,
+static void populateStackFramePosition(const JSC::StackFrame& stackFrame, Bun::OwnedString* source_lines,
     OrdinalNumber* source_line_numbers, uint8_t source_lines_count,
-    ZigStackFramePosition& position, JSC::SourceProvider** referenced_source_provider, PopulateStackTraceFlags flags)
+    ZigStackFramePosition& position, RefPtr<JSC::SourceProvider>& referenced_source_provider, PopulateStackTraceFlags flags)
 {
 #if ENABLE(AOT)
     if (stackFrame.isCompiledFrame()) [[unlikely]] {
@@ -145,8 +147,15 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, BunStr
     }
 #endif
     auto code = stackFrame.codeBlock();
-    if (!code)
+    if (!code) {
+        if (Zig::suspendedFunctionWithoutCode(stackFrame)) {
+            auto lineColumn = Zig::lineAndColumn(stackFrame);
+            position.line_zero_based = OrdinalNumber::fromOneBasedInt(lineColumn.line).zeroBasedInt();
+            position.column_zero_based = OrdinalNumber::fromOneBasedInt(lineColumn.column).zeroBasedInt();
+            position.byte_position = -1;
+        }
         return;
+    }
 
     auto* provider = code->source().provider();
     if (!provider) [[unlikely]]
@@ -196,12 +205,8 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, BunStr
 
         // It is key to not clone this data because source code strings are large.
         // Usage of toStringView (non-owning) is safe as we ref the provider.
-        provider->ref();
-        if (*referenced_source_provider != nullptr) {
-            (*referenced_source_provider)->deref();
-        }
-        *referenced_source_provider = provider;
-        source_lines[0] = Bun::toStringView(sourceString.substring(lineStart, lineEnd - lineStart));
+        referenced_source_provider = provider;
+        source_lines[0] = Bun::OwnedString::adopt(Bun::toStringView(sourceString.substring(lineStart, lineEnd - lineStart)));
         source_line_numbers[0] = location.line();
 
         if (lineStart > 0) {
@@ -227,7 +232,7 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, BunStr
                 }
 
                 // We are at the beginning of the line
-                source_lines[source_line_i] = Bun::toStringView(sourceString.substring(byte_offset_in_source_string, end_of_line_offset - byte_offset_in_source_string + 1));
+                source_lines[source_line_i] = Bun::OwnedString::adopt(Bun::toStringView(sourceString.substring(byte_offset_in_source_string, end_of_line_offset - byte_offset_in_source_string + 1)));
 
                 source_line_numbers[source_line_i] = location.line().fromZeroBasedInt(location.line().zeroBasedInt() - source_line_i);
                 source_line_i++;
@@ -241,7 +246,7 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, BunStr
 }
 
 static void populateStackFrame(JSC::VM& vm, ZigStackTrace& trace, const JSC::StackFrame& stackFrame,
-    ZigStackFrame& frame, bool is_top, JSC::SourceProvider** referenced_source_provider, PopulateStackTraceFlags flags)
+    ZigStackFrame& frame, bool is_top, RefPtr<JSC::SourceProvider>& referenced_source_provider, PopulateStackTraceFlags flags)
 {
     if (flags == PopulateStackTraceFlags::OnlyPosition) {
         populateStackFrameMetadata(vm, stackFrame, frame);
@@ -268,6 +273,7 @@ public:
 
         bool isConstructor = false;
         bool isGlobalCode = false;
+        bool isFunction = false;
         bool isAsync = false;
     };
 
@@ -277,6 +283,20 @@ public:
     V8StackTraceIterator(WTF::StringView stack_)
         : stack(stack_)
     {
+    }
+
+    static bool endsWithLineAndColumn(StringView line)
+    {
+        size_t end = line.length();
+        for (int i = 0; i < 2; ++i) {
+            size_t start = end;
+            while (start && isASCIIDigit(line[start - 1]))
+                --start;
+            if (start == end || start < 2 || line[start - 1] != ':')
+                return false;
+            end = start - 1;
+        }
+        return true;
     }
 
     bool parseFrame(StackFrame& frame)
@@ -323,12 +343,20 @@ public:
                 return true;
             }
 
-            // For any other frame without parentheses, terminate parsing as before
-            offset = stack.length();
-            return false;
+            // The code of a module or a script has no name, and so no parentheses around its location.
+            if (!endsWithLineAndColumn(line)) {
+                offset = stack.length();
+                return false;
+            }
+            openingParentheses = WTF::notFound;
+            if (line.startsWith("async "_s)) {
+                frame.isAsync = true;
+                line = line.substring(6);
+            }
         }
 
-        auto lineInner = StringView_slice(line, openingParentheses + 1, closingParentheses);
+        bool hasParentheses = openingParentheses != WTF::notFound;
+        auto lineInner = hasParentheses ? StringView_slice(line, openingParentheses + 1, closingParentheses) : line;
 
         {
             auto marker1 = 0;
@@ -401,11 +429,15 @@ public:
         }
     done_block:
 
-        StringView functionName = line.substring(0, openingParentheses - 1);
+        StringView functionName = hasParentheses ? line.substring(0, openingParentheses - 1) : StringView();
 
-        if (functionName == "global code"_s) {
+        if (!hasParentheses) {
+            frame.isGlobalCode = true;
+        } else if (functionName == "global code"_s) {
             functionName = StringView();
             frame.isGlobalCode = true;
+        } else {
+            frame.isFunction = true;
         }
 
         if (functionName.startsWith("async "_s)) {
@@ -450,7 +482,7 @@ static void populateStackTrace(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>& 
 
         while (frame_i < frame_count && stack_frame_i < total_frame_count) {
             // Skip native frames
-            while (stack_frame_i < total_frame_count && !(frames.at(stack_frame_i).hasLineAndColumnInfo()) && !(frames.at(stack_frame_i).isWasmFrame())) {
+            while (stack_frame_i < total_frame_count && !Zig::hasSourcePosition(frames.at(stack_frame_i)) && !(frames.at(stack_frame_i).isWasmFrame())) {
                 stack_frame_i++;
             }
             if (stack_frame_i >= total_frame_count)
@@ -458,7 +490,7 @@ static void populateStackTrace(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>& 
 
             ZigStackFrame& frame = trace.frames_ptr[frame_i];
             frame.jsc_stack_frame_index = static_cast<int32_t>(stack_frame_i);
-            populateStackFrame(vm, trace, frames[stack_frame_i], frame, frame_i == 0, &trace.referenced_source_provider, flags);
+            populateStackFrame(vm, trace, frames[stack_frame_i], frame, frame_i == 0, trace.referenced_source_provider, flags);
             RETURN_IF_EXCEPTION(scope, );
             stack_frame_i++;
             frame_i++;
@@ -469,7 +501,7 @@ static void populateStackTrace(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>& 
             ZigStackFrame& frame = trace.frames_ptr[i];
             if (frame.jsc_stack_frame_index < 0 || static_cast<size_t>(frame.jsc_stack_frame_index) >= frames.size())
                 continue;
-            populateStackFrame(vm, trace, frames[frame.jsc_stack_frame_index], frame, i == 0, &trace.referenced_source_provider, flags);
+            populateStackFrame(vm, trace, frames[frame.jsc_stack_frame_index], frame, i == 0, trace.referenced_source_provider, flags);
             RETURN_IF_EXCEPTION(scope, );
         }
     }
@@ -496,20 +528,141 @@ static JSC::JSValue getNonObservable(JSC::VM& vm, JSC::JSGlobalObject* global, J
     return {};
 }
 
+static size_t nextFrameWithPosition(std::span<const JSC::StackFrame> frames, size_t index)
+{
+    while (index < frames.size() && !Zig::hasSourcePosition(frames[index]))
+        ++index;
+    return index;
+}
+
+static bool isSameFunction(JSC::VM& vm, const JSC::StackFrame& a, const JSC::StackFrame& b)
+{
+    if (a.sourceID() != b.sourceID())
+        return false;
+    if (a.codeBlock() && b.codeBlock())
+        return a.ownerExecutable() == b.ownerExecutable();
+    return a.functionName(vm) == b.functionName(vm);
+}
+
+static bool isThrownWhereItWasMade(JSC::VM& vm, std::span<const JSC::StackFrame> thrown, std::span<const JSC::StackFrame> made, bool comparesPositionOfTop = false)
+{
+    size_t i = nextFrameWithPosition(thrown, 0);
+    size_t j = nextFrameWithPosition(made, 0);
+    for (bool isTop = true; j < made.size(); isTop = false) {
+        if (i >= thrown.size() || !isSameFunction(vm, thrown[i], made[j]))
+            return false;
+        if (!isTop || comparesPositionOfTop) {
+            auto a = thrown[i].computeLineAndColumn();
+            auto b = made[j].computeLineAndColumn();
+            if (a.line != b.line || a.column != b.column)
+                return false;
+        }
+        i = nextFrameWithPosition(thrown, i + 1);
+        j = nextFrameWithPosition(made, j + 1);
+    }
+    return true;
+}
+
+static bool topFrameIsInString(JSC::VM& vm, const JSC::StackFrame& top, const WTF::String& stack)
+{
+    bool isInString = false;
+    bool isFunction = true;
+    if (auto* codeBlock = top.codeBlock())
+        isFunction = codeBlock->codeType() == JSC::FunctionCode;
+    else if (top.isCompiledFrame() && top.hasLineAndColumnInfo())
+        isFunction = top.codeType() == JSC::FunctionCode;
+    V8StackTraceIterator iterator(stack);
+    iterator.forEachFrame([&](const V8StackTraceIterator::StackFrame& frame, bool& stop) -> void {
+        bool isSameName = isFunction ? frame.functionName == top.functionName(vm) : frame.isGlobalCode;
+        isInString = isSameName && frame.sourceURL == top.sourceURL(vm);
+        stop = true;
+    });
+    return isInString;
+}
+
+// The frames to print for an exception that nothing caught. An error that is thrown again where it was not made, as a
+// listener's is behind a tick, has been given a new stack by that throw, which says nothing of where it came from:
+// null then stands for the text of its `stack`.
+static const Vector<JSC::StackFrame>* framesOfException(JSC::VM& vm, JSC::JSGlobalObject* global, JSC::Exception* exception, JSC::ErrorInstance* error)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    const auto& thrown = exception->stackForReporting(vm);
+    JSC::DeferGC deferGC(vm);
+    if (auto* made = error->stackTrace(); made && !made->isEmpty())
+        return isThrownWhereItWasMade(vm, thrown.span(), made->span()) ? &thrown : made;
+    size_t top = nextFrameWithPosition(thrown.span(), 0);
+    if (top >= thrown.size())
+        return &thrown;
+    JSC::JSValue stack = getNonObservable(vm, global, error, vm.propertyNames->stack);
+    if (scope.exception()) [[unlikely]] {
+        (void)scope.clearExceptionExceptTermination();
+        return &thrown;
+    }
+    if (!stack || !stack.isString())
+        return &thrown;
+    auto text = stack.toWTFString(global);
+    if (scope.exception()) [[unlikely]] {
+        (void)scope.clearExceptionExceptTermination();
+        return &thrown;
+    }
+    return topFrameIsInString(vm, thrown[top], text) ? &thrown : nullptr;
+}
+
+// Whether a stack is all that is left of the other where the functions on top of that are taken away: the one of a throw of
+// what a function that it called has made, or the one of an error whose constructor was told to leave frames out.
+static bool isSameStackFurtherUp(JSC::VM& vm, std::span<const JSC::StackFrame> thrown, std::span<const JSC::StackFrame> made)
+{
+    size_t top = nextFrameWithPosition(made, 0);
+    for (size_t i = nextFrameWithPosition(made, top + 1); i < made.size(); i = nextFrameWithPosition(made, i + 1)) {
+        if (isThrownWhereItWasMade(vm, thrown, made.subspan(i)))
+            return true;
+    }
+    if (top >= made.size())
+        return false;
+    for (size_t i = nextFrameWithPosition(thrown, 0); i < thrown.size(); i = nextFrameWithPosition(thrown, i + 1)) {
+        if (isThrownWhereItWasMade(vm, thrown.subspan(i), made, true))
+            return true;
+    }
+    return false;
+}
+
+// An error that a program keeps, and throws somewhere else, is printed with the frames of that throw as well.
+static void appendFramesOfThrow(JSC::VM& vm, const Vector<JSC::StackFrame>& thrown, ZigStackTrace& trace)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    for (const auto& stackFrame : thrown) {
+        if (trace.frames_len >= trace.frames_cap)
+            return;
+        if (!Zig::hasSourcePosition(stackFrame))
+            continue;
+        String path = Zig::displayPath(vm, stackFrame);
+        if (path.isEmpty() || path.startsWith("node:"_s) || path.startsWith("internal:"_s) || path.startsWith("bun:"_s))
+            continue;
+        ZigStackFrame& frame = trace.frames_ptr[trace.frames_len];
+        populateStackFrame(vm, trace, stackFrame, frame, false, trace.referenced_source_provider, PopulateStackTraceFlags::OnlyPosition);
+        RETURN_IF_EXCEPTION(scope, );
+        frame.is_of_throw = true;
+        ++trace.frames_len;
+    }
+}
+
 __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC::JSGlobalObject* global,
     JSC::ErrorInstance* err, const Vector<JSC::StackFrame>* stackTrace,
-    JSC::JSValue val, PopulateStackTraceFlags flags)
+    JSC::JSValue val, PopulateStackTraceFlags flags, const Vector<JSC::StackFrame>* framesWithoutText = nullptr, bool hasFrames = false)
 {
     JSC::JSObject* obj = dynamicDowncast<JSC::JSObject>(val);
     auto& vm = JSC::getVM(global);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
     bool getFromSourceURL = false;
-    if (stackTrace != nullptr && stackTrace->size() > 0) {
+    if (hasFrames) {
+        // The caller has populated the stack.
+    } else if (stackTrace != nullptr && stackTrace->size() > 0) {
         populateStackTrace(vm, *stackTrace, except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
 
     } else if (err->stackTrace() != nullptr && err->stackTrace()->size() > 0) {
+        except.stack.frames_source = ZigStackTraceSource::Error;
         populateStackTrace(vm, *err->stackTrace(), except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
 
@@ -653,6 +806,8 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                             current.code_type = ZigStackFrameCodeConstructor;
                         } else if (frame.isGlobalCode) {
                             current.code_type = ZigStackFrameCodeGlobal;
+                        } else if (frame.isFunction) {
+                            current.code_type = ZigStackFrameCodeFunction;
                         }
 
                         except.stack.frames_len += 1;
@@ -669,13 +824,18 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         }
     }
 
+    if (except.stack.frames_len == 0 && framesWithoutText) {
+        except.stack.frames_source = ZigStackTraceSource::Throw;
+        populateStackTrace(vm, *framesWithoutText, except.stack, flags);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+
     if (except.stack.frames_len == 0 && getFromSourceURL) {
         JSC::JSValue sourceURL = getNonObservable(vm, global, obj, vm.propertyNames->sourceURL);
         if (!scope.clearExceptionExceptTermination()) [[unlikely]]
             return;
         if (sourceURL) {
             if (sourceURL.isString()) {
-                except.stack.frames_ptr[0].source_url.deref();
                 except.stack.frames_ptr[0].source_url = Bun::toStringRef(global, sourceURL);
                 if (!scope.clearExceptionExceptTermination()) [[unlikely]]
                     return;
@@ -834,9 +994,9 @@ void exceptionFromString(ZigException& except, JSC::JSValue value, JSC::JSGlobal
             auto* symbol = asSymbol(cell);
             auto& uid = symbol->uid();
             if (uid.isNullSymbol() || uid.isEmpty()) {
-                except.message = BunStringEmpty;
+                except.message = Bun::OwnedString::adopt(BunStringEmpty);
             } else {
-                except.message = Bun::toStringRef(static_cast<WTF::StringImpl*>(&uid));
+                except.message = Bun::toStringRef(WTF::String(static_cast<WTF::StringImpl&>(uid)));
             }
             return;
         }
@@ -875,11 +1035,34 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
         JSValue unwrapped = jscException->value();
 
         if (JSC::ErrorInstance* error = dynamicDowncast<JSC::ErrorInstance>(unwrapped)) {
-            fromErrorInstance(*exception, global, error, &jscException->stack(), unwrapped, PopulateStackTraceFlags::OnlyPosition);
+            auto& vm = global->vm();
+            auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+            const auto& thrown = jscException->stackForReporting(vm);
+            bool hasFrames = false;
+            bool isThrownElsewhere = false;
+            {
+                // The frames of an error go away when one of its properties is read, or in a collection.
+                JSC::DeferGC deferGC(vm);
+                const auto* frames = framesOfException(vm, global, jscException, error);
+                isThrownElsewhere = frames != &thrown && !(frames && isSameStackFurtherUp(vm, thrown.span(), frames->span()));
+                if (frames && !frames->isEmpty()) {
+                    hasFrames = true;
+                    exception->stack.frames_source = frames == &thrown ? ZigStackTraceSource::Throw : ZigStackTraceSource::Error;
+                    populateStackTrace(vm, *frames, exception->stack, PopulateStackTraceFlags::OnlyPosition);
+                    RETURN_IF_EXCEPTION(scope, );
+                }
+            }
+            fromErrorInstance(*exception, global, error, nullptr, unwrapped, PopulateStackTraceFlags::OnlyPosition, hasFrames ? nullptr : &thrown, hasFrames);
+            RETURN_IF_EXCEPTION(scope, );
+            // Without text, and so without frames of their own, the frames of the throw are there already.
+            bool hasFramesOfThrow = !exception->stack.frames_len || (!hasFrames && exception->stack.frames_ptr[0].jsc_stack_frame_index >= 0);
+            if (isThrownElsewhere && !hasFramesOfThrow)
+                appendFramesOfThrow(vm, thrown, exception->stack);
             return;
         }
 
         if (jscException->stack().size() > 0) {
+            exception->stack.frames_source = ZigStackTraceSource::Throw;
             populateStackTrace(global->vm(), jscException->stack(), exception->stack, PopulateStackTraceFlags::OnlyPosition);
         }
 
@@ -914,9 +1097,23 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
         auto* jscException = uncheckedDowncast<JSC::Exception>(value);
         JSValue unwrapped = jscException->value();
 
-        auto& stack = jscException->stackForReporting(global->vm());
-        if (stack.size() > 0) {
-            populateStackTrace(global->vm(), stack, exception->stack, PopulateStackTraceFlags::OnlySourceLines);
+        auto* error = dynamicDowncast<JSC::ErrorInstance>(unwrapped);
+        {
+            JSC::DeferGC deferGC(global->vm());
+            const Vector<JSC::StackFrame>* frames = nullptr;
+            switch (exception->stack.frames_source) {
+            case ZigStackTraceSource::None:
+                break;
+            case ZigStackTraceSource::Error:
+                // They may have gone away since.
+                frames = error ? error->stackTrace() : nullptr;
+                break;
+            case ZigStackTraceSource::Throw:
+                frames = &jscException->stackForReporting(global->vm());
+                break;
+            }
+            if (frames && frames->size() > 0)
+                populateStackTrace(global->vm(), *frames, exception->stack, PopulateStackTraceFlags::OnlySourceLines);
         }
 
         exceptionFromString(*exception, unwrapped, global);
@@ -924,7 +1121,7 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
     }
 
     if (JSC::ErrorInstance* error = dynamicDowncast<JSC::ErrorInstance>(value)) {
-        if (error->stackTrace() != nullptr && error->stackTrace()->size() > 0) {
+        if (exception->stack.frames_source == ZigStackTraceSource::Error && error->stackTrace() != nullptr && error->stackTrace()->size() > 0) {
             populateStackTrace(global->vm(), *error->stackTrace(), exception->stack, PopulateStackTraceFlags::OnlySourceLines);
         }
         return;

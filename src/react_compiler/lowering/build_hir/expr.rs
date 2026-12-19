@@ -6,6 +6,7 @@ use crate::diagnostics::{
 use crate::hir::*;
 use bun_ast::expr::Data;
 use bun_ast::{self as ast, E, Expr, G, Loc, OpCode, Ref, StoreRef, symbol};
+use std::borrow::Cow;
 
 use super::function::{lower_function_to_value, lower_object_method};
 use super::helpers::{
@@ -78,7 +79,7 @@ pub(crate) fn lower_expression(
                 &call.target.data,
                 Data::EIndex(i) if i.optional_chain.is_none()
             );
-            if is_member {
+            if is_member && !call.kind.drops_this_of(&call.target) {
                 let lowered = lower_member_expression(builder, &call.target, None)?;
                 let property = lower_value_to_temporary(builder, lowered.value)?;
                 let args = AstAlloc::vec_from_iter(lower_arguments(builder, &call.args)?);
@@ -91,7 +92,12 @@ pub(crate) fn lower_expression(
             } else {
                 let callee = lower_expression_to_temporary(builder, &call.target)?;
                 let args = AstAlloc::vec_from_iter(lower_arguments(builder, &call.args)?);
-                Ok(InstructionValue::CallExpression { callee, args, loc })
+                Ok(InstructionValue::CallExpression {
+                    callee,
+                    args,
+                    bun_kind: call.kind,
+                    loc,
+                })
             }
         }
         Data::EDot(d) => {
@@ -148,7 +154,9 @@ pub(crate) fn lower_expression(
                     .key
                     .as_ref()
                     .ok_or_else(|| cold_todo("object property without key", loc))?;
-                let computed = prop.flags.contains(PF::IsComputed);
+                let computed = prop.flags.contains(PF::IsComputed)
+                    || (prop.flags.contains(PF::WasShorthand)
+                        && E::own_key_property_flags(key_expr).contains(PF::IsComputed));
                 let key = match lower_object_property_key(builder, key_expr, computed)? {
                     Some(k) => k,
                     None => continue,
@@ -273,7 +281,12 @@ pub(crate) fn lower_expression(
                     builder, &i.options,
                 )?));
             }
-            Ok(InstructionValue::CallExpression { callee, args, loc })
+            Ok(InstructionValue::CallExpression {
+                callee,
+                args,
+                bun_kind: E::CallKind::Plain,
+                loc,
+            })
         }
         Data::EThis(_) => {
             builder.record_error(CompilerErrorDetail {
@@ -285,7 +298,7 @@ pub(crate) fn lower_expression(
             })?;
             Ok(unsupported_node("ThisExpression", loc))
         }
-        Data::EJsxElement(_) => {
+        Data::EJsxElement(_) | Data::EJsxText(_) => {
             builder.record_error(CompilerErrorDetail {
                 category: ErrorCategory::Todo,
                 reason:
@@ -344,7 +357,8 @@ pub(crate) fn lower_expression(
             | E::Special::HotDisabled
             | E::Special::HotData
             | E::Special::HotAccept
-            | E::Special::HotAcceptVisited => Err(todo_err("ESpecial", loc)),
+            | E::Special::HotAcceptVisited
+            | E::Special::InlinedMacroResult => Err(todo_err("ESpecial", loc)),
         },
 
         Data::EMissing(_) => Err(todo_err("EMissing", loc)),
@@ -1057,15 +1071,22 @@ fn lower_unary(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Fixity {
+    Prefix,
+    Postfix,
+}
+
 fn lower_update(
     builder: &mut HirBuilder,
     unary: &E::Unary,
     loc: Option<SourceLocation>,
 ) -> Result<InstructionValue, CompilerError> {
-    let prefix = matches!(unary.op, OpCode::UnPreInc | OpCode::UnPreDec);
-    let operation = match unary.op {
-        OpCode::UnPreInc | OpCode::UnPostInc => UpdateOperator::Increment,
-        OpCode::UnPreDec | OpCode::UnPostDec => UpdateOperator::Decrement,
+    let (fixity, operation) = match unary.op {
+        OpCode::UnPreInc => (Fixity::Prefix, UpdateOperator::Increment),
+        OpCode::UnPreDec => (Fixity::Prefix, UpdateOperator::Decrement),
+        OpCode::UnPostInc => (Fixity::Postfix, UpdateOperator::Increment),
+        OpCode::UnPostDec => (Fixity::Postfix, UpdateOperator::Decrement),
         _ => unreachable!(),
     };
     match &unary.value.data {
@@ -1118,17 +1139,20 @@ fn lower_update(
                 )?,
             };
 
-            let result_place = if prefix { new_value_place } else { prev_value };
+            let result_place = match fixity {
+                Fixity::Prefix => new_value_place,
+                Fixity::Postfix => prev_value,
+            };
             Ok(InstructionValue::LoadLocal {
                 loc: result_place.loc,
                 place: result_place,
             })
         }
         Data::EIdentifier(ident) => {
-            lower_update_identifier(builder, ident.ref_, unary.value.loc, prefix, operation, loc)
+            lower_update_identifier(builder, ident.ref_, unary.value.loc, fixity, operation, loc)
         }
         Data::EImportIdentifier(ident) => {
-            lower_update_identifier(builder, ident.ref_, unary.value.loc, prefix, operation, loc)
+            lower_update_identifier(builder, ident.ref_, unary.value.loc, fixity, operation, loc)
         }
         _ => {
             builder.record_error(CompilerErrorDetail {
@@ -1147,7 +1171,7 @@ fn lower_update_identifier(
     builder: &mut HirBuilder,
     ref_: Ref,
     arg_bun_loc: Loc,
-    prefix: bool,
+    fixity: Fixity,
     operation: UpdateOperator,
     loc: Option<SourceLocation>,
 ) -> Result<InstructionValue, CompilerError> {
@@ -1196,20 +1220,19 @@ fn lower_update_identifier(
 
     let value = lower_identifier(builder, ref_, ident_loc)?;
 
-    if prefix {
-        Ok(InstructionValue::PrefixUpdate {
+    match fixity {
+        Fixity::Prefix => Ok(InstructionValue::PrefixUpdate {
             lvalue: lvalue_place,
             operation,
             value,
             loc,
-        })
-    } else {
-        Ok(InstructionValue::PostfixUpdate {
+        }),
+        Fixity::Postfix => Ok(InstructionValue::PostfixUpdate {
             lvalue: lvalue_place,
             operation,
             value,
             loc,
-        })
+        }),
     }
 }
 
@@ -1265,8 +1288,12 @@ fn lower_template(
                 return Ok(unsupported_node("TaggedTemplateExpression", loc));
             }
         };
-        let tag = lower_expression_to_temporary(builder, tag)?;
-        return Ok(InstructionValue::TaggedTemplateExpression { tag, value, loc });
+        return Ok(InstructionValue::TaggedTemplateExpression {
+            tag: lower_expression_to_temporary(builder, &tag.expr)?,
+            value,
+            bun_kind: tag.kind,
+            loc,
+        });
     }
 
     let mut subexprs: HirVec<Place> = AstAlloc::vec_with_capacity(parts.len());
@@ -1289,12 +1316,10 @@ fn convert_template_contents(
 ) -> Result<TemplateQuasi, CompilerError> {
     match c {
         E::TemplateContents::Cooked(s) => {
-            let cooked = if s.is_utf16 {
+            let cooked = if s.is_utf16() {
                 arena_utf8_from_utf16(s.slice16(), loc)?
-            } else if s.next.is_some() {
-                arena_str_from_rope(s)
             } else {
-                StoreStr::new(s.slice8())
+                super::helpers::estring_to_store_str(s)
             };
             Ok(TemplateQuasi {
                 raw: cooked,
@@ -1319,18 +1344,6 @@ fn arena_utf8_from_utf16(
         buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
     }
     Ok(StoreStr::new(buf.leak()))
-}
-
-/// The parser joins constant strings into a rope: `"a" + "b"`, `` `${x}a` + "b" ``.
-fn arena_str_from_rope(s: &E::EString) -> StoreStr {
-    let mut buf: HirVec<u8> = AstAlloc::vec_with_capacity(s.len());
-    let mut cur = Some(s);
-    while let Some(seg) = cur {
-        debug_assert!(!seg.is_utf16);
-        buf.extend_from_slice(seg.slice8());
-        cur = seg.next.as_ref().map(|r| r.get());
-    }
-    StoreStr::new(buf.leak())
 }
 
 // =============================================================================
@@ -1432,7 +1445,13 @@ fn is_reorderable_expression(
                     }
                 }
             }
-            stmts.is_empty()
+            // A directive or a comment is not a statement in upstream's tree.
+            stmts.iter().all(|stmt| {
+                matches!(
+                    stmt.data,
+                    ast::stmt::Data::SDirective(_) | ast::stmt::Data::SComment(_)
+                )
+            })
         }
         Data::ECall(call)
             if call.was_jsx_element && !builder.environment().config.jsx_can_be_reordered =>
@@ -1508,11 +1527,12 @@ fn is_module_level_or_global(builder: &HirBuilder, ref_: Ref) -> bool {
 // =============================================================================
 
 fn convert_js_string(s: StoreRef<E::EString>) -> JsString {
-    if s.get().next.is_none() {
-        return JsString::new(s);
+    if !s.is_utf16()
+        && let Cow::Owned(bytes) = s.wtf8()
+    {
+        return JsString::from_wtf8_bytes(&bytes);
     }
-    // Flatten, so every HIR consumer can ignore ropes.
-    JsString::from_wtf8_bytes(arena_str_from_rope(s.get()).slice())
+    JsString::new(s)
 }
 
 fn unsupported_node(node_type: &'static str, loc: Option<SourceLocation>) -> InstructionValue {

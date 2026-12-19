@@ -417,6 +417,19 @@ diff --git a/package.json b/package.json
     expect(await bunOk(dir, env, "run", "index.ts")).toBe("PATCHED!\n");
   });
 
+  test.if(isWindows)("a path that is relative to a drive names nothing in the project", async () => {
+    await using project = createProject("patch-drive-relative", {
+      "is-even.patch": isEvenPatch("patched"),
+    });
+    const { dir, env } = project;
+    const path = dir.slice(0, "C:".length) + "is-even.patch";
+    await Bun.write(join(dir, "package.json"), packageJson({ "is-even": "1.0.0" }, { "is-even@1.0.0": path }));
+
+    const { stderr, exitCode } = await runBun(dir, env, "install");
+    expect(stderr).toContain(path);
+    expect(exitCode).toBe(1);
+  });
+
   test("shouldn't infinite loop on failure to apply patch", async () => {
     // The patch targets a path that does not exist inside the package.
     const badPatch = /* patch */ `diff --git a/index.js b/node_modules/is-even/index.js
@@ -458,7 +471,7 @@ diff --git a/package.json b/package.json
       const { stdout, stderr, exitCode } = await runBun(dir, env, "install", "--linker=hoisted");
       expect(normalizeBunSnapshot(stderr)).toMatchInlineSnapshot(`
         "Resolving dependencies
-        error: failed applying patch file: ENOENT: node_modules/is-even/index.js: No such file or directory (open())
+        error: failed to apply the patch file: ENOENT: node_modules/is-even/index.js: No such file or directory (open())
         error: failed to apply patchfile (patches/is-even@1.0.0.patch)"
       `);
       expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`"bun install <version> (<revision>)"`);
@@ -520,7 +533,7 @@ new file mode 100644
     const { stderr, exitCode } = await runBun(dir, env, "install");
     expect(normalizeBunSnapshot(stderr)).toMatchInlineSnapshot(`
       "Resolving dependencies
-      error: failed applying patch file: hunk #1 does not apply to index.js (expected at line 1)
+      error: failed to apply the patch file: hunk #1 does not apply to index.js (expected at line 1)
       error: failed to apply patchfile (patches/is-even@1.0.0.patch)"
     `);
     const index = file(dir, "node_modules", "is-even", "index.js");
@@ -548,7 +561,7 @@ new file mode 100644
       const before = await written();
 
       const { stderr, exitCode } = await runBun(dir, env, "add", "no-deps@1.0.0");
-      expect(stderr).toContain("error: failed applying patch file: hunk #1 does not apply to index.js");
+      expect(stderr).toContain("error: failed to apply the patch file: hunk #1 does not apply to index.js");
       expect(await written()).toEqual(before);
       expect(exitCode).toBe(1);
     },
@@ -640,16 +653,21 @@ new file mode 100644
       isEvenPatch("is-even patched") +
         "diff --git a/img.bin b/img.bin\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 3\nKcmZQzWC8#H2LJ>B\n\nliteral 3\nKcmZQzWCj2L2ml2D\n\n",
       11,
-      "git_binary_patch_not_supported",
+      'binary patches ("GIT binary patch") are not supported',
     ],
-    ["a hunk of no file", "some text\n@@ -1 +1 @@\n-a\n+b\n", 2, "no_path_given_for_hunk"],
+    ["a hunk of no file", "some text\n@@ -1 +1 @@\n-a\n+b\n", 2, "a hunk follows no file path"],
     [
       "a hunk with fewer lines than its header says",
       "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1,3 +1,3 @@\n-a\n+b\n",
       4,
-      "hunk_header_integrity_check_failed",
+      'a hunk has a different number of lines than its "@@" header says',
     ],
-    ["a quoted path", isEvenPatch("is-even patched") + 'diff --git "a/a b.js" "b/a b.js"\n', 9, "bad_diff_line"],
+    [
+      "a quoted path",
+      isEvenPatch("is-even patched") + 'diff --git "a/a b.js" "b/a b.js"\n',
+      9,
+      'a "diff --git" line does not have the form "diff --git a/<path> b/<path>"',
+    ],
   ])("%s fails the install, and the error shows the line", async (_name, patch, line, error) => {
     await using project = createProject("patch-parse-error", {
       "package.json": packageJson({ "is-even": "1.0.0" }, { "is-even@1.0.0": "patches/is-even@1.0.0.patch" }),

@@ -41,6 +41,7 @@ const fn code_file(path: &'static str) -> CodeFile<'static> {
     CodeFile {
         path: path.as_bytes(),
         host_module: None,
+        required: None,
     }
 }
 
@@ -254,6 +255,18 @@ fn macro_import_statement_is_erased() {
 }
 
 #[test]
+fn export_without_type_requests_loader_once() {
+    let host = host_of(&[("/p/a.ts", "export * from \"./b\""), ("/p/b.ts", "")]);
+    with_context(&host, |context| {
+        load(context, "/p/a.ts");
+    });
+    assert_eq!(
+        host.loader_requests(),
+        [loader_request("/p/b.ts", CodeImportKind::Import)]
+    );
+}
+
+#[test]
 fn type_attribute_selects_loader() {
     let host = StatementsHost {
         loaders: &[("/p/lib.js", Some("text"), TEXT_LOADER)],
@@ -459,6 +472,26 @@ fn implied_imports_follow_site_targets() {
         );
 
         assert!(load(context, "/p/b.ts").code.implied.is_empty());
+    });
+}
+
+#[test]
+fn target_outside_resolve_dir_is_not_recorded() {
+    let mut host = host_of(&[
+        (
+            "/p/a.js",
+            "import.meta.require(\"./b.js\")\nrequire(\"./b.js\")",
+        ),
+        ("/p/b.js", ""),
+        ("/p/lib/b.js", ""),
+    ]);
+    host.resolve_dir = Some("/p/lib");
+    with_context(&host, |context| {
+        let code = load(context, "/p/a.js").code;
+        let key = (context.atoms.intern(b"./b.js"), CodeImportKind::Require);
+        assert_eq!(code.targets[0].key.path, b"/p/b.js");
+        assert_eq!(code.targets[1].key.path, b"/p/lib/b.js");
+        assert_eq!(code.targets_by_specifier[&key], 1);
     });
 }
 

@@ -696,8 +696,8 @@ impl<'a> Printer<'a, '_> {
     /// width, like U+200B. The printer takes such a line for one that hasn't started, and prints no line break after
     /// it.
     fn ends_with_zero_width_line(&self, node: &Node) -> bool {
-        if !self.options.flavor.is_oxfmt()
-            || node.kind != Kind::Paragraph
+        if node.kind != Kind::Paragraph
+            || !self.options.flavor.is_oxfmt()
             || self.kind(node.parent) != Some(Kind::Root)
             || self.parser != Parser::Markdown
             || self.options.prose_wrap != ProseWrap::Preserve
@@ -725,21 +725,28 @@ impl<'a> Printer<'a, '_> {
     /// followed before a block that ends a paragraph wherever it starts: a heading with `#`, a block quote, a list, a
     /// fence. Before any other block it isn't, because the paragraph would go on with the lines of that block (`---`
     /// would make a heading of it), which oxfmt prints the next time.
+    #[inline]
     fn zero_width_line_takes_the_empty_line(&self, id: NodeId, node: &Node) -> bool {
-        (self.node(node.previous)).is_some_and(|previous| self.ends_with_zero_width_line(previous))
-            && match node.kind {
-                Kind::Heading => !self.is_setext_heading(node),
-                Kind::Blockquote => true,
-                // Only a list that starts with 1 ends a paragraph, and none whose first item is empty.
-                Kind::List => {
-                    let first = node.first_child;
-                    (self.node(first)).is_some_and(|item| item.first_child != NONE)
-                        && (!node.ordered
-                            || ordered_item_info(self.original, self.tree, first).0 == 1)
-                }
-                Kind::Code => !is_indented_code(self.original, self.tree, id),
-                _ => false,
+        self.options.flavor.is_oxfmt() && self.ends_paragraph_with_zero_width_line(id, node)
+    }
+
+    /// True if `node` is such a block and the paragraph before it ends with such a line.
+    fn ends_paragraph_with_zero_width_line(&self, id: NodeId, node: &Node) -> bool {
+        let ends_paragraph = match node.kind {
+            Kind::Heading => !self.is_setext_heading(node),
+            Kind::Blockquote => true,
+            // Only a list that starts with 1 ends a paragraph, and none whose first item is empty.
+            Kind::List => {
+                let first = node.first_child;
+                (self.node(first)).is_some_and(|item| item.first_child != NONE)
+                    && (!node.ordered || ordered_item_info(self.original, self.tree, first).0 == 1)
             }
+            Kind::Code => !is_indented_code(self.original, self.tree, id),
+            _ => false,
+        };
+        ends_paragraph
+            && (self.node(node.previous))
+                .is_some_and(|previous| self.ends_with_zero_width_line(previous))
     }
 
     /// oxfmt's `front_matter_risk`: the document's first paragraph starts with `---` or `+++`, and what follows would

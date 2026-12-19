@@ -268,7 +268,7 @@ async function request(
     method,
     headers: inputHeaders || kEmptyObject,
     // undici sends a string without the Content-Type that fetch() gives it. A Blob without a type has none.
-    body: typeof inputBody === "string" || inputBody instanceof String ? new Blob([inputBody]) : inputBody,
+    body: typeof inputBody === "string" || inputBody instanceof String ? new Blob([inputBody as string]) : inputBody,
     redirect: followRedirects ? "follow" : "manual",
     maxRedirects: followRedirects ? maxRedirections : undefined,
     keepalive: !reset,

@@ -7,17 +7,33 @@
 // oxlint 1.87.0 and tsgolint 7.0.2003. A report is `file:line:column+length rule`. Duplicates are kept, because two
 // reports can start at the same position. labels.json likewise has `file rule line:column+length "text" | ..` for each
 // report with more than one label or with label text.
+//
+// `--fixture=type-arguments` is for the projects in type-arguments.json, where `bun lint` follows a later tsgolint:
+//
+//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2009> bun compare.ts --fixture=type-arguments [--record]
+//
+// Their recording is type-arguments.expected.json and type-arguments.labels.json. `--record` only writes a typed
+// project with the tsgolint that its recording is of.
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { labelsOf, projects } from "./projects.ts";
+import { labelsOf, type Project, projects as recorded } from "./projects.ts";
+
+/** The tsgolint that each fixture is a recording of. */
+const fixtures: Record<string, string> = { "type-arguments": "7.0.2009" };
 
 const args = process.argv.slice(2);
 const names = args.filter(it => !it.startsWith("--"));
-const expectedPath = join(import.meta.dir, "expected.json");
-const labelsPath = join(import.meta.dir, "labels.json");
+const fixture = args.find(it => it.startsWith("--fixture="))?.slice("--fixture=".length);
+if (fixture !== undefined && !(fixture in fixtures)) throw new Error(`--fixture is one of: ${Object.keys(fixtures)}`);
+const tsgolint = fixture ? fixtures[fixture] : "7.0.2003";
+const projects: Project[] = fixture
+  ? JSON.parse(readFileSync(join(import.meta.dir, `${fixture}.json`), "utf8"))
+  : recorded;
+const expectedPath = join(import.meta.dir, fixture ? `${fixture}.expected.json` : "expected.json");
+const labelsPath = join(import.meta.dir, fixture ? `${fixture}.labels.json` : "labels.json");
 const oxlint = process.env.OXLINT_BIN;
 const [ours, ...oursArgs] = (process.env.BUN_LINT ?? "bun lint").split(" ");
 // With names, `--record` keeps the other projects' recordings.
@@ -71,6 +87,23 @@ function more(some: string[], others: string[]): string[] {
     left.set(it, count - 1);
     return count <= 0;
   });
+}
+
+/** The version in the package.json next to the tsgolint that oxlint runs. The binary doesn't print one. */
+function tsgolintVersion(): string | undefined {
+  try {
+    const dir = dirname(realpathSync(process.env.OXLINT_TSGOLINT_PATH!));
+    return JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version;
+  } catch {
+    return undefined;
+  }
+}
+const rerecorded = projects.filter(it => it.typed && (names.length === 0 || names.includes(it.name)));
+if (oxlint && args.includes("--record") && rerecorded.length > 0 && tsgolintVersion() !== tsgolint) {
+  console.error(
+    `${fixture ?? "expected"}.json is a recording of tsgolint ${tsgolint}. OXLINT_TSGOLINT_PATH is ${tsgolintVersion() ?? "not a tsgolint next to its package.json"}.`,
+  );
+  process.exit(2);
 }
 
 let failed = 0;

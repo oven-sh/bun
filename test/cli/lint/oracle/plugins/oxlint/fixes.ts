@@ -503,6 +503,13 @@ export const cases: Case[] = [
     "prefer-ts-expect-error",
     "// @ts-ignore @ts-ignore\na;\n//// @ts-ignore\na;\n/* / * @ts-ignore @ts-ignore */\na;\n<!-- @ts-ignore\na;",
   ),
+  // TypeScript doesn't resolve a class's type parameter in these places, so the suggestion leaves the name there.
+  typed("no-unnecessary-type-parameters", "declare class A<V> { a: V; b: V }\nexport class B<T> extends (A<T>) {}"),
+  typed("no-unnecessary-type-parameters", "export class A<T> { static a(b: T): void {} c(d: T): void {} }"),
+  typed(
+    "no-unnecessary-type-parameters",
+    "declare const a: unknown;\nexport class A<T> { [a as T]: number = 1; b!: T; }",
+  ),
 ];
 
 /** Returns a case's directory. Each case has its own config file. */

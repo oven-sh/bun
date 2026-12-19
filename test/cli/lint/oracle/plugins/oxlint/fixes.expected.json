@@ -1053,5 +1053,20 @@
   "fix": "// @ts-expect-error @ts-expect-error\na;\n//// @ts-expect-error\na;\n/* / * @ts-expect-error @ts-expect-error */\na;\n// @ts-expect-error\na;\n",
   "suggestions": "// @ts-ignore @ts-ignore\na;\n//// @ts-ignore\na;\n/* / * @ts-ignore @ts-ignore */\na;\n<!-- @ts-ignore\na;\n",
   "dangerously": "// @ts-expect-error @ts-expect-error\na;\n//// @ts-expect-error\na;\n/* / * @ts-expect-error @ts-expect-error */\na;\n// @ts-expect-error\na;\n"
+ },
+ "211-no-unnecessary-type-parameters": {
+  "fix": "declare class A<V> { a: V; b: V }\nexport class B<T> extends (A<T>) {}\n",
+  "suggestions": "declare class A<V> { a: V; b: V }\nexport class B extends (A<T>) {}\n",
+  "dangerously": "declare class A<V> { a: V; b: V }\nexport class B extends (A<T>) {}\n"
+ },
+ "212-no-unnecessary-type-parameters": {
+  "fix": "export class A<T> { static a(b: T): void {} c(d: T): void {} }\n",
+  "suggestions": "export class A { static a(b: T): void {} c(d: unknown): void {} }\n",
+  "dangerously": "export class A { static a(b: T): void {} c(d: unknown): void {} }\n"
+ },
+ "213-no-unnecessary-type-parameters": {
+  "fix": "declare const a: unknown;\nexport class A<T> { [a as T]: number = 1; b!: T; }\n",
+  "suggestions": "declare const a: unknown;\nexport class A { [a as T]: number = 1; b!: unknown; }\n",
+  "dangerously": "declare const a: unknown;\nexport class A { [a as T]: number = 1; b!: unknown; }\n"
  }
 }

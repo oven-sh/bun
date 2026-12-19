@@ -24,7 +24,10 @@ impl Rule for NoConstEnum {
         }
         // oxlint reports five characters from here even if the statement starts with `declare`.
         let start = statement.span_without_export().start;
-        cx.report(Span::new(start, start + 5), NO_CONST_ENUM).fix(|fixer| {
+        // Code that uses a declared `const enum` gets its values inlined, so there might be no enum at run time.
+        let is_declared = |it| matches!(it, Node::Stmt(it) if it.flags().contains(Flags::AMBIENT));
+        let is_safe = || !cx.file().is_declaration_file() && !std::iter::once(Node::Stmt(statement)).chain(Node::Stmt(statement).ancestors()).any(is_declared);
+        cx.report(Span::new(start, start + 5), NO_CONST_ENUM).fix_where_safe(is_safe, |fixer| {
             let file = fixer.file();
             let keyword = file.end_of_token_before(enum_decl.name().span().start).saturating_sub(4);
             let before = Span::new(start, keyword);

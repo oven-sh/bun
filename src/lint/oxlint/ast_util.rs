@@ -563,6 +563,12 @@ pub fn could_be_asi_hazard(node: Expr) -> bool {
 
 /// `oxc_syntax::precedence::Precedence::Member`, as a number.
 pub const PRECEDENCE_MEMBER: u8 = 22;
+/// `Precedence::Equals`
+pub const PRECEDENCE_EQUALS: u8 = 12;
+/// `Precedence::Compare`
+pub const PRECEDENCE_COMPARE: u8 = 13;
+/// `Precedence::Prefix`
+pub const PRECEDENCE_PREFIX: u8 = 18;
 /// `Precedence::Exponentiation`
 pub const PRECEDENCE_EXPONENTIATION: u8 = 17;
 
@@ -587,8 +593,10 @@ pub fn get_precedence_without_parentheses(expr: Expr) -> Option<u8> {
             BinOp::BitOr => 9,
             BinOp::BitXor => 10,
             BinOp::BitAnd => 11,
-            BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq => 12,
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Instanceof | BinOp::In => 13,
+            BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq => PRECEDENCE_EQUALS,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Instanceof | BinOp::In => {
+                PRECEDENCE_COMPARE
+            }
             BinOp::Shl | BinOp::Shr | BinOp::UShr => 14,
             BinOp::Add | BinOp::Sub => 15,
             BinOp::Mul | BinOp::Div | BinOp::Rem => 16,
@@ -601,7 +609,7 @@ pub fn get_precedence_without_parentheses(expr: Expr) -> Option<u8> {
             op: UnOp::PostInc | UnOp::PostDec,
             ..
         } => 19,
-        ExprKind::Unary { .. } | ExprKind::Await(_) => 18,
+        ExprKind::Unary { .. } | ExprKind::Await(_) => PRECEDENCE_PREFIX,
         ExprKind::New(_) | ExprKind::Call(_) => 21,
         ExprKind::Dot { .. } | ExprKind::Index { .. } => PRECEDENCE_MEMBER,
         ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. } => 0,

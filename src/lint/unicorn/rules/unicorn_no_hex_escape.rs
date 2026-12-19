@@ -2,6 +2,7 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint_oxlint::ast_util::plain;
+use crate::unicorn::is_jsx_attribute_string;
 
 /// Enforces a convention of using Unicode escapes instead of hexadecimal escapes for consistency and clarity.
 pub struct NoHexEscape;
@@ -40,7 +41,9 @@ impl Rule for NoHexEscape {
 
     fn string_literal<'a>(&self, literal: Literal<'a>, cx: &mut Cx<'a, Self>) {
         // The reported span includes the quotes.
-        check(literal.span().shrink(1, 1), literal.span(), cx);
+        // An attribute of a JSX element has no escapes.
+        let is_attribute = matches!(literal.owner(), Node::Expr(e) if is_jsx_attribute_string(e));
+        check(literal.span().shrink(1, 1), literal.span(), !is_attribute, cx);
     }
 }
 
@@ -57,7 +60,9 @@ impl NoHexEscape {
                 if is_string_raw_tagged_template_expression(e.parent()) {
                     return;
                 }
-                check(quasi, quasi, cx);
+                // A tag can read the source text.
+                let is_tagged = matches!(e.parent(), Node::Expr(it) if it.tag() == ExprTag::TaggedTemplate);
+                check(quasi, quasi, !is_tagged, cx);
             }
         }
     }
@@ -86,8 +91,8 @@ impl NoHexEscape {
     }
 }
 
-/// `escapes` is the span of the text that has the escapes.
-fn check<'a>(escapes: Span, report_span: Span, cx: &Cx<'a, NoHexEscape>) {
+/// `escapes` is the span of the text that has the escapes. `is_safe` is false if something depends on how it's written.
+fn check<'a>(escapes: Span, report_span: Span, is_safe: bool, cx: &Cx<'a, NoHexEscape>) {
     if let Some(fixed) = check_escape(cx.slice(escapes)) {
         // oxlint's fix replaces the quotes too.
         let (before, after) = (
@@ -96,7 +101,7 @@ fn check<'a>(escapes: Span, report_span: Span, cx: &Cx<'a, NoHexEscape>) {
         );
         let fixed = [cx.slice(before), &fixed, cx.slice(after)].concat();
         cx.report(report_span, NO_HEX_ESCAPE)
-            .fix(|fixer| fixer.replace(report_span, fixed));
+            .fix_where_safe(|| is_safe, |fixer| fixer.replace(report_span, fixed));
     }
 }
 

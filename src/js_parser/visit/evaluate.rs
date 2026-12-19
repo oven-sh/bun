@@ -1,4 +1,4 @@
-//! As `node`, `minify_syntax` is off, so `"abc".length` stays as it is written.
+//! As `node` and with V8 coverage, `minify_syntax` is off, so `"abc".length` stays as it is written.
 //! The argument of a macro and the initializer of an enum member still need its value.
 
 use crate::p::P;
@@ -13,9 +13,10 @@ use core::mem::replace;
 impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     pub(super) fn evaluates_constants(&self) -> bool {
         let features = &self.options.features;
+        let is_v8_coverage = features.code_coverage && !features.inlining;
         (!features.minify_syntax || self.is_in_macro_args)
             && features.commonjs_at_runtime
-            && bun_core::node_module_flags::pretends_to_be_node()
+            && (is_v8_coverage || bun_core::node_module_flags::pretends_to_be_node())
     }
 
     /// The value of a visited expression, as a new literal. `expr` is not changed.

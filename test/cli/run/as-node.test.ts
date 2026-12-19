@@ -56,6 +56,26 @@ describe("fake node cli", () => {
       expect(fakeNodeRun(temp, entry, env).stdout.split("\n").at(-1)).toBe(JSON.stringify(expected));
     });
   });
+  test("bun evaluates the same constants with NODE_V8_COVERAGE", async () => {
+    using temp = tempDir("fake-node", {
+      "macro.ts": `export const id = value => value;`,
+      "index.ts": `import { id } from "./macro.ts" with { type: "macro" };
+        enum E { A = "abc".length, B }
+        console.log(id("abc".length), E.B);`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.ts"],
+      cwd: String(temp),
+      env: { ...bunEnv, NODE_V8_COVERAGE: "coverage" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ last: stdout.trim().split("\n").at(-1), stderr, exitCode }).toEqual({
+      last: "3 4",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
   test("a macro in a dead branch of a macro argument is not called", () => {
     using temp = tempDir("fake-node", {
       "macro.ts": `export const id = value => value, fail = () => { throw new Error("called"); };`,

@@ -3841,6 +3841,15 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect([dep.a, dep.b]).toEqual(["mocked-again", "mocked-b"]);
           });
         `,
+        "typed.ts": dep,
+        "1-typed.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as typed from "./typed";
+          test("also with a type, which require() of a loaded ES module ignores", () => {
+            mock.module("./typed", () => ({ a: "mocked-a" }));
+            expect(require("./typed", { type: "text" })).toBe(typed);
+          });
+        `,
         "outer.ts": `export * from "./dep";`,
         "1-shared.test.ts": `
           import { expect, mock, test } from "bun:test";
@@ -3899,7 +3908,7 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
           });
         `,
       },
-      9,
+      10,
       args,
     );
   });
@@ -3977,7 +3986,8 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
           });
           test("returns what the factory returned where that patch has failed", () => {
             // With --isolate, the first patch is still there.
-            expect(require("./read-once")).toBe(patchedOnce.a === "mocked-a" ? patchedOnce : readOnce);
+            expect(patchedOnce.a).toBe("${args.length ? "mocked-a" : "real-a"}");
+            expect(require("./read-once")).toBe(${args.length ? "patchedOnce" : "readOnce"});
           });
           test("returns what the factory returns after jest.resetModules()", () => {
             jest.resetModules();
@@ -4105,8 +4115,17 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect(own.a).toBe("real-a");
             expect((await graph.import("./lazy-own-instance.cjs")).lazy()).toBe(exports);
           });
+          test("in a Bun.ModuleGraph that the factory disposes", async () => {
+            const graph = new Bun.ModuleGraph();
+            const { lazy } = await graph.import("./lazy-disposed.cjs");
+            const exports = { a: "mocked-a" };
+            mock.module("./disposed", () => (graph[Symbol.dispose](), exports));
+            expect(lazy()).toBe(exports);
+          });
         `,
         "own-instance.ts": dep,
+        "disposed.ts": dep,
+        "lazy-disposed.cjs": `exports.lazy = () => require("./disposed");`,
         "lazy-own-instance.cjs": `exports.lazy = () => require("./own-instance");`,
         "function.ts": dep,
         "function.test.ts": `
@@ -4270,7 +4289,7 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
           });
         `,
       },
-      23,
+      24,
       args,
     );
   });

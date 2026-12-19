@@ -473,7 +473,8 @@ static JSValue handleVirtualModuleResult(
     BunString* referrer,
     const ModuleFetch& fetch,
     bool wasModuleMock = false,
-    JSCommonJSModule* commonJSModule = nullptr)
+    JSCommonJSModule* commonJSModule = nullptr,
+    JSC::JSModuleLoader* loaderOfCommonJSModule = nullptr)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -550,10 +551,8 @@ static JSValue handleVirtualModuleResult(
                 return rejectOrResolve({});
             }
             if (!exports && wasModuleMock) {
-                JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, commonJSModule->moduleGraph());
-                RETURN_IF_EXCEPTION(scope, {});
                 // Like import(), require() then returns the namespace object of the loaded module, not the factory's object.
-                if (Bun::requireReturnsPatchedESModule(globalObject, loader, specifier->toWTFString(BunString::ZeroCopy), object))
+                if (Bun::requireReturnsPatchedESModule(globalObject, loaderOfCommonJSModule, specifier->toWTFString(BunString::ZeroCopy), object))
                     return jsNumber(-1);
                 exports = exportsObject;
             }
@@ -892,7 +891,7 @@ static JSValue requireVirtualModule(
     bool wasModuleMock)
 {
     auto& vm = JSC::getVM(globalObject);
-    JSValue promiseOrCommonJSModule = handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, specifier, referrer, fetch, wasModuleMock, target);
+    JSValue promiseOrCommonJSModule = handleVirtualModuleResult<true>(globalObject, virtualModuleResult, res, specifier, referrer, fetch, wasModuleMock, target, loader);
     RETURN_IF_EXCEPTION(scope, {});
 
     // If we assigned module.exports to the virtual module, or the loader has the module or its source, we're done here.

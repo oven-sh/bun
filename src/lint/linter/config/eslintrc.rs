@@ -11,7 +11,7 @@
 //! 3. [`Legacy::convert`]: one flat config object per element.
 //! 4. [`resolve`]: for the elements that apply to a file, what ESLint 8's `Linter` does with `env` and `parserOptions`.
 
-use super::flat::{ConfigError, LoadLocatedPlugin, Reader};
+use super::flat::{ConfigError, LoadLocatedPlugin, Reader, split_version};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
@@ -27,6 +27,7 @@ use crate::linter::resolved::{ConfiguredRule, ResolvedConfig, find_js_rule};
 use crate::linter::{schema, write_json};
 use crate::options::Json;
 use crate::paths::{self, Style};
+use crate::rule::{Plugin, Replacement};
 use bun_core::strings;
 use std::sync::{Arc, OnceLock};
 
@@ -707,7 +708,7 @@ fn validate_rule(
 
 /// True if the plugin that ESLint calls `id` is built in, fully or partly, and the built-in rules replace it.
 fn is_built_in_plugin(registry: &Registry, id: &[u8]) -> bool {
-    registry.replaces_plugin(id) && crate::rule::Plugin::is_native_under_eslint(id)
+    registry.replaces_plugin(id) && Plugin::is_native_under_eslint(id)
 }
 
 /// True if ESLint `major` has no definition for the rule named `id`. `has_plugin` tells whether the elements have a plugin
@@ -724,7 +725,6 @@ fn lacks_rule(
         Some(found) => found.is_none() && !is_its_own,
         None if prefix.is_empty() => !is_its_own,
         None => {
-            use crate::rule::Plugin;
             !Plugin::from_prefix(prefix).is_some_and(Plugin::is_always_available)
                 && !has_plugin(prefix)
         }
@@ -1369,7 +1369,14 @@ impl<'c> Legacy<'_, '_, 'c> {
         let registry = self.reader.registry;
         for &NamedPlugin { ref id, at } in &named.0 {
             let answer_text = |key: &[u8]| self.answer(at)?.get(key)?.as_str();
-            if let Some(name) = answer_text(b"name").filter(|_| is_built_in_plugin(registry, id)) {
+            // Another package can be in the directory that has the plugin's usual name. Its own rules run.
+            let is_usual_package = |name: &[u8]| {
+                let package = Some(split_version(name).0);
+                Plugin::replaces_package(id, package) == Replacement::BuiltIn
+            };
+            if let Some(name) = answer_text(b"name")
+                .filter(|name| is_built_in_plugin(registry, id) && is_usual_package(name))
+            {
                 // The answer has the version of typescript-eslint. Version 8 isn't loaded, so its name lacks it.
                 let name = match answer_text(b"version") {
                     Some(version) if !name.ends_with(version) => [name, b"@", version].concat(),

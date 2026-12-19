@@ -16,7 +16,7 @@ use bstr::BStr;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{self, Host, Route};
 use bun_lint::json::{object, text};
-use bun_lint::linter::{FileConfig, OtherPackage, Registry, ResolvedConfig, RuleId, parse_rule_id};
+use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
 use bun_lint::options::Json;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
@@ -330,56 +330,36 @@ fn package_of_prefix(location: &Json, loaded: &[Vec<u8>]) -> Option<Vec<u8>> {
     named.next().cloned()
 }
 
-/// Notes that say why rules with a built-in plugin's prefix run in JavaScript: the config has another package under
-/// that prefix. `rules` are the JavaScript rules that are on, and `plugins` comes from [`Host::plugins`].
+/// Notes that say why a plugin with a built-in plugin's prefix runs in JavaScript: it's another package. `rules` are
+/// the JavaScript rules that are on. `sources` has the plugins with what the report calls each.
 fn other_package_notes(
     rules: &[Arc<js_plugin::Rule>],
-    plugins: &[(Arc<js_plugin::Plugin>, Json)],
+    sources: &[(&Arc<js_plugin::Plugin>, Vec<u8>)],
     all_loaded: &[&Arc<Loaded>],
-    registry: &Registry,
 ) -> Vec<Vec<u8>> {
-    let mut found: Vec<(&OtherPackage, usize)> = Vec::new();
-    // Only a rule that's also built in would run natively with the usual package.
-    for rule in (rules.iter()).filter(|it| registry.find_preferring(&it.id, false).is_some()) {
-        let owns_rule =
-            |plugin: &js_plugin::Plugin| plugin.rules.iter().any(|it| Arc::ptr_eq(it, rule));
-        let Some((plugin, _)) = plugins.iter().find(|it| owns_rule(&it.0)) else {
-            continue;
-        };
+    let mut notes: Vec<Vec<u8>> = Vec::new();
+    for (plugin, source) in sources {
+        let has_rule_on =
+            |rule: &Arc<js_plugin::Rule>| rules.iter().any(|it| Arc::ptr_eq(it, rule));
         let mut configs = all_loaded.iter().map(|it| &it.config);
         let Some(other) = configs.find_map(|it| it.other_package(plugin)) else {
             continue;
         };
-        let is_same = |it: &&mut (&OtherPackage, usize)| {
-            it.0.instead_of == other.instead_of
-                && it.0.package() == other.package()
-                && it.0.version() == other.version()
-        };
-        match found.iter_mut().find(is_same) {
-            Some(known) => known.1 += 1,
-            None => found.push((other, 1)),
+        if !plugin.rules.iter().any(has_rule_on) {
+            continue;
         }
-    }
-    let note = |(other, count): (&OtherPackage, usize)| {
         let prefix = other.instead_of.prefix().as_bytes();
-        let run: &[u8] = match count {
-            1 => b"\" rule runs",
-            _ => b"\" rules run",
-        };
-        let mut note = [
-            count.to_string().as_bytes(),
-            b" \"",
-            prefix,
-            run,
-            b" in JavaScript because the plugin registered as \"",
-            prefix,
-            b"\" is ",
-            other.package(),
-        ]
-        .concat();
-        if let Some(version) = other.version() {
-            note.extend_from_slice(&[b" ", version].concat());
+        let mut note = [b"The plugin registered as \"", prefix].concat();
+        match other.name() {
+            Some((package, version)) => {
+                note.extend_from_slice(&[b"\" is ", package].concat());
+                if let Some(version) = version.filter(|it| !it.is_empty()) {
+                    note.extend_from_slice(&[b" ", version].concat());
+                }
+            }
+            None => note.extend_from_slice(&[b"\" comes from ", &source[..]].concat()),
         }
+        note.extend_from_slice(b", so its rules run in JavaScript");
         if let (Some(usual), Some(follows)) =
             (other.instead_of.package(), other.instead_of.follows())
         {
@@ -395,9 +375,11 @@ fn other_package_notes(
                 .concat(),
             );
         }
-        note
-    };
-    found.into_iter().map(note).collect()
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    notes
 }
 
 fn kind_of(flavor: Flavor) -> (&'static [u8], &'static str) {
@@ -528,9 +510,8 @@ pub(crate) fn lint(
     notes.append(&mut *loader.advice.lock());
     notes.extend(other_package_notes(
         &rules.javascript,
-        &plugins,
+        &sources,
         &all_loaded,
-        loader.linter.registry(),
     ));
 
     let ignored = loader.ignored_eslint_config().map(|it| &it.0[..]);

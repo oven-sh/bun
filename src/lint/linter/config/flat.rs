@@ -74,19 +74,17 @@ pub(super) struct Reader<'r> {
 pub struct OtherPackage {
     /// The plugin's index in `js_locations`.
     pub(super) location: u32,
-    /// `<package>@<version>`, or only the package.
-    name: Box<[u8]>,
+    /// `<package>@<version>`, or only the package: what the plugin says it is.
+    name: Option<Box<[u8]>>,
     /// The built-in plugin whose prefix it has.
     pub instead_of: Plugin,
 }
 
 impl OtherPackage {
-    pub fn package(&self) -> &[u8] {
-        split_version(&self.name).0
-    }
-
-    pub fn version(&self) -> Option<&[u8]> {
-        split_version(&self.name).1
+    /// The package that the plugin says it is, and its version. `None` if it doesn't say: then the module that exports
+    /// it isn't in the usual package.
+    pub fn name(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        self.name.as_deref().map(split_version)
     }
 }
 
@@ -113,7 +111,7 @@ fn replacement(
 }
 
 /// `<package>@<version>`, a plugin's own name, as its two parts.
-fn split_version(name: &[u8]) -> (&[u8], Option<&[u8]>) {
+pub(super) fn split_version(name: &[u8]) -> (&[u8], Option<&[u8]>) {
     match bun_core::strings::last_index_of_char(name, b'@') {
         Some(at) if at > 0 => (&name[..at], Some(&name[at + 1..])),
         _ => (name, None),
@@ -679,6 +677,7 @@ impl Reader<'_> {
             object.error = Some([&config_name(json)[..], &message].concat());
             return Ok(object);
         }
+        let others = json.get(b"$otherPlugins");
         let mut other_packages = Vec::new();
         for (prefix, name) in json
             .get(b"plugins")
@@ -698,8 +697,10 @@ impl Reader<'_> {
                 }
                 Replacement::OtherPackage(instead_of) => {
                     object.foreign_plugins.push(prefix[..].into());
-                    let own_name = own_name.unwrap_or_default();
-                    other_packages.push((&prefix[..], own_name, instead_of));
+                    // One without rules isn't loaded.
+                    if others.is_none_or(|it| it.get(prefix).is_none()) {
+                        other_packages.push((&prefix[..], located, name.as_str(), instead_of));
+                    }
                 }
                 Replacement::NotBuiltIn => object.foreign_plugins.push(prefix[..].into()),
             }
@@ -711,7 +712,7 @@ impl Reader<'_> {
             }
         }
         let modules_of = |prefix: &[u8]| json.get(b"$pluginModules")?.get(prefix);
-        let others = json.get(b"$otherPlugins").and_then(Json::as_object);
+        let others = others.and_then(Json::as_object);
         for (prefix, location) in others.unwrap_or_default() {
             self.reject_duplicate_plugin(prefix, location, modules_of(prefix))?;
         }
@@ -726,21 +727,27 @@ impl Reader<'_> {
                 *it.0 == prefix[..] && it.1.get(b"twin") == location.get(b"twin")
             };
             let known = self.js_locations.iter().position(is_same_plugin);
-            let location_index = known.unwrap_or(self.js_locations.len()) as u32;
-            object.js_plugins.push(location_index);
+            object
+                .js_plugins
+                .push(known.unwrap_or(self.js_locations.len()) as u32);
             if known.is_none() {
                 self.js_locations
                     .push((prefix[..].into(), location.clone()));
             }
-            let is_recorded = |it: &OtherPackage| it.location == location_index;
-            if let Some((_, name, instead_of)) =
-                other_packages.iter().find(|it| *it.0 == prefix[..])
-                && !self.other_packages.iter().any(is_recorded)
-            {
+        }
+        // The plugins of an `.eslintrc` file have no `$jsPlugins`: `js_locations` has them already.
+        for (prefix, located, name, instead_of) in other_packages {
+            let twin = located.and_then(|it| it.get(b"twin"));
+            let is_same_plugin =
+                |it: &(Box<[u8]>, Json)| *it.0 == *prefix && it.1.get(b"twin") == twin;
+            let Some(location) = self.js_locations.iter().position(is_same_plugin) else {
+                continue;
+            };
+            if !(self.other_packages.iter()).any(|it| it.location == location as u32) {
                 self.other_packages.push(OtherPackage {
-                    location: location_index,
-                    name: name[..].into(),
-                    instead_of: *instead_of,
+                    location: location as u32,
+                    name: name.map(Box::from),
+                    instead_of,
                 });
             }
         }

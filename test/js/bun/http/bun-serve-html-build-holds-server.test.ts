@@ -198,7 +198,7 @@ test.concurrent.each([
       };
 
       if (${protocol === "HTTP/2"}) {
-        const session = http2.connect(server.url.origin).on("error", () => {});
+        const session = http2.connect("http://127.0.0.1:" + server.port).on("error", () => {});
         const request = session.on("close", closed.resolve).request({ ":path": "/" });
         request.on("error", () => {}).on("response", headers => answered(headers[":status"])).end();
       } else {

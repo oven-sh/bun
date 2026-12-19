@@ -4221,6 +4221,52 @@ describe.concurrent("bundler", () => {
       run: { stdout: "object function object function" },
     });
   }
+  for (const format of ["esm", "iife", "cjs"] as const) {
+    itBundled(`default/RenamedFunctionInCaseBesideItsNewName-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { pick as other } from "./other.js";
+          const functions = [
+            function () { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { switch (1) { default: function pick() {} class pick2 {} return [typeof pick2, other()]; } },
+            function () {
+              switch (1) { default: function pick() {} }
+              switch (1) { default: function pick() {} const pick2 = 1; return [pick2, other()]; }
+            },
+            function (pick) { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { let pick; switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { { let pick2 = 1; switch (1) { default: function pick() {} return [pick2, other()]; } } },
+          ];
+          console.log(functions.map(f => f().join()).join(" "));
+        `,
+        "/other.js": `export function pick() { return "other"; }`,
+      },
+      format,
+      run: { stdout: "1,other function,other 1,other 1,other 1,other 1,other" },
+    });
+    itBundled(`default/RenamedGeneratorInCaseBesideFunction-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import "./global.js";
+          (function f22(f2) {
+            return {
+              run() {
+                switch (1) {
+                  default:
+                    function f22() {}
+                    function* f2() {}
+                    console.log(f2.constructor.name);
+                }
+              },
+            };
+          })().run();
+        `,
+        "/global.js": `console.log(typeof f2);`,
+      },
+      format,
+      run: { stdout: "undefined\nGeneratorFunction" },
+    });
+  }
   itBundled("default/MinifyArguments", {
     files: {
       "/entry.js": /* js */ `

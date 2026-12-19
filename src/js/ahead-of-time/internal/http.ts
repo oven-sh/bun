@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 93ecfe969e1fa4507f2ed8434de44227c7764f80f93e3c91326d1176ed299fdd.
+// Written against that file with the SHA-256 4272f5064ff2d471b68093bddafbd42d233f77a6c45b3a6cb31457ca74411842.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -376,6 +376,7 @@ function flushEndCallbacks(msg: $Node.OutgoingMessage, err: Error | null): void 
   for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
 }
 const kFailHeldWrites = Symbol("kFailHeldWrites");
+const kError = Symbol("kError");
 const kErrored = Symbol("errored");
 const kHighWaterMark = Symbol("kHighWaterMark");
 const kSocket = Symbol("kSocket");
@@ -494,6 +495,8 @@ declare global {
       [kWritableFinished]: boolean;
       [kEndCallbacks]: HttpWriteCallback[] | null;
       [kFlushError]: Error | null;
+      /** What a `ClientRequest` was destroyed with. */
+      [kError]?: Error | null;
       /** Whether the message held anything. */
       [kFailHeldWrites](error?: Error): boolean;
     }
@@ -713,6 +716,7 @@ export {
   kCloseCallback,
   kCorked,
   kEndCallbacks,
+  kError,
   kErrored,
   kFailHeldWrites,
   kFlushError,

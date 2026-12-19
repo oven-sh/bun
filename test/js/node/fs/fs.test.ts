@@ -4896,7 +4896,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works (512 chunk)", async () => {
+  it("works (512 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 512,
     });
@@ -4917,7 +4917,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works with larger highWaterMark (1024 chunk)", async () => {
+  it("works with larger highWaterMark (1024 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 1024,
     });

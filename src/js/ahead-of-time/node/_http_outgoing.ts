@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 837ff781f6f035fe568f65100a3ab5a5d9dbc4ed6aa74cee2362b7befafdbe01.
+// Written against that file with the SHA-256 6ae1a34885a269a77952fec718f8ab657aa630632b6a3e3fd74862767869cce9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -25,6 +25,7 @@ const kFailHeldWrites: typeof http.kFailHeldWrites = http.kFailHeldWrites;
 const kEndCallbacks: typeof http.kEndCallbacks = http.kEndCallbacks;
 const kFlushError: typeof http.kFlushError = http.kFlushError;
 const kWritableFinished: typeof http.kWritableFinished = http.kWritableFinished;
+const kError: typeof http.kError = http.kError;
 const kErrored: typeof http.kErrored = http.kErrored;
 const kHighWaterMark: typeof http.kHighWaterMark = http.kHighWaterMark;
 const kSocket: typeof http.kSocket = http.kSocket;
@@ -2276,15 +2277,17 @@ function queueEndCallback(msg: $Node.OutgoingMessage, callback: $Node.HttpWriteC
 
 function onFinish(outmsg: $Node.OutgoingMessage, err?: Error | null | false) {
   const socket = outmsg[kSocket];
+  // The socket reports the error later than it fails the write, over TLS.
+  const wasDestroyedWithError = !!err && !!outmsg[kError];
   err ||= outmsg[kErrored] || socket?.errored || (socket?._hadError && $ERR_STREAM_DESTROYED("end"));
-  // A request on a net.Socket does what it does in Node 26.3 and Bun 1.4: it emits 'finish' unless its socket has reported
-  // an error, and waiting end() callbacks get none. HTTP clients like got end a request from a stream's final(callback),
-  // where an error would end that stream, and they couldn't try again.
+  // A request on a net.Socket does what it does in Node 26.3: it emits 'finish' unless its socket has reported an error or
+  // it was destroyed with one, and waiting end() callbacks get none. HTTP clients like got end a request from a stream's
+  // final(callback), where an error would end that stream, and they couldn't try again.
   // On any other stream they get the error, as test-http-outgoing-writableFinished.js requires.
   if (err && "reusedSocket" in outmsg && (!socket || "connecting" in socket)) {
     const callbacks = outmsg[kEndCallbacks];
     outmsg[kEndCallbacks] = null;
-    if (!socket?._hadError) {
+    if (!socket?._hadError && !wasDestroyedWithError) {
       outmsg[kFlushError] = err;
       err = null;
       if (callbacks) for (let i = 0; i < callbacks.length; i++) outmsg.once("finish", callbacks[i]);

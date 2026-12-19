@@ -45,6 +45,7 @@ async function run(
 
 // A Bun built with --hardened=on only runs compiled code that is part of an executable, and no code from disk beside it.
 const flagsOfTestRuns: string[][] = isHardened ? [[]] : [[], ["--aot"]];
+const eachTestRun = test.each(flagsOfTestRuns.map(flags => [flags]));
 
 describe.concurrent("import of a file URL with a query", () => {
   test.each([false, true])("each query makes a module of its own (executable: %p)", async compile => {
@@ -385,7 +386,7 @@ describe.concurrent("import of a file URL with a query", () => {
     });
   });
 
-  test.each(flagsOfTestRuns)("mock.module() of a file answers for each of its queries %p", async (...flags) => {
+  eachTestRun("mock.module() of a file answers for each of its queries %j", async flags => {
     using dir = tempDir("file-url-with-a-query-mock-of-a-path", {
       ...files,
       "mock.test.mjs": `
@@ -424,7 +425,7 @@ describe.concurrent("import of a file URL with a query", () => {
   });
 
   // On Windows join() writes "\\" between the names, and the resolver does too.
-  test.each(flagsOfTestRuns)("mock.module() of a path answers for each spelling of it %p", async (...flags) => {
+  eachTestRun("mock.module() of a path answers for each spelling of it %j", async flags => {
     using dir = tempDir("file-url-with-a-query-mock-of-a-spelling", {
       ...files,
       "mock.test.mjs": `

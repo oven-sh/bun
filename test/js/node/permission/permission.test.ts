@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
 import { existsSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
@@ -761,4 +762,42 @@ test.each([
   const args = ["--permission", "--allow-fs-read=*", `--allow-fs-write=${grant}`, "-e", script];
   const { stdout, exitCode } = await run(String(dir), args);
   expect({ stdout, exitCode }).toEqual({ stdout: isWritten, exitCode: 0 });
+});
+
+test("bun:sqlite in an executable opens a read-only database only with a grant", async () => {
+  using db = new Database();
+  db.run("CREATE TABLE a (b)");
+  using dir = tempDir("permission-executable-sqlite", {
+    "a.db": db.serialize(),
+    "app.js": `
+      import { Database } from "bun:sqlite";
+      import { subscribe } from "node:diagnostics_channel";
+      import embedded from "./a.db" with { type: "file" };
+      let denials;
+      subscribe("node:permission-model:fs", () => denials++);
+      function open(path) {
+        denials = 0;
+        try {
+          new Database(path, { readonly: true }).close();
+          console.log("opened", denials);
+        } catch (error) {
+          console.log(error.code, denials);
+        }
+      }
+      open(embedded);
+      process.permission.drop("fs.read");
+      for (const path of [embedded, "a.db", "missing.db"]) open(path);`,
+  });
+  const outfile = join(String(dir), isWindows ? "app.exe" : "app");
+  const flags = "--compile-exec-argv=--permission --allow-fs-read=*";
+  const build = await run(String(dir), ["build", "--compile", flags, "app.js", "--outfile", outfile]);
+  expect(build).toMatchObject({ exitCode: 0 });
+
+  await using proc = Bun.spawn({ cmd: [outfile], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: ["opened 0", ...Array(3).fill("ERR_ACCESS_DENIED 1")],
+    stderr: "",
+    exitCode: 0,
+  });
 });

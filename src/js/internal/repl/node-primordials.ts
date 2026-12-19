@@ -145,8 +145,11 @@ export default {
   StringPrototypeCharAt: (s: string, i: number) => StringPrototypeCharAtFn.$call(s, i),
   StringPrototypeCharCodeAt: (s: string, i?: number) => StringPrototypeCharCodeAtFn.$call(s, i!),
   StringPrototypeCodePointAt: (s: string, i?: number) => StringPrototypeCodePointAtFn.$call(s, i!),
-  StringPrototypeEndsWith: (s: string, v: string, e?: number) => StringPrototypeEndsWithFn.$call(s, v, e),
-  StringPrototypeIncludes: (s: string, v: string, i?: number) => StringPrototypeIncludesFn.$call(s, v, i),
+  // JSC does not inline endsWith and includes when the call passes `undefined` for the position.
+  StringPrototypeEndsWith: (s: string, v: string, e?: number) =>
+    e === undefined ? StringPrototypeEndsWithFn.$call(s, v) : StringPrototypeEndsWithFn.$call(s, v, e),
+  StringPrototypeIncludes: (s: string, v: string, i?: number) =>
+    i === undefined ? StringPrototypeIncludesFn.$call(s, v) : StringPrototypeIncludesFn.$call(s, v, i),
   StringPrototypeIndexOf: (s: string, v: string, i?: number) => StringPrototypeIndexOfFn.$call(s, v, i),
   StringPrototypeLastIndexOf: (s: string, v: string, i?: number) => StringPrototypeLastIndexOfFn.$call(s, v, i),
   StringPrototypeRepeat: (s: string, n: number) => StringPrototypeRepeatFn.$call(s, n),

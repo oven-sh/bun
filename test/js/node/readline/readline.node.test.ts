@@ -1,6 +1,9 @@
 // @ts-nocheck
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { createTest } from "node-harness";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import readline from "node:readline";
 import { PassThrough, Readable, Writable } from "node:stream";
 const { beforeEach, describe, it, createDoneDotAll, createCallCheckCtx, assert } = createTest(import.meta.path);
@@ -2117,5 +2120,220 @@ describe("readline.createInterface()", () => {
 
     assert.strictEqual(closed, true);
     assert.strictEqual(rl.closed, true);
+  });
+});
+
+// The reference for the non-terminal line split. A line ends at "\r\n", "\n",
+// a lone "\r", "\u2028" or "\u2029". With crlfDelay: Infinity, a "\r" at the
+// end of one chunk and a "\n" at the start of the next chunk are one "\r\n".
+function referenceSplit(chunks: string[]): string[] {
+  const lineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
+  const out: string[] = [];
+  let buffer = "";
+  let sawReturn = false;
+  for (let string of chunks) {
+    if (sawReturn) {
+      if (string.codePointAt(0) === 10) string = string.slice(1);
+      sawReturn = false;
+    }
+    let match = lineEnding.exec(string);
+    if (match !== null) {
+      if (buffer) {
+        string = buffer + string;
+        buffer = "";
+        lineEnding.lastIndex = 0;
+        match = lineEnding.exec(string);
+      }
+      sawReturn = string.endsWith("\r");
+      const indexes = [0, match!.index, lineEnding.lastIndex];
+      let next;
+      while ((next = lineEnding.exec(string)) !== null) {
+        indexes.push(next.index, lineEnding.lastIndex);
+      }
+      const last = indexes.length - 1;
+      buffer = string.slice(indexes[last]);
+      for (let i = 1; i < last; i += 2) {
+        out.push(string.slice(indexes[i - 1], indexes[i]));
+      }
+    } else {
+      buffer += string;
+    }
+  }
+  if (buffer) out.push(buffer);
+  return out;
+}
+
+function lineInterface() {
+  const input = new FakeInput();
+  const rl = readline.createInterface({ input, terminal: false, crlfDelay: Infinity });
+  return { input, rl };
+}
+
+function interfaceSplit(chunks: string[]): string[] {
+  const { input, rl } = lineInterface();
+  const out: string[] = [];
+  rl.on("line", line => out.push(line));
+  for (const chunk of chunks) input.emit("data", Buffer.from(chunk));
+  input.emit("end");
+  return out;
+}
+
+describe("readline line splitting", () => {
+  test.each([
+    [["a\nb\nc\n"]],
+    [["a\nb\nc"]],
+    [["\n\n\n"]],
+    [["\r\r\r"]],
+    [["\r\n\r\n\r\n"]],
+    [["\n\r\n\r"]],
+    [["abc", "\ndef\n"]],
+    [["abc", "def", "\n"]],
+    [["abc", "def", "gh\nij"]],
+    [["a\r", "\nb\n"]],
+    [["a\r", "b\n"]],
+    [["a\nb\r", "\n\nc"]],
+    [["a\r\nb\rc\n"]],
+    [["a\rb\r\nc\r"]],
+    [["a\u2028b\u2029c\n"]],
+    [["a\u2029\u2028\r\n\u2028b"]],
+    [["ab", "\u2028c\n"]],
+    [["a\nb", "\u2029c"]],
+    [["a\n", "", "b\n"]],
+    [["\u00e9\n\u00e9", "\n"]],
+    [["\u65e5\r\n\u672c\n\u8a9e\r", "\n\u{1f600}\u2028x"]],
+  ])("splits %j as Node does", chunks => {
+    expect(interfaceSplit(chunks)).toEqual(referenceSplit(chunks));
+  });
+
+  test("splits random chunk sequences as Node does", () => {
+    const alphabet = ["a", "b", "\n", "\n", "\r", "\r\n", "\u2028", "\u2029", "\u00e9", "\u65e5", ""];
+    let seed = 0x9e3779b9;
+    const random = (n: number) => {
+      seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x1b873593) >>> 0;
+      return seed % n;
+    };
+    for (let t = 0; t < 3000; t++) {
+      const chunks: string[] = [];
+      const count = 1 + random(4);
+      for (let c = 0; c < count; c++) {
+        let s = "";
+        const len = random(9);
+        for (let i = 0; i < len; i++) s += alphabet[random(alphabet.length)];
+        chunks.push(s);
+      }
+      const actual = interfaceSplit(chunks);
+      const expected = referenceSplit(chunks);
+      if (!Bun.deepEquals(actual, expected)) expect({ chunks, lines: actual }).toEqual({ chunks, lines: expected });
+    }
+  });
+
+  // Node v26.7.0 and later put the line buffer in front of the first line and do not split it again.
+  test.each([
+    ["xy", "z\n", ["xyz"]],
+    ["x\ny", "z\n", ["x\nyz"]],
+    ["x\r\ny\n", "z\rw", ["x\r\ny\nz", "w"]],
+  ])(
+    "a buffer set through the legacy _line_buffer property %j goes in front of the first line",
+    (buffer, chunk, lines) => {
+      const { input, rl } = lineInterface();
+      const out: string[] = [];
+      rl.on("line", line => out.push(line));
+      rl._line_buffer = buffer;
+      input.emit("data", Buffer.from(chunk));
+      input.emit("end");
+      expect(out).toEqual(lines);
+    },
+  );
+
+  test.each([
+    [["a\nb\nc"], "x\ny", ["a", "cx", "b", "y"]],
+    [["a\n", "b\n"], "x\r\ny\rz", ["a", "x", "y", "zb"]],
+  ])("a line listener that writes more input during %j keeps Node's order", (chunks, more, lines) => {
+    const { input, rl } = lineInterface();
+    const out: string[] = [];
+    rl.on("line", line => {
+      out.push(line);
+      if (line === "a") rl.write(more);
+    });
+    for (const chunk of chunks) input.emit("data", Buffer.from(chunk));
+    input.emit("end");
+    expect(out).toEqual(lines);
+  });
+
+  test("a line listener that throws drops the other lines of its chunk and keeps the unfinished line", () => {
+    const { input, rl } = lineInterface();
+    const out: string[] = [];
+    rl.on("line", line => {
+      out.push(line);
+      if (line === "a") throw new Error("boom");
+    });
+    expect(() => input.emit("data", Buffer.from("a\nb\r\nc"))).toThrow("boom");
+    input.emit("data", Buffer.from("d\ne\u2028f"));
+    input.emit("end");
+    expect(out).toEqual(["a", "cd", "e", "f"]);
+  });
+
+  test("a line listener that closes the interface still gets the other lines of its chunk", () => {
+    const { input, rl } = lineInterface();
+    const out: string[] = [];
+    rl.on("line", line => {
+      out.push(line);
+      if (line === "a") rl.close();
+    });
+    input.emit("data", Buffer.from("a\nb\r\nc\rd"));
+    expect(out).toEqual(["a", "b", "c"]);
+    expect(rl.closed).toBe(true);
+  });
+
+  test.concurrent.each([1, 3, 64, 65536])("reads a file through createReadStream with highWaterMark %d", async hwm => {
+    const lines = Array.from({ length: 30 }, (_, i) => `line${i}`);
+    using dir = tempDir("readline-split", { "lines.txt": lines.join("\r\n") + "\n" });
+    const stream = fs.createReadStream(`${dir}/lines.txt`, { highWaterMark: hwm });
+    const out: string[] = [];
+    for await (const line of readline.createInterface({ input: stream, crlfDelay: Infinity })) out.push(line);
+    expect(out).toEqual(lines);
+  });
+
+  // The old split made one RegExp match array and one rest array of
+  // ArrayPrototypePush per line. The "line" emit still makes one arguments
+  // array per line, so the count is one per line, not zero.
+  test.concurrent.each([
+    ["\\n", "abcdefghi\\n"],
+    ["\\r\\n", "abcdefgh\\r\\n"],
+    ["\\u2028", "abcdefghi\\u2028"],
+  ])("a chunk of lines that end in %s allocates one array per line, not three", async (_, line) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const { heapStats } = require("bun:jsc");
+        const readline = require("node:readline");
+        const { EventEmitter } = require("node:events");
+        const input = new EventEmitter();
+        input.resume = input.pause = () => {};
+        const rl = readline.createInterface({ input, terminal: false, crlfDelay: Infinity });
+        let lines = 0;
+        rl.on("line", () => { lines++; });
+        const line = Buffer.from("${line}");
+        const chunk = Buffer.alloc(line.length * 1000, line);
+        for (let i = 0; i < 5; i++) input.emit("data", chunk);
+        const warm = lines;
+        const before = heapStats().objectTypeCounts.Array ?? 0;
+        for (let i = 0; i < 20; i++) input.emit("data", chunk);
+        const after = heapStats().objectTypeCounts.Array ?? 0;
+        console.log(JSON.stringify({ lines: lines - warm, arraysPerLine: (after - before) / (lines - warm) }));
+        `,
+      ],
+      env: { ...bunEnv, BUN_JSC_useGC: "0", BUN_GC_TIMER_DISABLE: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    const { lines, arraysPerLine } = JSON.parse(stdout);
+    expect(lines).toBeGreaterThan(5000);
+    expect(arraysPerLine).toBeLessThan(1.5);
+    expect(exitCode).toBe(0);
   });
 });

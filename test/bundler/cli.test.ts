@@ -776,8 +776,69 @@ describe.concurrent("output files", () => {
     });
   });
 
+  // Windows removes ".." before it follows a link.
+  test.skipIf(isWindows).each([
+    ["./a.js --outdir=link/..", null],
+    ["./a.js --outdir=link/.. --no-bundle", null],
+    ["./src/a.js --outdir=link/../src", null],
+    ["./deploy/a.js --outdir=link/..", "deploy/a.js"],
+    ["./a.js --outdir=missing/..", "a.js"],
+  ])('%s is checked where ".." leads', async (args, refused) => {
+    using dir = tempDir("output-files", {
+      "a.js": "h( )",
+      "src/a.js": "h( )",
+      "deploy/a.js": "h( )",
+      "deploy/current": {},
+    });
+    fs.symlinkSync("deploy/current", join(String(dir), "link"));
+    expect(await build(String(dir), args)).toMatchObject(
+      refused
+        ? { stderr: expect.stringContaining(`overwrite input file "${refused}"`), exitCode: 1 }
+        : { stderr: "", exitCode: 0 },
+    );
+    expect(fs.readFileSync(join(String(dir), args.split(" ")[0]), "utf8")).toBe("h( )");
+  });
+
+  test('".." in a linked package does not hide an input that a plugin resolves', async () => {
+    using dir = tempDir("output-files", {
+      "i.ts": `import "p";`,
+      "node_modules": {},
+      "pkg/i.js": "h( )",
+      "pkg/sub": {},
+    });
+    const link = join(String(dir), "node_modules/p");
+    fs.symlinkSync(join(String(dir), "pkg"), link, "junction");
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "i.ts")],
+      outdir: `${link}/sub/..`,
+      throw: false,
+      plugins: [
+        { name: "alias", setup: b => void b.onResolve({ filter: /^p$/ }, () => ({ path: join(link, "i.js") })) },
+      ],
+    });
+    expect(logs.map(it => it.message)).toEqual([expect.stringMatching(/^Refusing to overwrite input file ".*i\.js"/)]);
+    expect(fs.readFileSync(join(link, "i.js"), "utf8")).toBe("h( )");
+  });
+
+  test.each([
+    ["pkg", "node_modules/p", "--outdir=pkg"],
+    ["node_modules/p", "pkg", "--outdir=pkg --preserve-symlinks"],
+  ])("a link from %s to %s does not hide an input from %s", async (link, target, flags) => {
+    using dir = tempDir("output-files", { "node_modules": {}, [`${target}/i.js`]: "h( )" });
+    fs.symlinkSync(join(String(dir), target), join(String(dir), link), "junction");
+    expect(await build(String(dir), `./node_modules/p/i.js ${flags}`)).toMatchObject({
+      stderr: expect.stringContaining(`overwrite input file "node_modules/p/i.js"`),
+      exitCode: 1,
+    });
+    expect(fs.readFileSync(join(String(dir), target, "i.js"), "utf8")).toBe("h( )");
+  });
+
   test.each([
     ["m.ts m.js --loader=.js:copy --outdir=out", `have different contents: "m.js"`],
+    ["m.js m.js.map --loader=.map:copy --sourcemap=external --outdir=out", `have different contents: "m.js.map"`],
+    ["m.js m.js.map --loader=.map:copy --sourcemap=inline --outdir=out", null],
+    ["m.js m.js.jsc --loader=.jsc:copy --bytecode --outdir=out", `have different contents: "m.js.jsc"`],
+    ["m.js m.js.jsc --loader=.jsc:copy --outdir=out", null],
     ["a/x.txt b/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", `have different contents: "x.txt"`],
     ["a/x.txt c/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", null],
     ["a/x.txt m.ts --loader=.txt:copy --entry-naming=[name].[ext] --outdir=b", `overwrite input file "b/x.txt"`],
@@ -787,6 +848,8 @@ describe.concurrent("output files", () => {
     const inputs = {
       "m.ts": `import x from "./b/x.txt" with { type: "text" }; f(x)`,
       "m.js": "g()",
+      "m.js.map": "map",
+      "m.js.jsc": "bytecode",
       "n.ts": "",
       "a/x.txt": "a",
       "b/x.txt": "b",
@@ -799,6 +862,31 @@ describe.concurrent("output files", () => {
     );
     const read = (file: string) => fs.readFileSync(join(String(dir), file), "utf8");
     expect(Object.keys(inputs).map(read)).toEqual(Object.values(inputs));
+  });
+
+  test.each([
+    ["new", false, "(Overwriting|Refusing to overwrite)", null],
+    ["longer", false, "(Overwriting|Refusing to overwrite)", null],
+    ["new", true, "Refusing to overwrite", "old"],
+    ["old", false, null, "old"],
+    ["old", true, null, "old"],
+  ])("a plugin's copy with %s contents lands on its own path (also text: %p)", async (contents, isText, log, after) => {
+    using dir = tempDir("output-files", {
+      "e.js": `import "./x.svg"; ${isText ? `import text from "./x.svg" with { type: "text" }; f(text);` : ""}`,
+      "x.svg": "old",
+    });
+    const load: Bun.OnLoadCallback = args => (args.with.type === "text" ? undefined : { contents, loader: "copy" });
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "e.js")],
+      outdir: String(dir),
+      naming: { entry: "out.js", asset: "[name].[ext]" },
+      throw: false,
+      plugins: [{ name: "svg", setup: b => void b.onLoad({ filter: /\.svg$/ }, load) }],
+    });
+    expect(logs.map(it => it.message)).toEqual(
+      log ? expect.arrayContaining([expect.stringMatching(new RegExp(`^${log} input file ".*x\\.svg"`))]) : [],
+    );
+    if (after) expect(fs.readFileSync(join(String(dir), "x.svg"), "utf8")).toBe(after);
   });
 
   test("--no-bundle names the inputs of the outputs that share a path", async () => {

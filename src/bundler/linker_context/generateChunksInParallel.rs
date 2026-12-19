@@ -1476,6 +1476,19 @@ fn check_paths_of_copies(
     let mut output_file_map = StringHashMap::<Option<&options::OutputFile>>::default();
     for chunk in chunks {
         output_file_map.put(&canonical(&chunk.final_rel_path), None);
+        // An executable stores the source map and bytecode with the chunk, not under a path of their own.
+        if c.options.compile_mode.is_executable() {
+            continue;
+        }
+        // "a.js" also writes "a.js.map" and "a.js.jsc".
+        let has_map = chunk.content.sourcemap(&c.options).has_external_files();
+        let has_bytecode = c.options.generate_bytecode_cache && c.chunk_gets_bytecode(chunk);
+        for (exists, extension) in [(has_map, ".map"), (has_bytecode, BYTECODE_EXTENSION)] {
+            if exists {
+                let path = [&chunk.final_rel_path[..], extension.as_bytes()].concat();
+                output_file_map.put(&canonical(&path), None);
+            }
+        }
     }
     let mut result = Ok(());
     for file in assets {
@@ -1511,16 +1524,24 @@ fn check_overwritten_inputs(
     let Some(dir) = c.destination_dir(chunks) else {
         return Ok(());
     };
+    let resolved_dir: &[u8] = &crate::overwrite::resolve_output_dir(dir);
     let is_inlined = c.options.compile_mode.is_standalone_html();
     let chunks = (chunks.iter())
         .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
         .map(|chunk| &*chunk.final_rel_path);
-    // A copy that lands on its own path is written back unchanged.
+    let is_loaded_by_plugin = |index: u32| {
+        c.parse_graph().input_files.items_flags()[index as usize]
+            .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
+    };
+    // A copy that lands on its own path is written back unchanged, unless a plugin changed it.
     let copies = (c.graph.additional_output_files.iter())
         .filter(|file| file.loader == Loader::Copy && !is_inlined)
         .filter(|file| {
-            let dest = bun_paths::Path::resolve(&[bun_core::top_level_dir(), dir, &file.dest_path]);
+            let dest = bun_paths::Path::resolve(&[resolved_dir, &file.dest_path]);
             !crate::overwrite::is_same_file(&dest, &file.src_path)
+                || ((file.source_index.unwrap())
+                    .is_some_and(|index| is_loaded_by_plugin(index.get()))
+                    && !crate::overwrite::has_contents(&dest, file.value.as_slice()))
         })
         .map(|file| &*file.dest_path);
     let outputs = &mut chunks.chain(copies);
@@ -1531,8 +1552,7 @@ fn check_overwritten_inputs(
         let is_stub = c.css_source_index(index.get()).is_some();
         (path.is_file() && !is_in_memory && !is_stub).then_some(crate::overwrite::Input {
             path: path.text,
-            is_loaded_by_plugin: c.parse_graph().input_files.items_flags()[index.get() as usize]
-                .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
+            is_loaded_by_plugin: is_loaded_by_plugin(index.get()),
         })
     });
     // Other assets are left out: one that lands on its own path is written back unchanged.

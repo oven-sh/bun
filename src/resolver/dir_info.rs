@@ -189,6 +189,14 @@ impl DirInfo {
 
 bun_alloc::bss_singleton! { pub(crate) fn hash_map_instance() -> &'static HashMap }
 
+/// `dir` without the symlinks that a resolver has seen in it.
+pub fn cached_real_path(dir: &[u8]) -> &[u8] {
+    match hash_map_instance().get(dir) {
+        Some(info) if !info.abs_real_path.is_empty() => info.abs_real_path,
+        _ => dir,
+    }
+}
+
 bitflags::bitflags! {
     #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
     pub struct Flags: u8 {

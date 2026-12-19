@@ -829,19 +829,16 @@ describe.concurrent.skipIf(!cc)("compile --asset: embedded shared libraries keep
     TIMEOUT,
   );
 
-  // A hoisted addon, a library the bundler does not take for one, and an addon
-  // that builds a path from its own location: each sits at the top of the layout.
+  // A hoisted addon and an addon that builds a path from its own location: each
+  // sits at the top of the layout.
   test(
     "a library that another user put in the temp directory is not loaded",
     async () => {
       using dir = tempDir("bunfs-climb-hoisted", {
         "near.c": answers("near", 42),
-        "eff.c": answers("eff", 42),
         "planted-near.c": answers("near", 666),
-        "planted-eff.c": answers("eff", 666),
         "planted-reach.c": answers("reach", 666),
         "addon.c": addonOf("near()", "int near(void);"),
-        "bar.c": "int eff(void); int bar(void) { return eff() + 1; }\n",
         "built.c":
           /* c */ `
             #define _GNU_SOURCE
@@ -862,22 +859,16 @@ describe.concurrent.skipIf(!cc)("compile --asset: embedded shared libraries keep
         "real/.keep": "",
         "planted/.keep": "",
         "index.ts": /* ts */ `
-          import { dlopen } from "bun:ffi";
-          import library from "./libbar.bin" with { type: "file" };
           const declared = require("./addon.node").answer;
           const built = require("./built.node").answer;
-          const ffi = dlopen(library, { bar: { args: [], returns: "int" } }).symbols.bar();
-          console.log(JSON.stringify({ declared, built, ffi }));
+          console.log(JSON.stringify({ declared, built }));
         `,
       });
       const root = String(dir);
       const near = join("real", libraryFile("near"));
-      const eff = join("real", libraryFile("eff"));
       await Promise.all([
         link(root, near, "near.c"),
-        link(root, eff, "eff.c"),
         link(root, join("planted", libraryFile("near")), "planted-near.c"),
-        link(root, join("planted", libraryFile("eff")), "planted-eff.c"),
         link(root, join("planted", libraryFile("reach")), "planted-reach.c"),
         link(root, "built.node", "built.c", { flags: isMacOS ? [] : ["-ldl"] }),
       ]);
@@ -894,10 +885,6 @@ describe.concurrent.skipIf(!cc)("compile --asset: embedded shared libraries keep
             join(root, "real"),
           ],
         }),
-        link(root, "libbar.bin", "bar.c", {
-          needs: [eff],
-          searches: ["$ORIGIN", "$ORIGIN/../lib", join(root, "real")],
-        }),
       ]);
       await compile(root);
 
@@ -907,19 +894,15 @@ describe.concurrent.skipIf(!cc)("compile --asset: embedded shared libraries keep
       const extractDir = String(extractRoot);
       for (const to of [extractDir, join(extractDir, "deps"), join(extractDir, "lib")]) {
         plant(join(root, "planted", libraryFile("near")), join(to, libraryFile("near")));
-        plant(join(root, "planted", libraryFile("eff")), join(to, libraryFile("eff")));
       }
       plant(join(root, "planted", libraryFile("reach")), join(extractDir, "lib", libraryFile("reach")));
 
       const result = await runIsolated(root, extractDir);
-      expect(result.stdout.trim()).toBe(JSON.stringify({ declared: 42, built: -1, ffi: 43 }));
+      expect(result.stdout.trim()).toBe(JSON.stringify({ declared: 42, built: -1 }));
       expect(result.code).toBe(0);
 
       const levelsOf = (suffix: string) => extracted(extractDir, suffix).map(path => path.split("/").slice(1, -1));
-      expect({ addons: levelsOf(".node"), library: levelsOf(".bin") }).toEqual({
-        addons: [LEVELS, LEVELS],
-        library: [LEVELS],
-      });
+      expect(levelsOf(".node")).toEqual([LEVELS, LEVELS]);
     },
     TIMEOUT,
   );

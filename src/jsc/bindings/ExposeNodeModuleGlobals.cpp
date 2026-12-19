@@ -117,7 +117,6 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__setUpClusterWorker(Zig::GlobalObjec
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    globalObject->processObject()->holdChannelEvents();
     JSC::JSValue isPrimary = Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalClusterIsPrimary);
     if (!scope.exception()) [[likely]] {
         JSC::JSValue loadChild = isPrimary.get(globalObject, JSC::Identifier::fromString(vm, "loadChild"_s));
@@ -130,7 +129,10 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__setUpClusterWorker(Zig::GlobalObjec
         CLEAR_IF_EXCEPTION(scope);
         Bun__reportError(globalObject, JSC::JSValue::encode(exception));
     }
-    return Bun__shouldIgnoreOneDisconnectEventListener(globalObject);
+    bool isSetUp = Bun__shouldIgnoreOneDisconnectEventListener(globalObject);
+    if (isSetUp)
+        globalObject->processObject()->holdChannelEvents();
+    return isSetUp;
 }
 
 extern "C" JSC::EncodedJSValue Bun__Process__getExecArgv(JSC::JSGlobalObject*);

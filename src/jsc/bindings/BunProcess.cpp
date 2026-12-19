@@ -207,13 +207,12 @@ extern "C" void Bun__closeChildIPC(JSGlobalObject*);
 extern "C" bool Bun__GlobalObject__connectedIPC(JSGlobalObject*);
 extern "C" bool Bun__GlobalObject__hasIPC(JSGlobalObject*);
 extern "C" void Bun__ensureProcessIPCInitialized(JSGlobalObject*);
-extern "C" void Bun__releaseChannelReads(JSGlobalObject*);
 extern "C" void Bun__deliverHeldIPCMessage(JSGlobalObject*, EncodedJSValue, EncodedJSValue);
 extern "C" const char* Bun__githubURL;
 extern "C" const char* Bun__sqlite3_version();
 extern "C" const char* Bun__typescript_version();
 
-extern "C" bool Process__emitDisconnectEvent(Zig::GlobalObject* global);
+extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global);
 extern "C" void Process__emitErrorEvent(Zig::GlobalObject* global, EncodedJSValue value);
 
 static Process* getProcessObject(JSC::JSGlobalObject* lexicalGlobalObject, JSValue thisValue);
@@ -1696,10 +1695,12 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
             }
             auto totalListenerCount = messageListenerCount + disconnectListenerCount;
             if (isAdded) {
-                if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 1) {
-                    JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
-                    Bun__refChannelUnlessOverridden(global);
+                if (Bun__GlobalObject__hasIPC(global)) {
+                    if (totalListenerCount == 1) {
+                        JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
+                        Bun__refChannelUnlessOverridden(global);
+                    }
+                    // Past the first listener only a worker that was set up ahead of the program still holds something.
                     global->processObject()->releaseChannelEvents();
                 }
             } else {
@@ -6189,26 +6190,18 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
     }
 }
 
-// Returns whether the listeners heard it.
-extern "C" bool Process__emitDisconnectEvent(Zig::GlobalObject* global)
+extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
 {
     auto* process = global->processObject();
+    // The set-up of a worker listens for it, to exit a worker that lost its primary.
+    if (!Bun__shouldIgnoreOneDisconnectEventListener(global) && process->holdDisconnect())
+        return;
     auto& vm = JSC::getVM(global);
     auto ident = Identifier::fromString(vm, "disconnect"_s);
-    if (process->holdDisconnect()) {
-        // The listener of a worker's set-up exits a worker that lost its primary, so it hears of the end now.
-        // It is a `once`: the first listener of the program hears it again, after the messages that wait for it.
-        bool onlySetUpListens = Bun__shouldIgnoreOneDisconnectEventListener(global)
-            && process->wrapped().listenerCount(ident) == 1
-            && !process->wrapped().hasEventListeners(vm.propertyNames->message);
-        if (!onlySetUpListens)
-            return false;
-    }
     if (process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;
         process->wrapped().emit(ident, args);
     }
-    return true;
 }
 
 void Process::openChannelOfClusterWorker(Zig::GlobalObject* global)
@@ -6218,7 +6211,6 @@ void Process::openChannelOfClusterWorker(Zig::GlobalObject* global)
         return;
     m_holdsChannelEvents = true;
     JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
-    JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__releaseChannelReads>(global);
 }
 
 bool Process::holdMessage(JSValue message, JSValue fd)
@@ -6239,12 +6231,31 @@ extern "C" bool Process__holdMessage(Zig::GlobalObject* global, EncodedJSValue m
     return global->processObject()->holdMessage(JSValue::decode(message), JSValue::decode(fd));
 }
 
+bool Process::holdRequestOfPrimary(JSValue message)
+{
+    if (!m_holdsChannelEvents) [[likely]]
+        return false;
+    Locker locker { cellLock() };
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, jsNull()) });
+    return true;
+}
+
+extern "C" bool Process__holdRequestOfPrimary(Zig::GlobalObject* global, EncodedJSValue message)
+{
+    return global->processObject()->holdRequestOfPrimary(JSValue::decode(message));
+}
+
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__Process__releaseChannelEvents(Zig::GlobalObject* global)
+{
+    global->processObject()->releaseChannelEvents();
+}
+
 // One event a task, so that ticks and microtasks run between them as they do between the messages of a read.
 void Process::releaseChannelEvents()
 {
     if (!m_holdsChannelEvents) [[likely]]
         return;
-    JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__releaseChannelReads>(defaultGlobalObject(wrapped().scriptExecutionContext()->globalObject()));
     wrapped().scriptExecutionContext()->postTask([](ScriptExecutionContext& context) {
         auto* global = defaultGlobalObject(context.globalObject());
         auto* process = global->processObject();

@@ -5186,6 +5186,7 @@ JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
 extern "C" bool Bun__VM__entryEvaluationStarted(void*);
 extern "C" BunString Bun__VM__entryRootKey(void*);
 extern "C" void Bun__VM__noteEntryEvaluationStarted(void*);
+extern "C" bool Bun__VM__releaseClusterWorker(void*);
 extern "C" bool Bun__isMainThreadVM();
 
 // A module body is about to run. That means "the entry's graph is linked and executing" only if it is
@@ -5206,7 +5207,7 @@ static void noteModuleEvaluation(Zig::GlobalObject* globalObject, JSModuleLoader
     if (!cyclic || cyclic->status() < JSC::CyclicModuleRecord::Status::Evaluating)
         return;
     Bun__VM__noteEntryEvaluationStarted(bunVM);
-    if (Bun__isMainThreadVM())
+    if (Bun__isMainThreadVM() && !Bun__VM__releaseClusterWorker(bunVM))
         globalObject->processObject()->openChannelOfClusterWorker(globalObject);
 }
 

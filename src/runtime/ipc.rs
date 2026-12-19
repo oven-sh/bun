@@ -1728,25 +1728,6 @@ impl SendQueue {
         self.socket_is_open().then(|| self.socket.get())
     }
 
-    /// Writes still go out while nothing is read.
-    pub(crate) fn set_reads_paused(&self, paused: bool) {
-        if !self.socket_is_open() {
-            return;
-        }
-        #[cfg(not(windows))]
-        if paused {
-            self.socket.get().pause_stream();
-        } else {
-            self.socket.get().resume_stream();
-        }
-        #[cfg(windows)]
-        if paused {
-            self.windows.reader.pause();
-        } else {
-            let _ = self.windows.reader.unpause();
-        }
-    }
-
     #[cfg(windows)]
     pub(crate) fn parent_pid(&self) -> u32 {
         self.windows.parent.get().map_or(0, |&(pid, _)| pid)

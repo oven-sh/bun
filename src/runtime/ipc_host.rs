@@ -7,7 +7,6 @@ use crate::ipc::{
     self as IPC, DecodedIPCMessage, Handle, IsInternal, SendQueue, SerializeAndSendResult,
 };
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::virtual_machine::ClusterWorker;
 use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult};
 use bun_ptr::Attached;
 
@@ -35,12 +34,7 @@ pub(crate) fn emit_process_error_event<'a>(cx: &mut JsScope<'a>, error: JsLocal<
 }
 
 pub(crate) fn emit_process_disconnect_event(cx: &mut JsScope<'_>) {
-    if Process__emitDisconnectEvent(cx.global()) {
-        // The `once` listener of a worker's set-up has run.
-        (cx.global().bun_vm())
-            .channel_ref_should_ignore_one_disconnect_event_listener
-            .set(false);
-    }
+    Process__emitDisconnectEvent(cx.global());
 }
 
 fn do_send_err(
@@ -348,7 +342,7 @@ pub(crate) fn send<'a>(
 // mutating VM/process state through it is interior mutation invisible to Rust.
 unsafe extern "C" {
     safe fn Process__emitMessageEvent(global: &JSGlobalObject, value: JSValue, handle: JSValue);
-    safe fn Process__emitDisconnectEvent(global: &JSGlobalObject) -> bool;
+    safe fn Process__emitDisconnectEvent(global: &JSGlobalObject);
 }
 
 /// Child-side IPC channel: the send queue for the inherited channel fd.
@@ -461,26 +455,10 @@ pub(crate) fn get_ipc_instance(
 
     let instance: &'static IPCInstance = Box::leak(Box::new(IPCInstance { data }));
     CHANNEL.set(Some(instance));
-    if vm.cluster_worker.get() == ClusterWorker::HoldsReads {
-        instance.data().set_reads_paused(true);
-    }
 
     instance.data().write_version_packet(vm.global());
 
     Some(instance)
-}
-
-/// The entry point of a cluster worker starts to evaluate, or the program listens on the channel.
-// HOST_EXPORT(Bun__releaseChannelReads, c)
-pub(crate) fn release_channel_reads(global: &JSGlobalObject) {
-    let vm = global.bun_vm();
-    if vm.cluster_worker.get() != ClusterWorker::HoldsReads {
-        return;
-    }
-    vm.cluster_worker.set(ClusterWorker::Running);
-    if let Some(instance) = CHANNEL.get() {
-        instance.data().set_reads_paused(false);
-    }
 }
 
 // HOST_EXPORT(Bun__GlobalObject__connectedIPC, c)
@@ -509,6 +487,13 @@ pub(crate) fn ensure_process_ipc_initialized(global: &JSGlobalObject) {
 pub(crate) fn deliver_held_ipc_message(global: &JSGlobalObject, message: JSValue, fd: JSValue) {
     crate::dispatch::fold(if fd.is_undefined() {
         IPCInstance::handle_ipc_message(&DecodedIPCMessage::Data(message), fd)
+    } else if fd.is_null() {
+        let _entered = global.bun_vm().enter_event_loop_scope();
+        crate::node::node_cluster_binding::deliver_internal_message_child(
+            global,
+            message,
+            JSValue::NULL,
+        )
     } else {
         IPC::deliver_held_handle(global, message, fd)
     });

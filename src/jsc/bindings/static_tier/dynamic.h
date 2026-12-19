@@ -57,7 +57,7 @@ enum { ON_GET, ON_SET, ON_HAS, ON_DELETE, ON_KEY, ON_REFUSE, ON_INSTANCEOF, HOOK
 typedef struct Realm {
   R throwing, thrown, private_names, source, empty_shape, undefined, object, array, string, number, boolean, symbol, bigint, has_instance;
   Key length_key, prototype_key, constructor_key, has_instance_key, get_trap_key;
-  Key iterator_key, far_key, bound_key;
+  Key iterator_key, far_key, bound_key, stack_key;
   R guards;
   R hooks[HOOKS];
 } Realm;
@@ -1460,8 +1460,10 @@ INLINE B read_descriptor(Descriptor* d, V from, P fields) {
   return d->present < GIVES_GET || (!(d->present & (+READ_ONLY | GIVES_VALUE)) && (!d->get || is_function(d->get)) && (!d->set || is_function(d->set)));
 }
 // Fills in what it leaves as it is. False if the change needs a check.
-INLINE B complete_descriptor(Descriptor* d, P o, i64 at) {
-  if (at < 0) return true;
+INLINE B complete_descriptor(Descriptor* d, P o, Key key, i64 at) {
+  // An error has a `stack` before its shape does, which is unlisted and has no other attributes.
+  constexpr u32 all_else = +READ_ONLY | PERMANENT | GIVES_VALUE;
+  if (at < 0) return LIKELY(key != REALM->stack_key) || (d->present & all_else) == all_else;
   u32 old = PROPERTIES(shape_of(o))[at].flags;
   if (old & (PERMANENT | ACCESSOR | +LAZY)) return false;
   if (!(d->present & GIVES_VALUE)) d->value = SLOT(body_of(o), at);
@@ -1474,7 +1476,7 @@ static B dyn_define_plainly(P o, V name, V descriptor, P fields) {
   Key key = own_key(name);
   i64 at = TAG(o) == OBJECT_TAG ? find_unless_next(shape_of(o), key) : find_own(o, key);
   Descriptor d;
-  return read_descriptor(&d, descriptor, fields) && complete_descriptor(&d, o, at) && (put_described(o, key, d), true);
+  return read_descriptor(&d, descriptor, fields) && complete_descriptor(&d, o, key, at) && (put_described(o, key, d), true);
 }
 // Object.defineProperties, if nothing can tell that the descriptors are not all read first. Otherwise it does nothing.
 static B dyn_define_all(P o, V all, P fields) {
@@ -1485,7 +1487,7 @@ static B dyn_define_all(P o, V all, P fields) {
   for (u32 n = 0; n < s->count; n++) {
     Key key = keys[n] = PROPERTIES(s)[n].key;
     if (is_last_index(key) || !read_descriptor(&read[n], SLOT((Body*)(all + 4), n), fields)) return false;
-    if (!complete_descriptor(&read[n], o, shape_find(shape_of(o), key))) return false;
+    if (!complete_descriptor(&read[n], o, key, shape_find(shape_of(o), key))) return false;
   }
   for (u32 n = 0; n < s->count; n++) put_described(o, keys[n], read[n]);
   return true;

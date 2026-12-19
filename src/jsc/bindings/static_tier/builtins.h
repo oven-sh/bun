@@ -584,6 +584,8 @@ SHORTCUT(define_property) {
     else if (key && !is_hidden(key) && is_true(x)) flags &= ~(key == parts.writable_key ? READ_ONLY : key == parts.enumerable_key ? UNLISTED : key == parts.configurable_key ? PERMANENT : 0);
   }
   NEED(!is_data || !(flags & ACCESSOR));
+  // See "complete_descriptor".
+  NEED(b != REALM->stack_key || (!(flags & (READ_ONLY | PERMANENT)) && (value || flags & ACCESSOR)));
   return add_property(BODY(a), b, flags & ACCESSOR ? array_of(get, set) : value, flags), a;
 }
 

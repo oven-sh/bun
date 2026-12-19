@@ -2,6 +2,29 @@ import "./closed.js";
 import { attempt, check, fail, one, step, text } from "./support.js";
 
 check("a proxy of an arrow is no constructor", () => typeof Reflect.construct(Object, [], new Proxy(() => one, {})));
+for (const define of [
+  (o, d) => Object.defineProperty(o, "stack", d),
+  (o, d) => Object.defineProperty(o, "stack!".slice(0, -one), d),
+  (o, d) => Object.defineProperties(o, { stack: d }),
+  (o, d) => Reflect.defineProperty(o, "stack", d),
+])
+  for (const d of [
+    { enumerable: true },
+    { value: "mine" },
+    { get: () => "mine" },
+    { writable: true, configurable: true },
+    { value: "mine", writable: true, configurable: true },
+    { value: "mine", writable: false, configurable: false },
+  ])
+    check("defining a stack that has not been read", () =>
+      [new Error("a" + one), new (class extends TypeError {})("b"), {}, new Error("c")]
+        .map(o => {
+          define(o, d);
+          const { writable, enumerable, configurable } = Object.getOwnPropertyDescriptor(o, "stack");
+          return [o.stack?.split("\n")[0], writable, enumerable, configurable];
+        })
+        .join(" "),
+    );
 check("new String of a symbol", () => typeof Reflect.construct(String, [Symbol()]));
 check("a key that is deleted from a proxy in a loop", () => {
   const p = new Proxy({ a: one, b: 2, c: 3 }, {});

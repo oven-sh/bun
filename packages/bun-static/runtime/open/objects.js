@@ -216,7 +216,9 @@ function defineOwn(o, key, d) {
   settleMember(o, key);
   const isLength = $is(o, "array") && key === "length" && $hasOwn(d, "value");
   if (isLength) d.value = convertedLength(d.value);
-  const old = $c_dyn_flags(o, key);
+  const isUnreadStack = key === "stack" && !($state(o) & CLOSED) && lacksStack(o);
+  if (isUnreadStack && !$hasOwn(d, "value") && !isAccessor(d)) captureStack(o);
+  const old = isUnreadStack ? UNLISTED : $c_dyn_flags(o, key);
   const was = $c_dyn_own(o, key);
   if (isTypedIndex(o, key)) {
     if (old < 0) return `Attempting to store out-of-bounds property on a typed array at index: ${key}`;

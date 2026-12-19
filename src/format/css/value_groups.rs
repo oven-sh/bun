@@ -881,7 +881,7 @@ impl<'a> Printer<'a, '_> {
     /// oxfmt prints a map in the arguments of `@include` or of a function as it prints one in a declaration: the
     /// comments above a pair are on lines of their own, and the pair is laid out as if they weren't there. `value` is
     /// what is after the `:` of the pair. Above any other value, and anywhere else in the params of an at-rule, a
-    /// comment stays on the line of the pair if it can.
+    /// comment stays on the line of the pair if it can. The parameters of `@mixin` and `@function` are no arguments.
     fn is_map_in_arguments(
         &self,
         statement: Statement<'_, 'a>,
@@ -889,7 +889,11 @@ impl<'a> Printer<'a, '_> {
         value: Option<ValueRef<'_>>,
     ) -> bool {
         value.is_some_and(|it| it.kind() == ValueKind::ParenGroup)
-            && (at_rule.name == b"include" || self.value_function(statement.values).is_some())
+            && match at_rule.name {
+                b"include" => true,
+                b"mixin" | b"function" => false,
+                _ => self.value_function(statement.values).is_some(),
+            }
     }
 
     /// Prints the comments before the key of `item`, a key-value pair in `list`, the way oxfmt does: as siblings of the

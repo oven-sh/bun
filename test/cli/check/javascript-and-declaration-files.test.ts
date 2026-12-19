@@ -440,6 +440,26 @@ exports.e = (a);
     },
     ["other.js(8,19) TS2307", "other.js(10,19) TS2307", "other.js(11,1) TS2322"],
   ],
+  [
+    "a property whose descriptor takes `writable: false` from another object",
+    {},
+    {
+      "main.js": `const base = { enumerable: true, writable: false };
+function f() {}
+Object.defineProperty(f, "spread", { ...base, value: 1 });
+Object.defineProperty(f, "last", { value: 1, ...base });
+Object.defineProperty(f, "overridden", { value: 1, ...base, writable: true });
+Object.defineProperty(f, "assigned", Object.assign({ value: 1 }, { writable: false }));
+Object.defineProperty(f, "twice", { ...{ ...base }, value: 1 });
+f.spread = 2;
+f.last = 2;
+f.overridden = 2;
+f.assigned = 2;
+f.twice = 2;
+`,
+    },
+    ["main.js(8,3) TS2540", "main.js(9,3) TS2540", "main.js(11,3) TS2540", "main.js(12,3) TS2540"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

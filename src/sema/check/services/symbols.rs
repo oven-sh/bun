@@ -10,8 +10,9 @@ pub(super) enum Key<'p> {
     Symbol(Sym),
     /// The copy `instantiateSymbol` makes of this member for this type's member table.
     Instantiated(Sym, TypeId),
-    /// A property without a binder symbol, as read with this mapper.
-    Property(&'p PropSource<'p>, Atom, MapperId),
+    /// A property without a binder symbol, as read with this mapper. A source that is only a type doesn't say which
+    /// type the property belongs to: the `0` of `[string]` and of `readonly [string]` differ in their flags alone.
+    Property(&'p PropSource<'p>, Atom, MapperId, PropFlags),
     /// `IndexInfo.indexSymbol` of this type's index signature.
     Index(TypeId, (FileId, MemberId)),
     /// `signature.thisParameter` of this function.
@@ -38,6 +39,9 @@ pub(super) struct Entry<'p> {
     pub(super) key: Key<'p>,
     /// The property it was found as, and the mapper to read it with.
     pub(super) prop: Option<(&'p Prop<'p>, MapperId)>,
+    /// `prop` is the one `prop_of` made from the declaration, which doesn't have all the flags of the property that
+    /// the declaring type has: a getter without a setter isn't `READONLY`, nor is a `@readonly` assignment.
+    is_prop_synthesized: bool,
     /// `symbol.name` where it differs from the key's name: for a late-bound member or a type name
     /// that doesn't resolve.
     pub(super) name: Atom,
@@ -75,9 +79,10 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
     ) -> SymbolRef {
         if let Some(&id) = self.symbol_ids.get(&key) {
             if let Some(entry) = self.symbols.get_mut(id.0 as usize)
-                && entry.prop.is_none()
+                && (entry.prop.is_none() || entry.is_prop_synthesized && prop.is_some())
             {
                 entry.prop = prop;
+                entry.is_prop_synthesized = false;
                 entry.info = None;
             }
             return id;
@@ -86,6 +91,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         self.symbols.push(Entry {
             key,
             prop,
+            is_prop_synthesized: false,
             name: Atom::NONE,
             info: None,
             declarations: None,
@@ -128,7 +134,8 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             }
             ref source => {
                 let own = self.c.mapper_of_prop(prop);
-                Key::Property(source, prop.name, self.c.compose(own, mapper))
+                let flags = prop.flags - PropFlags::OF_INHERITANCE;
+                Key::Property(source, prop.name, self.c.compose(own, mapper), flags)
             }
         };
         self.intern_symbol(key, Some((prop, mapper)))
@@ -194,6 +201,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         });
         if let Some(entry) = self.symbols.get_mut(symbol.0 as usize) {
             entry.prop = Some((prop, MapperId::IDENTITY));
+            entry.is_prop_synthesized = true;
             entry.info = None;
         }
         Some((prop, MapperId::IDENTITY))
@@ -299,7 +307,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                     }
                 }
             }
-            Key::Property(source, name, _) => {
+            Key::Property(source, name, ..) => {
                 info.name = match name {
                     Atom::NONE => b"__computed",
                     name => self.typescript_symbol_name(name),
@@ -757,6 +765,29 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
 
     pub fn is_unknown_symbol(&mut self, symbol: SymbolRef) -> bool {
         self.sym_of(symbol) == Some(self.c.files().unknown_symbol)
+    }
+
+    /// `checker.isReadonlySymbol(symbol)` for a symbol that was found as the property of a type. False for any other
+    /// symbol: a declaration alone doesn't give the answer.
+    pub fn is_readonly_symbol(&mut self, symbol: SymbolRef) -> bool {
+        match self.symbols.get(symbol.0 as usize) {
+            Some(&Entry {
+                prop: Some((prop, _)),
+                is_prop_synthesized: false,
+                ..
+            }) => self.c.is_readonly_symbol(prop),
+            _ => false,
+        }
+    }
+
+    /// typescript-go's `symbol.Name` of a property: the name that a type has it under. Unlike `SymbolInfo::name`, the
+    /// name of a `#x` includes the class that declares it, and a property keyed by a symbol isn't named like any
+    /// property keyed by a string.
+    pub fn name_of_property(&mut self, symbol: SymbolRef) -> &'c [u8] {
+        match self.entry(symbol) {
+            Some((_, Some((prop, _)))) if prop.name.is_some() => self.c.atoms().bytes(prop.name),
+            _ => self.symbol_info(symbol).name,
+        }
     }
 
     // ───────────────────────────── members of types ─────────────────────────────

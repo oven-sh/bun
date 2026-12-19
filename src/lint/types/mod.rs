@@ -302,6 +302,8 @@ queries! {
     fn symbol_op(op: SymbolOp, symbol: SymbolRef) -> Option<SymbolRef>;
     fn symbol_table(table: SymbolTable, symbol: SymbolRef) -> &'a [SymbolRef];
     fn is_unknown_symbol(symbol: SymbolRef) -> bool;
+    fn is_readonly_symbol(symbol: SymbolRef) -> bool;
+    fn name_of_property(symbol: SymbolRef) -> &'a [u8];
     fn deprecation_of_symbol(symbol: SymbolRef) -> Option<&'a [u8]>;
 
     // ── signatures ──

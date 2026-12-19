@@ -10,7 +10,10 @@ function systemKnowsLettersOfUnicode17() {
   }
 }
 
-const programs: Record<string, { code: string; output: string; file?: string; runs?: string[]; skip?: boolean }> = {
+const programs: Record<
+  string,
+  { code: string; output: string; file?: string; type?: string; runs?: string[]; skip?: boolean }
+> = {
   "a function in a block of sloppy code": {
     code: `
       console.log(typeof inBlock, typeof inIf, typeof inSwitch);
@@ -183,6 +186,106 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       function g() { if (!Date) { function f() { return 2; } } return f(); }
       console.log(g());`,
     output: "1",
+  },
+  "a function in a block below other statements": {
+    code: `
+      function early() { return typeof f + " " + typeof g + " " + typeof h; }
+      { console.log(early()); label: function f() {} console.log(early()); function g() {} function h() {} console.log(early()); }
+      function leaves(x) {
+        block: { if (x) break block; function inner() {} }
+        return typeof inner;
+      }
+      console.log(leaves(true), leaves(false));`,
+    output:
+      "undefined undefined undefined\nfunction undefined undefined\nfunction function function\nundefined function",
+  },
+  "a function in a block below other statements and a catch parameter of its name": {
+    code: `
+      function outer() { return typeof f; }
+      try { throw 1; } catch (f) { { console.log(outer(), typeof f); function f() {} console.log(outer()); } console.log(typeof f); }`,
+    output: "undefined function\nfunction\nnumber",
+  },
+  "a function in a block below other statements and beside eval": {
+    code: `
+      function outer() { return typeof f; }
+      { console.log(outer(), typeof f); function f() {} eval(""); console.log(outer()); }`,
+    output: "undefined function\nfunction",
+    runs: ["run", "--format=cjs"],
+  },
+  "a labelled function above a block with a function of its name beside eval": {
+    code: `
+      L: function f() { return 1; }
+      console.log(f());
+      { function f() { return 2; } eval(""); }`,
+    output: "1",
+    runs: ["run", "--format=cjs", "--no-bundle --minify"],
+  },
+  "a function in a block beside an unreachable declaration of its name": {
+    code: `
+      var f = 1, g = 2, h = 3;
+      a: { switch (1) { case 1: function f() {} } break a; let f; }
+      b: { switch (1) { case 1: function g() {} } break b; class g {} }
+      c: { switch (1) { case 1: function h() {} } break c; const { x: [h] } = {}; }
+      var i = 4;
+      function dead() { if (false) { { eval(""); function i() {} } let i; } return i; }
+      var j = 5;
+      d: { switch (1) { case 1: function j() {} default: eval(""); } break d; let j; }
+      console.log(typeof f, typeof g, typeof h, typeof dead(), typeof j);`,
+    output: "number number number number number",
+    runs: ["run", "--format=cjs --minify", "--no-bundle --minify-syntax", "--no-bundle --minify"],
+  },
+  "two functions of one name in a block beside eval": {
+    code: `
+      const read = () => typeof f;
+      { function f() {} console.log(read()); function g() {} function f() { return 1; } eval(""); console.log(f()); }
+      function t(h) { { function h() {} function h() { return 2; } eval(""); return h(); } }
+      console.log(t());`,
+    output: "function\n1\n2",
+    runs: ["--format=cjs", "--format=cjs --minify"],
+  },
+  "two functions of one name in a block beside eval, in a file without exports": {
+    file: "entry.js",
+    code: `function t(h) { { function h() {} function h() { return 2; } eval(""); return h(); } } console.log(t());`,
+    output: "2",
+    runs: ["run", "--target=bun", "--format=esm --minify", "--format=iife"],
+  },
+  "two functions of one name in an unreachable switch with eval": {
+    code: `
+      if (false) { switch (1) { case 0: function f() {} function g() {} break; case 1: eval(""); function f() {} } }
+      console.log(typeof f, typeof g);`,
+    output: "undefined undefined",
+    runs: ["run", "--format=cjs", "--format=cjs --minify"],
+  },
+  "a function in a dead switch beside eval": {
+    code: `
+      function test() {
+        if (0) { switch (y) { case 1: function f() {} break; default: eval(""); } }
+        return typeof f;
+      }
+      console.log(test());`,
+    output: "undefined",
+    runs: ["run", "--format=cjs", "--format=cjs --minify"],
+  },
+  "a function in a block named like a parameter of the CommonJS wrapper": {
+    code: `
+      try { throw 1; } catch (module) { { function module() {} } }
+      { function exports() {} }
+      if (true) { function __filename() {} }
+      switch (1) { case 1: function __dirname() {} }
+      console.log(typeof module, typeof exports, typeof __filename, typeof __dirname);`,
+    output: "object object string string",
+    runs: ["run", "--target=bun", "--minify", "--no-bundle --minify"],
+  },
+  "a function in a block named like a parameter of the CommonJS wrapper, in TypeScript": {
+    file: "entry.cts",
+    code: `{ function module() {} function require() { return 1; } } console.log(typeof module, require("node:path").sep.length);`,
+    output: "object 1",
+  },
+  "a function in a block named like a parameter of the CommonJS wrapper, in a CommonJS package": {
+    file: "entry.js",
+    type: "commonjs",
+    code: `{ function module() {} function exports() {} } console.log(typeof module, typeof exports);`,
+    output: "object object",
   },
   "a switch on a variable named like the one that holds its value": {
     file: "entry.cts",
@@ -507,9 +610,9 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
 
 describe.concurrent.each(Object.entries(programs))(
   "%s",
-  (_, { code, output, file = "entry.cjs", runs = ["run", "--target=bun", "--minify"], skip = false }) => {
+  (_, { code, output, file = "entry.cjs", type, runs = ["run", "--target=bun", "--minify"], skip = false }) => {
     test.skipIf(skip).each(runs)("%s", async mode => {
-      using dir = tempDir("language", { [file]: code });
+      using dir = tempDir("language", { [file]: code, "package.json": JSON.stringify({ type }) });
       async function run(...args: string[]) {
         await using proc = Bun.spawn({
           cmd: [bunExe(), ...args],
@@ -522,7 +625,7 @@ describe.concurrent.each(Object.entries(programs))(
         return { stdout: stdout.trim(), stderr, exitCode };
       }
       if (mode !== "run") {
-        const built = await run("build", "--target=bun", mode, file, "--outfile=built.js");
+        const built = await run("build", "--target=bun", ...mode.split(" "), file, "--outfile=built.js");
         expect(built).toMatchObject({ stderr: "", exitCode: 0 });
       }
       expect(await run("run", mode === "run" ? file : "built.js")).toEqual({ stdout: output, stderr: "", exitCode: 0 });

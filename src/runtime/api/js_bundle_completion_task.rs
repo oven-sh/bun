@@ -389,14 +389,8 @@ impl JSBundleCompletionTask {
     ) -> jsc::JsResult<()> {
         let throw_on_error = self.config.throw_on_error;
 
-        let build_result = JSValue::create_empty_object(global_this, 3);
-        match JSValue::create_empty_array(global_this, 0) {
-            Ok(v) => build_result.put(global_this, b"outputs", v),
-            Err(e) => return promise.reject(global_this, Err(e)),
-        };
-        build_result.put(global_this, b"success", JSValue::FALSE);
-        match self.log.to_js_array(global_this) {
-            Ok(v) => build_result.put(global_this, b"logs", v),
+        let build_result = match build_output_for_cli(global_this, &self.log, None) {
+            Ok(v) => v,
             Err(e) => return promise.reject(global_this, Err(e)),
         };
 
@@ -752,16 +746,6 @@ impl JSBundleCompletionTask {
             Err(_) => return self.to_js_error(promise, plugins, global_this),
             Ok(build) => {
                 let output_files = &mut build.output_files;
-                let output_files_js =
-                    match JSValue::create_empty_array(global_this, output_files.len()) {
-                        Ok(v) => v,
-                        Err(e) => return promise.reject(global_this, Err(e)),
-                    };
-                if output_files_js == JSValue::ZERO {
-                    panic!(
-                        "Unexpected pending JavaScript exception in JSBundleCompletionTask.onComplete. This is a bug in Bun."
-                    );
-                }
 
                 // `output_file.to_js()` needs `&mut OutputFile` while the path
                 // computation reads `self.config`. Snapshot the config slices
@@ -771,27 +755,10 @@ impl JSBundleCompletionTask {
                 let dir = self.config.dir.list.clone();
                 let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-                // For each source map, the index of the file that it belongs to.
-                let mut owners: Vec<Option<u32>> = vec![None; output_files.len()];
-                for (i, file) in output_files.iter().enumerate() {
-                    let source_map_index = match file.source_map_index {
-                        u32::MAX => continue,
-                        // Only the executable and the maps after it are left.
-                        _ if self.config.compile.is_some() => i + 1,
-                        index => index as usize,
-                    };
-                    if let Some(owner) = owners.get_mut(source_map_index) {
-                        *owner = Some(i as u32);
-                    }
-                }
-
-                // Scripts index `outputs`, so the maps of stylesheets go last. No owner moves.
-                let (css_maps, others): (Vec<usize>, Vec<usize>) = (0..output_files.len())
-                    .partition(|&i| {
-                        owners[i].is_some_and(|it| output_files[it as usize].loader.is_css())
-                    });
-
-                for (position, i) in (0..).zip(others.into_iter().chain(css_maps)) {
+                // Only the executable and the maps after it are left.
+                let maps_follow_their_file = self.config.compile.is_some();
+                let order = OutputsOrder::of(output_files, maps_follow_their_file);
+                let outputs = outputs_to_js(global_this, order, |i| {
                     let output_file = &mut output_files[i];
                     let path: Box<[u8]> = if !outdir.is_empty() {
                         let parts = [top_level_dir, &dir, &outdir, &output_file.dest_path];
@@ -799,25 +766,12 @@ impl JSBundleCompletionTask {
                     } else {
                         output_file.dest_path.clone()
                     };
-                    let result = output_file.to_js(Some(&path), global_this);
-                    if let Some(owner) = owners[i].filter(|&owner| owner < i as u32) {
-                        let owner = match output_files_js.get_index(global_this, owner) {
-                            Ok(owner) => owner,
-                            Err(e) => return promise.reject(global_this, Err(e)),
-                        };
-                        crate::generated_bindgen::js_bundler::js_BuildArtifact::sourcemap_set_cached(owner, global_this, result);
-                    }
-
-                    if let Err(e) = output_files_js.put_index(global_this, position, result) {
-                        return promise.reject(global_this, Err(e));
-                    }
-                }
-
-                let build_output = JSValue::create_empty_object(global_this, 4);
-                build_output.put(global_this, b"outputs", output_files_js);
-                build_output.put(global_this, b"success", JSValue::TRUE);
-                match self.log.to_js_array(global_this) {
-                    Ok(v) => build_output.put(global_this, b"logs", v),
+                    output_file.to_js(Some(&path), global_this)
+                });
+                let build_output = outputs
+                    .and_then(|outputs| build_output_to_js(global_this, &self.log, Some(outputs)));
+                let build_output = match build_output {
+                    Ok(v) => v,
                     Err(e) => return promise.reject(global_this, Err(e)),
                 };
 
@@ -865,6 +819,90 @@ impl JSBundleCompletionTask {
         }
         Ok(())
     }
+}
+
+// ─── BuildOutput ─────────────────────────────────────────────────────────────
+
+/// Where the output files go in the `outputs` of a BuildOutput.
+struct OutputsOrder {
+    /// For each source map, the index of the file that it belongs to.
+    owners: Vec<Option<u32>>,
+    /// Scripts index `outputs`, so the maps of stylesheets go last. No owner moves.
+    indices: Vec<usize>,
+}
+
+impl OutputsOrder {
+    /// `maps_follow_their_file` is for a list that lost files after its `source_map_index` were set.
+    fn of(output_files: &[OutputFile], maps_follow_their_file: bool) -> Self {
+        let mut owners: Vec<Option<u32>> = vec![None; output_files.len()];
+        for (i, file) in output_files.iter().enumerate() {
+            let source_map_index = match file.source_map_index {
+                u32::MAX => continue,
+                _ if maps_follow_their_file => i + 1,
+                index => index as usize,
+            };
+            if let Some(owner) = owners.get_mut(source_map_index) {
+                *owner = Some(i as u32);
+            }
+        }
+        let (css_maps, mut indices): (Vec<usize>, Vec<usize>) = (0..output_files.len())
+            .partition(|&i| owners[i].is_some_and(|it| output_files[it as usize].loader.is_css()));
+        indices.extend(css_maps);
+        Self { owners, indices }
+    }
+}
+
+/// The `outputs` of a BuildOutput. `artifact` makes the BuildArtifact of the output file at an index.
+fn outputs_to_js(
+    global: &JSGlobalObject,
+    order: OutputsOrder,
+    mut artifact: impl FnMut(usize) -> JSValue,
+) -> jsc::JsResult<JSValue> {
+    let outputs = JSValue::create_empty_array(global, order.indices.len())?;
+    for (position, i) in (0..).zip(order.indices) {
+        let result = artifact(i);
+        if let Some(owner) = order.owners[i].filter(|&owner| owner < i as u32) {
+            let owner = outputs.get_index(global, owner)?;
+            crate::generated_bindgen::js_bundler::js_BuildArtifact::sourcemap_set_cached(
+                owner, global, result,
+            );
+        }
+        outputs.put_index(global, position, result)?;
+    }
+    Ok(outputs)
+}
+
+/// `{ outputs, success, logs }`. A build that failed has no `outputs`.
+fn build_output_to_js(
+    global: &JSGlobalObject,
+    log: &bun_ast::Log,
+    outputs: Option<JSValue>,
+) -> jsc::JsResult<JSValue> {
+    let build_output = JSValue::create_empty_object(global, 4);
+    let success = outputs.is_some();
+    let outputs = match outputs {
+        Some(outputs) => outputs,
+        None => JSValue::create_empty_array(global, 0)?,
+    };
+    build_output.put(global, b"outputs", outputs);
+    build_output.put(global, b"success", JSValue::js_boolean(success));
+    build_output.put(global, b"logs", log.to_js_array(global)?);
+    Ok(build_output)
+}
+
+/// The BuildOutput of a build that keeps its output files, as `bun build` and `bun compile` do. `None`: it failed.
+pub(crate) fn build_output_for_cli(
+    global: &JSGlobalObject,
+    log: &bun_ast::Log,
+    output_files: Option<&[OutputFile]>,
+) -> jsc::JsResult<JSValue> {
+    let outputs = output_files.map(|output_files| {
+        outputs_to_js(global, OutputsOrder::of(output_files, false), |i| {
+            let output_file = &output_files[i];
+            output_file.to_js_copy(Some(&output_file.dest_path), global)
+        })
+    });
+    build_output_to_js(global, log, outputs.transpose()?)
 }
 
 // ─── C++ FFI ─────────────────────────────────────────────────────────────────

@@ -39,70 +39,82 @@ fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType) -> Blob {
 /// `bun_bundler` crate (the base `bun_bundler` crate has no JSC dep).
 pub(crate) trait OutputFileJsc {
     fn to_js(&mut self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue;
+    /// `to_js` for a file that is still to be written: the artifact gets a copy of the bytes.
+    fn to_js_copy(&self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue;
     fn to_blob(&mut self) -> Result<Blob, crate::Error>;
+}
+
+/// The BuildArtifact of `file`, whose bytes are those of `value`.
+fn artifact_to_js(
+    file: &OutputFile,
+    value: OutputFileValue,
+    owned_pathname: Option<&[u8]>,
+    global_object: &JSGlobalObject,
+) -> JSValue {
+    let mime_hint: &[u8] = owned_pathname.unwrap_or(b"");
+    let mime = file.loader.to_mime_type(&[mime_hint]);
+
+    match value {
+        OutputFileValue::Saved(_) | OutputFileValue::Copy => {
+            let path_to_use: &[u8] = owned_pathname.unwrap_or(&file.src_path);
+
+            let file_blob = match BlobStore::init_file(
+                PathOrFileDescriptor::Path(PathLike::owned(path_to_use.to_vec())),
+                Some(mime),
+            ) {
+                Ok(b) => b,
+                Err(err) => Output::panic(format_args!(
+                    "error: Unable to create file blob: \"{}\"",
+                    err.name()
+                )),
+            };
+
+            BuildArtifact {
+                blob: Blob::init_with_store(file_blob),
+                hash: file.hash,
+                loader: file.input_loader,
+                output_kind: file.output_kind,
+                path: Box::<[u8]>::from(path_to_use),
+            }
+            .to_js(global_object)
+        }
+        OutputFileValue::Buffer { bytes } => {
+            let blob = init_blob_with_mime(bytes, mime);
+
+            let path: Box<[u8]> = match owned_pathname {
+                Some(p) => Box::from(p),
+                None => Box::from(&*file.src_path),
+            };
+
+            BuildArtifact {
+                blob,
+                hash: file.hash,
+                loader: file.input_loader,
+                output_kind: file.output_kind,
+                path,
+            }
+            .to_js(global_object)
+        }
+        OutputFileValue::Noop => JSValue::UNDEFINED,
+    }
 }
 
 impl OutputFileJsc for OutputFile {
     fn to_js(&mut self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue {
-        // Taking the value out up-front avoids the borrowck conflict between
-        // `&mut self.value` (match scrutinee) and `self.{hash,loader,...}`
-        // reads inside the arms.
-        let value = core::mem::replace(
-            &mut self.value,
-            OutputFileValue::Buffer {
-                bytes: Box::default(),
-            },
-        );
+        let value = match self.value {
+            OutputFileValue::Noop => OutputFileValue::Noop,
+            _ => core::mem::replace(
+                &mut self.value,
+                OutputFileValue::Buffer {
+                    bytes: Box::default(),
+                },
+            ),
+        };
+        artifact_to_js(self, value, owned_pathname, global_object)
+    }
 
-        let mime_hint: &[u8] = owned_pathname.unwrap_or(b"");
-        let mime = self.loader.to_mime_type(&[mime_hint]);
-
-        match value {
-            OutputFileValue::Saved(_) | OutputFileValue::Copy => {
-                let path_to_use: &[u8] = owned_pathname.unwrap_or(&self.src_path);
-
-                let file_blob = match BlobStore::init_file(
-                    PathOrFileDescriptor::Path(PathLike::owned(path_to_use.to_vec())),
-                    Some(mime),
-                ) {
-                    Ok(b) => b,
-                    Err(err) => Output::panic(format_args!(
-                        "error: Unable to create file blob: \"{}\"",
-                        err.name()
-                    )),
-                };
-
-                BuildArtifact {
-                    blob: Blob::init_with_store(file_blob),
-                    hash: self.hash,
-                    loader: self.input_loader,
-                    output_kind: self.output_kind,
-                    path: Box::<[u8]>::from(path_to_use),
-                }
-                .to_js(global_object)
-            }
-            OutputFileValue::Buffer { bytes } => {
-                let blob = init_blob_with_mime(bytes, mime);
-
-                let path: Box<[u8]> = match owned_pathname {
-                    Some(p) => Box::from(p),
-                    None => Box::from(&*self.src_path),
-                };
-
-                BuildArtifact {
-                    blob,
-                    hash: self.hash,
-                    loader: self.input_loader,
-                    output_kind: self.output_kind,
-                    path,
-                }
-                .to_js(global_object)
-            }
-            OutputFileValue::Noop => {
-                self.value = OutputFileValue::Noop;
-                JSValue::UNDEFINED
-            }
-        }
+    fn to_js_copy(&self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue {
+        artifact_to_js(self, self.value.clone(), owned_pathname, global_object)
     }
 
     fn to_blob(&mut self) -> Result<Blob, crate::Error> {

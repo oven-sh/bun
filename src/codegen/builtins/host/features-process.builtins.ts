@@ -75,6 +75,7 @@ export default b.declarations(
       "Bindgen",
       "node_cluster_binding.bind.ts",
       "channelIgnoreOneDisconnectEventListener",
+      "countRef",
       "onInternalMessageChild",
       "onInternalMessagePrimary",
       "setRef",

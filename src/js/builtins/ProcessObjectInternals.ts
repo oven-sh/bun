@@ -796,9 +796,18 @@ export function windowsEnv(
 export function getChannel() {
   const EventEmitter = require("node:events");
   const setRef = $bindgen("node_cluster_binding.bind.ts", "setRef");
+  const countRef = $bindgen("node_cluster_binding.bind.ts", "countRef");
   return new (class Control extends EventEmitter {
     constructor() {
       super();
+    }
+
+    refCounted() {
+      countRef(true);
+    }
+
+    unrefCounted() {
+      countRef(false);
     }
 
     ref() {

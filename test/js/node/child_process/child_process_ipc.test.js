@@ -341,3 +341,71 @@ test.concurrent("no message waits in a cluster worker that never loads node:clus
   await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/primary.cjs`], env: bunEnv, stderr: "pipe" });
   expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["heard\n", "", 0]);
 });
+
+test.concurrent.each([
+  ["ref", "unref"],
+  ["refCounted", "unrefCounted"],
+])("child.channel.%s() keeps the parent alive until %s()", async (ref, unref) => {
+  using dir = tempDir("ipc-channel-ref", { "child.cjs": `process.on("message", () => {}).send("hello");` });
+  const script = `
+    const child = require("child_process").fork(${JSON.stringify(`${dir}/child.cjs`)}, { execArgv: [] });
+    child.channel.${ref}();
+    child.unref();
+    child.on("message", message => {
+      console.log(message);
+      child.channel.${unref}();
+    });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["hello\n", "", 0]);
+});
+
+test.concurrent("process.channel.refCounted() and unrefCounted() count together with the listeners", async () => {
+  using dir = tempDir("ipc-channel-ref", {
+    "child.cjs": `
+      process.on("message", code => {
+        process.exitCode = code;
+        process.channel.unrefCounted();
+      });
+      process.channel.unrefCounted();
+      process.channel.refCounted();
+      process.send("ready");`,
+  });
+  const child = fork(`${dir}/child.cjs`, { env: bunEnv });
+  child.on("message", () => child.send(7));
+  expect(await once(child, "exit")).toEqual([7, null]);
+});
+
+test.concurrent("a listener gets messages after process.channel.unrefCounted()", async () => {
+  using dir = tempDir("ipc-channel-ref", {
+    "child.cjs": `
+      const keepAlive = setTimeout(() => {}, 60_000);
+      process.channel.unrefCounted();
+      process.on("message", code => {
+        process.exitCode = code;
+        clearTimeout(keepAlive);
+      });`,
+  });
+  const child = fork(`${dir}/child.cjs`, { env: bunEnv });
+  child.send(7);
+  expect(await once(child, "exit")).toEqual([7, null]);
+});
+
+test.concurrent.each(["", `require("cluster");`])("a cluster worker starts with two references: %s", async first => {
+  using dir = tempDir("ipc-channel-ref", {
+    "primary.cjs": `
+      const cluster = require("cluster");
+      cluster.setupPrimary({ exec: __dirname + "/worker.cjs" });
+      const worker = cluster.fork().on("message", message => worker.send(message));`,
+    "worker.cjs": `
+      ${first}
+      process.on("message", message => {
+        console.log(message);
+        process.channel.unrefCounted();
+        if (message === 1) process.send(2);
+      });
+      process.channel.unrefCounted();
+      process.send(1);`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/primary.cjs`], env: bunEnv, stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["1\n2\n", "", 0]);
+});

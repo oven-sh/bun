@@ -495,10 +495,17 @@ pub(crate) fn get_ipc_instance(
 
     let instance: &'static IPCInstance = Box::leak(Box::new(IPCInstance { data }));
     CHANNEL.set(Some(instance));
+    if vm.channel_counted_refs.get() > 0 {
+        crate::node::node_cluster_binding::update_channel_ref(vm, true);
+    }
 
     instance.data().write_version_packet(vm.global());
 
     Some(instance)
+}
+
+pub(crate) fn was_channel_opened() -> bool {
+    CHANNEL.get().is_some()
 }
 
 // HOST_EXPORT(Bun__GlobalObject__connectedIPC, c)

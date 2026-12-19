@@ -1204,6 +1204,7 @@ class ChildProcess extends EventEmitter {
   #handle: $Bindgen.Subprocess | null | undefined;
   #processWrap: any;
   #hasRef = true;
+  #channelHasRef = false;
   #isHandleClosed = false;
   #closesNeeded = 1;
   #closesGot = 0;
@@ -1501,9 +1502,9 @@ class ChildProcess extends EventEmitter {
             return 0;
           },
         },
-        (hasRef: boolean) => (hasRef ? handle.ref() : handle.unref()),
+        (hasRef: boolean) => this.#setRefs(hasRef, this.#channelHasRef),
         () => {
-          handle.unref();
+          this.#setRefs(false, this.#channelHasRef);
           this.#isHandleClosed = true;
         },
       );
@@ -1659,7 +1660,7 @@ class ChildProcess extends EventEmitter {
       if (has_ipc) {
         this.send = this.#send;
         this.disconnect = this.#disconnect;
-        this.channel = new Control();
+        this.channel = new Control(hasRef => this.#setRefs(this.#hasRef, hasRef && this.connected));
         Object.defineProperty(this, "_channel", {
           __proto__: null,
           get() {
@@ -1881,6 +1882,7 @@ class ChildProcess extends EventEmitter {
       return;
     }
     $assert(!this.connected);
+    if (this.#channelHasRef) this.#setRefs(this.#hasRef, false);
     this.#pendingMessages = undefined;
     process.nextTick(() => this.emit("disconnect"));
     process.nextTick(() => this.#maybeClose());
@@ -1932,15 +1934,23 @@ class ChildProcess extends EventEmitter {
     }
   }
 
+  // A Subprocess has one hold on the event loop, for the process and its channel.
+  #setRefs(hasRef: boolean, channelHasRef: boolean) {
+    this.#hasRef = hasRef;
+    this.#channelHasRef = channelHasRef;
+    if (hasRef || channelHasRef) this.#handle?.ref();
+    else this.#handle?.unref();
+  }
+
   ref() {
-    this.#hasRef = true;
-    (this.#processWrap ?? this.#handle)?.ref();
+    if (this.#processWrap) this.#processWrap.ref();
+    else this.#setRefs(true, this.#channelHasRef);
     activeResources?.setHasRef(this, true);
   }
 
   unref() {
-    this.#hasRef = false;
-    (this.#processWrap ?? this.#handle)?.unref();
+    if (this.#processWrap) this.#processWrap.unref();
+    else this.#setRefs(false, this.#channelHasRef);
     activeResources?.setHasRef(this, false);
   }
 
@@ -2351,8 +2361,31 @@ function abortChildProcess(child: ChildProcess, killSignal: string | number | un
 }
 
 class Control extends EventEmitter {
-  constructor() {
+  #setRef: ((hasRef: boolean) => void) | undefined;
+  #refs = 0;
+  #refExplicitlySet = false;
+
+  constructor(setRef?: (hasRef: boolean) => void) {
     super();
+    this.#setRef = setRef;
+  }
+
+  refCounted() {
+    if (++this.#refs === 1 && !this.#refExplicitlySet) this.#setRef?.(true);
+  }
+
+  unrefCounted() {
+    if (--this.#refs === 0 && !this.#refExplicitlySet) this.#setRef?.(false);
+  }
+
+  ref() {
+    this.#refExplicitlySet = true;
+    this.#setRef?.(true);
+  }
+
+  unref() {
+    this.#refExplicitlySet = true;
+    this.#setRef?.(false);
   }
 }
 

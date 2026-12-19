@@ -295,18 +295,40 @@ pub(crate) fn set_ref(enabled: bool) {
     }
 }
 
-// HOST_EXPORT(Bun__refChannelUnlessOverridden, c)
-pub(crate) fn ref_channel_unless_overridden(global: &JSGlobalObject) {
-    let vm = global.bun_vm();
-    if !vm.channel_ref_overridden.get() {
-        vm.channel_ref.ref_(vm.loop_ctx());
+pub(crate) fn count_ref(is_added: bool) {
+    let vm = VirtualMachine::get();
+    vm.channel_counted_refs
+        .update(|refs| if is_added { refs + 1 } else { refs - 1 });
+    // A channel that is not open would never see the parent disconnect. It takes the ref when it opens.
+    if !is_added || crate::ipc_host::was_channel_opened() {
+        update_channel_ref(vm, is_added);
     }
 }
 
-// HOST_EXPORT(Bun__unrefChannelUnlessOverridden, c)
-pub(crate) fn unref_channel_unless_overridden(global: &JSGlobalObject) {
+// HOST_EXPORT(Bun__didChangeChannelListeners, c)
+pub(crate) fn did_change_channel_listeners(global: &JSGlobalObject, count: i32, is_added: bool) {
     let vm = global.bun_vm();
-    if !vm.channel_ref_overridden.get() {
+    vm.channel_listeners.set(count);
+    update_channel_ref(vm, is_added);
+}
+
+pub(crate) fn update_channel_ref(vm: &VirtualMachine, is_added: bool) {
+    if vm.channel_ref_overridden.get() {
+        return;
+    }
+    let counted = vm.channel_counted_refs.get();
+    let mut refs = i64::from(vm.channel_listeners.get()) + counted;
+    // What a program takes away, it takes from Node's count, which has both listeners of a cluster worker.
+    if counted < 0 {
+        if should_ignore_one_disconnect_event_listener(vm.global()) {
+            refs += 1;
+        } else if is_cluster_worker_yet_to_be_set_up(vm.global()) {
+            refs += 2;
+        }
+    }
+    if is_added && refs > 0 {
+        vm.channel_ref.ref_(vm.loop_ctx());
+    } else if !is_added && refs <= 0 {
         vm.channel_ref.unref(vm.loop_ctx());
     }
 }

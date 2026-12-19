@@ -1903,8 +1903,7 @@ extern "C" bool Bun__emitHandledPromiseEvent(JSC::JSGlobalObject* lexicalGlobalO
     return false;
 }
 
-extern "C" void Bun__refChannelUnlessOverridden(JSC::JSGlobalObject* globalObject);
-extern "C" void Bun__unrefChannelUnlessOverridden(JSC::JSGlobalObject* globalObject);
+extern "C" void Bun__didChangeChannelListeners(JSC::JSGlobalObject* globalObject, int32_t count, bool isAdded);
 extern "C" bool Bun__shouldIgnoreOneDisconnectEventListener(JSC::JSGlobalObject* globalObject);
 extern "C" bool Bun__isClusterWorkerYetToBeSetUp(JSC::JSGlobalObject* globalObject);
 
@@ -2085,21 +2084,15 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                 disconnectListenerCount--;
             }
             auto totalListenerCount = messageListenerCount + disconnectListenerCount;
-            if (isAdded) {
-                if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 1) {
-                    JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
-                    Bun__refChannelUnlessOverridden(global);
-                    global->processObject()->releaseChannelEvents();
-                }
-                if (eventName == vm.propertyNames->message)
-                    global->processObject()->schedulePendingMessages(global);
-            } else {
-                if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 0) {
-                    Bun__unrefChannelUnlessOverridden(global);
-                }
+            if (!Bun__GlobalObject__hasIPC(global))
+                return;
+            if (isAdded && totalListenerCount == 1) {
+                JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
+                global->processObject()->releaseChannelEvents();
             }
+            Bun__didChangeChannelListeners(global, totalListenerCount, isAdded);
+            if (isAdded && eventName == vm.propertyNames->message)
+                global->processObject()->schedulePendingMessages(global);
             return;
         }
 

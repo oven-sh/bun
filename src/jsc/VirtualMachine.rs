@@ -454,6 +454,10 @@ pub struct VirtualMachine {
 
     pub channel_ref: Async::KeepAlive,
     pub channel_ref_overridden: Cell<bool>,
+    /// The 'message' and 'disconnect' listeners of `process` that count as a ref.
+    pub channel_listeners: Cell<i32>,
+    /// Calls of `process.channel.refCounted()` less those of `unrefCounted()`.
+    pub channel_counted_refs: Cell<i64>,
     pub channel_ref_should_ignore_one_disconnect_event_listener: Cell<bool>,
 
     /// A set of extensions that exist in the require.extensions map.
@@ -3490,6 +3494,8 @@ impl VirtualMachine {
             has_pending_test_step: Cell::new(false),
             channel_ref: Default::default(),
             channel_ref_overridden: Cell::new(false),
+            channel_listeners: Cell::new(0),
+            channel_counted_refs: Cell::new(0),
             channel_ref_should_ignore_one_disconnect_event_listener: Cell::new(false),
             deferred_task_called_js: Cell::new(false),
             commonjs_custom_extensions: JsCell::default(),

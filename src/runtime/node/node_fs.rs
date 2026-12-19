@@ -78,8 +78,8 @@ use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
     ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
-    PathLike, PathLikeExt as _, PathOrFdExt as _, StringObjects, StringOrBuffer, ThreadIsolated,
-    ThreadIsolatedArg, VectorArrayBuffer,
+    PathLike, PathLikeExt as _, PathOrFdExt as _, RelativePaths, StringObjects, StringOrBuffer,
+    ThreadIsolated, ThreadIsolatedArg, VectorArrayBuffer, find_path_meant,
 };
 // Re-exported publicly: `crate::node::fs::PathOrFileDescriptor` is the
 // canonical path used by `cli/build_command.rs` et al., and `node_fs::Flavor`
@@ -734,16 +734,30 @@ fn read_file_in_graph(
     None
 }
 
-/// The bytes of a file that the executable holds, if the program cannot reach a file at `path` on disk.
-/// The folder of the build can also be on the machine without being readable to this user.
-pub(crate) fn read_embedded_file(path: &[u8]) -> Option<StringOrBytes> {
-    let is_on_disk = || sys::stat(&bun_core::ZBox::from_bytes(path)).is_ok();
-    let graph = graph_before_disk(path).or_else(|| {
-        graph_after_disk(path).filter(|graph| graph.may_answer_for(path) && !is_on_disk())
-    })?;
+pub(crate) enum EmbeddedFile {
+    Bytes(StringOrBytes),
+    /// The program means a file on disk that the system finds only under this path.
+    OnDisk(Box<[u8]>),
+}
+
+/// What the program means by `path`, where the system finds no file or cannot reach it: as for `readFile`, the path can start at a folder of the
+/// executable. The folder of the build can also be on the machine without being readable to this user.
+pub(crate) fn find_embedded_file(path: &[u8]) -> Option<EmbeddedFile> {
+    if standalone_module_graph().is_none() || strings::contains_char(path, 0) {
+        return None;
+    }
+    let meant = find_path_meant(path, RelativePaths::StartAtWorkingDirectory);
+    let path = meant.as_ref().map_or(path, PathLike::slice);
+    let graph = match graph_before_disk(path) {
+        Some(graph) => graph,
+        None if sys::stat(&bun_core::ZBox::from_bytes(path)).is_ok() => {
+            return meant.is_some().then(|| EmbeddedFile::OnDisk(path.into()));
+        }
+        None => graph_after_disk(path)?,
+    };
     let file = graph.find_data(path)?;
     let bytes = embedded_file_bytes(graph, file.utf8_contents());
-    Some(StringOrBytes::Bytes(bytes))
+    Some(EmbeddedFile::Bytes(StringOrBytes::Bytes(bytes)))
 }
 
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {

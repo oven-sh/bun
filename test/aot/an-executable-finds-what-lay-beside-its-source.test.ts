@@ -67,8 +67,15 @@ console.log("listed and required:", fs.readdirSync(folder).sort().map(file => re
 `;
 
 const reader = `const { Database } = require("bun:sqlite"), path = require("node:path");
-const db = new Database(path.join(__dirname, "data", process.argv[2] ?? "names.db"), { readonly: true });
-console.log(db.query("select name from names").get().name);
+const [file = "names.db", ...folders] = process.argv.slice(2);
+for (const folder of folders) process.chdir(path.resolve(__dirname, folder));
+const folder = folders.length > 0 ? path.relative(path.resolve(__dirname, ...folders), __dirname) : __dirname;
+try {
+  const db = new Database(path.join(folder, "data", file.replace("%00", "\\0")), { readonly: true });
+  console.log(db.query("select name from names").get().name);
+} catch (error) {
+  console.log("throws " + error.code);
+}
 `;
 const writeDatabase = (folder: string, name: string, file = "names.db") => {
   mkdirSync(join(folder, "data"), { recursive: true });
@@ -170,6 +177,29 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     } finally {
       rmSync(source, { recursive: true, force: true });
       renameSync(away, source);
+    }
+  });
+
+  test.each([".", "data"])(
+    "it opens a relative path after process.chdir() to %j below the folder of the build",
+    async to => {
+      expect(await linesOf("reader", "names.db", to)).toEqual(["embedded"]);
+      renameSync(source, away);
+      try {
+        expect(await linesOf("reader", "names.db", to)).toEqual(["embedded"]);
+      } finally {
+        renameSync(away, source);
+      }
+    },
+  );
+
+  test("it opens no database by a name that nothing has", async () => {
+    for (const [name, code] of [
+      ["none.db", "SQLITE_CANTOPEN"],
+      ["names.db%00", "ERR_INVALID_ARG_VALUE"],
+    ]) {
+      expect(await linesOf("reader", name)).toEqual(["throws " + code]);
+      expect(await linesOf("reader", name, ".")).toEqual(["throws " + code]);
     }
   });
 

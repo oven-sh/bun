@@ -175,10 +175,10 @@ export const readdirSync = syncFunction("readdir");
 export const readFileSync = syncFunction("readFile");
 export const statSync = syncFunction("stat");
 
-/** The bytes of a file that the executable holds and the disk does not have. */
-export const readEmbeddedFile = b.fn({
+/** For a path under which the system finds no file: the bytes that the executable holds, or the path on disk that the program means. */
+export const findEmbeddedFile = b.fn({
   args: { path: b.string.utf8 },
-  returns: b.any.returning("Buffer", "undefined"),
+  returns: b.any.returning("Buffer", "string", "undefined"),
   capability: "js",
   throws: true,
 });

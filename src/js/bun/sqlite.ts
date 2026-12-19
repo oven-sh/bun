@@ -346,7 +346,10 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
 
 const cachedCount = Symbol.for("Bun.Database.cache.count");
 
-const readEmbeddedFile: (path: string) => Buffer | undefined = $bindgen("node_fs_binding.bind.ts", "readEmbeddedFile");
+const findEmbeddedFile: (path: string) => Buffer | string | undefined = $bindgen(
+  "node_fs_binding.bind.ts",
+  "findEmbeddedFile",
+);
 
 class Database implements SqliteTypes.Database {
   declare exec: Database["run"];
@@ -420,11 +423,11 @@ class Database implements SqliteTypes.Database {
       this.#handle = SQL.open(anonymous ? ":memory:" : filename, flags);
     } catch (error) {
       const isReadOnly = (flags & constants.SQLITE_OPEN_READONLY) !== 0;
-      const mayBeEmbedded = isReadOnly && (error as { code?: string }).code === "SQLITE_CANTOPEN";
       // SQLite opens paths of the disk alone.
-      const bytes = mayBeEmbedded ? readEmbeddedFile(filename) : undefined;
-      if (bytes === undefined) throw error;
-      this.#handle = SQL.deserialize(bytes, constants.SQLITE_DESERIALIZE_READONLY);
+      const file = isReadOnly ? findEmbeddedFile(filename) : undefined;
+      if (file === undefined) throw error;
+      this.#handle =
+        typeof file === "string" ? SQL.open(file, flags) : SQL.deserialize(file, constants.SQLITE_DESERIALIZE_READONLY);
     }
     this.filename = filename;
   }

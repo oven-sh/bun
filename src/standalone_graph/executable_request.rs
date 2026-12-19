@@ -1,5 +1,7 @@
 use bun_bundler::options::OutputFile;
+use bun_core::hash::xxhash64;
 use bun_core::{StringBuilder, StringPointer};
+use bun_exe_format::build_id::MACHO_NAME_SIZE;
 use bun_exe_format::macho::MachoFile;
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
 use bun_sys::Fd;
@@ -108,6 +110,12 @@ impl InjectionAdditions<'_> {
         });
     }
 
+    /// What tells a Mach-O executable with this payload from the others that are made of the same Bun.
+    pub(crate) fn name_macho(&self, payload: &[u8]) -> [u8; MACHO_NAME_SIZE] {
+        let removed = (self.trim).map_or(bun_trim::FeatureSet::EMPTY, |plan| plan.removed());
+        name_macho(self.build_id, removed, payload)
+    }
+
     /// A line of the stage log, which a build without compiled code does not have.
     pub(crate) fn log_part(&self, name: &str) {
         if self.has_code {
@@ -169,6 +177,26 @@ impl InjectionAdditions<'_> {
             build_id: self.build_id,
         }
     }
+}
+
+/// The start of the name that `name_executable` gave an executable with compiled code. Another executable has no such
+/// name, and a hash that costs its build less.
+fn name_macho(
+    build_id: Option<[u8; bun_exe_format::build_id::SIZE]>,
+    removed: bun_trim::FeatureSet,
+    payload: &[u8],
+) -> [u8; MACHO_NAME_SIZE] {
+    let id = build_id.unwrap_or_else(|| {
+        let seed = removed.iter().fold(0, |seed, feature| {
+            xxhash64(seed, &feature.index().to_le_bytes())
+        });
+        let mut id = [0; bun_exe_format::build_id::SIZE];
+        id[..size_of::<u64>()].copy_from_slice(&xxhash64(seed, payload).to_le_bytes());
+        id
+    });
+    let mut name = [0; MACHO_NAME_SIZE];
+    name.copy_from_slice(&id[..MACHO_NAME_SIZE]);
+    name
 }
 
 pub(crate) fn append_compiled_program_record(
@@ -272,4 +300,36 @@ pub fn write_executable(request: &mut ExecutableRequest<'_>) -> crate::Result<Ex
     )?;
     let details = matches!(result, CompileResult::Success).then_some(additions.details);
     Ok(ExecutableOutcome { result, details })
+}
+
+#[cfg(test)]
+mod tests {
+    use bun_trim::{Feature, FeatureSet};
+
+    use super::*;
+
+    #[test]
+    fn macho_name_follows_what_the_executable_holds() {
+        let name = |removed, payload| name_macho(None, removed, payload);
+        let without_sql = FeatureSet::from_features(&[Feature::Sql]);
+        let names = [
+            name(FeatureSet::EMPTY, b"one"),
+            name(FeatureSet::EMPTY, b"two"),
+            name(without_sql, b"one"),
+            name(
+                FeatureSet::from_features(&[Feature::Sql, Feature::Glob]),
+                b"one",
+            ),
+        ];
+        for (index, name) in names.iter().enumerate() {
+            assert!(!names[..index].contains(name), "{index}");
+        }
+        assert_eq!(name(without_sql, b"one"), names[2]);
+    }
+
+    #[test]
+    fn macho_name_of_compiled_code_is_the_start_of_its_build_id() {
+        let build_id = Some(*b"0123456789abcdef");
+        assert_eq!(&name_macho(build_id, FeatureSet::EMPTY, b"one"), b"01234");
+    }
 }

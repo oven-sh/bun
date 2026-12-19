@@ -2631,6 +2631,7 @@ pub(crate) fn inject(
         CompileTargetOs::Mac => {
             let code = find_code_range(payload);
             let bytes = payload.joined();
+            let name = additions.name_macho(bytes);
             let symbols_size = additions.symbols.map_or(0, |symbols| symbols.table.len());
             let mapped = MappedFile::open_with_room(self_exe, |template_size| {
                 bun_macho::MachoFile::room_for(template_size, bytes.len(), symbols_size)
@@ -2663,7 +2664,7 @@ pub(crate) fn inject(
 
             let file = bun_sys::File::borrow(&cloned_executable_fd);
             let holds_template = !additions.has_code && !additions.trims();
-            let written = match macho_file.build_and_sign_into(file, holds_template) {
+            let written = match macho_file.build_and_sign_into(file, holds_template, name) {
                 Ok(n) => n,
                 Err(e) => {
                     bun_core::pretty_errorln!(

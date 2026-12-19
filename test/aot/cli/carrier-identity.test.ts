@@ -198,6 +198,37 @@ describe.concurrent("the Bun that an executable is made of", () => {
     timeout,
   );
 
+  // `bun build` writes a name of the executable into these bytes of LC_UUID, by which macOS tells programs apart.
+  const machONameBytes = [1, 2, 4, 5, 7];
+
+  test.skipIf(!isMacOS || !hasIdentity)(
+    "an executable has a name in its UUID, beside the identity of its Bun",
+    async () => {
+      using dir = tempDir("aot-carrier-named", files);
+      const folder = String(dir);
+      built(await build(folder, null));
+
+      const original = readFileSync(executablePath(folder, "out"));
+      const at = findIdentityOffset(original);
+      const bun = readFileSync(bunExe());
+      const uuidOfBun = bun.subarray(findIdentityOffset(bun)).subarray(0, 16);
+      const named = Array.from(uuidOfBun.keys()).filter(position => original[at + position] !== uuidOfBun[position]);
+      expect(named).not.toEqual([]);
+      expect(named.filter(position => !machONameBytes.includes(position))).toEqual([]);
+
+      expectAnswer(await spawned([executablePath(folder, "out")], folder, bunEnv));
+
+      for (const position of [3, 9]) {
+        const moved = Buffer.from(original);
+        moved[at + position]! ^= 0xff;
+        const { stdout, stderr, exitCode } = await runCopy(folder, moved, bunEnv);
+        expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+        expect(stderr).toStartWith("error: can't run this executable's compiled code");
+      }
+    },
+    timeout,
+  );
+
   test(
     "an image moved into another Bun is rejected at start",
     async () => {

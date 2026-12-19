@@ -460,6 +460,13 @@ pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
     wrapper
 }
 
+pub(crate) fn read_embedded_file(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<JSValue> {
+    match fs::read_embedded_file(path) {
+        Some(bytes) => bytes.fs_to_js(cx.global()),
+        None => Ok(JSValue::UNDEFINED),
+    }
+}
+
 /// Test-only (`bun:internal-for-testing`): run `(path, options)` through the
 /// exact argument parser `fs.rm` uses and return the parsed options, so node's
 /// `internal/fs/utils` `validateRmOptionsSync` tests exercise the production

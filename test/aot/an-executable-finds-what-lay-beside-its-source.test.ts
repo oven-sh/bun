@@ -1,5 +1,6 @@
 // `__dirname` and `__filename` hold the folder of the build, as with `bun build --compile`. Where that folder is on the machine, a program finds there what `bun build --compile` finds.
 // Where it is not, on the machine that the executable is shipped to, what the executable holds answers under those paths: its modules, and what --asset embedded.
+import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
@@ -65,6 +66,17 @@ console.log("statSync:", [fs.statSync(folder).isDirectory(), fs.statSync(path.jo
 console.log("listed and required:", fs.readdirSync(folder).sort().map(file => require(path.join(folder, file))).join());
 `;
 
+const reader = `const { Database } = require("bun:sqlite"), path = require("node:path");
+const db = new Database(path.join(__dirname, "data", "names.db"), { readonly: true });
+console.log(db.query("select name from names").get().name);
+`;
+const writeDatabase = (folder: string, name: string) => {
+  mkdirSync(join(folder, "data"), { recursive: true });
+  using db = new Database(join(folder, "data", "names.db"));
+  db.run("create table names (name)");
+  db.run("insert into names values (?)", [name]);
+};
+
 describe("compile/aot/an executable finds what lay beside its source", () => {
   const root = String(tempDir("aot-beside-its-source", {}));
   const source = join(root, "the-folder-of-the-build");
@@ -85,11 +97,17 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     writeFileSync(join(source, "worker.cjs"), `postMessage("the worker ran");\n`);
     writeFileSync(join(source, "server.cjs"), program);
     writeFileSync(join(source, "bin", "tool.cjs"), tool);
+    writeFileSync(join(source, "reader.cjs"), reader);
+    writeDatabase(source, "embedded");
     const files = ["./server.cjs", "--asset", "./public"];
     const builds = [
       [bunExe(), ...compileCommand, ...withoutDebugInformation(), ...files, "--outfile", executable("compiled")],
       [bunExe(), "build", "--compile", ...files, "--outfile", executable("bundled")],
       [bunExe(), ...compileCommand, ...withoutDebugInformation(), "./bin/tool.cjs", "--outfile", executable("tool")],
+      [
+        ...[bunExe(), ...compileCommand, ...withoutDebugInformation(), "./reader.cjs", "--asset", "./data"],
+        ...["--outfile", executable("reader")],
+      ],
     ];
     for (const build of await Promise.all(builds.map(build => spawned(build, source, bunEnv)))) built(build);
   }, 300_000);
@@ -134,6 +152,19 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     try {
       expect(await linesOf("tool")).toEqual(before);
     } finally {
+      renameSync(away, source);
+    }
+  });
+
+  test("where the folder of the build is gone it opens the database that it holds, and one on disk comes first", async () => {
+    expect(await linesOf("reader")).toEqual(["embedded"]);
+    renameSync(source, away);
+    try {
+      expect(await linesOf("reader")).toEqual(["embedded"]);
+      writeDatabase(source, "on disk");
+      expect(await linesOf("reader")).toEqual(["on disk"]);
+    } finally {
+      rmSync(source, { recursive: true, force: true });
       renameSync(away, source);
     }
   });

@@ -168,7 +168,7 @@ class Trial {
   async compare(cases: Files[], again = 0, isBuilt = true): Promise<(Finding | undefined | null)[]> {
     const { join: joinCases, input, runsRaw } = this.subject;
     // One that the bundler refuses would take the others with it.
-    if (this.bundling && cases.length > 1 && Object.keys(cases[0]).length > 1) {
+    if (this.bundling && cases.length > 1 && Object.keys(joinCases!([cases[0]])).length > 1) {
       const directory = join(this.home, "sources", String(builds++));
       const good: Files[] = [];
       for (const [n, files] of cases.entries()) {

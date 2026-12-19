@@ -478,6 +478,15 @@ pub(crate) struct ExprListLoc {
 
 pub(crate) const LOC_MODULE_SCOPE: bun_ast::Loc = bun_ast::Loc { start: -100 };
 
+/// An unwrapped `require()` that became an `E::UnwrappedRequireCall`.
+#[derive(Clone, Copy)]
+pub(crate) struct LateRequire {
+    /// Never printed. It makes the part with the call depend on the import, and so on the module's wrapper.
+    pub(crate) dependency: Ref,
+    /// The `var` in `namespace_of_var` that the call initializes, and the call.
+    pub(crate) var: Option<(Ref, bun_ast::StoreRef<E::Call>)>,
+}
+
 pub struct DeferredImportNamespace {
     pub(crate) namespace: LocRef,
     pub(crate) import_record_id: u32,

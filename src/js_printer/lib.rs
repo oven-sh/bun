@@ -3487,6 +3487,9 @@ pub(crate) mod __gated_printer {
             level: Level,
             flags: ExprFlagSet,
         ) {
+            let record = self.import_record(call.import_record_index as usize);
+            let is_external_namespace = !record.source_index.is_valid()
+                && (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
             let value = match (self.effect_of_unwrapped_require(call, loc), call.value) {
                 (Some(effect), Some(value)) => match (effect.data, value.data) {
                     // "(ns = a, ns)" => "ns = a"
@@ -3494,6 +3497,12 @@ pub(crate) mod __gated_printer {
                     _ => effect.join_with_comma(value),
                 },
                 (Some(only), None) | (None, Some(only)) => only,
+                // Preserved JSX reads "var React" without a use.
+                (None, None)
+                    if is_external_namespace && !flags.contains(ExprFlag::ExprResultIsUnused) =>
+                {
+                    call.namespace
+                }
                 (None, None) => Expr::init(E::Number::new(0.0), loc),
             };
             self.print_expr(value, level, flags);

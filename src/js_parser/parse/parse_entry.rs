@@ -1741,15 +1741,24 @@ impl<'a, 'log> Parser<'a, 'log> {
                         ref_: ns_ref,
                         is_top_level: true,
                     });
-                    if (p.import_records.items()[import_record_id as usize].flags)
-                        .contains(ImportRecordFlags::RUNS_AT_CALL)
-                    {
+                    let mut symbol_uses = js_ast::PartSymbolUseMap::default();
+                    if let Some(&late) = p.late_requires.get(&import_record_id) {
                         declared_symbols.append(DeclaredSymbol {
-                            ref_: p.unwrapped_require_ref,
+                            ref_: late.dependency,
                             is_top_level: true,
                         })?;
+                        // Only a `var` that is read as a value needs the namespace object.
+                        if let Some((var, mut call)) = late.var {
+                            if p.symbols[var.inner_index() as usize].use_count_estimate > 0 {
+                                p.symbols[ns_ref.inner_index() as usize].use_count_estimate += 1;
+                                symbol_uses.put(ns_ref, js_ast::symbol::Use::unscoped(1));
+                            } else {
+                                call.args.truncate(1);
+                            }
+                        }
                     }
                     before.push(js_ast::Part {
+                        symbol_uses,
                         stmts: import_part_stmts.into(),
                         declared_symbols,
                         tag: bun_ast::PartTag::ImportToConvertFromRequire,

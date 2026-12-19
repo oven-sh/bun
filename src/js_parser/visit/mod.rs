@@ -675,6 +675,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         j
     }
 
+    fn is_declared_twice(&mut self, name: Ref) -> bool {
+        let targets = self.link_targets.get_or_insert_with(|| {
+            let mut targets = crate::parser::RefMap::default();
+            for symbol in self.symbols.iter().filter(|it| it.has_link()) {
+                targets.insert(symbol.link.get(), ());
+            }
+            targets
+        });
+        self.symbols[name.inner_index() as usize].has_link() || targets.contains_key(&name)
+    }
+
     /// Makes `name` the namespace of the import that `init` has just become, if it can. Returns what is left of `init`.
     #[cold]
     fn bind_unwrapped_require(
@@ -684,17 +695,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         kind: LocalKind,
         init: Expr,
     ) -> Option<Expr> {
-        let symbol = &self.symbols[name.inner_index() as usize];
         let is_var = kind == LocalKind::KVar;
-        let is_declared_twice =
-            is_var && (symbol.has_link() || self.symbols.iter().any(|it| it.link.get().eql(name)));
-        // Code can test a `var` to see if the call has run.
-        let may_be_read_unset = is_var
-            && (symbol.use_count_estimate > 0
+        // Code can test a `var` to see if the call has run, so it stays a variable.
+        if is_var && !self.is_declared_twice(name) {
+            let symbol = &self.symbols[name.inner_index() as usize];
+            if symbol.use_count_estimate > 0
                 || self.is_inside_single_stmt_body
-                || !self.current_scope.kind_stops_hoisting());
-        if may_be_read_unset && !is_declared_twice {
-            return Some(init);
+                || !self.current_scope.kind_stops_hoisting()
+            {
+                return Some(init);
+            }
+            if !(self.reassignments).may_assign(symbol.original_name, self.define)
+                && let ExprData::ECall(node) = init.data
+                && let ExprData::EIdentifier(namespace) = call.namespace.data
+                && let Some(late) = self.late_requires.get_mut(&call.import_record_index)
+            {
+                late.var = Some((name, node));
+                self.namespace_of_var.insert(name, namespace.ref_);
+                // `_parse` counts this use again if the variable is read.
+                self.ignore_usage(namespace.ref_);
+                return Some(init);
+            }
         }
 
         let import = self.imports_to_convert_from_require.last_mut();
@@ -704,11 +725,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .ref_ = name;
         self.import_items_for_namespace
             .insert(name, ImportItemForNamespaceMap::default());
-        // The other declaration may have made it a namespace that is set from the start.
-        if is_declared_twice {
+        // A `var` that is the namespace looks set from the start, so its module has to run first.
+        if is_var {
             self.import_records.items_mut()[call.import_record_index as usize]
                 .flags
                 .remove(bun_ast::ImportRecordFlags::RUNS_AT_CALL);
+            self.late_requires.remove(&call.import_record_index);
             return None;
         }
         // `s_local` makes a statement of this.

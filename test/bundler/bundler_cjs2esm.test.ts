@@ -356,6 +356,10 @@ describe("bundler", () => {
     BranchNotTaken: `if (globalThis.missing) require("react"); console.log("before"); console.log(require("react").version);`,
     GuardedVar: `console.log("before"); if (typeof React === "undefined") var React = require("react"); console.log(React.version);`,
     VarInBranchNotTaken: `if (globalThis.missing) { var React = require("react"); } console.log("before"); console.log((React || require("react")).version);`,
+    VarAfterHoistedFunction: `setup(); var React = require("react"); console.log(React.version); function setup() { console.log("before"); }`,
+    VarTestedEarly: `log(); var React = require("react"); log(); function log() { console.log(React ? React.version : "before"); }`,
+    VarTestedEarlyInFunction: `(function () { log(); var React = require("react"); log(); function log() { console.log(React ? React.version : "before"); } })();`,
+    VarReturned: `function load() { var React = require("react"); return React; } console.log("before"); console.log(load().version);`,
     Exported: `console.log("before"); export const React = require("react"); console.log(React.version);`,
   };
   for (const [kind, react] of Object.entries(loggingReact)) {
@@ -397,7 +401,7 @@ describe("bundler", () => {
       run: { stdout: "before\nreact" },
     });
   }
-  for (const name of ["Statement", "Function", "Argument"] as const) {
+  for (const name of ["Statement", "Function", "Argument", "VarAfterHoistedFunction"] as const) {
     itBundled(`cjs2esm/UnwrappedRequireRunsAtCallTreeShakes${name}`, {
       files: {
         "/entry.ts": requiresReactLate[name],
@@ -417,6 +421,16 @@ describe("bundler", () => {
     dce: true,
     run: { stdout: "entry" },
   });
+  itBundled("cjs2esm/UnwrappedRequireInUnusedFunctionIsRemovedBesideUsedOne", {
+    files: {
+      "/entry.js": `function unused() { return require("react-is").version; } ${requiresReactLate.Variable}`,
+      "/node_modules/react/index.js": loggingReact.Lifted,
+      "/node_modules/react-is/index.js": `module.exports = { version: "REMOVE" };`,
+      "/node_modules/react-is/package.json": `{ "name": "react-is", "sideEffects": false }`,
+    },
+    dce: true,
+    run: { stdout: "before\nreact\n19" },
+  });
   itBundled("cjs2esm/UnwrappedRequireInFunctionKeepsOrderOfChunks", {
     files: {
       "/a.js": `import { load } from "./lazy.js"; import "./first.js"; import "./second.js"; console.log(load());`,
@@ -431,6 +445,30 @@ describe("bundler", () => {
     splitting: true,
     outdir: "/out",
     run: { file: "/out/a.js", stdout: "first\nsecond\nreact\n19" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireInVarThatIsAssigned", {
+    files: {
+      "/entry.js": `globalThis.ran = true; var React = require("react"); const read = () => React.version; React = { version: "other" }; console.log(read());`,
+      "/node_modules/react/index.js": loggingReact.Wrapped,
+    },
+    run: { stdout: "react\nother" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireInVarWithReusedNameTreeShakes", {
+    files: {
+      "/entry.js": `globalThis.f = e => (e = 1); var e = require("react"); console.log(e.version);`,
+      "/node_modules/react/index.js": loggingReact.Lifted,
+    },
+    dce: true,
+    run: { stdout: "react\n19" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireOfExternalInVarHasItsValue", {
+    files: {
+      "/entry.js": `console.log("before"); var React = require("react"); console.log(VERSION);`,
+    },
+    define: { VERSION: "React.version" },
+    external: ["react"],
+    runtimeFiles: { "/node_modules/react/index.js": loggingReact.Lifted },
+    run: { stdout: "react\nbefore\n19" },
   });
   itBundled("cjs2esm/UnwrappedRequireInVarDeclaredTwice", {
     files: {

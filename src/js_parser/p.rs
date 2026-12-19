@@ -299,8 +299,12 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// The argument of the call that the current part starts with, if no part above has side effects.
     argument_of_leading_call: Option<bun_ast::Loc>,
     has_part_with_side_effects: bool,
-    /// Never printed. It makes a part with an `E::UnwrappedRequireCall` depend on the imports, and so on their wrappers.
-    pub(crate) unwrapped_require_ref: Ref,
+    /// By import record.
+    pub(crate) late_requires: HashMap<u32, crate::parser::LateRequire>,
+    /// After "var React = require('react')", "React.a" is read from this namespace.
+    pub(crate) namespace_of_var: HashMap<Ref, Ref>,
+    /// The symbols that another declaration links to. Filled on first use.
+    pub(crate) link_targets: Option<RefMap>,
     pub(crate) imports_to_convert_from_dynamic_import: List<'a, DeferredImportNamespace>,
     pub(crate) dynamic_import_aliases: bun_ast::ast_result::DynamicImportAliases,
     /// User-declared locals holding an `import()` / `require()` namespace
@@ -1737,11 +1741,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.import_records.items_mut()[import_record_index as usize]
                             .flags
                             .insert(bun_ast::ImportRecordFlags::RUNS_AT_CALL);
-                        if !self.unwrapped_require_ref.is_valid() {
-                            self.unwrapped_require_ref =
-                                self.new_symbol(js_ast::symbol::Kind::Other, b"unwrapped_require");
-                        }
-                        self.record_usage(self.unwrapped_require_ref);
+                        let late = crate::parser::LateRequire {
+                            dependency: self
+                                .new_symbol(js_ast::symbol::Kind::Other, b"unwrapped_require"),
+                            var: None,
+                        };
+                        self.record_usage(late.dependency);
+                        self.late_requires.insert(import_record_index, late);
                         let namespace = Expr::init_identifier(namespace_ref, arg.loc);
                         let call = E::UnwrappedRequireCall {
                             import_record_index,
@@ -8724,7 +8730,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             imports_to_convert_from_require: BumpVec::new_in(arena),
             argument_of_leading_call: None,
             has_part_with_side_effects: false,
-            unwrapped_require_ref: Ref::NONE,
+            late_requires: Default::default(),
+            namespace_of_var: Default::default(),
+            link_targets: None,
             imports_to_convert_from_dynamic_import: BumpVec::new_in(arena),
             dynamic_import_aliases: Default::default(),
             dynamic_import_namespace_locals: Default::default(),

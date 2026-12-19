@@ -298,6 +298,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 js_ast::ExprData::EIdentifier(id) => {
+                    if let Some(&namespace) = p.namespace_of_var.get(&id.ref_) {
+                        p.ignore_usage(id.ref_);
+                        p.record_usage(namespace);
+                        sw_data = Expr::init_identifier(namespace, target.loc).data;
+                        continue 'sw;
+                    }
                     // A local holding one module's namespace (`const ns = await
                     // import(…)`) reads its exports as `import * as ns` does:
                     // `ns.a` becomes an import item of that record, below.

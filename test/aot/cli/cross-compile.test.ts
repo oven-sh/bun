@@ -357,6 +357,79 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
     ]);
   });
 
+  test.skipIf(isWindows)("a build for Windows advises flags with the paths of this machine", async () => {
+    using dir = tempDir("cross-compile-advice", {
+      "app/package.json": "{}",
+      "app/public/far.txt": "",
+      "app/src/near.txt": "",
+      "app/src/server/data/notes/de.txt": "",
+      "app/src/server/data/whole/de.json": "{}",
+      "app/src/server/data/words/de.json": "{}",
+      "app/src/server/data/words/more/de.txt": "",
+      "app/src/server/main.cjs": `const fs = require("node:fs"), path = require("node:path"), name = process.argv[2];
+require("./data/whole/" + name + ".json");
+fs.readdirSync(path.join(__dirname, "data/whole"));
+require("./data/words/" + name + ".json");
+fs.readdirSync(path.join(__dirname, "data/words"), { recursive: true });
+fs.readFileSync(path.join(__dirname, "data/notes", name + ".txt"));
+require("./above.mjs");
+`,
+      "app/src/server/above.mjs": `import fs from "node:fs";
+fs.readFileSync(new URL("../near.txt", import.meta.url));
+fs.readFileSync(new URL("../../public/far.txt", import.meta.url));
+`,
+    });
+    const folder = realpathSync(String(dir));
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    const target = [`--target=bun-windows-${process.arch}`, `--compile-executable-path=${folder}/template.exe`];
+    const app = "C:" + join(folder, "app").replaceAll("/", "\\");
+    const build = async (name: string, advice: string[]) => {
+      const args = ["main.cjs", ...target, ...advice.flatMap(it => it.split(" ")), `--outfile=${folder}/${name}.exe`];
+      const result = await compile(join(folder, "app/src/server"), ...args);
+      built(result);
+      const behind = readImage(join(folder, `${name}.exe`)).behind.latin1Slice();
+      return {
+        said: (result.stderr.match(/^(warn|error).*/gm) ?? [])
+          // TS100064: a require() of a computed name finds only what is embedded.
+          .filter(line => !line.includes("TS100064"))
+          .map(line => /Embed it with (--asset \S+(?: --root \S+)?)/.exec(line)?.[1] ?? line)
+          .sort(),
+        files: [...new Set(behind.match(/B:[\w~./\\]+\.(txt|json|cjs)/g))].sort(),
+        rootBelowApp: behind.split(app)[1]?.match(/^(\\\w+)*/)![0],
+      };
+    };
+    const far = "--asset ../../public/far.txt --root ../..";
+    const near = ["--asset ../near.txt", "--asset data/notes", "--asset data/words"];
+    const data = ["notes/de.txt", "whole/de.json", "words/de.json", "words/more/de.txt"];
+    // data/whole needs no --asset once the rest of data is in the executable.
+    expect(await Promise.all([build("none", []), build("near", near), build("all", [far, ...near])])).toEqual([
+      {
+        said: [far, ...near, "--asset data/whole"].sort(),
+        files: [String.raw`B:\~BUN\root\main.cjs`],
+        rootBelowApp: String.raw`\src\server`,
+      },
+      {
+        said: [far],
+        files: [
+          "B:/~BUN/_.._/_.._/near.txt",
+          ...data.map(it => `B:/~BUN/root/data/${it}`),
+          String.raw`B:\~BUN\root\main.cjs`,
+        ],
+        rootBelowApp: String.raw`\src\server`,
+      },
+      {
+        said: [],
+        files: [
+          "B:/~BUN/root/public/far.txt",
+          "B:/~BUN/root/src/near.txt",
+          ...data.map(it => `B:/~BUN/root/src/server/data/${it}`),
+          String.raw`B:\~BUN\root\src\server\main.cjs`,
+        ],
+        rootBelowApp: "",
+      },
+    ]);
+  });
+
   test("a machine that can't run a module of WebAssembly compiles it", async () => {
     const moduleOf = (name: string) =>
       readFileSync(join(import.meta.dir, "../parallel/webassembly", name, "module.wasm"));

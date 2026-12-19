@@ -3,13 +3,14 @@
 use core::ffi::{c_char, c_int, c_uint};
 use core::marker::PhantomData;
 
-use crate::{ERR_clear_error, ERR_error_string_n, ERR_reason_error_string};
+use bun_core::CStrRef;
+
+use crate::ERR_clear_error;
 
 pub const ERR_LIB_BN: c_int = 3;
 pub const ERR_LIB_DH: c_int = 5;
 pub const ERR_LIB_EVP: c_int = 6;
 pub const ERR_LIB_PEM: c_int = 9;
-pub const ERR_LIB_SSL: c_int = 16;
 
 pub const BN_R_BITS_TOO_SMALL: c_int = 103;
 pub const DH_R_BAD_GENERATOR: c_int = 100;
@@ -20,6 +21,10 @@ pub const PEM_R_NO_START_LINE: c_int = 110;
 
 unsafe extern "C" {
     pub safe fn ERR_peek_error() -> u32;
+    pub safe fn ERR_lib_symbol_name(packed_error: u32) -> Option<CStrRef<'static>>;
+    /// SAFETY: for `ERR_LIB_SYS` this is `strerror`'s string, so `'a` ends before the next `strerror`.
+    pub fn ERR_reason_error_string<'a>(packed_error: u32) -> CStrRef<'a>;
+    fn ERR_error_string_n(packed_error: u32, buf: *mut c_char, len: usize) -> *mut c_char;
     safe fn ERR_set_mark() -> c_int;
     safe fn ERR_pop_to_mark() -> c_int;
     fn ERR_put_error(
@@ -29,10 +34,6 @@ unsafe extern "C" {
         file: *const c_char,
         line: c_uint,
     );
-}
-
-pub const fn ERR_GET_LIB(packed_error: u32) -> c_int {
-    (packed_error >> 24) as c_int
 }
 
 pub const fn ERR_PACK(library: c_int, reason: c_int) -> u32 {
@@ -58,7 +59,7 @@ pub fn reason_error_string(packed_error: u32) -> Vec<u8> {
     reason.to_cstr().to_bytes().to_vec()
 }
 
-fn clear_errors() {
+fn clear_error_if_any() {
     // `ERR_clear_error` visits every slot.
     if ERR_peek_error() != 0 {
         ERR_clear_error();
@@ -71,14 +72,14 @@ pub struct ClearErrorOnReturn(PhantomData<*const ()>);
 
 impl ClearErrorOnReturn {
     pub fn new() -> Self {
-        clear_errors();
+        clear_error_if_any();
         Self(PhantomData)
     }
 }
 
 impl Drop for ClearErrorOnReturn {
     fn drop(&mut self) {
-        clear_errors();
+        clear_error_if_any();
     }
 }
 

@@ -1,81 +1,93 @@
-//! String or buffer arguments: Node's `getArrayBufferOrView()` and `ByteSource`.
+//! Arguments that are a string or a buffer, and their bytes.
 
 #![forbid(unsafe_code)]
 
 use core::fmt::Display;
-use core::mem::MaybeUninit;
 
 use bun_alloc::AllocError;
-use bun_base64::Alphabet;
-use bun_core::strings::{self, CodeUnits};
-use bun_core::vec::{BorrowedBuf, BorrowedCursor};
-use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, StringView, secure_zero_uninit};
-use bun_crypto::decode_base64;
-use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
-use bun_jsc::js_array_buffer::BorrowedBytes;
+use bun_boringssl_sys::{ClearErrorOnReturn, OwnedBignum};
+use bun_core::{RacyBytes, SensitiveBytes, StringView, strings};
+use bun_jsc::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result};
+use bun_jsc::js_array_buffer::BufferBytesGuard;
 use bun_jsc::{JSArrayBufferView, JSString, JSStringView};
-use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
+use super::string_bytes::{
+    MAX_UTF8_BYTES_PER_UTF16_UNIT, encoding_by_name, for_each_string_chunk, is_stored_as,
+    latin1_to_utf8_chunks, parse_input_encoding, string_to_bytes, string_to_utf8,
+};
 use super::util::{
-    EXPECTED_STRING_OR_BUFFER, EXPECTED_STRING_OR_VIEW, Text, check_size_int32, encoding_by_name,
-    parse_input_encoding,
+    EXPECTED_STRING_OR_ARRAY_BUFFER_VIEW, EXPECTED_STRING_OR_BUFFER_SOURCE, Text, check_size_int32,
 };
 use crate::node::Encoding;
 
-const MAX_UTF8_BYTES_PER_LATIN1_UNIT: usize = 2;
-const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
-
 /// Node's `_transform()` and `_flush()` call the handle directly, skipping the checks of `update()` and `digest()`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Caller {
-    Method,
+pub(super) enum CalledFrom {
+    PublicMethod,
     Stream,
 }
 
-impl Caller {
+impl CalledFrom {
     #[inline]
     pub(super) fn new(is_from_stream: bool) -> Self {
         if is_from_stream {
             Self::Stream
         } else {
-            Self::Method
+            Self::PublicMethod
+        }
+    }
+
+    /// `_transform()` makes its own error of `false`.
+    #[cold]
+    pub(super) fn fail_update<'a>(
+        self,
+        heap: &JsHeap<'a>,
+        error: fn(&JsHeap<'a>) -> Error<'a>,
+    ) -> Result<'a, bool> {
+        match self {
+            Self::PublicMethod => Err(error(heap)),
+            Self::Stream => Ok(false),
         }
     }
 }
 
-/// JavaScript can detach or resize a buffer, so read the bytes only after it has run.
+/// An argument whose bytes have not been read: JavaScript that runs first can detach or resize a buffer.
 #[derive(Clone, Copy)]
-pub(super) struct ByteSource<'a> {
+pub(super) struct StringOrBufferSource<'a> {
     /// A buffer or a string. Two scalars are passed in registers, and an enum is not.
     value: JsLocal<'a>,
     encoding: Encoding,
 }
 
-enum Kind<'a> {
+enum BufferOrString<'a> {
     Buffer(JsLocal<'a, BufferSource>),
-    Text(Text<'a>),
+    String(Text<'a>),
 }
 
-impl<'a> From<JsLocal<'a, BufferSource>> for ByteSource<'a> {
+impl<'a> From<JsLocal<'a, BufferSource>> for StringOrBufferSource<'a> {
     #[inline]
     fn from(buffer: JsLocal<'a, BufferSource>) -> Self {
-        let (value, encoding) = (buffer.as_value(), Encoding::Buffer);
-        Self { value, encoding }
+        Self {
+            value: buffer.as_value(),
+            encoding: Encoding::Buffer,
+        }
     }
 }
 
-impl<'a> ByteSource<'a> {
+impl<'a> StringOrBufferSource<'a> {
     #[inline]
     pub(super) fn from_string(text: Text<'a>, encoding: Encoding) -> Self {
-        let value = text.as_value();
-        Self { value, encoding }
+        Self {
+            value: text.as_value(),
+            encoding,
+        }
     }
 
     #[inline]
-    fn kind(self) -> Kind<'a> {
+    fn buffer_or_string(self) -> BufferOrString<'a> {
         match self.value.as_buffer_source() {
-            Some(buffer) => Kind::Buffer(buffer),
-            None => Kind::Text(self.value.as_string().unwrap()),
+            Some(buffer) => BufferOrString::Buffer(buffer),
+            None => BufferOrString::String(self.value.as_string().unwrap()),
         }
     }
 
@@ -83,38 +95,16 @@ impl<'a> ByteSource<'a> {
     pub(super) fn from_js(
         heap: &JsHeap<'a>,
         value: JsLocal<'a>,
-        encoding: JsLocal<'a>,
+        encoding_name: Option<Text<'a>>,
     ) -> Result<'a, Option<Self>> {
-        Ok(match (value.as_string(), encoding.as_string()) {
-            (Some(text), Some(name)) => {
-                Some(Self::from_string(text, parse_input_encoding(heap, name)?))
-            }
+        Ok(match (value.as_string(), encoding_name) {
+            (Some(text), Some(encoding_name)) => Some(Self::from_string(
+                text,
+                parse_input_encoding(heap, encoding_name)?,
+            )),
             (Some(text), None) => Some(Self::from_string(text, Encoding::Utf8)),
             (None, _) => value.as_buffer_source().map(Self::from),
         })
-    }
-
-    /// `getArrayBufferOrView()`
-    #[inline]
-    pub(super) fn validate(
-        cx: &mut JsScope<'a>,
-        value: JsLocal<'a>,
-        name: &dyn Display,
-        encoding: JsLocal<'a>,
-    ) -> Result<'a, Self> {
-        Self::from_js(&cx.heap, value, encoding)?
-            .ok_or_else(|| cx.invalid_arg_type(name, EXPECTED_STRING_OR_BUFFER, value))
-    }
-
-    /// Throws for a detached buffer instead of treating it as empty.
-    #[inline]
-    pub(super) fn validate_attached(
-        cx: &mut JsScope<'a>,
-        value: JsLocal<'a>,
-        name: &dyn Display,
-        encoding: JsLocal<'a>,
-    ) -> Result<'a, Self> {
-        Self::validate(cx, value, name, encoding)?.require_attached(&cx.heap)
     }
 
     #[inline]
@@ -125,55 +115,71 @@ impl<'a> ByteSource<'a> {
     }
 
     #[inline]
-    pub(super) fn require_attached(self, heap: &JsHeap<'a>) -> Result<'a, Self> {
+    pub(super) fn throw_if_detached(self, heap: &JsHeap<'a>) -> Result<'a, Self> {
         if self.is_detached() {
             return Err(heap.type_error(format_args!("Buffer is detached")));
         }
         Ok(self)
     }
 
-    /// An unknown encoding is UTF-8.
     #[inline]
     pub(super) fn from_update_args(
         cx: &mut JsScope<'a>,
         data: JsLocal<'a>,
         encoding: JsLocal<'a>,
-        caller: Caller,
+        caller: CalledFrom,
     ) -> Result<'a, Self> {
         if let Some(view) = data.downcast::<JSArrayBufferView>() {
             return Ok(view.upcast::<BufferSource>().into());
         }
         match (data.as_string(), encoding.as_string()) {
             (Some(text), None) => Ok(Self::from_string(text, Encoding::Utf8)),
-            (Some(text), Some(name)) => {
-                let encoding = parse_update_encoding(cx, text, name, caller)?;
+            (Some(text), Some(encoding_name)) => {
+                let encoding = validate_encoding(cx, text, encoding_name, caller)?;
                 Ok(Self::from_string(text, encoding))
             }
-            (None, _) => Err(cx.invalid_arg_type(&"data", EXPECTED_STRING_OR_VIEW, data)),
+            (None, _) => {
+                Err(cx.invalid_arg_type(&"data", EXPECTED_STRING_OR_ARRAY_BUFFER_VIEW, data))
+            }
         }
     }
 
     #[inline]
-    pub(super) fn read<'h>(self, heap: &'h JsHeap<'a>) -> Result<'a, Bytes<'h, 'a>> {
-        match self.kind() {
-            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_bytes(heap))),
-            Kind::Text(text) => Ok(Bytes::from_text(text.view(heap)?, self.encoding)?),
+    pub(super) fn to_byte_source<'h>(self, heap: &'h JsHeap<'a>) -> Result<'a, ByteSource<'h, 'a>> {
+        match self.buffer_or_string() {
+            BufferOrString::Buffer(buffer) => Ok(ByteSource::Buffer(buffer.bytes_guard(heap))),
+            BufferOrString::String(text) => Ok(ByteSource::from_js_string_view(
+                text.view(heap)?,
+                self.encoding,
+            )?),
         }
     }
 
-    pub(super) fn read_or_empty<'h>(
-        this: Option<Self>,
+    pub(super) fn to_byte_source_or_empty<'h>(
+        source: Option<Self>,
         heap: &'h JsHeap<'a>,
-    ) -> Result<'a, Bytes<'h, 'a>> {
-        this.map_or(Ok(Bytes::Borrowed(&[])), |it| it.read(heap))
+    ) -> Result<'a, ByteSource<'h, 'a>> {
+        source.map_or(Ok(ByteSource::EMPTY), |it| it.to_byte_source(heap))
     }
 
-    /// As [`read`](Self::read), with [`Bytes::from_text_bounded`].
-    pub(super) fn read_utf8_bounded<'h>(self, heap: &'h JsHeap<'a>) -> Result<'a, Bytes<'h, 'a>> {
-        match self.kind() {
-            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_bytes(heap))),
-            Kind::Text(text) => Ok(Bytes::from_text_bounded(text.view(heap)?)?),
+    /// Ignores the encoding, and fails instead of allocating more than `JSString::MAX_LENGTH` bytes.
+    pub(super) fn to_utf8_within_max_string_length<'h>(
+        self,
+        heap: &'h JsHeap<'a>,
+    ) -> Result<'a, ByteSource<'h, 'a>> {
+        let text = match self.buffer_or_string() {
+            BufferOrString::Buffer(buffer) => {
+                return Ok(ByteSource::Buffer(buffer.bytes_guard(heap)));
+            }
+            BufferOrString::String(text) => text.view(heap)?,
+        };
+        let units = text.to_encoded_slice();
+        if units.len > JSString::MAX_LENGTH / MAX_UTF8_BYTES_PER_UTF16_UNIT
+            && units.utf8_byte_length() > JSString::MAX_LENGTH
+        {
+            return Err(AllocError.into());
         }
+        Ok(ByteSource::from_js_string_view(text, Encoding::Utf8)?)
     }
 
     #[inline]
@@ -183,15 +189,15 @@ impl<'a> ByteSource<'a> {
         f: impl FnOnce(RacyBytes<'_>) -> R,
     ) -> Result<'a, R> {
         let (borrowed, converted);
-        let bytes = match self.kind() {
-            Kind::Buffer(buffer) => {
-                borrowed = buffer.borrow_bytes(heap);
+        let bytes = match self.buffer_or_string() {
+            BufferOrString::Buffer(buffer) => {
+                borrowed = buffer.bytes_guard(heap);
                 borrowed.as_racy_bytes()
             }
-            Kind::Text(text) => match latin1_fast_path(text, self.encoding) {
+            BufferOrString::String(text) => match flat_latin1_if_utf8(text, self.encoding) {
                 Some(ascii) if strings::is_all_ascii(ascii) => ascii.into(),
                 _ => {
-                    converted = self.read(heap)?;
+                    converted = self.to_byte_source(heap)?;
                     converted.as_racy_bytes()
                 }
             },
@@ -201,266 +207,139 @@ impl<'a> ByteSource<'a> {
         Ok(result)
     }
 
-    pub(super) fn copy_checked(
+    pub(super) fn check_size_int32_and_copy(
         self,
         heap: &JsHeap<'a>,
-        size_error: &str,
+        too_big_message: &str,
     ) -> Result<'a, SensitiveBytes> {
         let copy = |bytes: RacyBytes<'_>| {
-            check_size_int32(heap, bytes.len(), size_error)?;
+            check_size_int32(heap, bytes.len(), too_big_message)?;
             Ok(SensitiveBytes::try_copy(bytes)?)
         };
-        let text = match self.kind() {
-            Kind::Buffer(buffer) => return buffer.with_racy_bytes(heap, copy),
-            Kind::Text(text) => text.view(heap)?,
+        let text = match self.buffer_or_string() {
+            BufferOrString::Buffer(buffer) => return buffer.with_racy_bytes(heap, copy),
+            BufferOrString::String(text) => text.view(heap)?,
         };
         let units = text.to_encoded_slice();
-        if is_encoded_as(units, self.encoding) {
+        if is_stored_as(units, self.encoding) {
             return copy(units.byte_slice().into());
         }
-        let bytes = decode(units, self.encoding)?;
-        check_size_int32(heap, bytes.len(), size_error)?;
+        let bytes = string_to_bytes(units, self.encoding)?;
+        check_size_int32(heap, bytes.len(), too_big_message)?;
         Ok(bytes)
     }
 
-    /// Nothing fails once `update` has been called.
+    /// `None` if BoringSSL refuses that many bytes.
+    pub(super) fn to_bignum(
+        self,
+        heap: &JsHeap<'a>,
+        too_big_message: &str,
+    ) -> Result<'a, Option<OwnedBignum>> {
+        self.with_racy_bytes(heap, |bytes| {
+            check_size_int32(heap, bytes.len(), too_big_message)?;
+            let _clear = ClearErrorOnReturn::new();
+            Ok(OwnedBignum::from_be_bytes(bytes))
+        })?
+    }
+
+    /// A UTF-8 string is converted piece by piece on the stack. Nothing fails after the first call of `f`.
     #[inline]
     pub(super) fn for_each_chunk(
         self,
         heap: &JsHeap<'a>,
-        mut update: impl FnMut(&[u8]),
+        mut f: impl FnMut(&[u8]),
     ) -> Result<'a, ()> {
         let borrowed;
-        let bytes = match self.kind() {
-            Kind::Buffer(buffer) => {
-                borrowed = buffer.borrow_bytes(heap);
+        let bytes = match self.buffer_or_string() {
+            BufferOrString::Buffer(buffer) => {
+                borrowed = buffer.bytes_guard(heap);
                 borrowed.as_slice()
             }
-            Kind::Text(text) => match latin1_fast_path(text, self.encoding) {
+            BufferOrString::String(text) => match flat_latin1_if_utf8(text, self.encoding) {
                 Some(ascii) if strings::is_all_ascii(ascii) => ascii,
                 Some(latin1) => {
-                    latin1_to_utf8_chunks(latin1, &mut update);
+                    latin1_to_utf8_chunks(latin1, &mut f);
                     text.keep_alive();
                     return Ok(());
                 }
-                None => return for_each_text_chunk(heap, text, self.encoding, &mut update),
+                None => return for_each_string_chunk(heap, text, self.encoding, &mut f),
             },
         };
-        update(bytes);
+        f(bytes);
         self.value.keep_alive();
         Ok(())
     }
 }
 
+#[inline]
+pub(super) fn get_array_buffer_or_view<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    name: &dyn Display,
+    encoding_name: Option<Text<'a>>,
+) -> Result<'a, StringOrBufferSource<'a>> {
+    StringOrBufferSource::from_js(&cx.heap, value, encoding_name)?
+        .ok_or_else(|| cx.invalid_arg_type(name, EXPECTED_STRING_OR_BUFFER_SOURCE, value))
+}
+
+/// An unknown encoding is UTF-8.
 #[inline(never)]
-fn parse_update_encoding<'a>(
+fn validate_encoding<'a>(
     cx: &mut JsScope<'a>,
     text: Text<'a>,
-    name: Text<'a>,
-    caller: Caller,
+    encoding_name: Text<'a>,
+    caller: CalledFrom,
 ) -> Result<'a, Encoding> {
-    let encoding = encoding_by_name(&cx.heap, name)?.unwrap_or(Encoding::Utf8);
-    if encoding == Encoding::Hex && caller == Caller::Method {
+    let encoding = encoding_by_name(&cx.heap, encoding_name)?.unwrap_or(Encoding::Utf8);
+    if encoding == Encoding::Hex && caller == CalledFrom::PublicMethod {
         let len = text.view(&cx.heap)?.length();
         if len % 2 != 0 {
             let reason = format_args!("is invalid for data of length {len}");
-            return Err(cx.invalid_arg_value_with_reason(&"encoding", name.as_value(), &reason));
+            return Err(cx.invalid_arg_value_with_reason(
+                &"encoding",
+                encoding_name.as_value(),
+                &reason,
+            ));
         }
     }
     Ok(encoding)
 }
 
-/// The common case, which needs no view of the string.
 #[inline]
-fn latin1_fast_path(text: Text<'_>, encoding: Encoding) -> Option<&[u8]> {
+fn flat_latin1_if_utf8(text: Text<'_>, encoding: Encoding) -> Option<&[u8]> {
     (encoding == Encoding::Utf8).then_some(text.flat_latin1()?.characters())
 }
 
-fn for_each_text_chunk<'a>(
-    heap: &JsHeap<'a>,
-    text: Text<'a>,
-    encoding: Encoding,
-    update: &mut dyn FnMut(&[u8]),
-) -> Result<'a, ()> {
-    let view;
-    let units = match text.latin1() {
-        Some(latin1) => EncodedSlice::latin1(latin1.characters()),
-        None => {
-            view = text.view(heap)?;
-            view.to_encoded_slice()
-        }
-    };
-    match (encoding, units.code_units()) {
-        (Encoding::Utf8, CodeUnits::U16(utf16)) => utf16_to_utf8_chunks(utf16, update),
-        _ if is_encoded_as(units, encoding) => update(units.byte_slice()),
-        (Encoding::Utf8, CodeUnits::U8(latin1)) => latin1_to_utf8_chunks(latin1, update),
-        _ => update(&decode(units, encoding)?),
-    }
-    text.keep_alive();
-    Ok(())
-}
-
-#[inline]
-fn is_encoded_as(text: EncodedSlice<'_>, encoding: Encoding) -> bool {
-    match encoding {
-        Encoding::Utf8 => !text.is_16bit() && text.is_ascii(),
-        Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer => !text.is_16bit(),
-        Encoding::Ucs2 | Encoding::Utf16le => text.is_16bit(),
-        Encoding::Hex | Encoding::Base64 | Encoding::Base64url => false,
-    }
-}
-
-fn decode(
-    text: EncodedSlice<'_>,
-    encoding: Encoding,
-) -> core::result::Result<SensitiveBytes, AllocError> {
-    let mut bytes;
-    match (encoding, text.code_units()) {
-        (Encoding::Utf8, _) => return to_utf8(text),
-        (Encoding::Base64, _) => return decode_base64(text, Alphabet::Standard),
-        (Encoding::Base64url, _) => return decode_base64(text, Alphabet::UrlSafe),
-        (Encoding::Hex, digits) => {
-            bytes = SensitiveBytes::try_zeroed(text.len / 2)?;
-            let len = match digits {
-                CodeUnits::U8(it) => strings::decode_hex_to_bytes_truncate(&mut bytes, it),
-                CodeUnits::U16(it) => strings::decode_hex_to_bytes_truncate(&mut bytes, it),
-            };
-            bytes.truncate(len);
-        }
-        (Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer, CodeUnits::U16(utf16)) => {
-            bytes = SensitiveBytes::try_zeroed(utf16.len())?;
-            strings::copy_u16_into_u8(&mut bytes, utf16);
-        }
-        (Encoding::Ucs2 | Encoding::Utf16le, CodeUnits::U8(latin1)) => {
-            bytes = SensitiveBytes::try_zeroed(latin1.len() * size_of::<u16>())?;
-            let units = bytes.as_chunks_mut().0.iter_mut().zip(latin1);
-            units.for_each(|(unit, &byte)| *unit = u16::from(byte).to_le_bytes());
-        }
-        (Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer, CodeUnits::U8(_))
-        | (Encoding::Ucs2 | Encoding::Utf16le, CodeUnits::U16(_)) => {
-            return SensitiveBytes::try_copy(text.byte_slice());
-        }
-    }
-    Ok(bytes)
-}
-
-fn to_utf8(text: EncodedSlice<'_>) -> core::result::Result<SensitiveBytes, AllocError> {
-    let mut utf8;
-    match text.code_units() {
-        CodeUnits::U16(utf16) => {
-            let text = WithUtf8Len::utf16_with_replacement(utf16);
-            utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
-            utf8.append_with(text.utf8_len(), |to| utf16_to_utf8(text, to));
-        }
-        CodeUnits::U8(latin1) => {
-            let text = WithUtf8Len::latin1(latin1);
-            utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
-            utf8.append_with(text.utf8_len(), |to| {
-                simdutf::convert::latin1::to::utf8(text, to);
-            });
-        }
-    }
-    Ok(utf8)
-}
-
-const CHUNK_UNITS: usize = 4096;
-
-#[inline(never)]
-fn latin1_to_utf8_chunks(text: &[u8], update: &mut dyn FnMut(&[u8])) {
-    let mut buf = [MaybeUninit::uninit(); MAX_UTF8_BYTES_PER_LATIN1_UNIT * CHUNK_UNITS];
-    for chunk in text.chunks(CHUNK_UNITS) {
-        let mut utf8 = BorrowedBuf::from(&mut buf[..]);
-        let chunk = WithUtf8Len::latin1_worst_case(chunk, utf8.capacity());
-        simdutf::convert::latin1::to::utf8(chunk.unwrap(), utf8.unfilled());
-        update(utf8.filled());
-    }
-}
-
-fn utf16_to_utf8_chunks(mut text: &[u16], update: &mut dyn FnMut(&[u8])) {
-    let mut buf = [MaybeUninit::uninit(); MAX_UTF8_BYTES_PER_UTF16_UNIT * CHUNK_UNITS];
-    while !text.is_empty() {
-        let chunk = take_utf16_chunk(&mut text);
-        let mut utf8 = BorrowedBuf::from(&mut buf[..]);
-        let chunk = WithUtf8Len::utf16_worst_case(chunk, utf8.capacity());
-        utf16_to_utf8(chunk.unwrap(), utf8.unfilled());
-        update(utf8.filled());
-    }
-}
-
-/// Does not end between the halves of a surrogate pair.
-fn take_utf16_chunk<'a>(text: &mut &'a [u16]) -> &'a [u16] {
-    let len = match text.split_at_checked(CHUNK_UNITS) {
-        Some(([.., last], [_, ..])) if strings::u16_is_lead(*last) => CHUNK_UNITS - 1,
-        _ => text.len().min(CHUNK_UNITS),
-    };
-    let chunk;
-    (chunk, *text) = text.split_at(len);
-    chunk
-}
-
-/// `strings::write_utf16_as_utf8` is slower at unpaired surrogates in text that is not short.
-fn utf16_to_utf8(text: WithUtf8Len<'_, u16>, mut utf8: BorrowedCursor<'_, u8>) {
-    if !simdutf::convert::utf16::to::utf8::with_errors::le(text, utf8.reborrow()).is_successful() {
-        ill_formed_utf16_to_utf8(text.slice(), utf8);
-    }
-}
-
-#[cold]
-fn ill_formed_utf16_to_utf8(mut text: &[u16], mut utf8: BorrowedCursor<'_, u8>) {
-    let mut buf = [MaybeUninit::uninit(); CHUNK_UNITS];
-    let used = text.len().min(CHUNK_UNITS);
-    while !text.is_empty() {
-        let chunk = take_utf16_chunk(&mut text);
-        let mut well_formed = BorrowedBuf::from(&mut buf[..]);
-        simdutf::convert::utf16::to::well_formed_le(chunk, well_formed.unfilled());
-        let chunk = WithUtf8Len::utf16_worst_case(well_formed.filled(), utf8.capacity())
-            .unwrap_or_else(|| WithUtf8Len::utf16(well_formed.filled()));
-        simdutf::convert::utf16::to::utf8::with_errors::le(chunk, utf8.reborrow());
-    }
-    // The text can be a secret.
-    secure_zero_uninit(&mut buf[..used]);
-}
-
-pub(super) enum Bytes<'h, 'a> {
-    Buffer(BorrowedBytes<'h, 'a>),
-    Text(JSStringView<'a>),
-    Ascii(StringView<'a>),
-    Borrowed(&'h [u8]),
+/// Borrowed where the bytes are there already. A conversion is zeroed on drop.
+pub(super) enum ByteSource<'h, 'a> {
+    Buffer(BufferBytesGuard<'h, 'a>),
+    JsStringView(JSStringView<'a>),
+    StringView(StringView<'a>),
+    Slice(&'h [u8]),
     Owned(SensitiveBytes),
 }
 
-impl<'a> Bytes<'_, 'a> {
-    pub(super) fn from_view(text: StringView<'a>) -> core::result::Result<Self, AllocError> {
+impl<'a> ByteSource<'_, 'a> {
+    pub(super) const EMPTY: Self = Self::Slice(&[]);
+
+    pub(super) fn from_string_view(text: StringView<'a>) -> core::result::Result<Self, AllocError> {
         let units = text.to_encoded_slice();
-        if is_encoded_as(units, Encoding::Utf8) {
-            return Ok(Self::Ascii(text));
+        if is_stored_as(units, Encoding::Utf8) {
+            return Ok(Self::StringView(text));
         }
-        to_utf8(units).map(Self::Owned)
+        string_to_utf8(units).map(Self::Owned)
     }
 
     #[inline]
-    fn from_text(
+    fn from_js_string_view(
         text: JSStringView<'a>,
         encoding: Encoding,
     ) -> core::result::Result<Self, AllocError> {
         let units = text.to_encoded_slice();
-        if is_encoded_as(units, encoding) {
-            return Ok(Self::Text(text));
+        if is_stored_as(units, encoding) {
+            return Ok(Self::JsStringView(text));
         }
-        decode(units, encoding).map(Self::Owned)
-    }
-
-    /// Fails instead of allocating more than `JSString::MAX_LENGTH` bytes.
-    pub(super) fn from_text_bounded(
-        text: JSStringView<'a>,
-    ) -> core::result::Result<Self, AllocError> {
-        let units = text.to_encoded_slice();
-        if units.len > JSString::MAX_LENGTH / MAX_UTF8_BYTES_PER_UTF16_UNIT
-            && units.utf8_byte_length() > JSString::MAX_LENGTH
-        {
-            return Err(AllocError);
-        }
-        Self::from_text(text, Encoding::Utf8)
+        string_to_bytes(units, encoding).map(Self::Owned)
     }
 
     #[inline]
@@ -475,9 +354,9 @@ impl<'a> Bytes<'_, 'a> {
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Buffer(buffer) => buffer.as_slice(),
-            Self::Text(text) => text.byte_slice(),
-            Self::Ascii(text) => text.latin1(),
-            Self::Borrowed(bytes) => bytes,
+            Self::JsStringView(text) => text.byte_slice(),
+            Self::StringView(text) => text.latin1(),
+            Self::Slice(bytes) => bytes,
             Self::Owned(bytes) => bytes,
         }
     }
@@ -493,7 +372,7 @@ impl<'a> Bytes<'_, 'a> {
     }
 
     /// Copies the bytes of a buffer, for consumers that read a byte twice.
-    pub(super) fn make_stable(&mut self) -> core::result::Result<&[u8], AllocError> {
+    pub(super) fn copy_if_buffer(&mut self) -> core::result::Result<&[u8], AllocError> {
         if let Self::Buffer(buffer) = self {
             *self = Self::Owned(SensitiveBytes::try_copy(buffer.as_racy_bytes())?);
         }

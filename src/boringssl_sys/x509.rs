@@ -5,17 +5,17 @@ use core::ptr::{NonNull, null, null_mut};
 
 use bun_core::RacyBytes;
 
-use crate::asn1::checked_nid;
-use crate::bio::{read_with_passphrase, write_bio};
+use crate::bio::write_to_new_bio;
 use crate::boringssl::{
-    ASN1_STRING, X509_ALGOR_get0, X509_digest, X509_get_signature_nid, X509_get0_signature,
-    i2d_X509, ossl_ssize_t, sk_num, sk_value,
+    ASN1_INTEGER, ASN1_STRING, X509_ALGOR_get0, X509_digest, X509_get0_signature, i2d_X509,
+    ossl_ssize_t, sk_iter,
 };
+use crate::pem::{read_with_passphrase, with_passphrase};
 use crate::{
-    ASN1_OBJECT, ASN1_STRING_to_UTF8, BIGNUM, BIO, BioBytes, DigestBytes, EVP_MD, EVP_PKEY,
-    GENERAL_NAME, MemBio, OpensslBytes, OwnedBignum, OwnedEvpPkey, OwnedX509, X509, X509_NAME,
-    X509_NAME_ENTRY, X509_NAME_ENTRY_get_data, X509_NAME_get_entry, X509_get_ext,
-    X509_get_ext_by_NID, X509_get_subject_name, X509V3_EXT_d2i, pem_password_cb,
+    ASN1_OBJECT, ASN1_TIME, BIGNUM, BIO, BioBytes, DigestBytes, EVP_MD, EVP_PKEY, GENERAL_NAME,
+    MemBio, OpensslBytes, OwnedBignum, OwnedEvpPkey, OwnedX509, X509, X509_NAME, X509_NAME_ENTRY,
+    X509_NAME_ENTRY_get_data, X509_NAME_get_entry, X509_get_ext, X509_get_ext_by_NID,
+    X509_get_subject_name, X509V3_EXT_d2i, pem_password_cb,
 };
 
 pub const EXFLAG_BCONS: u32 = 0x1;
@@ -27,11 +27,11 @@ const NID_ext_key_usage: c_int = 126;
 const NID_info_access: c_int = 177;
 const GEN_OTHERNAME: c_int = 0;
 const GEN_EMAIL: c_int = 1;
-pub(crate) const GEN_DNS: c_int = 2;
+const GEN_DNS: c_int = 2;
 const GEN_X400: c_int = 3;
 const GEN_DIRNAME: c_int = 4;
-pub(crate) const GEN_URI: c_int = 6;
-pub(crate) const GEN_IPADD: c_int = 7;
+const GEN_URI: c_int = 6;
+const GEN_IPADD: c_int = 7;
 const GEN_RID: c_int = 8;
 
 bun_opaque::opaque_handle! {
@@ -88,9 +88,9 @@ unsafe extern "C" {
     ) -> Option<OwnedX509>;
     safe fn PEM_write_bio_X509(bio: &BIO, x509: &X509) -> c_int;
     safe fn X509_get_issuer_name(x509: &X509) -> &X509_NAME;
-    safe fn X509_get0_notBefore(x509: &X509) -> *const ASN1_STRING;
-    safe fn X509_get0_notAfter(x509: &X509) -> *const ASN1_STRING;
-    safe fn X509_get0_serialNumber(x509: &X509) -> *const ASN1_STRING;
+    safe fn X509_get0_notBefore(x509: &X509) -> &ASN1_TIME;
+    safe fn X509_get0_notAfter(x509: &X509) -> &ASN1_TIME;
+    safe fn X509_get0_serialNumber(x509: &X509) -> *const ASN1_INTEGER;
     safe fn X509_get0_pubkey(x509: &X509) -> Option<&EVP_PKEY>;
     fn X509_get_ext_d2i(
         x509: &X509,
@@ -109,9 +109,7 @@ unsafe extern "C" {
     -> c_int;
     safe fn X509_NAME_entry_count(name: &X509_NAME) -> c_int;
     safe fn X509_NAME_ENTRY_get_object(entry: &X509_NAME_ENTRY) -> &ASN1_OBJECT;
-    fn ASN1_TIME_print(bio: &BIO, time: *const ASN1_STRING) -> c_int;
-    fn ASN1_TIME_to_posix(time: *const ASN1_STRING, out: &mut i64) -> c_int;
-    fn ASN1_INTEGER_to_BN(integer: *const ASN1_STRING, bn: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn ASN1_INTEGER_to_BN(integer: *const ASN1_INTEGER, bn: *mut BIGNUM) -> Option<OwnedBignum>;
     fn AUTHORITY_INFO_ACCESS_free(aia: *mut AUTHORITY_INFO_ACCESS);
     fn EXTENDED_KEY_USAGE_free(eku: *mut EXTENDED_KEY_USAGE);
     fn NETSCAPE_SPKI_b64_decode(str: *const c_char, len: ossl_ssize_t)
@@ -129,7 +127,7 @@ impl X509_NAME {
     }
 
     pub fn print(&self, flags: c_ulong) -> Option<BioBytes> {
-        BioBytes::new_with(|bio| X509_NAME_print_ex(bio, self, 0, flags) >= 0)
+        BioBytes::try_new_with(|bio| X509_NAME_print_ex(bio, self, 0, flags) >= 0)
     }
 }
 
@@ -139,15 +137,12 @@ impl X509_NAME_ENTRY {
     }
 
     pub fn value_to_utf8(&self) -> Option<OpensslBytes> {
-        let mut utf8 = null_mut();
-        // SAFETY: the entry owns the string. The call allocates `len` bytes, or leaves `utf8` as it is.
-        unsafe {
-            let len = ASN1_STRING_to_UTF8(&raw mut utf8, X509_NAME_ENTRY_get_data(self));
-            OpensslBytes::from_raw(utf8, len as usize)
-        }
+        // SAFETY: the entry owns the string.
+        unsafe { &*X509_NAME_ENTRY_get_data(self) }.to_utf8()
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum GeneralName<'a> {
     OtherName,
     Email(&'a [u8]),
@@ -161,8 +156,8 @@ pub enum GeneralName<'a> {
 }
 
 impl GENERAL_NAME {
-    pub fn value(&self) -> GeneralName<'_> {
-        // SAFETY: only BoringSSL makes one, by parsing it. The type tells the member, which the name owns.
+    pub(crate) fn value(&self) -> GeneralName<'_> {
+        // SAFETY: only BoringSSL makes one, by parsing it. The type tells the member, which is not null and which the name owns.
         unsafe {
             match self.name_type {
                 GEN_OTHERNAME => GeneralName::OtherName,
@@ -182,21 +177,17 @@ impl GENERAL_NAME {
 
 impl AUTHORITY_INFO_ACCESS {
     /// Methods and locations.
-    pub fn iter(&self) -> impl Iterator<Item = (&ASN1_OBJECT, &GENERAL_NAME)> {
-        let stack = self.as_mut_ptr().cast();
+    pub fn iter(&self) -> impl Iterator<Item = (&ASN1_OBJECT, GeneralName<'_>)> {
         // SAFETY: it is a stack that owns such elements.
-        (0..unsafe { sk_num(stack) }).map(move |index| unsafe {
-            let description = &*sk_value(stack, index).cast::<ACCESS_DESCRIPTION<'_>>();
-            (description.method, description.location)
-        })
+        unsafe { sk_iter::<ACCESS_DESCRIPTION<'_>>(self.as_mut_ptr().cast()) }
+            .map(|description| (description.method, description.location.value()))
     }
 }
 
 impl EXTENDED_KEY_USAGE {
     pub fn iter(&self) -> impl Iterator<Item = &ASN1_OBJECT> {
-        let stack = self.as_mut_ptr().cast();
         // SAFETY: it is a stack that owns such elements.
-        (0..unsafe { sk_num(stack) }).map(move |index| unsafe { &*sk_value(stack, index).cast() })
+        unsafe { sk_iter(self.as_mut_ptr().cast()) }
     }
 }
 
@@ -204,19 +195,21 @@ impl EXTENDED_KEY_USAGE {
 const EMPTY_PASSPHRASE: Option<&[u8]> = Some(b"");
 
 impl OwnedX509 {
-    /// `PEM_read_bio_X509_AUX`
+    /// Takes `TRUSTED CERTIFICATE` too, as Node's `X509Certificate` does.
     pub fn from_pem(pem: RacyBytes<'_>) -> Option<Self> {
-        let bio = MemBio::new(pem)?;
         // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
-        unsafe { read_with_passphrase(&bio, EMPTY_PASSPHRASE, PEM_read_bio_X509_AUX) }
+        unsafe { read_with_passphrase(pem, EMPTY_PASSPHRASE, PEM_read_bio_X509_AUX) }
     }
 
     /// Ends at the first failure, which is left in the error queue.
-    pub fn iter_from_pem(pems: MemBio<'_>) -> impl Iterator<Item = Self> {
-        core::iter::from_fn(move || {
-            // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
-            unsafe { read_with_passphrase(&pems, EMPTY_PASSPHRASE, PEM_read_bio_X509) }
-        })
+    pub fn iter_from_pem(pems: RacyBytes<'_>) -> Option<impl Iterator<Item = Self>> {
+        let bio = MemBio::new(pems)?;
+        Some(core::iter::from_fn(move || {
+            // SAFETY: it reads from `bio`, and keeps nothing.
+            with_passphrase(EMPTY_PASSPHRASE, |cb, userdata| unsafe {
+                PEM_read_bio_X509(bio.as_ptr(), null_mut(), cb, userdata)
+            })
+        }))
     }
 }
 
@@ -229,7 +222,7 @@ pub enum CheckMatch<T = ()> {
 }
 
 impl CheckMatch {
-    fn from_result(result: c_int) -> Self {
+    fn from_return_value(result: c_int) -> Self {
         match result {
             1 => Self::Match(()),
             0 => Self::NoMatch,
@@ -239,46 +232,26 @@ impl CheckMatch {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum ValidityBound {
-    NotBefore,
-    NotAfter,
-}
-
 impl X509 {
     pub fn to_pem(&self) -> Option<BioBytes> {
-        write_bio(self, PEM_write_bio_X509)
+        write_to_new_bio(self, PEM_write_bio_X509)
     }
 
-    pub fn subject(&self) -> &X509_NAME {
+    pub fn subject_name(&self) -> &X509_NAME {
         // SAFETY: it is a member of the certificate.
         unsafe { &*X509_get_subject_name(self) }
     }
 
-    pub fn issuer(&self) -> &X509_NAME {
+    pub fn issuer_name(&self) -> &X509_NAME {
         X509_get_issuer_name(self)
     }
 
-    fn time(&self, bound: ValidityBound) -> *const ASN1_STRING {
-        match bound {
-            ValidityBound::NotBefore => X509_get0_notBefore(self),
-            ValidityBound::NotAfter => X509_get0_notAfter(self),
-        }
+    pub fn not_before(&self) -> &ASN1_TIME {
+        X509_get0_notBefore(self)
     }
 
-    /// `ASN1_TIME_print`, which prints `Bad time value` if it fails.
-    pub fn print_time(&self, bound: ValidityBound) -> Option<BioBytes> {
-        BioBytes::new_with(|bio| {
-            // SAFETY: the time is a member of the certificate.
-            unsafe { ASN1_TIME_print(bio, self.time(bound)) };
-            true
-        })
-    }
-
-    pub fn posix_time(&self, bound: ValidityBound) -> Option<i64> {
-        let mut time = 0;
-        // SAFETY: the time is a member of the certificate.
-        (unsafe { ASN1_TIME_to_posix(self.time(bound), &mut time) } == 1).then_some(time)
+    pub fn not_after(&self) -> &ASN1_TIME {
+        X509_get0_notAfter(self)
     }
 
     pub fn serial_number(&self) -> Option<OwnedBignum> {
@@ -288,11 +261,6 @@ impl X509 {
 
     pub fn public_key(&self) -> Option<&EVP_PKEY> {
         X509_get0_pubkey(self)
-    }
-
-    pub fn signature_nid(&self) -> Option<c_int> {
-        // SAFETY: it only reads the certificate.
-        checked_nid(unsafe { X509_get_signature_nid(self) })
     }
 
     pub fn signature_algorithm(&self) -> &ASN1_OBJECT {
@@ -305,14 +273,9 @@ impl X509 {
         }
     }
 
-    pub fn fingerprint(&self, md: &EVP_MD) -> Option<DigestBytes> {
+    pub fn digest(&self, md: &EVP_MD) -> Option<DigestBytes> {
         // SAFETY: it writes a digest and its length, or neither.
-        let digest = unsafe {
-            DigestBytes::new_with(|out, len| {
-                X509_digest(self, md, out, len);
-            })
-        };
-        digest.non_empty()
+        unsafe { DigestBytes::try_new_with(|out, len| X509_digest(self, md, out, len) == 1) }
     }
 
     /// The first, if there are several.
@@ -356,12 +319,14 @@ impl X509 {
     pub fn check_email(&self, email: &[u8], flags: c_uint) -> CheckMatch {
         // SAFETY: BoringSSL reads `email.len()` bytes at most.
         let result = unsafe { X509_check_email(self, email.as_ptr().cast(), email.len(), flags) };
-        CheckMatch::from_result(result)
+        CheckMatch::from_return_value(result)
     }
 
     pub fn check_ip(&self, octets: &[u8]) -> CheckMatch {
         // SAFETY: BoringSSL reads `octets.len()` bytes at most.
-        CheckMatch::from_result(unsafe { X509_check_ip(self, octets.as_ptr(), octets.len(), 0) })
+        CheckMatch::from_return_value(unsafe {
+            X509_check_ip(self, octets.as_ptr(), octets.len(), 0)
+        })
     }
 
     /// The length of [`to_der`](Self::to_der).
@@ -391,12 +356,8 @@ impl NETSCAPE_SPKI {
         NETSCAPE_SPKI_verify(self, key) == 1
     }
 
-    pub fn challenge(&self) -> Option<OpensslBytes> {
-        let mut utf8 = null_mut();
-        // SAFETY: it owns what `spkac` points to. The call allocates `len` bytes, or leaves `utf8` as it is.
-        unsafe {
-            let len = ASN1_STRING_to_UTF8(&raw mut utf8, (*self.spkac).challenge);
-            OpensslBytes::from_raw(utf8, len as usize)
-        }
+    pub fn challenge_to_utf8(&self) -> Option<OpensslBytes> {
+        // SAFETY: it owns what `spkac` points to.
+        unsafe { &*(*self.spkac).challenge }.to_utf8()
     }
 }

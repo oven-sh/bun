@@ -4025,7 +4025,7 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
       exitCode: 0,
     });
   });
-  test("crypto.subtle operations that its leftover microtasks start stay pending", async () => {
+  test("crypto.subtle promises made by its leftover microtasks stay pending", async () => {
     expect(await runsFixture("subtle-called-by-a-disposed-graph.mjs")).toEqual({
       stdout: `{"alive":8,"disposed":[],"host":8}`,
       exitCode: 0,

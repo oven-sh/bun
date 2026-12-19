@@ -823,7 +823,7 @@ pub fn secure_zero(bytes: &mut [u8]) {
 /// [`secure_zero`] for memory that can be uninitialized.
 #[inline]
 pub fn secure_zero_uninit<T>(buf: &mut [MaybeUninit<T>]) {
-    // A `memset` of nothing is slow at an address that is not mapped.
+    // An empty slice has a dangling pointer, which makes `memset` slow.
     if buf.is_empty() {
         return;
     }

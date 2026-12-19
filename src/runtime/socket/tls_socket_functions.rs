@@ -5,7 +5,7 @@ use bun_boringssl_sys as boringssl;
 use bun_core::{EncodedSlice, String as BunString, strings};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::legacy_certificate;
+use bun_jsc::x509_jsc;
 use bun_jsc::{
     self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc as _,
 };
@@ -36,8 +36,9 @@ pub(super) mod ffi {
 
     // obj_mac.h
     pub(crate) const NID_ED25519: c_int = 949;
+    pub(crate) const NID_ED448: c_int = 960;
     pub(crate) use super::boringssl::{
-        NID_ED448, NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, OBJ_nid2sn,
+        NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, OBJ_nid2sn,
     };
     pub(crate) const NID_id_GostR3410_2001: c_int = 811;
     pub(crate) const NID_id_GostR3410_2012_256: c_int = 979;
@@ -290,11 +291,11 @@ impl Members<'_> {
 
         if abbreviated {
             if is_server_ssl && let Some(cert) = ssl.peer_certificate() {
-                return legacy_certificate::to_js(&cert, global);
+                return x509_jsc::to_legacy_object(&cert, global);
             }
 
             return match ssl.peer_leaf_certificate() {
-                Some(cert) => legacy_certificate::to_js(cert, global),
+                Some(cert) => x509_jsc::to_legacy_object(cert, global),
                 None => Ok(JSValue::UNDEFINED),
             };
         }
@@ -317,10 +318,10 @@ impl Members<'_> {
         // `issuerCertificate`, the way Node's getPeerCertificate(true) does.
         // SSL_get_peer_cert_chain includes the leaf on the client side but not on
         // the server side, where the peer certificate above is the leaf instead.
-        let first_obj = legacy_certificate::to_js(first_cert, global)?;
+        let first_obj = x509_jsc::to_legacy_object(first_cert, global)?;
         // Link each certificate to its predecessor immediately so every object in
         // the chain is reachable from the stack-rooted `first_obj` before the next
-        // `legacy_certificate::to_js` can trigger a GC - a heap-backed Vec<JSValue>
+        // `x509_jsc::to_legacy_object` can trigger a GC - a heap-backed Vec<JSValue>
         // is not stack-scanned.
         let mut prev_obj: JSValue = first_obj;
         let mut last_sent = first_cert;
@@ -336,7 +337,7 @@ impl Members<'_> {
                 .position(|candidate| last_sent.is_issued_by(candidate))
             {
                 let issuer = candidates.remove(i);
-                let obj = legacy_certificate::to_js(issuer, global)?;
+                let obj = x509_jsc::to_legacy_object(issuer, global)?;
                 prev_obj.put(global, b"issuerCertificate", obj);
                 prev_obj = obj;
                 last_sent = issuer;
@@ -370,7 +371,7 @@ impl Members<'_> {
             let Some(issuer) = lookup.issuer_of(subject) else {
                 break;
             };
-            let obj = legacy_certificate::to_js(&issuer, global)?;
+            let obj = x509_jsc::to_legacy_object(&issuer, global)?;
             prev_obj.put(global, b"issuerCertificate", obj);
             prev_obj = obj;
             last_found = Some(issuer);
@@ -390,7 +391,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => legacy_certificate::to_js(cert, cx.global()),
+            Some(cert) => x509_jsc::to_legacy_object(cert, cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
     }

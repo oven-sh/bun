@@ -29,7 +29,7 @@ EncodedJSValue createFunctionNamedAsBound(JSGlobalObject* globalObject, unsigned
     return JSValue::encode(result);
 }
 
-EncodedJSValue rejectedOrPendingPromise(JSGlobalObject* globalObject, ThrowScope& scope)
+EncodedJSValue rejectedPromiseUnlessStopped(JSGlobalObject* globalObject, ThrowScope& scope)
 {
     if (auto* context = defaultGlobalObject(globalObject)->currentScriptExecutionContext(); context->isStopped() || context->isJSExecutionForbidden()) {
         TRY_CLEAR_EXCEPTION(scope, {});

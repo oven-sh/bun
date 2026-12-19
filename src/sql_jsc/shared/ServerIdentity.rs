@@ -2,7 +2,7 @@
 
 use crate::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine, bun_string_jsc};
 use bun_boringssl_sys::SSL;
-use bun_jsc::{ErrorCode, legacy_certificate};
+use bun_jsc::{ErrorCode, x509_jsc};
 use bun_uws::AnySocket;
 
 pub fn callback_of(global: &JSGlobalObject, tls: JSValue) -> JsResult<Option<JSValue>> {
@@ -49,7 +49,7 @@ fn verdict(
     let Some(cert) = ssl.and_then(SSL::peer_leaf_certificate) else {
         return Ok(Some(no_verdict(global)));
     };
-    let cert = legacy_certificate::to_js(cert, global)?;
+    let cert = x509_jsc::to_legacy_object(cert, global)?;
     let hostname = bun_string_jsc::create_utf8_for_js(global, hostname)?;
     let result = callback.call(global, JSValue::UNDEFINED, &[hostname, cert])?;
     if callback.call_may_have_been_dropped(global) {

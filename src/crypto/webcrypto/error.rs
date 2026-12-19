@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use bun_alloc::AllocError;
 use bun_boringssl_sys::ERR_peek_error;
 
-use crate::{ErrorQueue, OpensslError};
+use crate::{CryptoErrorStore, OpensslError};
 
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorKind {
@@ -23,8 +23,10 @@ pub enum Cause {
     Openssl(OpensslError),
     /// `ERR_CRYPTO_OPERATION_FAILED`
     OperationFailed(&'static str),
+    /// `ERR_CRYPTO_INVALID_JWK`
     InvalidJwk(&'static str),
-    InvalidKeyData,
+    /// `ERR_INVALID_ARG_VALUE`
+    InvalidRawKey,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +43,9 @@ pub(super) const INVALID_KEY_DATA: &str = "Invalid keyData";
 pub(super) const PRIVATE_KEY_REQUIRED: &str = "Key must be a private key";
 pub(super) const PUBLIC_KEY_REQUIRED: &str = "Key must be a public key";
 pub(super) const NAMED_CURVE_MISMATCH: &str = "Named curve mismatch";
+// Node has both.
+pub(super) const ALGORITHM_MISMATCH_CAPITALIZED: &str = "Key algorithm mismatch";
+pub(super) const ALGORITHM_MISMATCH_LOWERCASE: &str = "key algorithm mismatch";
 
 impl ErrorKind {
     #[cold]
@@ -54,8 +59,9 @@ impl ErrorKind {
 }
 
 impl Cause {
-    pub(super) fn from_error_queue(default_message: &'static str) -> Self {
-        Self::Openssl(ErrorQueue::take().with_default_message(default_message))
+    #[cold]
+    pub(super) fn capture_openssl_error(default_message: &'static str) -> Self {
+        Self::Openssl(CryptoErrorStore::capture().into_openssl_error(default_message))
     }
 }
 
@@ -66,29 +72,21 @@ impl Error {
     }
 
     #[cold]
-    pub(super) fn from_error_queue(default_message: &'static str) -> Self {
+    pub(super) fn operation_failed_with(cause: Cause) -> Self {
         Self {
-            cause: Some(Cause::from_error_queue(default_message)),
+            cause: Some(cause),
             ..Self::operation_failed()
         }
     }
 
+    /// Node's `SignJob` is a `DeriveBitsJob` too.
     #[cold]
-    pub(super) fn job_failed(message: &'static str) -> Self {
-        Self {
-            cause: Some(Cause::OperationFailed(message)),
-            ..Self::operation_failed()
-        }
-    }
-
-    /// Node's `SignJob` is a `DeriveBitsJob` too. It empties the error queue.
-    #[cold]
-    pub(super) fn derive_bits_job_failed() -> Self {
+    pub(super) fn deriving_bits_failed() -> Self {
         const MESSAGE: &str = "Deriving bits failed";
-        match ERR_peek_error() {
-            0 => Self::job_failed(MESSAGE),
-            _ => Self::from_error_queue(MESSAGE),
-        }
+        Self::operation_failed_with(match ERR_peek_error() {
+            0 => Cause::OperationFailed(MESSAGE),
+            _ => Cause::capture_openssl_error(MESSAGE),
+        })
     }
 
     #[cold]
@@ -99,7 +97,7 @@ impl Error {
         }
     }
 
-    pub(super) fn unrecognized_name() -> Self {
+    pub(super) fn unrecognized_algorithm_name() -> Self {
         ErrorKind::NotSupportedError.with_message("Unrecognized algorithm name")
     }
 }

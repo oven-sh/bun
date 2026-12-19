@@ -5,15 +5,20 @@ use core::ffi::c_int;
 use bun_boringssl_sys::{
     BIGNUM, DSA, DigestCtx, ED25519_PUBLIC_KEY_LEN, EVP_MD, EVP_PKEY, EVP_PKEY_CTX, EVP_PKEY_DSA,
     EVP_PKEY_EC, EVP_PKEY_ED25519, EVP_PKEY_RSA, EVP_sha256, MessageSigner, MessageVerifier,
-    OpensslBytes, OwnedBignum, OwnedEcdsaSig, PkeyCipher, PkeyOperation, PrehashVerifier,
-    RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING, RSA_PSS_SALTLEN_AUTO,
+    OpensslBytes, OwnedBignum, OwnedEcdsaSig, PrehashSigner, PrehashVerifier, RSA_PKCS1_PADDING,
+    RSA_PKCS1_PSS_PADDING, RSA_PSS_SALTLEN_AUTO,
 };
 
-use crate::SignatureError;
-use crate::key::AsymmetricAlgorithm;
+use crate::key::AsymmetricKeyType;
+
+#[derive(Clone, Copy)]
+pub enum SignMode {
+    Sign,
+    Verify,
+}
 
 /// FIPS 204, algorithm 2
-pub const MAX_CONTEXT_LENGTH: usize = 255;
+pub const MAX_CONTEXT_STRING_LENGTH: usize = 255;
 
 #[derive(Clone, Copy, Default)]
 pub struct RsaSignOptions {
@@ -31,17 +36,18 @@ impl RsaSignOptions {
             return false;
         }
         padding != RSA_PKCS1_PSS_PADDING
-            || ctx.set_rsa_pss_salt_length(self.salt_length.unwrap_or(RSA_PSS_SALTLEN_AUTO))
+            || ctx.set_rsa_pss_saltlen(self.salt_length.unwrap_or(RSA_PSS_SALTLEN_AUTO))
     }
 }
 
 /// Whether it signs messages, not their digests.
 pub fn is_one_shot(key: &EVP_PKEY) -> bool {
-    key.id() == EVP_PKEY_ED25519 || supports_context(key)
+    AsymmetricKeyType::from_pkey(key)
+        .is_some_and(|it| it == AsymmetricKeyType::Ed25519 || it.is_ml_dsa())
 }
 
-pub fn supports_context(key: &EVP_PKEY) -> bool {
-    AsymmetricAlgorithm::from_pkey(key).is_some_and(AsymmetricAlgorithm::is_ml_dsa)
+pub fn supports_context_string(key: &EVP_PKEY) -> bool {
+    AsymmetricKeyType::from_pkey(key).is_some_and(AsymmetricKeyType::is_ml_dsa)
 }
 
 /// What OpenSSL falls back to.
@@ -71,8 +77,11 @@ pub fn p1363_to_der(signature: &[u8], bytes_of_rs: usize) -> Option<OpensslBytes
     if s.len() != bytes_of_rs {
         return None;
     }
-    let bignum = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
-    OwnedEcdsaSig::new(bignum(r)?, bignum(s)?)?.to_der()
+    OwnedEcdsaSig::new(
+        OwnedBignum::from_be_bytes(r)?,
+        OwnedBignum::from_be_bytes(s)?,
+    )?
+    .to_der()
 }
 
 type Ed25519Point = [u8; ED25519_PUBLIC_KEY_LEN];
@@ -81,7 +90,7 @@ type Ed25519Point = [u8; ED25519_PUBLIC_KEY_LEN];
 const SMALL_ORDER_ED25519_POINTS: [Ed25519Point; 7] = {
     const fn point(first: u8, middle: u8, last: u8) -> Ed25519Point {
         let mut point = [middle; _];
-        (point[0], point[31]) = (first, last);
+        (point[0], point[ED25519_PUBLIC_KEY_LEN - 1]) = (first, last);
         point
     }
     [
@@ -103,11 +112,12 @@ const SMALL_ORDER_ED25519_POINTS: [Ed25519Point; 7] = {
     ]
 };
 
-fn has_small_order(point: &[u8]) -> bool {
-    point
+fn starts_with_small_order_point(bytes: &[u8]) -> bool {
+    const SIGN_BIT: u8 = 0x80;
+    bytes
         .first_chunk()
         .is_some_and(|&(mut point): &Ed25519Point| {
-            point[31] &= 0x7f;
+            point[ED25519_PUBLIC_KEY_LEN - 1] &= !SIGN_BIT;
             SMALL_ORDER_ED25519_POINTS.contains(&point)
         })
 }
@@ -115,22 +125,24 @@ fn has_small_order(point: &[u8]) -> bool {
 /// BoringSSL accepts them. WPT: WebCryptoAPI/sign_verify/eddsa_small_order_points.js
 fn has_small_order_eddsa_point(key: &EVP_PKEY, signature: &[u8]) -> bool {
     key.id() == EVP_PKEY_ED25519
-        && (has_small_order(signature)
-            || key.raw_public_key().is_none_or(|it| has_small_order(&it)))
+        && (starts_with_small_order_point(signature)
+            || key
+                .raw_public_key()
+                .is_none_or(|it| starts_with_small_order_point(&it)))
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct MessageSignOptions<'a> {
     pub md: Option<&'static EVP_MD>,
-    pub rsa: RsaSignOptions,
-    /// Empty unless the key [`supports_context`].
+    pub rsa_options: RsaSignOptions,
+    /// Empty unless the key [`supports_context_string`].
     pub context: &'a [u8],
 }
 
 impl MessageSignOptions<'_> {
     fn apply(self, key: &EVP_PKEY, ctx: &EVP_PKEY_CTX) -> bool {
-        (self.context.is_empty() || ctx.set_signature_context(self.context))
-            && self.rsa.apply(key, ctx)
+        (self.context.is_empty() || ctx.set_signature_context_string(self.context))
+            && self.rsa_options.apply(key, ctx)
     }
 }
 
@@ -156,37 +168,51 @@ pub fn verify_message(
     Some(verifier.verify(signature, message) && !has_small_order_eddsa_point(key, signature))
 }
 
+/// The thread's error queue has the reason.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum SignDigestError {
+    #[error("Failed to initialize signing context")]
+    SignInit,
+    #[error("Failed to initialize verification context")]
+    VerifyInit,
+    #[error("Failed to set signature message digest")]
+    SetDigest,
+    #[error("Failed to set RSA padding")]
+    SetPadding,
+    #[error("Failed to create signature")]
+    Sign,
+}
+
 pub fn sign_digest(
     key: &EVP_PKEY,
     rsa_options: RsaSignOptions,
-    digest: DigestCtx,
-) -> Result<Vec<u8>, SignatureError> {
-    let signer = PkeyCipher::new(key, PkeyOperation::Sign).ok_or(SignatureError::SignInit)?;
-    if !signer.pkey_ctx().set_signature_md(digest.md()) {
-        return Err(SignatureError::SetDigest);
+    md_ctx: DigestCtx,
+) -> Result<Vec<u8>, SignDigestError> {
+    let signer = PrehashSigner::new(key).ok_or(SignDigestError::SignInit)?;
+    if !signer.pkey_ctx().set_signature_md(md_ctx.md()) {
+        return Err(SignDigestError::SetDigest);
     }
     if !rsa_options.apply(key, signer.pkey_ctx()) {
-        return Err(SignatureError::SetPadding);
+        return Err(SignDigestError::SetPadding);
     }
-    let signature = signer.run(&digest.finish());
-    Ok(signature.ok_or(SignatureError::Sign)?.into_vec())
+    signer.sign(&md_ctx.finish()).ok_or(SignDigestError::Sign)
 }
 
 pub fn verify_digest(
     key: &EVP_PKEY,
     rsa_options: RsaSignOptions,
     signature: &[u8],
-    digest: DigestCtx,
-) -> Result<bool, SignatureError> {
-    let verifier = PrehashVerifier::new(key).ok_or(SignatureError::VerifyInit)?;
+    md_ctx: DigestCtx,
+) -> Result<bool, SignDigestError> {
+    let verifier = PrehashVerifier::new(key).ok_or(SignDigestError::VerifyInit)?;
     if rsa_options.apply(key, verifier.pkey_ctx())
-        && verifier.pkey_ctx().set_signature_md(digest.md())
+        && verifier.pkey_ctx().set_signature_md(md_ctx.md())
     {
-        return Ok(verifier.verify(signature, &digest.finish()));
+        return Ok(verifier.verify(signature, &md_ctx.finish()));
     }
     // BoringSSL refuses digests for an EC key that OpenSSL takes, so the signature may be a valid one.
     match key.id() {
         EVP_PKEY_RSA => Ok(false),
-        _ => Err(SignatureError::SetDigest),
+        _ => Err(SignDigestError::SetDigest),
     }
 }

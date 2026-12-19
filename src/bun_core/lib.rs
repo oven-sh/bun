@@ -260,7 +260,10 @@ pub mod vec {
 
     /// Fallible `extend_from_slice` for each part.
     #[inline]
-    pub fn try_extend(v: &mut Vec<u8>, parts: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
+    pub fn try_extend_from_slices(
+        v: &mut Vec<u8>,
+        parts: &[&[u8]],
+    ) -> Result<(), bun_alloc::AllocError> {
         let len = parts.iter().map(|it| it.len()).sum();
         v.try_reserve(len).map_err(|_| bun_alloc::AllocError)?;
         parts.iter().for_each(|it| v.extend_from_slice(it));
@@ -270,7 +273,7 @@ pub mod vec {
     /// Fallible `parts.concat()`.
     pub fn try_concat(parts: &[&[u8]]) -> Result<Vec<u8>, bun_alloc::AllocError> {
         let mut out = Vec::new();
-        try_extend(&mut out, parts).map(|()| out)
+        try_extend_from_slices(&mut out, parts).map(|()| out)
     }
 
     /// Zeros, for what holds input: see [`bun_alloc::ApartBox`].

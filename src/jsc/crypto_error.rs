@@ -1,8 +1,8 @@
-//! BoringSSL errors, as Node reports them.
+//! Node's `ThrowCryptoError`, for `node:crypto` and WebCrypto. The rest uses `runtime/crypto/boringssl_jsc.rs`.
 #![forbid(unsafe_code)]
 
 use bstr::BStr;
-use bun_crypto::ErrorQueue;
+use bun_crypto::{CryptoErrorStore, OpensslError};
 
 use crate::JSObject;
 use crate::bindgen::{Error, JsLocal, JsScope, Result};
@@ -10,20 +10,25 @@ use crate::bindgen::{Error, JsLocal, JsScope, Result};
 impl<'a> JsScope<'a> {
     /// With `default_message` if there is no error to report.
     #[cold]
-    pub fn crypto_error(&mut self, queue: &ErrorQueue, default_message: &str) -> Error<'a> {
-        match self.try_create_crypto_error(queue, default_message) {
+    pub fn crypto_error(&mut self, errors: &CryptoErrorStore, default_message: &str) -> Error<'a> {
+        match self.decorated_crypto_error(errors, default_message) {
             Ok(error) => Error::from_value(error),
             Err(error) => error,
         }
     }
 
+    #[cold]
+    pub fn openssl_error(&mut self, error: &OpensslError) -> Error<'a> {
+        self.crypto_error(&error.errors, error.default_message)
+    }
+
     /// Node assigns the properties, so an inherited setter runs.
-    fn try_create_crypto_error(
+    fn decorated_crypto_error(
         &mut self,
-        queue: &ErrorQueue,
+        errors: &CryptoErrorStore,
         default_message: &str,
     ) -> Result<'a, JsLocal<'a>> {
-        let message = queue.message();
+        let message = errors.message();
         let message = BStr::new(message.as_deref().unwrap_or(default_message.as_bytes()));
         let value = self
             .heap
@@ -32,13 +37,13 @@ impl<'a> JsScope<'a> {
         let Some(error) = value.downcast::<JSObject>() else {
             return Ok(value);
         };
-        if queue.stack().len() != 0 {
-            let stack = (self.heap).create_array(queue.stack(), |heap, it| {
+        if errors.stack().len() != 0 {
+            let stack = (self.heap).create_array(errors.stack(), |heap, it| {
                 Ok(heap.create_latin1_string(&it).as_value())
             })?;
             error.set_named(self, "opensslErrorStack", stack.as_value())?;
         }
-        if let Some(details) = queue.details() {
+        if let Some(details) = errors.details() {
             for (name, text) in [
                 ("library", details.library),
                 ("function", details.function),

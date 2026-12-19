@@ -6,7 +6,7 @@
 //! is replaced wholesale.
 
 use crate::asn1::V_ASN1_SEQUENCE;
-use crate::x509::{GEN_DNS, GEN_IPADD, GEN_URI};
+use crate::x509::GeneralName;
 use bun_core::CStrRef;
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
@@ -41,6 +41,7 @@ pub struct asn1_string_st {
 }
 
 pub(crate) type ASN1_STRING = asn1_string_st;
+pub(crate) type ASN1_INTEGER = asn1_string_st;
 pub type ASN1_OCTET_STRING = asn1_string_st;
 pub(crate) type ASN1_IA5STRING = asn1_string_st;
 
@@ -77,14 +78,7 @@ bun_opaque::opaque_handle! {
 pub struct EVP_MD {
     _p: [usize; 0],
 }
-/// `struct evp_cipher_st` (`typedef ... EVP_CIPHER`). `Sync`, as `EVP_MD` is.
-#[repr(C)]
-pub struct EVP_CIPHER {
-    _p: [usize; 0],
-}
 bun_opaque::opaque_handle! {
-    /// `struct evp_cipher_ctx_st` (`typedef ... EVP_CIPHER_CTX`).
-    pub struct EVP_CIPHER_CTX;
     /// `struct ssl_st` (`typedef ... SSL`). `&SSL` allows mutation, so getters that return a borrow take `&mut SSL`.
     pub struct SSL;
     /// `struct ssl_cipher_st` (`typedef ... SSL_CIPHER`).
@@ -395,32 +389,6 @@ impl Drop for OwnedCryptoBuffer {
     }
 }
 
-/// A `BIO` that reads from memory.
-pub struct MemBio<'a>(
-    core::ptr::NonNull<BIO>,
-    core::marker::PhantomData<bun_core::RacyBytes<'a>>,
-);
-
-impl<'a> MemBio<'a> {
-    pub fn new(data: impl Into<bun_core::RacyBytes<'a>>) -> Option<Self> {
-        let data = data.into();
-        // SAFETY: the `BIO` only hands out copies of `data`, which outlives it.
-        let bio = unsafe { BIO_new_mem_buf(data.as_ptr().cast(), data.len() as ossl_ssize_t) };
-        core::ptr::NonNull::new(bio).map(|bio| Self(bio, core::marker::PhantomData))
-    }
-
-    pub fn as_ptr(&self) -> *mut BIO {
-        self.0.as_ptr()
-    }
-}
-
-impl Drop for MemBio<'_> {
-    fn drop(&mut self) {
-        // SAFETY: we own the `BIO`, freed once.
-        unsafe { BIO_free(self.0.as_ptr()) };
-    }
-}
-
 /// Owns the `STACK_OF(GENERAL_NAME)` that `X509V3_EXT_d2i` returns for a
 /// subjectAltName extension. Frees every `GENERAL_NAME` and then the stack.
 pub struct GeneralNames(core::ptr::NonNull<struct_stack_st_GENERAL_NAME>);
@@ -434,65 +402,9 @@ impl GeneralNames {
         core::ptr::NonNull::new(raw.cast::<struct_stack_st_GENERAL_NAME>()).map(Self)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        // SAFETY: we own a live stack; `sk_num` takes it as `const OPENSSL_STACK`.
-        unsafe { sk_num(self.0.as_ptr().cast::<OPENSSL_STACK>()) }
-    }
-
-    /// Borrows the `i`th entry; `None` past the end.
-    pub(crate) fn get(&self, i: usize) -> Option<&GENERAL_NAME> {
-        if i >= self.len() {
-            return None;
-        }
-        // SAFETY: `i` is in bounds and the stack outlives the borrow, which is
-        // tied to `&self`. BoringSSL owns the element until our `Drop`.
-        unsafe {
-            sk_value(self.0.as_ptr().cast::<OPENSSL_STACK>(), i)
-                .cast::<GENERAL_NAME>()
-                .as_ref()
-        }
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &GENERAL_NAME> {
-        (0..self.len()).filter_map(|i| self.get(i))
-    }
-}
-
-/// A DNS / IP / URI subjectAltName entry borrowed from a [`GeneralNames`]
-/// stack. IP entries are the raw 4- or 16-byte address octets.
-pub enum SubjectAltName<'a> {
-    Dns(&'a [u8]),
-    Ip(&'a [u8]),
-    Uri(&'a [u8]),
-}
-
-impl GeneralNames {
-    /// The stack's DNS / IP / URI entries; other name types are skipped.
-    pub fn subject_alt_names(&self) -> impl Iterator<Item = SubjectAltName<'_>> {
-        self.iter().filter_map(|name| {
-            // SAFETY: every `GeneralNames` comes from `from_raw`, whose
-            // contract requires a stack BoringSSL produced, so `name_type`
-            // selects the live union arm and the ASN1 string's `data` is
-            // readable for `length` bytes for the stack's lifetime.
-            unsafe {
-                let string: &asn1_string_st = match name.name_type {
-                    GEN_DNS => name.d.dNSName.as_ref()?,
-                    GEN_URI => name.d.uniformResourceIdentifier.as_ref()?,
-                    GEN_IPADD => name.d.ip.as_ref()?,
-                    _ => return None,
-                };
-                if string.data.is_null() {
-                    return None;
-                }
-                let bytes =
-                    core::slice::from_raw_parts(string.data, usize::try_from(string.length).ok()?);
-                Some(match name.name_type {
-                    GEN_DNS => SubjectAltName::Dns(bytes),
-                    GEN_IPADD => SubjectAltName::Ip(bytes),
-                    _ => SubjectAltName::Uri(bytes),
-                })
-            }
-        })
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = GeneralName<'_>> {
+        // SAFETY: that is the contract of `from_raw`, and the stack is freed with `self`.
+        unsafe { sk_iter(self.0.as_ptr().cast()) }.map(GENERAL_NAME::value)
     }
 }
 
@@ -522,7 +434,7 @@ impl X509 {
                 return SanLookup::Invalid;
             }
             match GeneralNames::from_raw(X509V3_EXT_d2i(ext)) {
-                Some(names) if names.len() != 0 => SanLookup::Names(names),
+                Some(names) if names.iter().len() != 0 => SanLookup::Names(names),
                 _ => SanLookup::Invalid,
             }
         }
@@ -670,8 +582,7 @@ impl Iterator for CommonNames<'_> {
             return None;
         }
         // SAFETY: the subject and its entries are owned by the certificate
-        // borrowed for `'a`; every accessor is guarded against null returns
-        // and `ASN1_STRING_to_UTF8` allocates `len` bytes or leaves `out` null.
+        // borrowed for `'a`; every accessor is guarded against null returns.
         unsafe {
             loop {
                 let entry_idx = X509_NAME_get_index_by_NID(self.subject, NID_commonName, self.last);
@@ -687,9 +598,7 @@ impl Iterator for CommonNames<'_> {
                 if data.is_null() {
                     continue;
                 }
-                let mut out: *mut u8 = core::ptr::null_mut();
-                let len = ASN1_STRING_to_UTF8(&raw mut out, data);
-                if let Some(name) = OpensslBytes::from_raw(out, len as usize) {
+                if let Some(name) = (*data).to_utf8() {
                     return Some(name);
                 }
             }
@@ -771,8 +680,8 @@ unsafe extern "C" fn call_general_name_free(_: OPENSSL_sk_free_func, ptr: *mut c
 }
 
 unsafe extern "C" {
-    pub(crate) fn sk_num(sk: *const OPENSSL_STACK) -> usize;
-    pub(crate) fn sk_value(sk: *const OPENSSL_STACK, i: usize) -> *mut c_void;
+    fn sk_num(sk: *const OPENSSL_STACK) -> usize;
+    fn sk_value(sk: *const OPENSSL_STACK, i: usize) -> *mut c_void;
     /// `None` past the end.
     #[link_name = "OPENSSL_sk_value"]
     pub safe fn sk_X509_value(sk: &struct_stack_st_X509, i: usize) -> Option<&X509>;
@@ -781,6 +690,14 @@ unsafe extern "C" {
         call_free_func: OPENSSL_sk_call_free_func,
         free_func: OPENSSL_sk_free_func,
     );
+}
+
+/// SAFETY: `stack` owns its elements, which are `T`s, for `'a`. None is null, as in any stack that BoringSSL has parsed.
+pub(crate) unsafe fn sk_iter<'a, T: 'a>(
+    stack: *const OPENSSL_STACK,
+) -> impl ExactSizeIterator<Item = &'a T> {
+    // SAFETY: forwarded, and every index is in bounds.
+    (0..unsafe { sk_num(stack) }).map(move |index| unsafe { &*sk_value(stack, index).cast() })
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -792,11 +709,6 @@ unsafe extern "C" {
     // No-arg init calls — no preconditions, idempotent.
     pub safe fn CRYPTO_library_init();
     pub(crate) fn CRYPTO_memcmp(a: *const c_void, b: *const c_void, len: usize) -> c_int;
-    pub(crate) fn ERR_error_string_n(
-        packed_error: u32,
-        buf: *mut c_char,
-        len: usize,
-    ) -> *mut c_char;
     pub safe fn ERR_load_BIO_strings();
     pub safe fn OpenSSL_add_all_algorithms();
 
@@ -882,7 +794,7 @@ unsafe extern "C" {
     pub(crate) fn i2d_X509(x: *const X509, outp: *mut *mut u8) -> c_int;
     safe fn X509_up_ref(x: &X509) -> c_int;
     fn X509_free(x509: *mut X509);
-    pub(crate) fn X509_get_signature_nid(x509: *const X509) -> c_int;
+    fn X509_get_signature_nid(x509: *const X509) -> c_int;
     pub(crate) fn X509_get0_signature(
         out_sig: *mut *const asn1_string_st,
         out_alg: *mut *const X509_ALGOR,
@@ -1124,8 +1036,6 @@ unsafe extern "C" {
 
     // ── BIO ──────────────────────────────────────────────────────────────
     pub safe fn BIO_new(method: &'static BIO_METHOD) -> Option<core::ptr::NonNull<BIO>>;
-    pub(crate) fn BIO_free(bio: *mut BIO) -> c_int;
-    fn BIO_new_mem_buf(buf: *const c_void, len: ossl_ssize_t) -> *mut BIO;
     pub safe fn BIO_get_new_index() -> c_int;
     pub fn BIO_meth_new(r#type: c_int, name: *const c_char) -> *mut BIO_METHOD;
     pub fn BIO_meth_set_write(
@@ -1159,8 +1069,6 @@ unsafe extern "C" {
     pub safe fn ERR_peek_last_error() -> u32;
     pub safe fn ERR_lib_error_string(packed_error: u32) -> CStrRef<'static>;
     pub safe fn ERR_func_error_string(packed_error: u32) -> CStrRef<'static>;
-    /// SAFETY: for `ERR_LIB_SYS` this is `strerror`'s string, so `'a` ends before the next `strerror`.
-    pub fn ERR_reason_error_string<'a>(packed_error: u32) -> CStrRef<'a>;
     pub safe fn ERR_load_ERR_strings();
     pub safe fn ERR_load_crypto_strings();
 

@@ -5,13 +5,16 @@ use bun_core::String as BunString;
 use bun_jsc::bindgen::{self, BufferSource, Callable, JsHeap, JsLocal, JsScope};
 use bun_jsc::{
     self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, Job, JobContext, JsPtr,
-    JsResult, JsThread, ProtectedJSValue, Strong, UUID, UUID7,
+    JsResult, JsThread, ProtectedJSValue, UUID, UUID7,
 };
 
+use self::crypto_job::JobCallback;
 use crate::generated_bindgen::node_crypto_binding::RandomUUIDOptions;
 
 #[path = "crypto/byte_source.rs"]
 mod byte_source;
+#[path = "crypto/ca_certificates.rs"]
+pub(crate) mod ca_certificates;
 #[path = "crypto/cipher.rs"]
 pub(crate) mod cipher;
 #[path = "crypto/crypto_job.rs"]
@@ -24,6 +27,8 @@ pub(crate) mod hash;
 pub(crate) mod kdf;
 #[path = "crypto/key_encoding.rs"]
 mod key_encoding;
+#[path = "crypto/key_import.rs"]
+mod key_import;
 #[path = "crypto/key_input.rs"]
 mod key_input;
 #[path = "crypto/key_object.rs"]
@@ -36,6 +41,8 @@ pub(crate) mod prime;
 pub(crate) mod sign;
 #[path = "crypto/spkac.rs"]
 pub(crate) mod spkac;
+#[path = "crypto/string_bytes.rs"]
+mod string_bytes;
 #[path = "crypto/util.rs"]
 mod util;
 #[path = "crypto/x509_certificate.rs"]
@@ -82,9 +89,7 @@ enum RandomFillJob {
 }
 
 struct RandomFillJs {
-    callback: Strong,
-    /// The caller's global object, which may not be the thread's default one.
-    realm: Strong,
+    callback: JobCallback,
     value: ProtectedJSValue,
     /// The `WebAssembly.Memory` that `value` is a view of. `grow()` detaches `value`.
     memory: Option<ProtectedJSValue>,
@@ -117,7 +122,6 @@ impl JobContext for RandomFillJob {
     }
 
     fn then(this: Self, js: RandomFillJs, cx: &JsThread<'_>) -> JsResult<()> {
-        let global = cx.global();
         let mut args = [JSValue::NULL, js.value.value()];
         if let RandomFillJob::Scratch {
             scratch, offset, ..
@@ -125,23 +129,15 @@ impl JobContext for RandomFillJob {
         {
             let target = js.memory.as_ref().unwrap_or(&js.value).value();
             if !ArrayBuffer::write_to_live(target, offset, &scratch) {
-                let error = JsScope::of(global, |cx| {
-                    let realm = JsLocal::new(&cx.heap, js.realm.get()).downcast();
-                    let cx = (realm.and_then(|it| cx.in_realm_of(it)))
-                        .expect("a global object is a realm");
+                let error = JsScope::of(cx.global(), |cx| {
+                    let cx = js.callback.enter_realm(cx);
                     let message = "The buffer was detached or resized before it was filled";
                     (util::operation_failed(&cx.heap, message).into_value(cx)).map(JsLocal::to_js)
                 });
                 args = [error?, JSValue::UNDEFINED];
             }
         }
-        global.bun_vm().event_loop().run_callback(
-            bun_event_loop::ContextId::NONE,
-            js.callback.get(),
-            global,
-            JSValue::UNDEFINED,
-            &args,
-        );
+        js.callback.call(cx, &args);
         Ok(())
     }
 }
@@ -153,13 +149,11 @@ fn schedule(
     value: JSValue,
     memory: Option<JSValue>,
 ) {
-    let global = cx.global();
     Job::<RandomFillJob>::schedule(
         cx,
         job,
         RandomFillJs {
-            callback: Strong::create(callback.with_async_context_if_needed(global), global),
-            realm: Strong::create(global.to_js_value(), global),
+            callback: JobCallback::new(cx.global(), callback),
             value: value.protected(),
             memory: memory.map(JSValue::protected),
         },

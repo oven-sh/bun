@@ -1,22 +1,22 @@
 //! NIST elliptic curves.
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
-use core::ptr::{NonNull, null, null_mut};
+use core::ptr::{null, null_mut};
 
 use bun_core::{CStrRef, RacyBytes, SensitiveBytes};
 
-use crate::asn1::checked_nid;
-use crate::bio::{write_bio, write_private_key};
+use crate::asn1::unless_undef;
+use crate::bio::write_to_new_bio;
+use crate::pem::write_private_key;
 use crate::{
     BIGNUM, BIO, BioBytes, EVP_CIPHER, KeyEncryption, OpensslBytes, OwnedBignum, output,
-    pem_password_cb,
+    pem_password_cb, transfer_ownership,
 };
 
+pub const NID_X9_62_id_ecPublicKey: c_int = 408;
 pub const NID_X9_62_prime256v1: c_int = 415;
 pub const NID_secp384r1: c_int = 715;
 pub const NID_secp521r1: c_int = 716;
-pub const OPENSSL_EC_EXPLICIT_CURVE: c_int = 0;
-pub const OPENSSL_EC_NAMED_CURVE: c_int = 1;
 const EC_PKEY_NO_PUBKEY: c_uint = 0x002;
 
 bun_opaque::opaque_handle! {
@@ -43,6 +43,14 @@ pub enum PointConversionForm {
     Compressed = 2,
     Uncompressed = 4,
     Hybrid = 6,
+}
+
+/// `OPENSSL_EC_*_CURVE`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub enum EcParamEncoding {
+    Explicit = 0,
+    Named = 1,
 }
 
 #[repr(C)]
@@ -96,13 +104,6 @@ unsafe extern "C" {
         y: &BIGNUM,
         ctx: *mut c_void,
     ) -> c_int;
-    fn EC_POINT_set_affine_coordinates(
-        group: &EC_GROUP,
-        point: &EC_POINT,
-        x: &BIGNUM,
-        y: &BIGNUM,
-        ctx: *mut c_void,
-    ) -> c_int;
 
     safe fn EC_KEY_new_by_curve_name(nid: c_int) -> Option<OwnedEcKey>;
     fn EC_KEY_free(key: *mut EC_KEY);
@@ -114,9 +115,9 @@ unsafe extern "C" {
     safe fn EC_KEY_get0_public_key(key: &EC_KEY) -> Option<&EC_POINT>;
     fn EC_KEY_set_private_key(key: &EC_KEY, private: &BIGNUM) -> c_int;
     fn EC_KEY_set_public_key(key: &EC_KEY, public: &EC_POINT) -> c_int;
+    fn EC_KEY_set_public_key_affine_coordinates(key: &EC_KEY, x: &BIGNUM, y: &BIGNUM) -> c_int;
     safe fn EC_KEY_get_enc_flags(key: &EC_KEY) -> c_uint;
     fn EC_KEY_set_enc_flags(key: &EC_KEY, flags: c_uint);
-    safe fn EC_KEY_get_conv_form(key: &EC_KEY) -> c_uint;
     fn EC_KEY_set_conv_form(key: &EC_KEY, form: PointConversionForm);
     fn ECDH_compute_key(
         out: *mut c_void,
@@ -130,7 +131,7 @@ unsafe extern "C" {
     fn ECDSA_SIG_free(sig: *mut ECDSA_SIG);
     safe fn ECDSA_SIG_get0_r(sig: &ECDSA_SIG) -> &BIGNUM;
     safe fn ECDSA_SIG_get0_s(sig: &ECDSA_SIG) -> &BIGNUM;
-    fn ECDSA_SIG_set0(sig: &ECDSA_SIG, r: NonNull<BIGNUM>, s: NonNull<BIGNUM>) -> c_int;
+    fn ECDSA_SIG_set0(sig: &ECDSA_SIG, r: &BIGNUM, s: &BIGNUM) -> c_int;
     fn d2i_ECDSA_SIG(
         out: *mut *mut ECDSA_SIG,
         inp: &mut *const u8,
@@ -165,7 +166,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-pub fn builtin_curves() -> impl Iterator<Item = c_int> {
+pub fn builtin_curve_nids() -> impl Iterator<Item = c_int> {
     // SAFETY: it writes as many as it is told at most.
     let count = unsafe { EC_get_builtin_curves(null_mut(), 0) };
     let empty = EC_builtin_curve {
@@ -178,9 +179,8 @@ pub fn builtin_curves() -> impl Iterator<Item = c_int> {
     curves.into_iter().map(|curve| curve.nid)
 }
 
-/// `EC_curve_nist2nid`
-pub fn nid_by_nist_name(name: CStrRef<'_>) -> Option<c_int> {
-    checked_nid(EC_curve_nist2nid(name))
+pub fn nist2nid(name: CStrRef<'_>) -> Option<c_int> {
+    unless_undef(EC_curve_nist2nid(name))
 }
 
 impl EC_GROUP {
@@ -192,8 +192,7 @@ impl EC_GROUP {
         EC_GROUP_get_curve_name(self)
     }
 
-    /// In bytes.
-    pub fn field_size(&self) -> usize {
+    pub fn field_bytes(&self) -> usize {
         EC_GROUP_get_degree(self).div_ceil(8) as usize
     }
 
@@ -211,19 +210,12 @@ impl EC_GROUP {
     pub fn encode_point(&self, point: &EC_POINT, form: PointConversionForm) -> Option<Vec<u8>> {
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes.
         let encoded = unsafe {
-            output::with_queried_capacity(|out, len| {
+            output::query_len_and_fill(|out, len| {
                 *len = EC_POINT_point2oct(self, point, form, out, *len, null_mut());
                 (*len != 0).into()
             })
         };
-        encoded.map(SensitiveBytes::into_vec)
-    }
-
-    pub fn point_from_coordinates(&self, x: &BIGNUM, y: &BIGNUM) -> Option<OwnedEcPoint> {
-        // SAFETY: nothing else has the point.
-        EC_POINT_new(self).filter(|point| unsafe {
-            EC_POINT_set_affine_coordinates(self, point, x, y, null_mut()) == 1
-        })
+        encoded.map(SensitiveBytes::into_vec_without_zeroing)
     }
 
     pub fn affine_coordinates(&self, point: &EC_POINT) -> Option<(OwnedBignum, OwnedBignum)> {
@@ -255,13 +247,18 @@ impl OwnedEcKey {
         unsafe { EC_KEY_set_public_key(self, point) == 1 }
     }
 
+    pub fn set_public_key_affine_coordinates(&mut self, x: &BIGNUM, y: &BIGNUM) -> bool {
+        // SAFETY: nothing borrows what it replaces, and it copies the numbers.
+        unsafe { EC_KEY_set_public_key_affine_coordinates(self, x, y) == 1 }
+    }
+
     pub fn set_private_key(&mut self, scalar: &BIGNUM) -> bool {
         // SAFETY: nothing borrows what it replaces, and it copies the number.
         unsafe { EC_KEY_set_private_key(self, scalar) == 1 }
     }
 
     /// Forgets how the key was encoded when it was parsed: without the public key, or with a compressed one.
-    pub fn reset_encoding(&mut self) {
+    pub fn include_uncompressed_public_key(&mut self) {
         // SAFETY: nothing else has the key.
         unsafe {
             EC_KEY_set_enc_flags(self, EC_KEY_get_enc_flags(self) & !EC_PKEY_NO_PUBKEY);
@@ -287,15 +284,6 @@ impl EC_KEY {
         EC_KEY_get0_private_key(self)
     }
 
-    /// BoringSSL does not parse the hybrid form.
-    pub fn point_form(&self) -> PointConversionForm {
-        if EC_KEY_get_conv_form(self) == PointConversionForm::Compressed as c_uint {
-            PointConversionForm::Compressed
-        } else {
-            PointConversionForm::Uncompressed
-        }
-    }
-
     pub fn check_key(&self) -> bool {
         EC_KEY_check_key(self) == 1
     }
@@ -304,7 +292,7 @@ impl EC_KEY {
     pub fn compute_key(&self, peer: &EC_POINT) -> Option<SensitiveBytes> {
         // SAFETY: it writes at most `capacity` bytes.
         unsafe {
-            output::with_capacity(self.group().field_size(), |out, capacity| {
+            output::alloc_and_fill(self.group().field_bytes(), |out, capacity| {
                 let written = ECDH_compute_key(out.cast(), capacity, peer, self, null());
                 usize::try_from(written).ok().filter(|&len| len == capacity)
             })
@@ -314,14 +302,14 @@ impl EC_KEY {
     pub fn sign_p1363(&self, digest: &[u8]) -> Option<Vec<u8>> {
         // SAFETY: each pointer is valid for the length next to it.
         let signature = unsafe {
-            output::with_capacity(ECDSA_size_p1363(self), |out, capacity| {
+            output::alloc_and_fill(ECDSA_size_p1363(self), |out, capacity| {
                 let mut len = 0;
                 let ok =
                     ECDSA_sign_p1363(digest.as_ptr(), digest.len(), out, &mut len, capacity, self);
                 (ok == 1).then_some(len)
             })
         };
-        signature.map(SensitiveBytes::into_vec)
+        signature.map(SensitiveBytes::into_vec_without_zeroing)
     }
 
     pub fn verify_p1363(&self, signature: &[u8], digest: &[u8]) -> bool {
@@ -331,10 +319,10 @@ impl EC_KEY {
     }
 
     pub fn to_sec1_der(&self) -> Option<BioBytes> {
-        write_bio(self, i2d_ECPrivateKey_bio)
+        write_to_new_bio(self, i2d_ECPrivateKey_bio)
     }
 
-    pub fn to_sec1_pem(&self, encryption: Option<KeyEncryption<'_>>) -> Option<BioBytes> {
+    pub fn to_sec1_pem(&self, encryption: Option<&KeyEncryption>) -> Option<BioBytes> {
         // SAFETY: it takes its arguments like `PEM_write_bio_PrivateKey`.
         unsafe { write_private_key(self, encryption, PEM_write_bio_ECPrivateKey) }
     }
@@ -344,8 +332,7 @@ impl OwnedEcdsaSig {
     pub fn new(r: OwnedBignum, s: OwnedBignum) -> Option<Self> {
         let sig = ECDSA_SIG_new()?;
         // SAFETY: nothing else has the signature, which takes them over.
-        let ok =
-            OwnedBignum::transfer_ownership([r, s], |[r, s]| unsafe { ECDSA_SIG_set0(&sig, r, s) });
+        let ok = transfer_ownership([r, s], |[r, s]| unsafe { ECDSA_SIG_set0(&sig, r, s) });
         ok.then_some(sig)
     }
 

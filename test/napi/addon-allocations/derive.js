@@ -1,12 +1,15 @@
 // bun derive.js
-// A later argument collects a string that only the call has. The call has borrowed the bytes of a buffer by the time it could let go of it.
+// The finalizer of an external string must not run inside pbkdf2() or scrypt().
 const addon = require(process.env.ADDON);
 const { pbkdf2, pbkdf2Sync, scrypt, scryptSync } = require("crypto");
 
 let isArmed = false;
 let interrupted = 0;
 const boxed = toString => Object.assign(new String(), { toString });
-const lent = text => boxed(() => addon.createExternalStringThatCalls(text, () => (interrupted += isArmed)));
+const onFinalize = () => {
+  if (isArmed) interrupted++;
+};
+const lent = text => boxed(() => addon.createExternalStringThatCalls(text, onFinalize));
 function collect(value) {
   isArmed = false;
   Bun.gc(true);

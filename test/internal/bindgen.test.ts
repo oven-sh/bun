@@ -3291,7 +3291,7 @@ describe("classes", () => {
       expect(() => TestDog.prototype.bark.call(new TestAnimal(2))).toThrow(
         expect.objectContaining({ code: "ERR_INVALID_THIS" }),
       );
-      // The cell, the fields and the struct of the base, then its own. A property counts as one.
+      // The cell, the fields and the struct of the base, then its own. JSC adds the count of out-of-line properties: `isAlive`.
       expect(estimateShallowMemoryUsageOf(dog)).toBe(24 + 3 * 8 + 16 + 3 * 8 + 8 + 1);
     });
 
@@ -3469,9 +3469,44 @@ describe("classes", () => {
     });
   });
 
-  describe("what the classes of the Web APIs use", () => {
-    const descriptor = (object: object, key: PropertyKey) => Object.getOwnPropertyDescriptor(object, key)!;
+  const descriptor = (object: object, key: PropertyKey) => Object.getOwnPropertyDescriptor(object, key)!;
 
+  describe("what the classes of node:crypto use", () => {
+    it('a getter with invalidThis: "throwAsNode"', () => {
+      const { TestTriangle, makeShape, makeSquare } = bindgen as any;
+      const { get } = descriptor(TestTriangle.prototype, "side");
+      for (const receiver of [makeShape(3), makeSquare(3), {}, undefined, 1, TestTriangle.prototype])
+        expect(() => get!.call(receiver)).toThrow(
+          expect.objectContaining({
+            name: "TypeError",
+            code: "ERR_INVALID_THIS",
+            message: 'Value of "this" must be of type TestTriangle',
+          }),
+        );
+    });
+
+    it('a getter with invalidThis: "accept"', () => {
+      const { TestTriangle, makeShape } = bindgen as any;
+      const { get } = descriptor(TestTriangle.prototype, "receiver");
+      for (const receiver of [new TestTriangle(1), makeShape(3), {}, undefined, null, 1, "a", globalThis])
+        expect(get!.call(receiver)).toBe(receiver);
+      const child = Object.create(TestTriangle.prototype);
+      expect(child.receiver).toBe(child);
+    });
+
+    it("call without new runs the function that rustName names", () => {
+      const group = (DiffieHellmanGroup as any)("modp5");
+      expect(Object.getPrototypeOf(group)).toBe(DiffieHellmanGroup.prototype);
+      expect(group.getPrime()).toHaveLength(1536 / 8);
+    });
+
+    it("an own accessor honors configurable: true", () => {
+      expect(descriptor(new DiffieHellmanGroup("modp5"), "verifyError").configurable).toBe(true);
+      expect(descriptor(new Event("a"), "isTrusted").configurable).toBe(false);
+    });
+  });
+
+  describe("what the classes of the Web APIs use", () => {
     it("sameAs", () => {
       for (const { prototype } of [Headers, URLSearchParams, FormData, Bun.CookieMap, MIMEParams] as any[])
         expect(descriptor(prototype, Symbol.iterator)).toEqual({
@@ -3509,39 +3544,6 @@ describe("classes", () => {
       const invalidThis = expect.objectContaining({ code: "ERR_INVALID_THIS" });
       expect(() => get!.call({})).toThrow(invalidThis);
       expect(() => set!.call({}, "text")).toThrow(invalidThis);
-    });
-
-    it('a getter with invalidThis: "throwAsNode"', () => {
-      const { TestTriangle, makeShape, makeSquare } = bindgen as any;
-      const { get } = descriptor(TestTriangle.prototype, "side");
-      for (const receiver of [makeShape(3), makeSquare(3), {}, undefined, 1, TestTriangle.prototype])
-        expect(() => get!.call(receiver)).toThrow(
-          expect.objectContaining({
-            name: "TypeError",
-            code: "ERR_INVALID_THIS",
-            message: 'Value of "this" must be of type TestTriangle',
-          }),
-        );
-    });
-
-    it('a getter with invalidThis: "accept"', () => {
-      const { TestTriangle, makeShape } = bindgen as any;
-      const { get } = descriptor(TestTriangle.prototype, "receiver");
-      for (const receiver of [new TestTriangle(1), makeShape(3), {}, undefined, null, 1, "a", globalThis])
-        expect(get!.call(receiver)).toBe(receiver);
-      const child = Object.create(TestTriangle.prototype);
-      expect(child.receiver).toBe(child);
-    });
-
-    it("call uses rustName", () => {
-      const group = (DiffieHellmanGroup as any)("modp5");
-      expect(Object.getPrototypeOf(group)).toBe(DiffieHellmanGroup.prototype);
-      expect(group.getPrime()).toHaveLength(1536 / 8);
-    });
-
-    it("an own accessor honors configurable: true", () => {
-      expect(descriptor(new DiffieHellmanGroup("modp5"), "verifyError").configurable).toBe(true);
-      expect(descriptor(new Event("a"), "isTrusted").configurable).toBe(false);
     });
 
     it("ignoresAssignment", () => {

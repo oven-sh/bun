@@ -24,7 +24,7 @@ pub(crate) unsafe fn fill(
 }
 
 /// SAFETY: As [`fill`].
-pub(crate) unsafe fn with_capacity(
+pub(crate) unsafe fn alloc_and_fill(
     capacity: usize,
     write: impl FnOnce(*mut u8, usize) -> Option<usize>,
 ) -> Option<SensitiveBytes> {
@@ -34,7 +34,7 @@ pub(crate) unsafe fn with_capacity(
 
 /// SAFETY: `write` returns 1 on success. Given null, it sets the length it needs. Otherwise it writes at most that many bytes,
 /// and sets the length to the count.
-pub(crate) unsafe fn with_queried_capacity(
+pub(crate) unsafe fn query_len_and_fill(
     mut write: impl FnMut(*mut u8, &mut usize) -> c_int,
 ) -> Option<SensitiveBytes> {
     let mut capacity = 0;
@@ -43,7 +43,7 @@ pub(crate) unsafe fn with_queried_capacity(
     }
     // SAFETY: forwarded.
     unsafe {
-        with_capacity(capacity, |out, mut len| {
+        alloc_and_fill(capacity, |out, mut len| {
             (write(out, &mut len) == 1).then_some(len)
         })
     }

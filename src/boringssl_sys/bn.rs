@@ -7,7 +7,7 @@ use core::ptr::{NonNull, null_mut};
 use bun_core::vec::BorrowedCursor;
 use bun_core::{RacyBytes, SensitiveBytes};
 
-use crate::{OpensslBytes, output, transfer_ownership};
+use crate::{OpensslBytes, output};
 
 bun_opaque::opaque_handle! {
     /// `struct bignum_st`. Immutable outside this crate.
@@ -37,11 +37,13 @@ unsafe extern "C" {
     safe fn BN_new() -> Option<OwnedBignum>;
     fn BN_clear_free(bn: *mut BIGNUM);
     fn BN_bin2bn(input: *const u8, len: usize, ret: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn BN_lebin2bn(input: *const u8, len: usize, ret: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn BN_bn2le_padded(out: *mut u8, len: usize, input: &BIGNUM) -> c_int;
     fn BN_bn2bin_padded(out: *mut u8, len: usize, input: &BIGNUM) -> c_int;
     safe fn BN_bn2hex(bn: &BIGNUM) -> *mut c_char;
     safe fn BN_cmp(a: &BIGNUM, b: &BIGNUM) -> c_int;
-    safe fn BN_get_word(bn: &BIGNUM) -> u64;
-    fn BN_set_word(bn: &BIGNUM, value: u64) -> c_int;
+    safe fn BN_get_u64(bn: &BIGNUM, out: &mut u64) -> c_int;
+    fn BN_set_u64(bn: &BIGNUM, value: u64) -> c_int;
     safe fn BN_num_bits(bn: &BIGNUM) -> c_uint;
     safe fn BN_num_bytes(bn: &BIGNUM) -> c_uint;
     safe fn BN_is_zero(bn: &BIGNUM) -> c_int;
@@ -108,21 +110,20 @@ impl OwnedBignum {
     }
 
     /// As wide as `bytes`, so that the time of a modular exponentiation does not depend on the value.
-    pub fn from_be_bytes(bytes: RacyBytes<'_>) -> Option<Self> {
+    pub fn from_be_bytes<'a>(bytes: impl Into<RacyBytes<'a>>) -> Option<Self> {
+        let bytes = bytes.into();
         // SAFETY: BoringSSL reads `bytes.len()` bytes, whatever they are.
         unsafe { BN_bin2bn(bytes.as_ptr(), bytes.len(), null_mut()) }
     }
 
-    /// Without leading zero words, which BoringSSL computes on and [`BIGNUM::num_bits`] does not count.
-    pub fn from_be_bytes_trimmed(bytes: RacyBytes<'_>) -> Option<Self> {
-        let zero_words = bytes.chunks::<u64>().take_while(|&it| it == 0).count();
-        let (_, bytes) = bytes.split_at(zero_words * size_of::<u64>())?;
-        Self::from_be_bytes(bytes)
+    pub fn from_le_bytes(bytes: &[u8]) -> Option<Self> {
+        // SAFETY: BoringSSL reads `bytes.len()` bytes.
+        unsafe { BN_lebin2bn(bytes.as_ptr(), bytes.len(), null_mut()) }
     }
 
-    pub fn from_word(value: u64) -> Option<Self> {
+    pub fn from_u64(value: u64) -> Option<Self> {
         // SAFETY: nothing else has the number.
-        BN_new().filter(|bn| unsafe { BN_set_word(bn, value) } == 1)
+        BN_new().filter(|bn| unsafe { BN_set_u64(bn, value) } == 1)
     }
 
     pub fn rfc3526_prime(prime: Rfc3526Prime) -> Option<Self> {
@@ -154,15 +155,6 @@ impl OwnedBignum {
         });
         (ok == 1).then_some(prime)
     }
-
-    pub(crate) fn transfer_ownership<const N: usize>(
-        numbers: [Self; N],
-        set0: impl FnOnce([NonNull<BIGNUM>; N]) -> c_int,
-    ) -> bool {
-        transfer_ownership(numbers, |numbers| {
-            set0(numbers.each_ref().map(|number| number.0))
-        })
-    }
 }
 
 impl BIGNUM {
@@ -178,16 +170,17 @@ impl BIGNUM {
         BN_is_zero(self) == 1
     }
 
-    /// The absolute value, if it is below `u64::MAX`.
-    pub fn to_word(&self) -> Option<u64> {
-        Some(BN_get_word(self)).filter(|&word| word != u64::MAX)
+    /// The absolute value, if it fits.
+    pub fn to_u64(&self) -> Option<u64> {
+        let mut value = 0;
+        (BN_get_u64(self, &mut value) == 1).then_some(value)
     }
 
     pub fn cmp(&self, other: &Self) -> Ordering {
         BN_cmp(self, other).cmp(&0)
     }
 
-    pub fn mul(&self, other: &Self) -> Option<OwnedBignum> {
+    pub(crate) fn mul(&self, other: &Self) -> Option<OwnedBignum> {
         let ctx = BN_CTX_new()?;
         // SAFETY: nothing else has the product.
         BN_new().filter(|product| unsafe { BN_mul(product, self, other, &ctx) } == 1)
@@ -213,7 +206,17 @@ impl BIGNUM {
         SensitiveBytes::try_new_with(len, |out| self.write_be_bytes(out))
     }
 
-    /// Two digits for each byte. Zero is `0`.
+    /// `None` if the absolute value does not fit in `len` bytes.
+    pub fn to_le_bytes_padded(&self, len: usize) -> Option<SensitiveBytes> {
+        // SAFETY: it writes `len` bytes, or fails.
+        SensitiveBytes::try_new_with(len, |out| unsafe {
+            output::fill(out, |out, len| {
+                (BN_bn2le_padded(out, len, self) == 1).then_some(len)
+            })
+        })
+    }
+
+    /// Lower case, two digits for each byte, after a `-` if it is negative. Zero is `0`.
     pub fn to_hex(&self) -> Option<OpensslBytes> {
         let hex = NonNull::new(BN_bn2hex(self))?.as_ptr();
         // SAFETY: it is a new string from `OPENSSL_malloc`.

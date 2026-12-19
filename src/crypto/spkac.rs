@@ -1,7 +1,7 @@
 //! Signed public keys and challenges.
 
 use bun_boringssl_sys::{
-    Asn1Format, BioBytes, ClearErrorOnReturn, NETSCAPE_SPKI, OpensslBytes, OwnedNetscapeSpki,
+    BioBytes, ClearErrorOnReturn, DerOrPem, NETSCAPE_SPKI, OpensslBytes, OwnedNetscapeSpki,
 };
 use bun_core::RacyBytes;
 
@@ -22,9 +22,9 @@ pub fn verify(base64: RacyBytes<'_>) -> bool {
 }
 
 pub fn export_public_key(base64: RacyBytes<'_>) -> Option<BioBytes> {
-    with_spkac(base64, |spkac| spkac.public_key()?.to_spki(Asn1Format::Pem))
+    with_spkac(base64, |spkac| spkac.public_key()?.to_spki(DerOrPem::Pem))
 }
 
 pub fn export_challenge(base64: RacyBytes<'_>) -> Option<OpensslBytes> {
-    with_spkac(base64, NETSCAPE_SPKI::challenge)
+    with_spkac(base64, NETSCAPE_SPKI::challenge_to_utf8)
 }

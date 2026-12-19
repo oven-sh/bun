@@ -88,11 +88,11 @@ pub mod sizes;
 #[path = "SourceProvider.rs"]
 pub mod source_provider;
 mod unsettled_top_level_await;
-mod validators;
 #[path = "WebAssembly.rs"]
 pub mod web_assembly;
 #[path = "WTF.rs"]
 pub mod wtf;
+pub mod x509_jsc;
 #[path = "ZigStackFrameCode.rs"]
 pub mod zig_stack_frame_code;
 #[path = "ZigStackFramePosition.rs"]
@@ -1265,7 +1265,6 @@ pub use self::array_buffer::JSTypedArrayBytesDeallocator;
 // inseparable from `bun_runtime` (streams/fetch). Code that needs to downcast
 // a `JSValue` to `Request`/`Response` lives in `bun_runtime`.
 // ──────────────────────────────────────────────────────────────────────────
-pub mod legacy_certificate;
 #[path = "node_path.rs"]
 pub mod node_path;
 #[path = "webcore_types.rs"]

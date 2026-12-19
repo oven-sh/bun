@@ -2,18 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use bun_boringssl_sys::{Asn1Format, EVP_CIPHER, PointConversionForm};
+use bun_boringssl_sys::{DerOrPem, KeyEncryption, PointConversionForm};
 use bun_core::SensitiveBytes;
-use bun_crypto::ExportRawError;
-use bun_crypto::key::{AsymmetricAlgorithm, EncodingType, InputFormat, KeyType};
+use bun_crypto::key::{AsymmetricKeyType, ExportRawError, KeyInputFormat, KeyType, PkEncodingType};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{BuiltinName, ErrorCode, JSObject};
 
-use super::byte_source::ByteSource;
-use super::util::{cipher_by_name, lookup_keyword};
+use super::byte_source::StringOrBufferSource;
+use super::util::{POINT_FORMS, Text, cipher_by_name, find_one_of};
+
+const NO_ENCRYPTION: &str = "does not support encryption";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FormatType {
+pub(super) enum KeyFormatName {
     Pem,
     Der,
     Jwk,
@@ -22,28 +23,27 @@ pub(super) enum FormatType {
     RawSeed,
 }
 
-impl FormatType {
+impl KeyFormatName {
     pub(super) fn from_js<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, Option<Self>> {
-        const NAMES: [(&str, FormatType); 6] = [
-            ("pem", FormatType::Pem),
-            ("der", FormatType::Der),
-            ("jwk", FormatType::Jwk),
-            ("raw-public", FormatType::RawPublic),
-            ("raw-private", FormatType::RawPrivate),
-            ("raw-seed", FormatType::RawSeed),
+        const FORMATS: [(&str, KeyFormatName); 6] = [
+            ("pem", KeyFormatName::Pem),
+            ("der", KeyFormatName::Der),
+            ("jwk", KeyFormatName::Jwk),
+            ("raw-public", KeyFormatName::RawPublic),
+            ("raw-private", KeyFormatName::RawPrivate),
+            ("raw-seed", KeyFormatName::RawSeed),
         ];
-        lookup_keyword(heap, value, &NAMES)
+        find_one_of(heap, value, &FORMATS)
     }
 }
 
-pub(super) const POINT_FORMS: [(&str, PointConversionForm); 2] = [
-    ("compressed", PointConversionForm::Compressed),
-    ("uncompressed", PointConversionForm::Uncompressed),
-];
+/// Without `"hybrid"`.
+pub(super) const RAW_PUBLIC_POINT_FORMS: [(&str, PointConversionForm); 2] =
+    [POINT_FORMS[0], POINT_FORMS[1]];
 
 #[derive(Clone, Copy)]
 pub(super) enum KeyEncoding {
-    Asn1(Asn1Format, EncodingType),
+    DerOrPem(DerOrPem, PkEncodingType),
     /// Input only: the PEM label gives the type.
     UntypedPem,
     Jwk,
@@ -52,17 +52,12 @@ pub(super) enum KeyEncoding {
     RawSeed,
 }
 
-pub(super) struct Encryption {
-    pub cipher: &'static EVP_CIPHER,
-    pub passphrase: SensitiveBytes,
+pub(super) struct PrivateKeyEncodingConfig {
+    pub(super) encoding: KeyEncoding,
+    pub(super) encryption: Option<KeyEncryption>,
 }
 
-pub(super) struct KeyEncodingConfig {
-    pub encoding: KeyEncoding,
-    pub encryption: Option<Encryption>,
-}
-
-impl From<KeyEncoding> for KeyEncodingConfig {
+impl From<KeyEncoding> for PrivateKeyEncodingConfig {
     fn from(encoding: KeyEncoding) -> Self {
         Self {
             encoding,
@@ -72,10 +67,10 @@ impl From<KeyEncoding> for KeyEncodingConfig {
 }
 
 #[derive(Clone, Copy)]
-enum Direction {
+enum KeyEncodingContext {
     Input,
     /// `None` for a key type that BoringSSL lacks.
-    Output(Option<AsymmetricAlgorithm>),
+    Output(Option<AsymmetricKeyType>),
 }
 
 #[cold]
@@ -85,8 +80,8 @@ fn incompatible_key_options<'a>(heap: &JsHeap<'a>, encoding: &str, reason: &str)
 }
 
 #[cold]
-pub(super) fn incompatible_key_encoding<'a>(heap: &JsHeap<'a>) -> Error<'a> {
-    let message = format_args!("{}", ExportRawError::Incompatible);
+pub(super) fn encoding_incompatible_with_key_type<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+    let message = format_args!("{}", ExportRawError::UnsupportedKeyType);
     heap.error_with_code(ErrorCode::CRYPTO_INCOMPATIBLE_KEY_OPTIONS, message)
 }
 
@@ -94,55 +89,57 @@ pub(super) fn incompatible_key_encoding<'a>(heap: &JsHeap<'a>) -> Error<'a> {
 fn parse_key_format_and_type<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a, JSObject>,
-    direction: Direction,
+    context: KeyEncodingContext,
     key_type: Option<KeyType>,
     prefix: &str,
 ) -> Result<'a, KeyEncoding> {
-    const ENCODING_TYPES: [(&str, EncodingType); 4] = [
-        ("pkcs1", EncodingType::Pkcs1),
-        ("spki", EncodingType::Spki),
-        ("pkcs8", EncodingType::Pkcs8),
-        ("sec1", EncodingType::Sec1),
+    const ENCODING_TYPES: [(&str, PkEncodingType); 4] = [
+        ("pkcs1", PkEncodingType::Pkcs1),
+        ("spki", PkEncodingType::Spki),
+        ("pkcs8", PkEncodingType::Pkcs8),
+        ("sec1", PkEncodingType::Sec1),
     ];
     let format = options.get_named(cx, "format")?;
     let r#type = options.get(cx, BuiltinName::type_)?;
-    let is_input = matches!(direction, Direction::Input);
+    let is_input = matches!(context, KeyEncodingContext::Input);
     let is_public = key_type == Some(KeyType::Public);
     let is_private = key_type == Some(KeyType::Private);
-    let format_type = match FormatType::from_js(&cx.heap, format)? {
-        None if format.is_undefined() && is_input => Some(FormatType::Pem),
-        Some(FormatType::RawPublic) if is_private => None,
-        Some(FormatType::RawPrivate | FormatType::RawSeed) if is_public => None,
-        format_type => format_type,
+    let key_format = match KeyFormatName::from_js(&cx.heap, format)? {
+        None if format.is_undefined() && is_input => Some(KeyFormatName::Pem),
+        Some(KeyFormatName::RawPublic) if is_private => None,
+        Some(KeyFormatName::RawPrivate | KeyFormatName::RawSeed) if is_public => None,
+        key_format => key_format,
     };
-    let Some(format_type) = format_type else {
+    let Some(key_format) = key_format else {
         return Err(cx.invalid_arg_value(&format_args!("{prefix}.format"), format));
     };
     let heap = &cx.heap;
     let has_type = !r#type.is_undefined();
-    let encoding = match format_type {
-        FormatType::RawPublic if has_type => {
-            lookup_keyword(heap, r#type, &POINT_FORMS)?.map(KeyEncoding::RawPublic)
+    let encoding = match key_format {
+        KeyFormatName::RawPublic if has_type => {
+            find_one_of(heap, r#type, &RAW_PUBLIC_POINT_FORMS)?.map(KeyEncoding::RawPublic)
         }
-        FormatType::RawPublic => Some(KeyEncoding::RawPublic(PointConversionForm::Uncompressed)),
-        FormatType::RawPrivate => (!has_type).then_some(KeyEncoding::RawPrivate),
-        FormatType::RawSeed => (!has_type).then_some(KeyEncoding::RawSeed),
-        FormatType::Jwk if !has_type => Some(KeyEncoding::Jwk),
-        FormatType::Pem if !has_type && is_input => Some(KeyEncoding::UntypedPem),
-        FormatType::Pem | FormatType::Der | FormatType::Jwk => {
-            let is_wrong_algorithm =
-                |it| matches!(direction, Direction::Output(actual) if actual != Some(it));
-            let encoding_type = match lookup_keyword(heap, r#type, &ENCODING_TYPES)? {
-                Some(EncodingType::Pkcs1) if is_wrong_algorithm(AsymmetricAlgorithm::Rsa) => {
+        KeyFormatName::RawPublic => Some(KeyEncoding::RawPublic(PointConversionForm::Uncompressed)),
+        KeyFormatName::RawPrivate => (!has_type).then_some(KeyEncoding::RawPrivate),
+        KeyFormatName::RawSeed => (!has_type).then_some(KeyEncoding::RawSeed),
+        KeyFormatName::Jwk if !has_type => Some(KeyEncoding::Jwk),
+        KeyFormatName::Pem if !has_type && is_input => Some(KeyEncoding::UntypedPem),
+        KeyFormatName::Pem | KeyFormatName::Der | KeyFormatName::Jwk => {
+            let key_matches = |required| match context {
+                KeyEncodingContext::Input => true,
+                KeyEncodingContext::Output(actual) => actual == Some(required),
+            };
+            let encoding_type = match find_one_of(heap, r#type, &ENCODING_TYPES)? {
+                Some(PkEncodingType::Pkcs1) if !key_matches(AsymmetricKeyType::Rsa) => {
                     return Err(incompatible_key_options(
                         heap,
                         "pkcs1",
                         "can only be used for RSA keys",
                     ));
                 }
-                Some(EncodingType::Spki) if is_private => None,
-                Some(EncodingType::Pkcs8 | EncodingType::Sec1) if is_public => None,
-                Some(EncodingType::Sec1) if is_wrong_algorithm(AsymmetricAlgorithm::Ec) => {
+                Some(PkEncodingType::Spki) if is_private => None,
+                Some(PkEncodingType::Pkcs8 | PkEncodingType::Sec1) if is_public => None,
+                Some(PkEncodingType::Sec1) if !key_matches(AsymmetricKeyType::Ec) => {
                     return Err(incompatible_key_options(
                         heap,
                         "sec1",
@@ -151,9 +148,10 @@ fn parse_key_format_and_type<'a>(
                 }
                 encoding_type => encoding_type,
             };
-            encoding_type.map(|encoding_type| match format_type {
-                FormatType::Pem => KeyEncoding::Asn1(Asn1Format::Pem, encoding_type),
-                FormatType::Der => KeyEncoding::Asn1(Asn1Format::Der, encoding_type),
+            encoding_type.map(|encoding_type| match key_format {
+                KeyFormatName::Pem => KeyEncoding::DerOrPem(DerOrPem::Pem, encoding_type),
+                KeyFormatName::Der => KeyEncoding::DerOrPem(DerOrPem::Der, encoding_type),
+                // The type of a JWK is validated, then ignored.
                 _ => KeyEncoding::Jwk,
             })
         }
@@ -164,7 +162,7 @@ fn parse_key_format_and_type<'a>(
 struct EncryptionOptions<'a> {
     cipher: JsLocal<'a>,
     passphrase: JsLocal<'a>,
-    encoding: JsLocal<'a>,
+    passphrase_encoding: Option<Text<'a>>,
 }
 
 impl<'a> EncryptionOptions<'a> {
@@ -176,24 +174,29 @@ impl<'a> EncryptionOptions<'a> {
         let this = Self {
             cipher: options.get_named(cx, "cipher")?,
             passphrase: options.get_named(cx, "passphrase")?,
-            encoding: options.get(cx, BuiltinName::encoding)?,
+            passphrase_encoding: options.get(cx, BuiltinName::encoding)?.as_string(),
         };
         if matches!(key_encoding, KeyEncoding::RawPrivate | KeyEncoding::RawSeed)
             && !(this.cipher.is_undefined_or_null() && this.passphrase.is_undefined())
         {
-            let reason = "does not support encryption";
-            return Err(incompatible_key_options(&cx.heap, "raw format", reason));
+            return Err(incompatible_key_options(
+                &cx.heap,
+                "raw format",
+                NO_ENCRYPTION,
+            ));
         }
         Ok(this)
     }
 
     fn parse_passphrase(&self, cx: &mut JsScope<'a>, prefix: &str) -> Result<'a, SensitiveBytes> {
-        let Some(passphrase) = ByteSource::from_js(&cx.heap, self.passphrase, self.encoding)?
+        let Some(passphrase) =
+            StringOrBufferSource::from_js(&cx.heap, self.passphrase, self.passphrase_encoding)?
         else {
             let name = format_args!("{prefix}.passphrase");
             return Err(cx.invalid_arg_value(&name, self.passphrase));
         };
-        (passphrase.require_attached(&cx.heap)?).copy_checked(&cx.heap, "passphrase is too big")
+        (passphrase.throw_if_detached(&cx.heap)?)
+            .check_size_int32_and_copy(&cx.heap, "passphrase is too big")
     }
 }
 
@@ -202,50 +205,53 @@ pub(super) fn parse_input_key_encoding<'a>(
     options: JsLocal<'a>,
     key_type: Option<KeyType>,
     prefix: &str,
-) -> Result<'a, (InputFormat, Option<SensitiveBytes>)> {
+) -> Result<'a, (KeyInputFormat, Option<SensitiveBytes>)> {
     let options = cx.validate_object(options, &"options")?;
-    let encoding = parse_key_format_and_type(cx, options, Direction::Input, key_type, prefix)?;
-    let encryption = EncryptionOptions::from_js(cx, options, encoding)?;
-    let passphrase = if encryption.passphrase.is_undefined() {
+    let encoding =
+        parse_key_format_and_type(cx, options, KeyEncodingContext::Input, key_type, prefix)?;
+    let encryption_options = EncryptionOptions::from_js(cx, options, encoding)?;
+    let passphrase = if encryption_options.passphrase.is_undefined() {
         None
     } else {
-        Some(encryption.parse_passphrase(cx, prefix)?)
+        Some(encryption_options.parse_passphrase(cx, prefix)?)
     };
     match encoding {
-        KeyEncoding::Asn1(Asn1Format::Pem, _) | KeyEncoding::UntypedPem => {
-            Ok((InputFormat::Pem, passphrase))
+        KeyEncoding::DerOrPem(DerOrPem::Pem, _) | KeyEncoding::UntypedPem => {
+            Ok((KeyInputFormat::Pem, passphrase))
         }
-        KeyEncoding::Asn1(Asn1Format::Der, encoding_type) => {
-            Ok((InputFormat::Der(encoding_type), passphrase))
+        KeyEncoding::DerOrPem(DerOrPem::Der, encoding_type) => {
+            Ok((KeyInputFormat::Der(encoding_type), passphrase))
         }
         // Only reachable if a `format` getter changed its value since the caller read it.
-        _ => Err(incompatible_key_encoding(&cx.heap)),
+        _ => Err(encoding_incompatible_with_key_type(&cx.heap)),
     }
 }
 
-pub(super) fn parse_output_key_encoding<'a>(
+pub(super) fn parse_public_key_encoding<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
-    algorithm: Option<AsymmetricAlgorithm>,
-    key_type: KeyType,
+    asymmetric_key_type: Option<AsymmetricKeyType>,
     prefix: &str,
-) -> Result<'a, KeyEncodingConfig> {
+) -> Result<'a, KeyEncoding> {
     let options = cx.validate_object(options, &"options")?;
-    let encoding = parse_key_format_and_type(
-        cx,
-        options,
-        Direction::Output(algorithm),
-        Some(key_type),
-        prefix,
-    )?;
-    if key_type == KeyType::Public {
-        return Ok(encoding.into());
-    }
-    let encryption = EncryptionOptions::from_js(cx, options, encoding)?;
-    let cipher = encryption.cipher;
+    let context = KeyEncodingContext::Output(asymmetric_key_type);
+    parse_key_format_and_type(cx, options, context, Some(KeyType::Public), prefix)
+}
+
+pub(super) fn parse_private_key_encoding<'a>(
+    cx: &mut JsScope<'a>,
+    options: JsLocal<'a>,
+    asymmetric_key_type: Option<AsymmetricKeyType>,
+    prefix: &str,
+) -> Result<'a, PrivateKeyEncodingConfig> {
+    let options = cx.validate_object(options, &"options")?;
+    let context = KeyEncodingContext::Output(asymmetric_key_type);
+    let encoding = parse_key_format_and_type(cx, options, context, Some(KeyType::Private), prefix)?;
+    let encryption_options = EncryptionOptions::from_js(cx, options, encoding)?;
+    let cipher = encryption_options.cipher;
     let name = format_args!("{prefix}.cipher");
     if cipher.is_undefined_or_null() {
-        if encryption.passphrase.is_undefined() {
+        if encryption_options.passphrase.is_undefined() {
             return Ok(encoding.into());
         }
         let reason = "is required when a passphrase is specified";
@@ -254,21 +260,20 @@ pub(super) fn parse_output_key_encoding<'a>(
     let Some(cipher) = cipher.as_string() else {
         return Err(cx.invalid_arg_value(&name, cipher));
     };
-    let unsupported_type = match encoding {
-        KeyEncoding::Asn1(Asn1Format::Der, EncodingType::Pkcs1) => Some("pkcs1"),
-        KeyEncoding::Asn1(Asn1Format::Der, EncodingType::Sec1) => Some("sec1"),
-        // Node ignores the cipher.
+    let unencryptable_type = match encoding {
+        KeyEncoding::DerOrPem(DerOrPem::Der, PkEncodingType::Pkcs1) => Some("pkcs1"),
+        KeyEncoding::DerOrPem(DerOrPem::Der, PkEncodingType::Sec1) => Some("sec1"),
+        // Node ignores the cipher. Bun throws, since a JWK cannot be encrypted.
         KeyEncoding::Jwk => Some("jwk"),
         _ => None,
     };
-    if let Some(type_name) = unsupported_type {
-        let reason = "does not support encryption";
-        return Err(incompatible_key_options(&cx.heap, type_name, reason));
+    if let Some(type_name) = unencryptable_type {
+        return Err(incompatible_key_options(&cx.heap, type_name, NO_ENCRYPTION));
     }
-    let passphrase = encryption.parse_passphrase(cx, prefix)?;
+    let passphrase = encryption_options.parse_passphrase(cx, prefix)?;
     let cipher = cipher_by_name(&cx.heap, cipher)?;
-    Ok(KeyEncodingConfig {
+    Ok(PrivateKeyEncodingConfig {
         encoding,
-        encryption: Some(Encryption { cipher, passphrase }),
+        encryption: Some(KeyEncryption { cipher, passphrase }),
     })
 }

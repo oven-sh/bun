@@ -838,11 +838,10 @@ function collectAccessor(type: ClassType, accessor: Getter | InternalFieldAccess
   const result =
     getter?.invalidThis === "undefined" ? b.union(createStrictType(ofInstance), b.undefined).spec : ofInstance;
   const isPure = getter?.isPure ?? false;
-  const passesReceiver = getter !== null && (getter.passThis || getter.invalidThis === "accept");
+  const passesReceiver = getter !== null && (getter.passThis || getter.receiver === "value");
   const touchesNoCell =
     getter !== null && getter.capability === "none" && !passesReceiver && !throwsOwnError && isImmediate(result);
-  const isAssignable =
-    accessor.hasSetter || (getter?.writable ?? false) || getter?.ignoresAssignment === "lenientSetter";
+  const isAssignable = accessor.hasSetter || (getter !== null && (getter.writable || getter.hasLenientSetter));
   const isGetterHeld = getter !== null && checkedWordsOf(getter.type) !== null;
   const usesOfReceiver = isPure ? [b.readsContents()] : usesOfGetterReceiver(passesReceiver, result);
   return declareMember(path, isStatic, {
@@ -962,8 +961,8 @@ function collectConstruction(type: ClassType, construction: Construction): Decla
     return { ...createField(construction, null, b.never.spec, true), capability: "heap", throws: true };
   const instance = b.instance(type.name);
   // `fresh` claims that the row lists the own properties of a new instance, and this one lists none.
-  const freshInstance = type.ownGetters.length > 0 ? instance.unaliased : instance.fresh;
-  const field = createField(construction, null, (construction.isFresh ? freshInstance : instance).spec, true);
+  const createdInstance = type.ownGetters.length > 0 ? instance.unaliased : instance.fresh;
+  const field = createField(construction, null, (construction.isFresh ? createdInstance : instance).spec, true);
   const isLongest = type.constructions.every(({ args }) => args.length <= construction.args.length);
   return isLongest ? field : { ...field, args: { ...field.args, $next: b.notPassed } };
 }

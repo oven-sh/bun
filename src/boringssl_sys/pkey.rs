@@ -2,16 +2,18 @@
 
 use core::ffi::{c_int, c_long, c_void};
 use core::mem::MaybeUninit;
-use core::ptr::{NonNull, null, null_mut};
+use core::ptr::{null, null_mut};
 
 use bun_core::{RacyBytes, SensitiveBytes};
 
-use crate::bio::{read_with_passphrase, write_bio, write_private_key};
+use crate::asn1::parse_with_d2i;
+use crate::bio::write_to_new_bio;
 use crate::digest::EVP_MD_CTX_cleanse;
+use crate::pem::{read_with_passphrase, write_private_key};
 use crate::{
-    Asn1Format, BIGNUM, BIO, BioBytes, DH, DSA, EC_KEY, ENGINE, EVP_CIPHER, EVP_MD, EVP_MD_CTX,
-    EVP_PKEY_CTX, KeyEncryption, MemBio, OpensslBytes, OwnedBignum, OwnedDh, OwnedEcKey, OwnedRsa,
-    RSA, output, pem_password_cb, transfer_ownership,
+    BIGNUM, BIO, BioBytes, DH, DSA, DerOrPem, EC_KEY, ENGINE, EVP_CIPHER, EVP_MD, EVP_MD_CTX,
+    EVP_PKEY_CTX, EcParamEncoding, KeyEncryption, MemBio, OpensslBytes, OwnedBignum, OwnedDh,
+    OwnedEcKey, OwnedRsa, RSA, output, pem_password_cb, transfer_ownership,
 };
 
 pub const EVP_PKEY_RSA: c_int = 6;
@@ -20,8 +22,8 @@ pub const EVP_PKEY_DSA: c_int = 116;
 pub const EVP_PKEY_EC: c_int = 408;
 pub const EVP_PKEY_X25519: c_int = 948;
 pub const EVP_PKEY_ED25519: c_int = 949;
-pub const NID_ED448: c_int = 960;
-pub const NID_X448: c_int = 961;
+pub const EVP_PKEY_ED448: c_int = 960;
+pub const EVP_PKEY_X448: c_int = 961;
 pub const EVP_PKEY_ML_KEM_1024: c_int = 966;
 pub const EVP_PKEY_ML_DSA_44: c_int = 967;
 pub const EVP_PKEY_ML_DSA_65: c_int = 968;
@@ -68,7 +70,7 @@ struct CBB([MaybeUninit<usize>; 6]);
 bun_opaque::assert_ffi_layout!(CBS, 16, 8; data @ 0, len @ 8);
 bun_opaque::assert_ffi_layout!(CBB, 48, 8);
 
-type PkeyCipherFn =
+type PublicKeyCipherFn =
     unsafe extern "C" fn(&EVP_PKEY_CTX, *mut u8, &mut usize, *const u8, usize) -> c_int;
 
 unsafe extern "C" {
@@ -258,11 +260,13 @@ unsafe extern "C" {
     safe fn EVP_PKEY_CTX_set_rsa_mgf1_md(ctx: &EVP_PKEY_CTX, md: &'static EVP_MD) -> c_int;
     fn EVP_PKEY_CTX_set0_rsa_oaep_label(ctx: &EVP_PKEY_CTX, label: *mut u8, len: usize) -> c_int;
     safe fn EVP_PKEY_CTX_set_rsa_keygen_bits(ctx: &EVP_PKEY_CTX, bits: c_int) -> c_int;
-    fn EVP_PKEY_CTX_set_rsa_keygen_pubexp(ctx: &EVP_PKEY_CTX, e: NonNull<BIGNUM>) -> c_int;
+    fn EVP_PKEY_CTX_set_rsa_keygen_pubexp(ctx: &EVP_PKEY_CTX, e: &BIGNUM) -> c_int;
     safe fn EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx: &EVP_PKEY_CTX, nid: c_int) -> c_int;
-    safe fn EVP_PKEY_CTX_set_ec_param_enc(ctx: &EVP_PKEY_CTX, encoding: c_int) -> c_int;
+    safe fn EVP_PKEY_CTX_set_ec_param_enc(ctx: &EVP_PKEY_CTX, encoding: EcParamEncoding) -> c_int;
+    safe fn EVP_PKEY_CTX_set_dh_pad(ctx: &EVP_PKEY_CTX, pad: c_int) -> c_int;
     fn OPENSSL_memdup(data: *const c_void, size: usize) -> *mut c_void;
 
+    fn EVP_MD_CTX_pkey_ctx(ctx: &EVP_MD_CTX) -> &EVP_PKEY_CTX;
     fn EVP_DigestSignInit(
         ctx: *mut EVP_MD_CTX,
         pctx: *mut *mut EVP_PKEY_CTX,
@@ -300,7 +304,7 @@ impl Clone for OwnedEvpPkey {
 }
 
 /// Leaves what follows the key in `der`.
-fn parse_cbs(
+fn parse_with_cbs(
     der: &mut &[u8],
     parse: unsafe extern "C" fn(&mut CBS) -> Option<OwnedEvpPkey>,
 ) -> Option<OwnedEvpPkey> {
@@ -363,25 +367,22 @@ impl OwnedEvpPkey {
 
     /// `EVP_parse_public_key`. Leaves what follows the key in `der`.
     pub fn parse_spki(der: &mut &[u8]) -> Option<Self> {
-        parse_cbs(der, EVP_parse_public_key)
+        parse_with_cbs(der, EVP_parse_public_key)
     }
 
     /// `EVP_parse_private_key`. Leaves what follows the key in `der`.
     pub fn parse_pkcs8(der: &mut &[u8]) -> Option<Self> {
-        parse_cbs(der, EVP_parse_private_key)
+        parse_with_cbs(der, EVP_parse_private_key)
     }
 
     /// `d2i_PKCS8_PRIV_KEY_INFO`, which checks the attributes too. Leaves what follows the key in `der`.
-    pub fn parse_pkcs8_with_attributes(der: &mut &[u8]) -> Option<Self> {
-        let len = c_long::try_from(der.len()).ok()?;
-        let mut next = der.as_ptr();
-        // SAFETY: BoringSSL reads `len` bytes at most.
-        let info = unsafe { d2i_PKCS8_PRIV_KEY_INFO(null_mut(), &mut next, len)? };
-        *der = &der[next.addr() - der.as_ptr().addr()..];
+    pub fn parse_pkcs8_checking_attributes(der: &mut &[u8]) -> Option<Self> {
+        // SAFETY: it allocates the structure, which `info` frees.
+        let info = unsafe { parse_with_d2i(der, d2i_PKCS8_PRIV_KEY_INFO)? };
         EVP_PKCS82PKEY(&info)
     }
 
-    /// `d2i_PKCS8_PRIV_KEY_INFO_bio`
+    /// `d2i_PKCS8_PRIV_KEY_INFO_bio`, for its errors and its limit of 100 KiB.
     pub fn from_pkcs8_der(der: RacyBytes<'_>) -> Option<Self> {
         let bio = MemBio::new(der)?;
         // SAFETY: it reads from `bio`.
@@ -390,9 +391,8 @@ impl OwnedEvpPkey {
     }
 
     pub fn from_encrypted_pkcs8_der(der: RacyBytes<'_>, passphrase: Option<&[u8]>) -> Option<Self> {
-        let bio = MemBio::new(der)?;
         // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
-        unsafe { read_with_passphrase(&bio, passphrase, d2i_PKCS8PrivateKey_bio) }
+        unsafe { read_with_passphrase(der, passphrase, d2i_PKCS8PrivateKey_bio) }
     }
 
     pub fn from_pkcs1_public_key_der(der: &[u8]) -> Option<Self> {
@@ -416,24 +416,13 @@ impl OwnedEvpPkey {
     }
 
     pub fn from_private_key_pem(pem: RacyBytes<'_>, passphrase: Option<&[u8]>) -> Option<Self> {
-        let bio = MemBio::new(pem)?;
         // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
-        unsafe { read_with_passphrase(&bio, passphrase, PEM_read_bio_PrivateKey) }
+        unsafe { read_with_passphrase(pem, passphrase, PEM_read_bio_PrivateKey) }
     }
 
     pub fn from_spki_pem(pem: RacyBytes<'_>) -> Option<Self> {
-        let bio = MemBio::new(pem)?;
         // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
-        unsafe { read_with_passphrase(&bio, None, PEM_read_bio_PUBKEY) }
-    }
-
-    /// A key pair in the group of `parameters`.
-    pub fn generate_dh(parameters: OwnedDh) -> Option<Self> {
-        // SAFETY: as in `from_rsa`. Key generation does not read the public key, which `parameters` lacks.
-        unsafe {
-            let parameters = Self::adopt(parameters, |pkey, dh| EVP_PKEY_assign_DH(pkey, dh))?;
-            KeyGenerator::init(EVP_PKEY_CTX_new(&parameters, null_mut())?)?.generate()
-        }
+        unsafe { read_with_passphrase(pem, None, PEM_read_bio_PUBKEY) }
     }
 }
 
@@ -451,7 +440,7 @@ impl EVP_PKEY {
         EVP_PKEY_eq(self, other) == 1
     }
 
-    pub fn copy_public_key(&self) -> Option<OwnedEvpPkey> {
+    pub fn copy_public(&self) -> Option<OwnedEvpPkey> {
         EVP_PKEY_copy_public(self)
     }
 
@@ -472,27 +461,25 @@ impl EVP_PKEY {
     pub fn raw_public_key(&self) -> Option<Vec<u8>> {
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes.
         let key = unsafe {
-            output::with_queried_capacity(|out, len| EVP_PKEY_get_raw_public_key(self, out, len))
+            output::query_len_and_fill(|out, len| EVP_PKEY_get_raw_public_key(self, out, len))
         };
-        key.map(SensitiveBytes::into_vec)
+        key.map(SensitiveBytes::into_vec_without_zeroing)
     }
 
     pub fn raw_private_key(&self) -> Option<SensitiveBytes> {
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes.
         unsafe {
-            output::with_queried_capacity(|out, len| EVP_PKEY_get_raw_private_key(self, out, len))
+            output::query_len_and_fill(|out, len| EVP_PKEY_get_raw_private_key(self, out, len))
         }
     }
 
     pub fn private_seed(&self) -> Option<SensitiveBytes> {
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes.
-        unsafe {
-            output::with_queried_capacity(|out, len| EVP_PKEY_get_private_seed(self, out, len))
-        }
+        unsafe { output::query_len_and_fill(|out, len| EVP_PKEY_get_private_seed(self, out, len)) }
     }
 
     /// As [`to_spki`](Self::to_spki), without a `BIO`.
-    pub fn to_spki_der(&self) -> Option<OpensslBytes> {
+    pub fn marshal_spki(&self) -> Option<OpensslBytes> {
         let mut der = null_mut();
         // SAFETY: given null, it allocates `len` bytes, or leaves it null.
         unsafe {
@@ -502,13 +489,13 @@ impl EVP_PKEY {
     }
 
     /// As [`to_pkcs8`](Self::to_pkcs8), without a `BIO`.
-    pub fn to_pkcs8_der(&self) -> Option<OpensslBytes> {
-        const P256_PKCS8_CAPACITY: usize = 144;
+    pub fn marshal_pkcs8(&self) -> Option<OpensslBytes> {
+        const P256_PKCS8_LEN: usize = 138;
         let mut cbb = CBB([MaybeUninit::uninit(); _]);
         let (mut der, mut len) = (null_mut(), 0);
         // SAFETY: `CBB_init` zeroes it first. `CBB_finish` gives up `len` bytes from `OPENSSL_malloc`, and cleans up.
         unsafe {
-            if CBB_init(&mut cbb, P256_PKCS8_CAPACITY) != 1
+            if CBB_init(&mut cbb, P256_PKCS8_LEN) != 1
                 || EVP_marshal_private_key(&mut cbb, self) != 1
                 || CBB_finish(&mut cbb, &mut der, &mut len) != 1
             {
@@ -519,75 +506,69 @@ impl EVP_PKEY {
         }
     }
 
-    pub fn to_spki(&self, format: Asn1Format) -> Option<BioBytes> {
+    pub fn to_spki(&self, format: DerOrPem) -> Option<BioBytes> {
         match format {
-            Asn1Format::Der => write_bio(self, i2d_PUBKEY_bio),
-            Asn1Format::Pem => write_bio(self, PEM_write_bio_PUBKEY),
+            DerOrPem::Der => write_to_new_bio(self, i2d_PUBKEY_bio),
+            DerOrPem::Pem => write_to_new_bio(self, PEM_write_bio_PUBKEY),
         }
     }
 
     pub fn to_pkcs8(
         &self,
-        format: Asn1Format,
-        encryption: Option<KeyEncryption<'_>>,
+        format: DerOrPem,
+        encryption: Option<&KeyEncryption>,
     ) -> Option<BioBytes> {
         let write = match format {
-            Asn1Format::Der => i2d_PKCS8PrivateKey_bio,
-            Asn1Format::Pem => PEM_write_bio_PKCS8PrivateKey,
+            DerOrPem::Der => i2d_PKCS8PrivateKey_bio,
+            DerOrPem::Pem => PEM_write_bio_PKCS8PrivateKey,
         };
         // SAFETY: both take their arguments like `PEM_write_bio_PrivateKey`.
         unsafe { write_private_key(self, encryption, write) }
     }
 
-    /// The secret and its padded length: DH strips leading zeros.
-    pub fn derive(&self, peer: &Self) -> Option<(SensitiveBytes, usize)> {
+    /// Keeps the leading zeros.
+    pub fn derive(&self, peer: &Self) -> Option<SensitiveBytes> {
         let ctx = OwnedEvpPkeyCtx::new(self, EVP_PKEY_derive_init)?;
-        if EVP_PKEY_derive_set_peer(&ctx, peer) != 1 {
+        if EVP_PKEY_derive_set_peer(&ctx, peer) != 1
+            || (self.id() == EVP_PKEY_DH && EVP_PKEY_CTX_set_dh_pad(&ctx, 1) != 1)
+        {
             return None;
         }
-        let mut max_len = 0;
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes. Both have a public key.
-        let secret = unsafe {
-            if EVP_PKEY_derive(&ctx, null_mut(), &mut max_len) != 1 {
-                return None;
-            }
-            output::with_capacity(max_len, |out, mut len| {
-                (EVP_PKEY_derive(&ctx, out, &mut len) == 1).then_some(len)
-            })?
-        };
-        Some((secret, max_len))
+        unsafe { output::query_len_and_fill(|out, len| EVP_PKEY_derive(&ctx, out, len)) }
     }
 
     /// The ciphertext and the shared secret.
     pub fn encapsulate(&self) -> Option<(Vec<u8>, SensitiveBytes)> {
-        let (mut ciphertext_capacity, mut secret_capacity) = (0, 0);
-        let mut secret = None;
+        let (mut ciphertext_len, mut secret_len) = (0, 0);
         // SAFETY: given null, it reports the lengths it needs. Otherwise it writes at most the lengths it is given.
         unsafe {
             let ctx = OwnedEvpPkeyCtx::new(self, |ctx| EVP_PKEY_encapsulate_init(ctx, null()))?;
-            let encapsulate = |ciphertext, ciphertext_len: &mut usize, secret, len: &mut usize| {
-                EVP_PKEY_encapsulate(&ctx, ciphertext, ciphertext_len, secret, len) == 1
-            };
-            if !encapsulate(
+            if EVP_PKEY_encapsulate(
+                &ctx,
                 null_mut(),
-                &mut ciphertext_capacity,
+                &mut ciphertext_len,
                 null_mut(),
-                &mut secret_capacity,
-            ) {
+                &mut secret_len,
+            ) != 1
+            {
                 return None;
             }
-            let ciphertext =
-                output::with_capacity(ciphertext_capacity, |ciphertext_out, mut written| {
-                    secret = Some(output::with_capacity(
-                        secret_capacity,
-                        |secret_out, mut len| {
-                            encapsulate(ciphertext_out, &mut written, secret_out, &mut len)
-                                .then_some(len)
-                        },
-                    )?);
-                    Some(written)
-                })?;
-            Some((ciphertext.into_vec(), secret?))
+            let mut ciphertext = SensitiveBytes::try_zeroed(ciphertext_len).ok()?;
+            let mut secret = SensitiveBytes::try_zeroed(secret_len).ok()?;
+            if EVP_PKEY_encapsulate(
+                &ctx,
+                ciphertext.as_mut_ptr(),
+                &mut ciphertext_len,
+                secret.as_mut_ptr(),
+                &mut secret_len,
+            ) != 1
+            {
+                return None;
+            }
+            ciphertext.truncate(ciphertext_len);
+            secret.truncate(secret_len);
+            Some((ciphertext.into_vec_without_zeroing(), secret))
         }
     }
 
@@ -595,7 +576,7 @@ impl EVP_PKEY {
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes.
         unsafe {
             let ctx = OwnedEvpPkeyCtx::new(self, |ctx| EVP_PKEY_decapsulate_init(ctx, null()))?;
-            output::with_queried_capacity(|out, len| {
+            output::query_len_and_fill(|out, len| {
                 EVP_PKEY_decapsulate(&ctx, out, len, ciphertext.as_ptr(), ciphertext.len())
             })
         }
@@ -608,7 +589,7 @@ impl EVP_PKEY_CTX {
         EVP_PKEY_CTX_set_signature_md(self, md) == 1
     }
 
-    pub fn set_signature_context(&self, context: &[u8]) -> bool {
+    pub fn set_signature_context_string(&self, context: &[u8]) -> bool {
         let (context, len) = (context.as_ptr(), context.len());
         // SAFETY: it copies the `len` bytes.
         unsafe { EVP_PKEY_CTX_set1_signature_context_string(self, context, len) == 1 }
@@ -618,7 +599,7 @@ impl EVP_PKEY_CTX {
         EVP_PKEY_CTX_set_rsa_padding(self, padding) == 1
     }
 
-    pub fn set_rsa_pss_salt_length(&self, len: c_int) -> bool {
+    pub fn set_rsa_pss_saltlen(&self, len: c_int) -> bool {
         EVP_PKEY_CTX_set_rsa_pss_saltlen(self, len) == 1
     }
 
@@ -664,20 +645,22 @@ impl OwnedEvpPkeyCtx {
 }
 
 /// `EVP_PKEY_{sign,verify_recover,encrypt,decrypt}`
-pub struct PkeyCipher {
+pub struct PublicKeyCipher {
     ctx: OwnedEvpPkeyCtx,
-    cipher: PkeyCipherFn,
+    cipher: PublicKeyCipherFn,
 }
 
-impl PkeyCipher {
+impl PublicKeyCipher {
     pub fn new(key: &EVP_PKEY, operation: PkeyOperation) -> Option<Self> {
-        let (init, cipher): (extern "C" fn(&EVP_PKEY_CTX) -> c_int, PkeyCipherFn) = match operation
-        {
-            PkeyOperation::Sign => (EVP_PKEY_sign_init, EVP_PKEY_sign),
-            PkeyOperation::VerifyRecover => (EVP_PKEY_verify_recover_init, EVP_PKEY_verify_recover),
-            PkeyOperation::Encrypt => (EVP_PKEY_encrypt_init, EVP_PKEY_encrypt),
-            PkeyOperation::Decrypt => (EVP_PKEY_decrypt_init, EVP_PKEY_decrypt),
-        };
+        let (init, cipher): (extern "C" fn(&EVP_PKEY_CTX) -> c_int, PublicKeyCipherFn) =
+            match operation {
+                PkeyOperation::Sign => (EVP_PKEY_sign_init, EVP_PKEY_sign),
+                PkeyOperation::VerifyRecover => {
+                    (EVP_PKEY_verify_recover_init, EVP_PKEY_verify_recover)
+                }
+                PkeyOperation::Encrypt => (EVP_PKEY_encrypt_init, EVP_PKEY_encrypt),
+                PkeyOperation::Decrypt => (EVP_PKEY_decrypt_init, EVP_PKEY_decrypt),
+            };
         let ctx = OwnedEvpPkeyCtx::new(key, init)?;
         Some(Self { ctx, cipher })
     }
@@ -686,13 +669,32 @@ impl PkeyCipher {
         &self.ctx
     }
 
-    pub fn run(self, input: &[u8]) -> Option<SensitiveBytes> {
+    pub fn cipher(self, input: &[u8]) -> Option<SensitiveBytes> {
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes. The context has a key.
         unsafe {
-            output::with_queried_capacity(|out, len| {
+            output::query_len_and_fill(|out, len| {
                 (self.cipher)(&self.ctx, out, len, input.as_ptr(), input.len())
             })
         }
+    }
+}
+
+/// `EVP_PKEY_sign`
+pub struct PrehashSigner(PublicKeyCipher);
+
+impl PrehashSigner {
+    pub fn new(key: &EVP_PKEY) -> Option<Self> {
+        PublicKeyCipher::new(key, PkeyOperation::Sign).map(Self)
+    }
+
+    pub fn pkey_ctx(&self) -> &EVP_PKEY_CTX {
+        self.0.pkey_ctx()
+    }
+
+    pub fn sign(self, digest: &[u8]) -> Option<Vec<u8>> {
+        self.0
+            .cipher(digest)
+            .map(SensitiveBytes::into_vec_without_zeroing)
     }
 }
 
@@ -716,33 +718,22 @@ impl PrehashVerifier {
 }
 
 /// Has an `EVP_PKEY_CTX` once `new` has returned it.
-struct MessageCtx(EVP_MD_CTX);
+struct DigestSignCtx(EVP_MD_CTX);
 
-#[derive(Clone, Copy)]
-pub enum SignMode {
-    Sign,
-    Verify,
-}
-
-impl MessageCtx {
-    fn new(key: &EVP_PKEY, md: Option<&'static EVP_MD>, mode: SignMode) -> Option<Self> {
-        let init = match mode {
-            SignMode::Sign => EVP_DigestSignInit,
-            SignMode::Verify => EVP_DigestVerifyInit,
-        };
+impl DigestSignCtx {
+    /// SAFETY: `init` calls `EVP_DigestSignInit` or `EVP_DigestVerifyInit`, and returns the result.
+    unsafe fn new(init: impl FnOnce(*mut EVP_MD_CTX) -> c_int) -> Option<Self> {
         let mut this = Self(bun_core::ffi::zeroed());
-        // SAFETY: the context is new, and takes a reference to the key.
-        let ok = unsafe { init(&raw mut this.0, null_mut(), md, null_mut(), key) };
-        (ok == 1).then_some(this)
+        (init(&raw mut this.0) == 1).then_some(this)
     }
 
     fn pkey_ctx(&self) -> &EVP_PKEY_CTX {
         // SAFETY: `EVP_Digest*Init` has set it, and it is freed with `self`.
-        unsafe { &*self.0.pctx }
+        unsafe { EVP_MD_CTX_pkey_ctx(&self.0) }
     }
 }
 
-impl Drop for MessageCtx {
+impl Drop for DigestSignCtx {
     fn drop(&mut self) {
         // SAFETY: it is all zeros, as after `EVP_MD_CTX_init`, or what `EVP_Digest*Init` has made of that.
         unsafe { EVP_MD_CTX_cleanse(&raw mut self.0) };
@@ -750,11 +741,15 @@ impl Drop for MessageCtx {
 }
 
 /// `EVP_DigestSign`
-pub struct MessageSigner(MessageCtx);
+pub struct MessageSigner(DigestSignCtx);
 
 impl MessageSigner {
     pub fn new(key: &EVP_PKEY, md: Option<&'static EVP_MD>) -> Option<Self> {
-        MessageCtx::new(key, md, SignMode::Sign).map(Self)
+        // SAFETY: the context is new, and takes a reference to the key.
+        unsafe {
+            DigestSignCtx::new(|ctx| EVP_DigestSignInit(ctx, null_mut(), md, null_mut(), key))
+        }
+        .map(Self)
     }
 
     pub fn pkey_ctx(&self) -> &EVP_PKEY_CTX {
@@ -764,20 +759,24 @@ impl MessageSigner {
     pub fn sign(mut self, message: &[u8]) -> Option<Vec<u8>> {
         // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes.
         let signature = unsafe {
-            output::with_queried_capacity(|out, len| {
+            output::query_len_and_fill(|out, len| {
                 EVP_DigestSign(&raw mut self.0.0, out, len, message.as_ptr(), message.len())
             })
         };
-        signature.map(SensitiveBytes::into_vec)
+        signature.map(SensitiveBytes::into_vec_without_zeroing)
     }
 }
 
 /// `EVP_DigestVerify`
-pub struct MessageVerifier(MessageCtx);
+pub struct MessageVerifier(DigestSignCtx);
 
 impl MessageVerifier {
     pub fn new(key: &EVP_PKEY, md: Option<&'static EVP_MD>) -> Option<Self> {
-        MessageCtx::new(key, md, SignMode::Verify).map(Self)
+        // SAFETY: the context is new, and takes a reference to the key.
+        unsafe {
+            DigestSignCtx::new(|ctx| EVP_DigestVerifyInit(ctx, null_mut(), md, null_mut(), key))
+        }
+        .map(Self)
     }
 
     pub fn pkey_ctx(&self) -> &EVP_PKEY_CTX {
@@ -798,10 +797,19 @@ pub struct KeyGenerator(OwnedEvpPkeyCtx);
 impl KeyGenerator {
     pub fn new(id: c_int) -> Option<Self> {
         // SAFETY: there is no engine.
-        Self::init(unsafe { EVP_PKEY_CTX_new_id(id, null_mut())? })
+        Self::from_ctx(unsafe { EVP_PKEY_CTX_new_id(id, null_mut())? })
     }
 
-    fn init(ctx: OwnedEvpPkeyCtx) -> Option<Self> {
+    pub fn from_dh_parameters(parameters: OwnedDh) -> Option<Self> {
+        // SAFETY: as in `OwnedEvpPkey::from_rsa`. Key generation does not read the public key, which `parameters` lacks.
+        unsafe {
+            let parameters =
+                OwnedEvpPkey::adopt(parameters, |pkey, dh| EVP_PKEY_assign_DH(pkey, dh))?;
+            Self::from_ctx(EVP_PKEY_CTX_new(&parameters, null_mut())?)
+        }
+    }
+
+    fn from_ctx(ctx: OwnedEvpPkeyCtx) -> Option<Self> {
         (EVP_PKEY_keygen_init(&ctx) == 1).then_some(Self(ctx))
     }
 
@@ -811,12 +819,12 @@ impl KeyGenerator {
 
     pub fn set_rsa_keygen_pubexp(&mut self, e: OwnedBignum) -> bool {
         // SAFETY: the context takes it over if it returns 1.
-        OwnedBignum::transfer_ownership([e], |[e]| unsafe {
+        transfer_ownership(e, |e| unsafe {
             EVP_PKEY_CTX_set_rsa_keygen_pubexp(&self.0, e)
         })
     }
 
-    pub fn set_ec_parameters(&mut self, nid: c_int, param_encoding: c_int) -> bool {
+    pub fn set_ec_parameters(&mut self, nid: c_int, param_encoding: EcParamEncoding) -> bool {
         EVP_PKEY_CTX_set_ec_paramgen_curve_nid(&self.0, nid) == 1
             && EVP_PKEY_CTX_set_ec_param_enc(&self.0, param_encoding) == 1
     }

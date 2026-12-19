@@ -3208,7 +3208,7 @@ impl Drop for SensitiveCString {
     }
 }
 
-/// Bytes that are zeroed before they are freed. The allocation never moves, so no copy is left behind.
+/// Bytes that are zeroed before they are freed. It never grows, so no copy is left behind.
 #[derive(Default)]
 pub struct SensitiveBytes(Vec<u8>);
 
@@ -3253,8 +3253,8 @@ impl SensitiveBytes {
         }
     }
 
-    /// Reallocates to fit if more than half of the capacity is unused, and there is memory for the copy.
-    pub fn shrink(&mut self) {
+    /// Stays as it is if there is no memory for the copy.
+    pub fn shrink_if_half_unused(&mut self) {
         if self.0.len() < self.0.capacity() / 2
             && let Ok(copy) = Self::try_copy(&self.0[..])
         {
@@ -3262,8 +3262,7 @@ impl SensitiveBytes {
         }
     }
 
-    /// The new owner does not zero them.
-    pub fn into_vec(mut self) -> Vec<u8> {
+    pub fn into_vec_without_zeroing(mut self) -> Vec<u8> {
         core::mem::take(&mut self.0)
     }
 }

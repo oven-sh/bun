@@ -524,8 +524,10 @@ dependencies = [
 name = "bun_crypto"
 version = "0.0.0"
 dependencies = [
+ "bstr",
  "bun_alloc",
  "bun_base64",
+ "bun_boringssl",
  "bun_boringssl_sys",
  "bun_core",
  "bun_ptr",

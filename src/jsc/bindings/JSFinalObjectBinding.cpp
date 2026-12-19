@@ -107,7 +107,7 @@ extern "C" void JSC__JSFinalObject__setSlot(JSFinalObject* object, JSGlobalObjec
 }
 
 static_assert(firstOutOfLineOffset == 64);
-static_assert(JSFinalObject::defaultInlineCapacity == 6, "DEFAULT_INLINE_CAPACITY in CryptoKey.rs must match");
+static_assert(JSFinalObject::defaultInlineCapacity == 6, "DEFAULT_INLINE_CAPACITY in JSFinalObject.rs must match");
 
 extern "C" EncodedJSValue JSC__JSFinalObject__inlineSlot(JSFinalObject* object, uint32_t index) { return JSValue::encode(object->inlineStorage()[index].get()); }
 extern "C" void JSC__JSFinalObject__setInlineSlot(JSFinalObject* object, JSGlobalObject* globalObject, uint32_t index, EncodedJSValue value) { object->inlineStorage()[index].set(globalObject->vm(), object, JSValue::decode(value)); }

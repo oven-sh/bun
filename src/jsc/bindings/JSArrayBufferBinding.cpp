@@ -210,6 +210,14 @@ extern "C" ArrayBuffer* JSC__ArrayBuffer__createUndetachable(JSGlobalObject* glo
     return buffer.leakRef();
 }
 
+extern "C" ArrayBuffer* JSC__ArrayBuffer__tryCreateUninitialized(size_t length, void*& start)
+{
+    RefPtr buffer = ArrayBuffer::tryCreateUninitialized(length, 1);
+    if (buffer)
+        start = buffer->data();
+    return buffer.leakRef();
+}
+
 extern "C" EncodedJSValue JSC__ArrayBuffer__toJS(ArrayBuffer* buffer, JSGlobalObject* globalObject)
 {
     return JSValue::encode(WebCore::toJS(globalObject, globalObject, *buffer));

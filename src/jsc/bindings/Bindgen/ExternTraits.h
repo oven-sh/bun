@@ -190,7 +190,8 @@ JSC::EncodedJSValue createFunction(JSC::JSGlobalObject*, unsigned length, ASCIIL
 JSC::EncodedJSValue createFunctionNamedAsBound(JSC::JSGlobalObject*, unsigned length, ASCIILiteral name, JSC::NativeFunction);
 JSC::EncodedJSValue createBoundFunctionReplacement(JSC::JSGlobalObject*, unsigned length, ASCIILiteral name, JSC::NativeFunction);
 
-JSC::EncodedJSValue rejectedOrPendingPromise(JSC::JSGlobalObject*, JSC::ThrowScope&);
+// Stays pending in a context that has stopped.
+JSC::EncodedJSValue rejectedPromiseUnlessStopped(JSC::JSGlobalObject*, JSC::ThrowScope&);
 
 // A converted argument and the argument itself.
 template<typename T>

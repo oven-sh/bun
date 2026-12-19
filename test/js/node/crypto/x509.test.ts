@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunRun } from "harness";
 import { X509Certificate, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
@@ -71,6 +71,8 @@ const derLength = (n: number) =>
   n < 128 ? [n] : n < 256 ? [0x81, n] : n < 65536 ? [0x82, n >> 8, n & 255] : [0x83, n >> 16, (n >> 8) & 255, n & 255];
 const tlv = (tag: number, body: Buffer) => Buffer.concat([Buffer.from([tag, ...derLength(body.length)]), body]);
 const seq = (...parts: Buffer[]) => tlv(0x30, Buffer.concat(parts));
+const set = (...parts: Buffer[]) => tlv(0x31, Buffer.concat(parts));
+const bitString = (...bytes: number[]) => tlv(0x03, Buffer.of(0, ...bytes));
 const base128 = (value: bigint): number[] =>
   value < 128n ? [Number(value)] : [...base128(value >> 7n).map(byte => byte | 0x80), Number(value & 0x7fn)];
 const encodeArcs = (text: string) => {
@@ -80,9 +82,17 @@ const encodeArcs = (text: string) => {
 const oid = (text: string) => tlv(0x06, encodeArcs(text));
 const utf8 = (text: string) => tlv(0x0c, Buffer.from(text));
 const dn = (...attributes: [type: string, value: Buffer][]) =>
-  seq(...attributes.map(([type, value]) => tlv(0x31, seq(oid(type), value))));
+  seq(...attributes.map(([type, value]) => set(seq(oid(type), value))));
 const extension = (type: string, value: Buffer) => seq(oid(type), tlv(0x04, value));
-const [CN, SAN, EKU, AIA] = ["2.5.4.3", "2.5.29.17", "2.5.29.37", "1.3.6.1.5.5.7.1.1"];
+const generalName = {
+  dns: (name: string) => tlv(0x82, Buffer.from(name)),
+  dirName: (name: Buffer) => tlv(0xa4, name),
+  uri: (uri: string) => tlv(0x86, Buffer.from(uri)),
+  ip: (address: Buffer) => tlv(0x87, address),
+  registeredId: (id: string) => tlv(0x88, encodeArcs(id)),
+};
+const [CN, O, OU] = ["2.5.4.3", "2.5.4.10", "2.5.4.11"];
+const [SAN, EKU, AIA] = ["2.5.29.17", "2.5.29.37", "1.3.6.1.5.5.7.1.1"];
 const spki = new X509Certificate(cnOnlyCertPem).publicKey.export({ type: "spki", format: "der" });
 
 function encodeCertificate({
@@ -102,7 +112,7 @@ function encodeCertificate({
     key,
     extensions.length ? tlv(0xa3, seq(...extensions)) : Buffer.alloc(0),
   );
-  return seq(tbs, algorithm, tlv(0x03, Buffer.of(0, 0)));
+  return seq(tbs, algorithm, bitString(0));
 }
 const createCertificate = (fields: Parameters<typeof encodeCertificate>[0]) =>
   new X509Certificate(encodeCertificate(fields));
@@ -151,6 +161,7 @@ describe("new X509Certificate()", () => {
     expect(new X509Certificate(der).raw.equals(der)).toBe(true);
   });
 
+  // "0" is 0x30, the tag that DER starts with.
   test.each(["0", "0\n", "0é", "0 s:CN = a\n"])("takes PEM after %j", prefix => {
     expect(new X509Certificate(`${prefix}\n${cnOnlyCertPem}`).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
   });
@@ -333,6 +344,11 @@ describe("the legacy infoAccess", () => {
     });
   });
 
+  test("is undefined for an empty extension, as the getter is", () => {
+    const cert = createCertificate({ extensions: [extension(AIA, seq())] });
+    expect([cert.infoAccess, cert.toLegacyObject().infoAccess]).toEqual([undefined, undefined]);
+  });
+
   test("is the same in the certificates of a TLS connection", async () => {
     const directory = path.join(import.meta.dir, "..", "test", "fixtures", "x509-escaping");
     const cert = readFileSync(path.join(directory, "info-1-cert.pem"));
@@ -412,7 +428,7 @@ describe("X509Certificate.checkHost()", () => {
 });
 
 test('X509Certificate.checkIP() matches "::" and throws for ":"', () => {
-  const cert = createCertificate({ extensions: [extension(SAN, seq(tlv(0x87, Buffer.alloc(16))))] });
+  const cert = createCertificate({ extensions: [extension(SAN, seq(generalName.ip(Buffer.alloc(16))))] });
   expect(cert.checkIP("::")).toBe("::");
   expect(() => cert.checkIP(":")).toThrow(
     expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: "Invalid name" }),
@@ -442,29 +458,21 @@ describe("X509Certificate.subjectAltName", () => {
     expect(cert.toLegacyObject().subjectaltname).toBe("DNS:");
     expect(() => cert.subjectAltName).toThrow("Failed to format subject alternative name");
   });
-});
 
-test.each([
-  ["with", wildcardSanCertPem],
-  ["without", cnOnlyCertPem],
-])("toLegacyObject() and the getters agree in either order, %s subjectAltName", (_, pem) => {
-  const fromGetters = (cert: X509Certificate) => ({
-    subjectaltname: cert.subjectAltName,
-    valid_from: cert.validFrom,
-    valid_to: cert.validTo,
-    fingerprint: cert.fingerprint,
-    fingerprint256: cert.fingerprint256,
-    fingerprint512: cert.fingerprint512,
-    serialNumber: cert.serialNumber,
+  test.each([
+    ["an empty sequence", seq()],
+    ["a set", set(generalName.dns("other.test"))],
+    ["NULL", tlv(0x05, Buffer.alloc(0))],
+  ])("throws, and checkServerIdentity() refuses, if the extension holds %s", (_, value) => {
+    const cert = createCertificate({ extensions: [extension(SAN, value)] });
+    expect(() => cert.subjectAltName).toThrow("Failed to format subject alternative name");
+    expect(checkServerIdentity("example.test", cert.toLegacyObject())).toMatchObject({
+      code: "ERR_TLS_CERT_ALTNAME_INVALID",
+    });
+    expect(
+      (["default", "always", "never"] as const).map(subject => cert.checkHost("example.test", { subject })),
+    ).toEqual(["example.test", "example.test", undefined]);
   });
-  const gettersFirst = new X509Certificate(pem);
-  const expected = fromGetters(gettersFirst);
-  expect(gettersFirst.toLegacyObject()).toMatchObject(expected);
-
-  const objectFirst = new X509Certificate(pem);
-  expect(objectFirst.toLegacyObject()).toMatchObject(expected);
-  expect(objectFirst.toLegacyObject()).toMatchObject(expected);
-  expect(fromGetters(objectFirst)).toEqual(expected);
 });
 
 describe("X509Certificate getters that fail", () => {
@@ -534,12 +542,12 @@ vKS1+tUUY19gsw==
 });
 
 describe("X509Certificate names and object identifiers", () => {
-  describe("an object identifier without a name", () => {
+  describe("an object identifier without a name is printed in dotted decimal", () => {
     const id = "1.2.12345.67890";
-    const uri = tlv(0x86, Buffer.from("https://example.com/"));
+    const uri = generalName.uri("https://example.com/");
 
     test("as a subject alternative name", () => {
-      const cert = createCertificate({ extensions: [extension(SAN, seq(tlv(0x88, encodeArcs(id))))] });
+      const cert = createCertificate({ extensions: [extension(SAN, seq(generalName.registeredId(id)))] });
       expect(cert.subjectAltName).toBe(`Registered ID:${id}`);
       expect(cert.toLegacyObject().subjectaltname).toBe(`Registered ID:${id}`);
     });
@@ -558,7 +566,7 @@ describe("X509Certificate names and object identifiers", () => {
 
     test("as the type of an attribute", () => {
       const subject = dn([`${id}.1`, utf8("a")], [`${id}.2`, utf8("b")]);
-      const cert = createCertificate({ subject, extensions: [extension(SAN, seq(tlv(0xa4, subject)))] });
+      const cert = createCertificate({ subject, extensions: [extension(SAN, seq(generalName.dirName(subject)))] });
       expect<object>(cert.toLegacyObject().subject).toEqual({ [`${id}.1`]: "a", [`${id}.2`]: "b" });
       expect([cert.subject, cert.issuer]).toEqual([`${id}.1=a\n${id}.2=b`, `${id}.1=a\n${id}.2=b`]);
       expect(cert.subjectAltName).toBe(`DirName:"${id}.2=#0C0162\\u002c${id}.1=#0C0161"`);
@@ -580,76 +588,66 @@ describe("X509Certificate names and object identifiers", () => {
     expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ CN: [text, "second"] });
   });
 
-  test("what comes again is collected in the legacy object, and runs no inherited setter", async () => {
-    const OU = "2.5.4.11";
-    const subject = dn([OU, utf8("a")], [CN, utf8("x")], [OU, utf8("b")], [OU, utf8("c")]);
-    const access = (method: number, uri: string) => seq(oid(`1.3.6.1.5.5.7.48.${method}`), tlv(0x86, Buffer.from(uri)));
-    const entries = seq(access(1, "a"), access(2, "x"), access(1, "b"), access(1, "c"));
-    const cert = createCertificate({ subject, extensions: [extension(AIA, entries)] });
-    // An indexed setter on a prototype slows down every array of the process for good.
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const cert = new (require("node:crypto").X509Certificate)(process.env.CERT);
-         let calls = 0;
-         for (const key of ["subject", "infoAccess", "raw", 0, 1, 2]) Object.defineProperty(Object.prototype, key, { set: () => calls++ });
-         const { subject, infoAccess } = cert.toLegacyObject();
-         console.log(JSON.stringify({ subject, infoAccess, calls }));`,
-      ],
-      env: { ...bunEnv, CERT: cert.toString() },
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
-      stdout: JSON.stringify({
-        subject: { OU: ["a", "b", "c"], CN: "x" },
-        infoAccess: { "OCSP - URI": ["a", "b", "c"], "CA Issuers - URI": ["x"] },
-        calls: 0,
-      }),
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  test("an attribute whose value has no text is left out of the legacy object", () => {
-    const subject = dn([CN, tlv(0x03, Buffer.of(0, 65))], ["2.5.4.10", utf8("o")]);
-    expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ O: "o" });
-  });
-
   test("attributes of one relative distinguished name are joined with +", () => {
     const attribute = (type: string, value: string) => seq(oid(type), utf8(value));
-    const subject = seq(
-      tlv(0x31, Buffer.concat([attribute(CN, "a"), attribute("2.5.4.10", "b")])),
-      tlv(0x31, attribute("2.5.4.11", "c,d")),
-    );
-    const cert = createCertificate({ subject, extensions: [extension(SAN, seq(tlv(0xa4, subject)))] });
+    const subject = seq(set(attribute(CN, "a"), attribute(O, "b")), set(attribute(OU, "c,d")));
+    const cert = createCertificate({ subject, extensions: [extension(SAN, seq(generalName.dirName(subject)))] });
     expect(cert.subject).toBe("CN=a + O=b\nOU=c\\,d");
     expect(cert.subjectAltName).toBe('DirName:"OU=c\\\\\\u002cd\\u002cO=b+CN=a"');
-  });
-
-  test.each([
-    ["an empty sequence", seq()],
-    ["a set", tlv(0x31, tlv(0x82, Buffer.from("other.test")))],
-    ["NULL", tlv(0x05, Buffer.alloc(0))],
-  ])("subjectAltName throws, and checkServerIdentity() refuses, if the extension holds %s", (_, value) => {
-    const cert = createCertificate({ extensions: [extension(SAN, value)] });
-    expect(() => cert.subjectAltName).toThrow("Failed to format subject alternative name");
-    expect(checkServerIdentity("example.test", cert.toLegacyObject())).toMatchObject({
-      code: "ERR_TLS_CERT_ALTNAME_INVALID",
-    });
-    expect(
-      (["default", "always", "never"] as const).map(subject => cert.checkHost("example.test", { subject })),
-    ).toEqual(["example.test", "example.test", undefined]);
-  });
-
-  test("there is no infoAccess without an access method", () => {
-    const cert = createCertificate({ extensions: [extension(AIA, seq())] });
-    expect([cert.infoAccess, cert.toLegacyObject().infoAccess]).toEqual([undefined, undefined]);
   });
 });
 
 describe("X509Certificate.toLegacyObject()", () => {
+  test.each([
+    ["with", wildcardSanCertPem],
+    ["without", cnOnlyCertPem],
+  ])("agrees with the getters in either order, %s subjectAltName", (_, pem) => {
+    const fromGetters = (cert: X509Certificate) => ({
+      subjectaltname: cert.subjectAltName,
+      valid_from: cert.validFrom,
+      valid_to: cert.validTo,
+      fingerprint: cert.fingerprint,
+      fingerprint256: cert.fingerprint256,
+      fingerprint512: cert.fingerprint512,
+      serialNumber: cert.serialNumber,
+    });
+    const gettersFirst = new X509Certificate(pem);
+    const expected = fromGetters(gettersFirst);
+    expect(gettersFirst.toLegacyObject()).toMatchObject(expected);
+
+    const objectFirst = new X509Certificate(pem);
+    expect(objectFirst.toLegacyObject()).toMatchObject(expected);
+    expect(objectFirst.toLegacyObject()).toMatchObject(expected);
+    expect(fromGetters(objectFirst)).toEqual(expected);
+  });
+
+  test("repeated attributes and access methods become arrays, without running inherited setters", async () => {
+    const subject = dn([OU, utf8("a")], [CN, utf8("x")], [OU, utf8("b")], [OU, utf8("c")]);
+    const access = (method: number, uri: string) => seq(oid(`1.3.6.1.5.5.7.48.${method}`), generalName.uri(uri));
+    const entries = seq(access(1, "a"), access(2, "x"), access(1, "b"), access(1, "c"));
+    const cert = createCertificate({ subject, extensions: [extension(AIA, entries)] });
+    // An indexed setter on a prototype slows down every array of the process for good.
+    const script = `
+      const cert = new (require("node:crypto").X509Certificate)(process.env.CERT);
+      let calls = 0;
+      for (const key of ["subject", "infoAccess", "raw", 0, 1, 2]) Object.defineProperty(Object.prototype, key, { set: () => calls++ });
+      const { subject, infoAccess } = cert.toLegacyObject();
+      console.log(JSON.stringify({ subject, infoAccess, calls }));
+    `;
+    expect(await bunRun(["-e", script], { CERT: cert.toString() })).toSpawn(
+      JSON.stringify({
+        subject: { OU: ["a", "b", "c"], CN: "x" },
+        infoAccess: { "OCSP - URI": ["a", "b", "c"], "CA Issuers - URI": ["x"] },
+        calls: 0,
+      }),
+    );
+  });
+
+  test("leaves out an attribute whose value is a BIT STRING", () => {
+    const subject = dn([CN, bitString(65)], [O, utf8("o")]);
+    expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ O: "o" });
+  });
+
   test("exponent is uppercase hex", () => {
     const { n } = createPublicKey({ key: spki, type: "spki", format: "der" }).export({ format: "jwk" });
     const key = createPublicKey({ key: { kty: "RSA", n, e: "AKvN7w" }, format: "jwk" });

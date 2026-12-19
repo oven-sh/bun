@@ -23,7 +23,6 @@
 
 #include "ErrorCode.h"
 
-#include "ExceptionDetails.h"
 #include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMOperation.h"
@@ -35,12 +34,10 @@
 #include <JavaScriptCore/ScriptCallStackFactory.h>
 #include "headers.h"
 
-#include "CachedScript.h"
-
 namespace WebCore {
 using namespace JSC;
 
-static void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception, CachedScript* cachedScript = nullptr, bool fromModule = false, ExceptionDetails* exceptionDetails = nullptr)
+static void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     RELEASE_ASSERT(vm.currentThreadIsHoldingAPILock());
@@ -58,21 +55,9 @@ static void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception*
     (void)scope.tryClearException();
     vm.clearLastException();
 
-    int lineNumber = 0;
-    int columnNumber = 0;
-    String exceptionSourceURL;
-
     // The listener's realm can be a node:vm context, which isn't a Zig::GlobalObject.
     Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(lexicalGlobalObject, exception);
     RETURN_IF_EXCEPTION(scope, );
-
-    if (exceptionDetails) {
-        auto errorMessage = retrieveErrorMessage(*lexicalGlobalObject, vm, exception->value(), scope);
-        exceptionDetails->message = errorMessage;
-        exceptionDetails->lineNumber = lineNumber;
-        exceptionDetails->columnNumber = columnNumber;
-        exceptionDetails->sourceURL = exceptionSourceURL;
-    }
 }
 
 // False if it took a termination: `exception`, or one that ended a handler.
@@ -123,23 +108,6 @@ extern "C" EncodedJSValue JSC__JSObject__callOrReport(JSObject* function, JSGlob
         return JSValue::encode(result);
     isStopped = !reportAndTakeTermination(globalObject, exception);
     return {};
-}
-
-String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue exception, TopExceptionScope& topExceptionScope)
-{
-    // FIXME: <http://webkit.org/b/115087> Web Inspector: WebCore::reportException should not evaluate JavaScript handling exceptions
-    // If this is a custom exception object, call toString on it to try and get a nice string representation for the exception.
-    String errorMessage;
-    if (auto* error = dynamicDowncast<ErrorInstance>(exception))
-        errorMessage = error->sanitizedToString(&lexicalGlobalObject);
-    else
-        errorMessage = exception.toWTFString(&lexicalGlobalObject);
-
-    // We need to clear any new exception that may be thrown in the toString() call above.
-    // reportException() is not supposed to be making new exceptions.
-    (void)topExceptionScope.tryClearException();
-    vm.clearLastException();
-    return errorMessage;
 }
 
 static JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message)

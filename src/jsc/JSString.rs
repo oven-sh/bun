@@ -594,11 +594,6 @@ impl<'a> JsHeap<'a> {
         JSC__JSString__createAtom(self, &text)
     }
 
-    #[inline]
-    pub fn create_latin1_atom_string(&self, text: &[u8]) -> JsLocal<'a, JSAtomString> {
-        self.create_atom_string(EncodedSlice::latin1(text))
-    }
-
     /// `first + second + third`, which copies no characters.
     pub fn concat_strings(
         &self,

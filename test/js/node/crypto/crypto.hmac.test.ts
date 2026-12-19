@@ -440,7 +440,7 @@ describe("crypto.Hmac", () => {
     }
   });
 
-  test("the second digest is a string for any encoding", () => {
+  test('a second digest() returns "" without validating the encoding', () => {
     const hmac: any = createHmac("sha256", "key");
     hmac.digest();
     expect([hmac.digest("bad"), hmac.digest({ toString: () => "hex" })]).toEqual(["", ""]);

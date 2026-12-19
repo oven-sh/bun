@@ -11,7 +11,8 @@ use super::names::{Mark, Name, Names};
 use super::table::{Addresses, Hash, Identities, IndexTable, RecentAddresses};
 use super::value::{Class, Kind};
 use super::{
-    Context, Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, STEPS_PER_POLL, key, poll,
+    Context, Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, STEPS_PER_POLL, crypto_key,
+    poll,
 };
 use crate::bindgen::{
     BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, OrdinaryElements,
@@ -2055,7 +2056,7 @@ impl<'a> Serializer<'_, 'a> {
                     return Ok(());
                 }
                 if leaves_memory {
-                    return key::write_crypto_key(&mut self.out.writer, &key);
+                    return crypto_key::write_crypto_key(&mut self.out.writer, &key);
                 }
                 let shared = Box::new(CryptoKey::clone(&key));
                 self.out.attach(tag::ATTACHMENT, Attachment::Native(shared));
@@ -2109,8 +2110,8 @@ impl<'a> Serializer<'_, 'a> {
                 }
             }
             serializable::Class::KeyObject if leaves_memory => {
-                let key = serializable::key_from_js(value).ok_or(Failure::DataClone)?;
-                key::write_key_object(&mut self.out.writer, &key)?;
+                let key = serializable::key_object_data_from_js(value).ok_or(Failure::DataClone)?;
+                crypto_key::write_key_object(&mut self.out.writer, &key)?;
             }
             serializable::Class::X509Certificate => {
                 let der = serializable::x509_from_js(value).and_then(|it| it.to_der());

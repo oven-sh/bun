@@ -3857,6 +3857,7 @@ export class Getter {
   readonly throws: boolean;
   /** Has a setter written in Rust. */
   readonly hasSetter: boolean;
+  readonly hasLenientSetter: boolean;
   readonly writable: boolean;
   readonly internalField: string | undefined;
   readonly declaresInternalField: boolean;
@@ -3938,13 +3939,14 @@ export class Getter {
       `${name}: invalidThis: "undefined" is for a getter without a setter`,
     );
     this.ignoresAssignment = options.ignoresAssignment;
+    this.hasLenientSetter = options.ignoresAssignment === "lenientSetter";
     assert(
       !this.ignoresAssignment || !(this.hasSetter || this.writable),
       `${name}: ignoresAssignment is for a getter without a setter`,
     );
     assert(!(this.ignoresAssignment && this.looksLikeData), `${name}: ignoresAssignment is not with looksLikeData`);
     assert(
-      !(isStatic && this.ignoresAssignment === "lenientSetter"),
+      !(isStatic && this.hasLenientSetter),
       `${name}: ignoresAssignment: "lenientSetter" is not for a static getter`,
     );
     if (this.hasSetter) refuseResultType(name, this.type);
@@ -4417,10 +4419,10 @@ export class ClassType extends NamedType {
       'ownClocks: with extends, a rustPath and construct: "illegal"',
     );
     this.getters = [...this.protoMembers.filter(member => member instanceof Getter), ...this.ownGetters];
-    for (const { name, invalidThis } of this.getters) {
+    for (const { name, invalidThis, receiver } of this.getters) {
       assert(!(this.forBind && invalidThis), `${name}: a getter of a forBind class has no invalidThis`);
       assert(
-        !(this.webIDL && invalidThis === "accept"),
+        !(this.webIDL && receiver === "value"),
         `${name}: a getter of a webIDL class has no invalidThis: "accept" yet`,
       );
     }

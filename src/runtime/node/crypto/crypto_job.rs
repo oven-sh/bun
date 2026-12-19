@@ -4,27 +4,26 @@
 
 use bun_boringssl_sys::ClearErrorOnReturn;
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope, Result};
-use bun_jsc::{Completion, JSObject, JSValue, Job, JobContext, JsResult, JsThread, Strong};
+use bun_jsc::{
+    Completion, JSGlobalObject, JSObject, JSValue, Job, JobContext, JsResult, JsThread, Strong,
+};
 
 pub(super) trait CryptoJob: Send + Sized + 'static {
     type Output: Send;
     /// The first argument of the callback if there is no error.
-    const NO_ERROR: JSValue = JSValue::NULL;
+    const ERR_ON_SUCCESS: JSValue = JSValue::NULL;
 
     /// On any thread. A search for primes gives up once `should_continue` returns `false`.
     fn run(self, should_continue: &dyn Fn() -> bool) -> Self::Output;
 
-    fn output_into_js<'a>(
-        output: Self::Output,
-        cx: &mut JsScope<'a>,
-    ) -> Result<'a, CallbackArgs<'a>>;
+    fn encode_output<'a>(cx: &mut JsScope<'a>, output: Self::Output) -> Result<'a, JobResult<'a>>;
 
-    fn run_sync<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
+    fn run_sync<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, JobResult<'a>> {
         let thread = cx.js_thread();
         let _clear = ClearErrorOnReturn::new();
         let output = self.run(&|| thread.vm().script_allowed());
         cx.heap.check_termination()?;
-        Self::output_into_js(output, cx)
+        Self::encode_output(cx, output)
     }
 
     fn run_or_schedule<'a>(
@@ -40,21 +39,22 @@ pub(super) trait CryptoJob: Send + Sized + 'static {
     }
 
     fn schedule<'a>(self, cx: &mut JsScope<'a>, callback: JsLocal<'a, Callable>) {
-        schedule(cx, Box::new(JobState::Pending(self)), callback);
+        let callback = JobCallback::new(cx.global(), callback.to_js());
+        Job::<JobState<Self>>::schedule(&cx.js_thread(), JobState::Pending(self), callback);
     }
 }
 
-/// The callback's arguments after `err`.
-pub(super) struct CallbackArgs<'a> {
-    pub value: JsLocal<'a>,
-    pub extra: Option<JsLocal<'a>>,
+pub(super) struct JobResult<'a> {
+    pub(super) value: JsLocal<'a>,
+    /// The private key of `generateKeyPair()`.
+    pub(super) second_value: Option<JsLocal<'a>>,
 }
 
-impl<'a, T> From<JsLocal<'a, T>> for CallbackArgs<'a> {
+impl<'a, T> From<JsLocal<'a, T>> for JobResult<'a> {
     fn from(value: JsLocal<'a, T>) -> Self {
         Self {
             value: value.as_value(),
-            extra: None,
+            second_value: None,
         }
     }
 }
@@ -65,83 +65,67 @@ enum JobState<T: CryptoJob> {
     Done(T::Output),
 }
 
-/// Type-erased, so that all jobs share one instantiation of `Job`.
-trait DynJob: Send {
-    fn run(&mut self, should_continue: &dyn Fn() -> bool);
-    fn no_error(&self) -> JSValue;
-    fn into_js<'a>(self: Box<Self>, cx: &mut JsScope<'a>) -> Option<Result<'a, CallbackArgs<'a>>>;
-}
-
-impl<T: CryptoJob> DynJob for JobState<T> {
-    fn run(&mut self, should_continue: &dyn Fn() -> bool) {
-        if let Self::Pending(job) = core::mem::replace(self, Self::Running) {
-            *self = Self::Done(job.run(should_continue));
-        }
-    }
-
-    fn no_error(&self) -> JSValue {
-        T::NO_ERROR
-    }
-
-    fn into_js<'a>(self: Box<Self>, cx: &mut JsScope<'a>) -> Option<Result<'a, CallbackArgs<'a>>> {
-        match *self {
-            Self::Done(output) => Some(T::output_into_js(output, cx)),
-            Self::Pending(_) | Self::Running => None,
-        }
-    }
-}
-
-struct BoxedJob(Box<dyn DynJob>);
-
-struct CryptoJobJs {
-    callback: Strong,
-    /// The caller's global object, which may not be the thread's default one.
-    realm: Strong,
-}
-
-fn schedule<'a>(cx: &mut JsScope<'a>, job: Box<dyn DynJob>, callback: JsLocal<'a, Callable>) {
-    let global = cx.global();
-    let callback = callback.to_js().with_async_context_if_needed(global);
-    let js = CryptoJobJs {
-        callback: Strong::create(callback, global),
-        realm: Strong::create(global.to_js_value(), global),
-    };
-    Job::<BoxedJob>::schedule(&cx.js_thread(), BoxedJob(job), js);
-}
-
-impl JobContext for BoxedJob {
+impl<T: CryptoJob> JobContext for JobState<T> {
     type OffThread = Self;
-    type Js = CryptoJobJs;
+    type Js = JobCallback;
 
     fn run(this: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
         // Leftover errors would be reported by the next job on this thread.
         let _clear = ClearErrorOnReturn::new();
-        this.0.run(&|| done.ticket().script_allowed());
+        if let Self::Pending(job) = core::mem::replace(this, Self::Running) {
+            *this = Self::Done(job.run(&|| done.ticket().script_allowed()));
+        }
         Some(done)
     }
 
-    fn then(this: Self, js: CryptoJobJs, thread: &JsThread<'_>) -> JsResult<()> {
-        JsScope::of(thread.global(), |cx| {
-            let realm = JsLocal::new(&cx.heap, js.realm.get()).downcast::<JSObject>();
-            let cx = (realm.and_then(|it| cx.in_realm_of(it))).expect("a global object is a realm");
-            let (no_error, unused) = (this.0.no_error(), JSValue::UNDEFINED);
-            let (arguments, count) = match this.0.into_js(cx) {
-                // It was cancelled before it ran.
-                None => return Ok(()),
-                Some(Ok(CallbackArgs { value, extra })) => match extra {
-                    None => ([no_error, value.to_js(), unused], 2),
-                    Some(extra) => ([no_error, value.to_js(), extra.to_js()], 3),
-                },
-                Some(Err(error)) => ([error.into_value(cx)?.to_js(), unused, unused], 1),
-            };
-            thread.vm().event_loop().run_callback(
-                bun_event_loop::ContextId::NONE,
-                js.callback.get(),
-                thread.global(),
-                JSValue::UNDEFINED,
-                &arguments[..count],
-            );
+    fn then(this: Self, callback: JobCallback, cx: &JsThread<'_>) -> JsResult<()> {
+        let Self::Done(output) = this else {
+            unreachable!("the event loop releases a cancelled job instead of completing it");
+        };
+        JsScope::of(cx.global(), |scope| {
+            let scope = callback.enter_realm(scope);
+            match T::encode_output(scope, output) {
+                Ok(result) => callback.call_with_result(cx, T::ERR_ON_SUCCESS, &result),
+                Err(error) => callback.call(cx, &[error.into_value(scope)?.to_js()]),
+            }
             Ok(())
         })
+    }
+}
+
+pub(super) struct JobCallback {
+    function: Strong,
+    /// The caller's global object, which may not be the thread's default one.
+    realm: Strong,
+}
+
+impl JobCallback {
+    pub(super) fn new(global: &JSGlobalObject, function: JSValue) -> Self {
+        Self {
+            function: Strong::create(function.with_async_context_if_needed(global), global),
+            realm: Strong::create(global.to_js_value(), global),
+        }
+    }
+
+    pub(super) fn enter_realm<'s, 'a>(&self, cx: &'s mut JsScope<'a>) -> &'s mut JsScope<'a> {
+        let realm = JsLocal::new(&cx.heap, self.realm.get()).downcast::<JSObject>();
+        (realm.and_then(|it| cx.in_realm_of(it))).expect("a global object is a realm")
+    }
+
+    pub(super) fn call(&self, cx: &JsThread<'_>, arguments: &[JSValue]) {
+        cx.vm().event_loop().run_callback(
+            bun_event_loop::ContextId::NONE,
+            self.function.get(),
+            cx.global(),
+            JSValue::UNDEFINED,
+            arguments,
+        );
+    }
+
+    fn call_with_result(&self, cx: &JsThread<'_>, err: JSValue, result: &JobResult<'_>) {
+        match result.second_value {
+            None => self.call(cx, &[err, result.value.to_js()]),
+            Some(second) => self.call(cx, &[err, result.value.to_js(), second.to_js()]),
+        }
     }
 }

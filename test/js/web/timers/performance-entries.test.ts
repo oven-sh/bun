@@ -18,7 +18,7 @@ test("memory usage of Performance", () => {
   expect(final).toBeGreaterThan(initial);
 });
 
-test("a mark reports the keys in its detail to the GC", async () => {
+test("a mark reports the CryptoKey and KeyObject in its detail to the GC", async () => {
   const bytes = new Uint8Array(1 << 16).fill(1);
   const detail = [
     await crypto.subtle.importKey("raw-secret", bytes, "PBKDF2", false, ["deriveBits"]),

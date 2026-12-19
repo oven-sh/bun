@@ -240,7 +240,7 @@ it("should encrypt & decrypt well-known values", () => {
   });
 });
 
-// The input is read in pieces of 8192 bytes, and the second update() takes all of it but one byte.
+// The second update() takes all of the input but one byte.
 it.each([0, 1, 8191, 8192, 8193, 8194, 100_000])("should decrypt %p bytes in GCM mode", length => {
   const zeros = Buffer.alloc(16);
   const plain = Buffer.alloc(length, "abc");
@@ -271,15 +271,18 @@ it("should not accept negative authTagLength, or other coercable values", () => 
   }
 });
 
-it.each([2 ** 31, 2 ** 32 - 2])("should show the authTagLength %p in its error", authTagLength => {
-  expect(() => createCipheriv("aes-128-gcm", Buffer.alloc(16), Buffer.alloc(16), { authTagLength })).toThrow(
-    expect.objectContaining({
-      name: "TypeError",
-      code: "ERR_CRYPTO_INVALID_AUTH_TAG",
-      message: `Invalid authentication tag length: ${authTagLength}`,
-    }),
-  );
-});
+it.each([2 ** 31, 2 ** 32 - 2])(
+  "should print an authTagLength of %p as unsigned in ERR_CRYPTO_INVALID_AUTH_TAG",
+  authTagLength => {
+    expect(() => createCipheriv("aes-128-gcm", Buffer.alloc(16), Buffer.alloc(16), { authTagLength })).toThrow(
+      expect.objectContaining({
+        name: "TypeError",
+        code: "ERR_CRYPTO_INVALID_AUTH_TAG",
+        message: `Invalid authentication tag length: ${authTagLength}`,
+      }),
+    );
+  },
+);
 
 it("should ignore authTagLength for non-authenticated cipher modes", () => {
   // aes-128-cbc is not an authenticated mode. Node only retains

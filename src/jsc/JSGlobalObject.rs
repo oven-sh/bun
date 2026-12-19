@@ -484,12 +484,12 @@ impl JSGlobalObject {
     }
 
     /// Renders `value` the way Node's `ERR_OUT_OF_RANGE` does.
-    pub(crate) fn inspect_for_out_of_range(
+    pub(crate) fn inspect_for_out_of_range_message(
         global: &Self,
         value: JSValue,
     ) -> JsResult<bun_core::String> {
         crate::top_scope!(scope, global);
-        let str = Bun__ErrorCode__inspectForOutOfRange(global, value);
+        let str = Bun__ErrorCode__inspectForOutOfRangeMessage(global, value);
         scope.return_if_exception()?;
         Ok(str)
     }
@@ -1364,7 +1364,7 @@ unsafe extern "C" {
         value: JSValue,
     ) -> BunString;
 
-    safe fn Bun__ErrorCode__inspectForOutOfRange(
+    safe fn Bun__ErrorCode__inspectForOutOfRangeMessage(
         global: &JSGlobalObject,
         value: JSValue,
     ) -> BunString;

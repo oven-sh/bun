@@ -1609,7 +1609,7 @@ ${indent(cppReturnIfFailed("!!result", "{}"), 4)}
     return JSC::JSValue::encode(result);`
 }
 }
-${getter.hasSetter ? cppSetter(type, getter) : getter.writable ? cppInternalFieldSetter(type, getter) : getter.ignoresAssignment === "lenientSetter" ? cppLenientSetter(type, getter) : ""}`;
+${getter.hasSetter ? cppSetter(type, getter) : getter.writable ? cppInternalFieldSetter(type, getter) : getter.hasLenientSetter ? cppLenientSetter(type, getter) : ""}`;
 }
 
 function cppSourceForClass(type: ClassType, guards: Guards): string {
@@ -1659,9 +1659,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
     );
   // DOMAttribute has JSC check that the receiver is an instance. A static getter ignores it, and a forBind getter's is a bound function.
   const getterRow = (getter: Getter | InternalFieldAccessor) => {
-    const assignable =
-      getter.hasSetter ||
-      (getter instanceof Getter && (getter.writable || getter.ignoresAssignment === "lenientSetter"));
+    const assignable = getter.hasSetter || (getter instanceof Getter && (getter.writable || getter.hasLenientSetter));
     const isStatic = getter instanceof Getter && getter.isStatic;
     const isReadOnly = !assignable && !(getter instanceof Getter && getter.ignoresAssignment);
     return row(
@@ -2047,7 +2045,7 @@ ${defineHostFunction}
 ${record}${cppPrologue}
     auto result = ${throwing}(globalObject, callFrame);
     if (scope.exception()) [[unlikely]]
-        return ${fn.signatures[0].webIDL ? "Bun::Bindgen::rejectedOrPendingPromise(globalObject, scope)" : "JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope))"};
+        return ${fn.signatures[0].webIDL ? "Bun::Bindgen::rejectedPromiseUnlessStopped(globalObject, scope)" : "JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope))"};
     return result;
 }`;
   }
@@ -2688,10 +2686,10 @@ ${rustHoldResult(method.answersThis ? unit : method.returns, { member: `${type.n
 
   for (const getter of [...type.getters, ...type.staticGetters]) {
     // JSC passes the receiver of an accessor in a register.
-    const takesValue = getter.receiver === "value";
+    const receiverIsValue = getter.receiver === "value";
     const holdReceiver = getter.isStatic
       ? ""
-      : `let receiver = bun_jsc::EnsureStillAlive(${takesValue ? "this" : "JSValue::from_cell(this)"});\n`;
+      : `let receiver = bun_jsc::EnsureStillAlive(${receiverIsValue ? "this" : "JSValue::from_cell(this)"});\n`;
     const releaseReceiver = (returned: string) =>
       getter.isStatic ? returned : `{\n    let returned = ${returned};\n    drop(receiver);\n    returned\n}`;
     const get = `<${rustTarget}>::${getter.rustName}(${leading(getter.receiver, getter.passThis, getter.capability).join(", ")})`;
@@ -2700,7 +2698,7 @@ ${rustHoldResult(method.answersThis ? unit : method.returns, { member: `${type.n
       // The table of a constructor points at the thunk itself: a custom getter's receiver and property name follow.
       getter.isStatic
         ? ["_: JSValue", "_: *const core::ffi::c_void"]
-        : [takesValue ? "this: JSValue" : "this: *mut core::ffi::c_void"],
+        : [receiverIsValue ? "this: JSValue" : "this: *mut core::ffi::c_void"],
       "JSValue",
       `${holdReceiver}${takeThis(getter.receiver, getter.passThis)}let result = ${infallible(get, getter.throws)};
 ${rustHoldResult(getter.type, { member: `${type.name}.${getter.name}` }, releaseReceiver(`bindgen::host_fn_return(cx, result, |heap, value| ${inRealmOfReceiver(getter.type)})`))}`,

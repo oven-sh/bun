@@ -7,17 +7,19 @@ use core::ptr::{null, null_mut};
 use bun_core::vec::BorrowedCursor;
 use bun_core::{CStrRef, RacyBytes};
 
-use crate::{ENGINE, ERR_clear_error, EVP_CIPHER, EVP_CIPHER_CTX, output};
+use crate::{ENGINE, ERR_clear_error, output};
 
 pub const AES_BLOCK_SIZE: usize = 16;
 const AES_MAXNR: usize = 14;
 /// RFC 3394: the input is a multiple of this, and the output is longer by this.
 pub const AES_KEY_WRAP_BLOCK_SIZE: usize = 8;
+// RFC 8439, 2.8
 pub const CHACHA20_POLY1305_KEY_LENGTH: usize = 32;
 pub const CHACHA20_POLY1305_NONCE_LENGTH: usize = 12;
 pub const CHACHA20_POLY1305_TAG_LENGTH: usize = 16;
+
 pub const EVP_MAX_BLOCK_LENGTH: usize = 32;
-const EVP_MAX_IV_LENGTH: usize = 16;
+pub const EVP_MAX_IV_LENGTH: usize = 16;
 const EVP_CIPH_NO_PADDING: u32 = 0x800;
 const EVP_CTRL_AEAD_SET_IVLEN: c_int = 0x9;
 const EVP_CTRL_AEAD_GET_TAG: c_int = 0x10;
@@ -31,10 +33,16 @@ pub const EVP_CIPH_OFB_MODE: u32 = 4;
 pub const EVP_CIPH_CTR_MODE: u32 = 5;
 pub const EVP_CIPH_GCM_MODE: u32 = 6;
 
+/// `struct evp_cipher_st`. `Sync`, as `EVP_MD` is.
+#[repr(C)]
+pub struct EVP_CIPHER {
+    _p: [usize; 0],
+}
+
 /// The fields of `EVP_CIPHER_CTX`.
 #[repr(C)]
 struct evp_cipher_ctx_st {
-    cipher: &'static EVP_CIPHER,
+    cipher: *const EVP_CIPHER,
     app_data: *mut c_void,
     cipher_data: *mut c_void,
     key_len: c_uint,
@@ -49,7 +57,7 @@ struct evp_cipher_ctx_st {
     r#final: [u8; EVP_MAX_BLOCK_LENGTH],
 }
 
-bun_opaque::assert_ffi_layout!(evp_cipher_ctx_st, 144, 8; cipher @ 0, flags @ 32, final_used @ 108, r#final @ 112);
+bun_opaque::assert_ffi_layout!(evp_cipher_ctx_st, 144, 8; flags @ 32, final_used @ 108, r#final @ 112);
 
 /// `struct aes_key_st`
 #[repr(C)]
@@ -61,28 +69,16 @@ struct AES_KEY {
 bun_opaque::assert_ffi_layout!(AES_KEY, 244, 4);
 
 bun_opaque::opaque_handle! {
+    struct EVP_CIPHER_CTX;
     struct EVP_AEAD;
     struct EVP_AEAD_CTX;
 }
 
 bun_opaque::owned_handle! {
-    /// Has a cipher once it is initialized.
+    /// Always has a cipher outside its constructors.
     OwnedEvpCipherCtx(EVP_CIPHER_CTX) => EVP_CIPHER_CTX_free;
     OwnedEvpAeadCtx(EVP_AEAD_CTX) => EVP_AEAD_CTX_free;
 }
-
-type AeadFn = unsafe extern "C" fn(
-    ctx: &EVP_AEAD_CTX,
-    out: *mut u8,
-    out_len: &mut usize,
-    max_out_len: usize,
-    nonce: *const u8,
-    nonce_len: usize,
-    input: *const u8,
-    input_len: usize,
-    ad: *const u8,
-    ad_len: usize,
-) -> c_int;
 
 unsafe extern "C" {
     pub safe fn EVP_get_cipherbyname(name: CStrRef<'_>) -> Option<&'static EVP_CIPHER>;
@@ -147,6 +143,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn EVP_CIPHER_CTX_set_padding(ctx: &EVP_CIPHER_CTX, pad: c_int) -> c_int;
     fn EVP_CIPHER_CTX_set_key_length(ctx: &EVP_CIPHER_CTX, key_len: c_uint) -> c_int;
+    fn EVP_CIPHER_CTX_block_size(ctx: &EVP_CIPHER_CTX) -> c_uint;
     fn EVP_CIPHER_CTX_iv_length(ctx: &EVP_CIPHER_CTX) -> c_uint;
     fn EVP_CIPHER_CTX_max_next_update(ctx: &EVP_CIPHER_CTX, in_len: usize) -> usize;
     fn EVP_CipherUpdate_ex(
@@ -309,7 +306,7 @@ pub enum CipherInitError {
 pub struct CipherCtx(OwnedEvpCipherCtx);
 
 impl CipherCtx {
-    pub const HEAP_SIZE: usize = size_of::<evp_cipher_ctx_st>();
+    pub const ESTIMATED_SIZE: usize = size_of::<evp_cipher_ctx_st>();
 
     pub fn new(
         cipher: &'static EVP_CIPHER,
@@ -346,13 +343,9 @@ impl CipherCtx {
         }
     }
 
-    fn fields(&self) -> &evp_cipher_ctx_st {
-        // SAFETY: `EVP_CIPHER_CTX_new` has zeroed them, the cipher is set, and BoringSSL only writes them for `&mut self`.
-        unsafe { self.0.0.cast().as_ref() }
-    }
-
-    pub fn cipher(&self) -> &'static EVP_CIPHER {
-        self.fields().cipher
+    pub fn block_size(&self) -> usize {
+        // SAFETY: it has a cipher.
+        unsafe { EVP_CIPHER_CTX_block_size(&self.0) as usize }
     }
 
     pub fn set_padding(&mut self, padding: bool) {
@@ -362,18 +355,19 @@ impl CipherCtx {
 
     /// The buffered final block, which BoringSSL loses if padding is turned off mid-stream.
     fn held_back_block(&self) -> &[u8] {
-        let fields = self.fields();
+        // SAFETY: `EVP_CIPHER_CTX_new` has zeroed them, and BoringSSL only writes them for `&mut self`.
+        let fields = unsafe { self.0.0.cast::<evp_cipher_ctx_st>().as_ref() };
         if fields.final_used == 0 || fields.flags & EVP_CIPH_NO_PADDING == 0 {
             return &[];
         }
-        &fields.r#final[..fields.cipher.block_size()]
+        &fields.r#final[..self.block_size()]
     }
 
     fn flush_held_back_block(&mut self, out: &mut BorrowedCursor<'_, u8>) {
         let block = self.held_back_block();
         if !block.is_empty() {
             out.append(block);
-            // SAFETY: as in `fields`, and `block` is not used again.
+            // SAFETY: as in `held_back_block`, and `block` is not used again.
             unsafe { self.0.0.cast::<evp_cipher_ctx_st>().as_mut().final_used = 0 };
         }
     }
@@ -388,7 +382,7 @@ impl CipherCtx {
     pub fn update(&mut self, input: RacyBytes<'_>, mut out: BorrowedCursor<'_, u8>) -> bool {
         self.flush_held_back_block(&mut out);
         let mut written = 0;
-        // SAFETY: BoringSSL reads `input.len()` bytes, whatever they are. What `out` borrows is not racy, so it is elsewhere.
+        // SAFETY: BoringSSL reads `input.len()` bytes, whatever they are. `out` is borrowed exclusively, so it does not overlap them.
         unsafe {
             output::fill(out, |out, capacity| {
                 let (input, len) = (input.as_ptr(), input.len());
@@ -422,7 +416,7 @@ impl CipherCtx {
     }
 
     /// Fills all of `out`.
-    pub fn write_tag(&mut self, out: BorrowedCursor<'_, u8>) -> bool {
+    pub fn get_tag(&mut self, out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: it writes `len` bytes, or fails.
         unsafe {
             output::fill(out, |out, len| {
@@ -478,7 +472,7 @@ impl Aes {
     }
 }
 
-/// An AES key schedule. Only borrowed, since a move would leave a copy behind.
+/// A key schedule on the stack, where [`Aes`] allocates. Only borrowed: a move would leave a copy behind.
 pub struct AesKey(MaybeUninit<AES_KEY>);
 
 impl AesKey {
@@ -547,7 +541,7 @@ pub fn chacha20_poly1305(
     aad: &[u8],
     out: BorrowedCursor<'_, u8>,
 ) -> bool {
-    let operation: AeadFn = match direction {
+    let operation = match direction {
         CipherDirection::Encrypt => EVP_AEAD_CTX_seal,
         CipherDirection::Decrypt => EVP_AEAD_CTX_open,
     };

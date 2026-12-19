@@ -76,7 +76,7 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/RemovedFeature.cpp",
 
   // Only assertions: standalone, so that it moves no other file into another bundle.
-  "src/jsc/bindings/BoringSSLLayout.cpp",
+  "src/boringssl_sys/boringssl_assertions.cpp",
 
   // Redefines ~80 errno/EAI_* macros (the EAI_* ones unconditionally, the
   // rest via `#if !defined`) and uses them to build a switch. The defines

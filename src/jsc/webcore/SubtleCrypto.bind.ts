@@ -4,9 +4,10 @@ const js = { capability: "js", throws: true } as const;
 const brandCheck = { invalidThis: "throwAsNode" } as const;
 const cached = { cache: true, passThis: true, capability: "heap", throws: true, ...brandCheck } as const;
 
-export const KeyType = b.enumeration(["public", "private", "secret"]);
+// For their cached strings.
+export const KeyTypeName = b.enumeration(["public", "private", "secret"]);
 const toJS = { toJS: true } as const;
-export const KeyUsage = b.enumeration(
+export const KeyUsageName = b.enumeration(
   [
     "encrypt",
     "decrypt",
@@ -23,11 +24,11 @@ export const KeyUsage = b.enumeration(
   ],
   toJS,
 );
-export const JwkMember = b.enumeration(
+export const JwkMemberName = b.enumeration(
   ["alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "p", "priv", "pub", "q", "qi", "x", "y"],
   toJS,
 );
-export const JwkTypeOrCurve = b.enumeration(
+export const JwkKtyOrCrv = b.enumeration(
   ["oct", "RSA", "EC", "OKP", "AKP", "P-256", "P-384", "P-521", "Ed25519", "X25519"],
   { toJS: true, spellings: true },
 );
@@ -39,7 +40,7 @@ export const CryptoKey = b.class({
   estimatedSize: true,
   construct: "illegal",
   proto: {
-    type: { getter: KeyType, ...brandCheck },
+    type: { getter: KeyTypeName, ...brandCheck },
     extractable: { getter: b.bool, ...brandCheck },
     algorithm: { getter: b.any, ...cached },
     usages: { getter: b.jsArray, ...cached },
@@ -65,7 +66,7 @@ export const RsaHashedKeyAlgorithm = b.dictionary(
   toJS,
 );
 export const CryptoKeyForInspect = b.dictionary(
-  { type: KeyType, extractable: b.bool, algorithm: b.any, usages: b.jsArray },
+  { type: KeyTypeName, extractable: b.bool, algorithm: b.any, usages: b.jsArray },
   toJS,
 );
 export const CryptoKeyPair = b.dictionary({ privateKey: key, publicKey: key }, toJS);
@@ -74,8 +75,7 @@ export const EncapsulatedKey = b.dictionary({ ciphertext: b.bufferSource, shared
 
 /** The body converts the arguments, because Node's messages say which one it is. */
 const args = { args: b.any.variadic };
-const method = (length: number) =>
-  ({ args, length, returns: b.any, rejects: true, invalidThis: "throwAsNode", ...js }) as const;
+const method = (length: number) => ({ args, length, returns: b.any, rejects: true, ...brandCheck, ...js }) as const;
 
 export const SubtleCrypto = b.class({
   rustPath: "crate::webcore::SubtleCrypto",

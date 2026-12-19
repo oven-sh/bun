@@ -31,9 +31,9 @@ const queuesCallback = {
 
 const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"];
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
-/** The frame holds the string: to drop the last reference to one can run the finalizer of an addon. */
-export const TextOrBuffer = b.union({ text: b.string.allowStringObject.view, buffer: b.bufferSource.allowShared });
-const passwordAndSalt = { password: TextOrBuffer, salt: TextOrBuffer };
+/** `.view` takes no reference to the string: dropping the last one can run the finalizer of an addon. */
+export const PasswordOrSalt = b.union({ text: b.string.allowStringObject.view, buffer: b.bufferSource.allowShared });
+const passwordAndSalt = { password: PasswordOrSalt, salt: PasswordOrSalt };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];
 /** Setting the properties of an error from BoringSSL can run a setter. */
 const syncKdf = { returns: b.bufferSource, ...js } as const;
@@ -86,116 +86,126 @@ const argon2Parameters = {
 };
 
 /** The body checks the arguments, in the order and with the messages of Node. */
-const anyArgs = (...names: string[]) => Object.fromEntries(names.map(name => [name, b.any]));
-const fn = (args: Record<string, b.Type>, returns?: b.Type) => ({ args, returns, ...js }) as const;
-const method = (args: Record<string, b.Type>, returns?: b.Type, length = Object.keys(args).length) =>
-  ({ ...fn(args, returns), length, invalidThis: "throwAsNode" }) as const;
+const anyParameters = (...names: string[]) => Object.fromEntries(names.map(name => [name, b.any]));
+const jsFunction = (args: Record<string, b.Type>, returns?: b.Type) => ({ args, returns, ...js }) as const;
+const jsMethod = (args: Record<string, b.Type>, returns?: b.Type, length = Object.keys(args).length) =>
+  ({ ...jsFunction(args, returns), length, invalidThis: "throwAsNode" }) as const;
 const heapMethod = { ...heap, invalidThis: "throwAsNode" } as const;
-const classOptions = { jsType: "JSC::ObjectType", configurable: true, estimatedSize: true } as const;
-const encoded = b.any.returning("string", "Buffer");
+const cryptoClass = { jsType: "JSC::ObjectType", configurable: true, estimatedSize: true } as const;
+const stringOrBufferResult = b.any.returning("string", "Buffer");
 /** `kFromStream` of `crypto.ts`. */
 const isFromStream = b.bool.default(false);
-const updateArguments = { ...anyArgs("data", "encoding"), isFromStream };
+const updateParameters = { ...anyParameters("data", "encoding"), isFromStream };
 
 export const Hash = b.class({
   rustPath: "crate::node::crypto::hash::Hash",
-  ...classOptions,
-  construct: fn(anyArgs("algorithm", "options")),
+  ...cryptoClass,
+  construct: jsFunction(anyParameters("algorithm", "options")),
   proto: {
-    update: method(updateArguments, b.bool, 1),
-    digest: method({ encoding: b.any, isFromStream }, encoded, 1),
+    update: jsMethod(updateParameters, b.bool, 1),
+    digest: jsMethod({ encoding: b.any, isFromStream }, stringOrBufferResult, 1),
   },
 });
 
 export const Hmac = b.class({
   rustPath: "crate::node::crypto::hash::Hmac",
-  ...classOptions,
-  construct: fn(anyArgs("algorithm", "key", "options")),
-  proto: { update: method(updateArguments, b.bool, 1), digest: method(anyArgs("encoding"), encoded) },
+  ...cryptoClass,
+  construct: jsFunction(anyParameters("algorithm", "key", "options")),
+  proto: {
+    update: jsMethod(updateParameters, b.bool, 1),
+    digest: jsMethod(anyParameters("encoding"), stringOrBufferResult),
+  },
 });
 
-const signBase = { rustTarget: "crate::node::crypto::sign::SignBase", ...classOptions } as const;
+const signBase = { rustTarget: "crate::node::crypto::sign::SignBase", ...cryptoClass } as const;
+const signConstructor = { args: { algorithm: b.string.local }, expected: { algorithm: ["string"] }, ...heap } as const;
 
 export const Sign = b.class({
   rustPath: "crate::node::crypto::sign::Sign",
   ...signBase,
-  construct: { ...fn(anyArgs("algorithm")), rustName: "construct_sign" },
-  proto: { update: method(anyArgs("data", "encoding")), sign: method(anyArgs("key", "encoding"), encoded) },
+  construct: { ...signConstructor, rustName: "construct_sign" },
+  proto: {
+    update: jsMethod(anyParameters("data", "encoding")),
+    sign: jsMethod(anyParameters("key", "encoding"), stringOrBufferResult),
+  },
 });
 
 export const Verify = b.class({
   rustPath: "crate::node::crypto::sign::Verify",
   ...signBase,
-  construct: { ...fn(anyArgs("algorithm")), rustName: "construct_verify" },
+  construct: { ...signConstructor, rustName: "construct_verify" },
   proto: {
-    update: method(anyArgs("data", "encoding")),
-    verify: method(anyArgs("key", "signature", "encoding"), b.bool),
+    update: jsMethod(anyParameters("data", "encoding")),
+    verify: jsMethod(anyParameters("key", "signature", "encoding"), b.bool),
   },
 });
 
 export const Cipher = b.class({
   rustPath: "crate::node::crypto::cipher::Cipher",
-  ...classOptions,
-  construct: fn({ isDecipher: b.bool, ...anyArgs("cipher", "key", "iv", "options") }),
+  ...cryptoClass,
+  construct: jsFunction({ isDecipher: b.bool, ...anyParameters("cipher", "key", "iv", "options") }),
   proto: {
-    update: method(updateArguments, b.bufferSource, 2),
-    final: method({}, b.bufferSource),
-    setAutoPadding: { args: { padding: b.bool.loose }, ...heapMethod },
+    update: jsMethod(updateParameters, b.bufferSource, 2),
+    final: jsMethod({}, b.bufferSource),
+    setAutoPadding: { args: { autoPadding: b.bool.loose }, ...heapMethod },
     getAuthTag: { returns: b.bufferSource, ...heapMethod },
-    setAuthTag: method(anyArgs("tag", "encoding"), undefined, 1),
-    setAAD: { ...method(anyArgs("aad", "options")), rustName: "set_aad" },
+    setAuthTag: jsMethod(anyParameters("tag", "encoding"), undefined, 1),
+    setAAD: { ...jsMethod(anyParameters("aad", "options")), rustName: "set_aad" },
   },
 });
 
 const keySetter = (length: number) =>
-  ({ ...method(anyArgs("key", "encoding"), b.self, length), passThis: true, answersThis: true }) as const;
-const computeSecretArguments = anyArgs("key", "inputEncoding", "outputEncoding");
+  ({ ...jsMethod(anyParameters("key", "encoding"), b.self, length), passThis: true, answersThis: true }) as const;
+const computeSecretParameters = anyParameters("key", "inputEncoding", "outputEncoding");
 const diffieHellmanBase = {
   rustTarget: "crate::node::crypto::diffie_hellman::DiffieHellmanBase",
-  ...classOptions,
+  ...cryptoClass,
   own: { verifyError: { getter: b.i32, invalidThis: "throwAsNode", configurable: true } },
 } as const;
 const diffieHellmanBaseMethods = {
-  generateKeys: method(anyArgs("encoding"), encoded, 0),
-  computeSecret: method(computeSecretArguments, encoded, 1),
-  getPrime: method(anyArgs("encoding"), encoded, 0),
-  getGenerator: method(anyArgs("encoding"), encoded, 0),
-  getPublicKey: method(anyArgs("encoding"), encoded, 0),
-  getPrivateKey: method(anyArgs("encoding"), encoded, 0),
+  generateKeys: jsMethod(anyParameters("encoding"), stringOrBufferResult, 0),
+  computeSecret: jsMethod(computeSecretParameters, stringOrBufferResult, 1),
+  getPrime: jsMethod(anyParameters("encoding"), stringOrBufferResult, 0),
+  getGenerator: jsMethod(anyParameters("encoding"), stringOrBufferResult, 0),
+  getPublicKey: jsMethod(anyParameters("encoding"), stringOrBufferResult, 0),
+  getPrivateKey: jsMethod(anyParameters("encoding"), stringOrBufferResult, 0),
 };
-const diffieHellmanArguments = anyArgs("sizeOrKey", "keyEncoding", "generator", "generatorEncoding");
+const diffieHellmanParameters = anyParameters("sizeOrKey", "keyEncoding", "generator", "generatorEncoding");
 
 export const DiffieHellman = b.class({
   rustPath: "crate::node::crypto::diffie_hellman::DiffieHellman",
   ...diffieHellmanBase,
-  construct: { ...fn(diffieHellmanArguments), length: 2 },
-  call: fn(diffieHellmanArguments, b.self),
+  construct: { ...jsFunction(diffieHellmanParameters), length: 2, rustName: "construct_diffie_hellman" },
+  call: { ...jsFunction(diffieHellmanParameters, b.self), rustName: "call_diffie_hellman" },
   proto: { ...diffieHellmanBaseMethods, setPublicKey: keySetter(1), setPrivateKey: keySetter(1) },
 });
 
 export const DiffieHellmanGroup = b.class({
   rustPath: "crate::node::crypto::diffie_hellman::DiffieHellmanGroup",
   ...diffieHellmanBase,
-  construct: { ...fn(anyArgs("name")), rustName: "construct_group" },
-  call: { ...fn(anyArgs("name"), b.self), rustName: "call_group" },
+  construct: { ...jsFunction(anyParameters("name")), rustName: "construct_group" },
+  call: { ...jsFunction(anyParameters("name"), b.self), rustName: "call_group" },
   proto: diffieHellmanBaseMethods,
 });
 
 export const ECDH = b.class({
   rustPath: "crate::node::crypto::diffie_hellman::ECDH",
-  ...classOptions,
-  construct: { ...fn(anyArgs("curve")), length: 2 },
-  call: fn(anyArgs("curve"), b.self),
+  ...cryptoClass,
+  construct: { ...jsFunction(anyParameters("curve")), length: 2 },
+  call: jsFunction(anyParameters("curve"), b.self),
   static: {
-    convertKey: { ...fn(anyArgs("key", "curve", "inputEncoding", "outputEncoding", "format"), encoded), length: 3 },
+    convertKey: {
+      ...jsFunction(anyParameters("key", "curve", "inputEncoding", "outputEncoding", "format"), stringOrBufferResult),
+      length: 3,
+    },
   },
   proto: {
-    getPublicKey: method(anyArgs("encoding", "format"), encoded),
-    getPrivateKey: method(anyArgs("encoding"), encoded),
+    getPublicKey: jsMethod(anyParameters("encoding", "format"), stringOrBufferResult),
+    getPrivateKey: jsMethod(anyParameters("encoding"), stringOrBufferResult),
     setPublicKey: keySetter(2),
     setPrivateKey: keySetter(2),
-    generateKeys: method(anyArgs("encoding", "format"), encoded, 0),
-    computeSecret: method(computeSecretArguments, encoded),
+    generateKeys: jsMethod(anyParameters("encoding", "format"), stringOrBufferResult, 0),
+    computeSecret: jsMethod(computeSecretParameters, stringOrBufferResult),
   },
 });
 
@@ -213,13 +223,13 @@ export const CipherInfo = b.dictionary(
 );
 export const KeyPair = b.dictionary({ publicKey: b.any, privateKey: b.any });
 
-const nameList = { returns: b.jsArray, ...heap } as const;
+const nameList = { returns: b.array(b.string.utf8) } as const;
 /** An empty string stands for what cannot be read. */
 const spkacFunction = (result: "boolean" | "Buffer") =>
   ({ args: { spkac: b.bufferSource.allowShared }, returns: b.any.returning(result, "string"), ...heap }) as const;
-const rsaCipher = fn(anyArgs("key", "buffer"), b.bufferSource);
+const rsaCipher = jsFunction(anyParameters("key", "buffer"), b.bufferSource);
 const keyObject = b.instance(() => KeyObject);
-const hkdfArguments = anyArgs("digest", "key", "salt", "info", "length");
+const hkdfParameters = anyParameters("digest", "key", "salt", "info", "length");
 
 const oneShotDigest = (input: b.Type) =>
   ({
@@ -231,7 +241,7 @@ const oneShotDigest = (input: b.Type) =>
       hasDigestOptions: b.bool.default(false),
     },
     expected: { input: ["string", "Buffer", "TypedArray", "DataView"] },
-    returns: encoded,
+    returns: stringOrBufferResult,
     ...heap,
   }) as const;
 
@@ -241,13 +251,16 @@ export const crypto = b.namespace({
   certExportChallenge: { ...spkacFunction("Buffer"), rustPath: "crate::node::crypto::spkac::cert_export_challenge" },
   getHashes: { ...nameList, rustPath: "crate::node::crypto::hash::get_hashes" },
   oneShotDigest: [
-    { ...oneShotDigest(b.string.local), rustPath: "crate::node::crypto::hash::one_shot_digest_of_text" },
-    // Only Bun takes a Blob.
-    { ...oneShotDigest(b.bytes({ from: ["buffer", "blob"] })), rustPath: "crate::node::crypto::hash::one_shot_digest" },
+    { ...oneShotDigest(b.string.local), rustPath: "crate::node::crypto::hash::one_shot_digest_string" },
+    // Not in Node: an ArrayBuffer or a Blob.
+    {
+      ...oneShotDigest(b.bytes({ from: ["buffer", "blob"] })),
+      rustPath: "crate::node::crypto::hash::one_shot_digest_bytes",
+    },
   ],
   getCiphers: { ...nameList, rustPath: "crate::node::crypto::cipher::get_ciphers" },
   getCipherInfo: {
-    ...fn(anyArgs("nameOrNid", "options"), CipherInfo.optional),
+    ...jsFunction(anyParameters("nameOrNid", "options"), CipherInfo.optional),
     length: 1,
     rustPath: "crate::node::crypto::cipher::get_cipher_info",
   },
@@ -256,63 +269,66 @@ export const crypto = b.namespace({
   privateEncrypt: { ...rsaCipher, rustPath: "crate::node::crypto::cipher::private_encrypt" },
   privateDecrypt: { ...rsaCipher, rustPath: "crate::node::crypto::cipher::private_decrypt" },
   sign: {
-    ...fn(anyArgs("algorithm", "data", "key", "callback"), b.any),
+    ...jsFunction(anyParameters("algorithm", "data", "key", "callback"), b.any),
     rustPath: "crate::node::crypto::sign::sign_one_shot",
   },
   verify: {
-    ...fn(anyArgs("algorithm", "data", "key", "signature", "callback"), b.any),
+    ...jsFunction(anyParameters("algorithm", "data", "key", "signature", "callback"), b.any),
     length: 4,
     rustPath: "crate::node::crypto::sign::verify_one_shot",
   },
   getCurves: { ...nameList, rustPath: "crate::node::crypto::diffie_hellman::get_curves" },
   diffieHellman: {
-    ...fn(anyArgs("options", "callback"), b.any),
+    ...jsFunction(anyParameters("options", "callback"), b.any),
     rustPath: "crate::node::crypto::diffie_hellman::diffie_hellman",
   },
   generatePrime: {
-    ...fn(anyArgs("size", "options", "callback")),
+    ...jsFunction(anyParameters("size", "options", "callback")),
     rustPath: "crate::node::crypto::prime::generate_prime",
   },
   generatePrimeSync: {
-    ...fn(anyArgs("size", "options"), b.any),
+    ...jsFunction(anyParameters("size", "options"), b.any),
     rustPath: "crate::node::crypto::prime::generate_prime_sync",
   },
   checkPrime: {
-    ...fn(anyArgs("candidate", "options", "callback")),
+    ...jsFunction(anyParameters("candidate", "options", "callback")),
     rustPath: "crate::node::crypto::prime::check_prime",
   },
   checkPrimeSync: {
-    ...fn(anyArgs("candidate", "options"), b.any.returning("boolean")),
+    ...jsFunction(anyParameters("candidate", "options"), b.any.returning("boolean")),
     rustPath: "crate::node::crypto::prime::check_prime_sync",
   },
-  hkdf: { ...fn({ ...hkdfArguments, callback: b.any }), rustPath: "crate::node::crypto::kdf::hkdf" },
-  hkdfSync: { ...fn(hkdfArguments, b.any.returning("ArrayBuffer")), rustPath: "crate::node::crypto::kdf::hkdf_sync" },
+  hkdf: { ...jsFunction({ ...hkdfParameters, callback: b.any }), rustPath: "crate::node::crypto::kdf::hkdf" },
+  hkdfSync: {
+    ...jsFunction(hkdfParameters, b.any.returning("ArrayBuffer")),
+    rustPath: "crate::node::crypto::kdf::hkdf_sync",
+  },
   createSecretKey: {
-    ...fn(anyArgs("key", "encoding"), keyObject),
+    ...jsFunction(anyParameters("key", "encoding"), keyObject),
     rustPath: "crate::node::crypto::key_object::create_secret_key",
   },
   createPublicKey: {
-    ...fn(anyArgs("key"), keyObject),
+    ...jsFunction(anyParameters("key"), keyObject),
     rustPath: "crate::node::crypto::key_object::create_public_key",
   },
   createPrivateKey: {
-    ...fn(anyArgs("key"), keyObject),
+    ...jsFunction(anyParameters("key"), keyObject),
     rustPath: "crate::node::crypto::key_object::create_private_key",
   },
   generateKey: {
-    ...fn(anyArgs("type", "options", "callback")),
+    ...jsFunction(anyParameters("type", "options", "callback")),
     rustPath: "crate::node::crypto::keygen::generate_key",
   },
   generateKeySync: {
-    ...fn(anyArgs("type", "options"), b.any.returning("object")),
+    ...jsFunction(anyParameters("type", "options"), b.any.returning("object")),
     rustPath: "crate::node::crypto::keygen::generate_key_sync",
   },
   generateKeyPair: {
-    ...fn(anyArgs("type", "options", "callback")),
+    ...jsFunction(anyParameters("type", "options", "callback")),
     rustPath: "crate::node::crypto::keygen::generate_key_pair",
   },
   generateKeyPairSync: {
-    ...fn(anyArgs("type", "options"), KeyPair),
+    ...jsFunction(anyParameters("type", "options"), KeyPair),
     rustPath: "crate::node::crypto::keygen::generate_key_pair_sync",
   },
   pbkdf2: [

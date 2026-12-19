@@ -1,11 +1,11 @@
 //! Diffie-Hellman over a prime field.
 
 use core::ffi::{c_int, c_void};
-use core::ptr::{NonNull, null_mut};
+use core::ptr::null_mut;
 
 use bun_core::SensitiveBytes;
 
-use crate::{BIGNUM, OwnedBignum, output};
+use crate::{BIGNUM, OwnedBignum, output, transfer_ownership};
 
 pub const DH_CHECK_PUBKEY_TOO_SMALL: c_int = 0x1;
 pub const DH_CHECK_PUBKEY_TOO_LARGE: c_int = 0x2;
@@ -23,17 +23,9 @@ bun_opaque::owned_handle! {
 unsafe extern "C" {
     safe fn DH_new() -> Option<OwnedDh>;
     fn DH_free(dh: *mut DH);
-    fn DH_set0_pqg(
-        dh: &DH,
-        p: Option<NonNull<BIGNUM>>,
-        q: Option<NonNull<BIGNUM>>,
-        g: Option<NonNull<BIGNUM>>,
-    ) -> c_int;
-    fn DH_set0_key(
-        dh: &DH,
-        pub_key: Option<NonNull<BIGNUM>>,
-        priv_key: Option<NonNull<BIGNUM>>,
-    ) -> c_int;
+    fn DH_set0_pqg(dh: &DH, p: Option<&BIGNUM>, q: Option<&BIGNUM>, g: Option<&BIGNUM>) -> c_int;
+    fn DH_set0_key(dh: &DH, pub_key: Option<&BIGNUM>, priv_key: Option<&BIGNUM>) -> c_int;
+    safe fn DH_size(dh: &DH) -> c_int;
     safe fn DH_get0_p(dh: &DH) -> &BIGNUM;
     safe fn DH_get0_g(dh: &DH) -> &BIGNUM;
     safe fn DH_get0_pub_key(dh: &DH) -> Option<&BIGNUM>;
@@ -54,7 +46,7 @@ impl OwnedDh {
     pub fn new(p: OwnedBignum, g: OwnedBignum) -> Option<Self> {
         let dh = DH_new()?;
         // SAFETY: nothing else has `dh`, which takes them over.
-        let ok = OwnedBignum::transfer_ownership([p, g], |[p, g]| unsafe {
+        let ok = transfer_ownership([p, g], |[p, g]| unsafe {
             DH_set0_pqg(&dh, Some(p), None, Some(g))
         });
         ok.then_some(dh)
@@ -75,16 +67,12 @@ impl OwnedDh {
 
     pub fn set_public_key(&mut self, key: OwnedBignum) -> bool {
         // SAFETY: nothing borrows the key that it replaces, and it takes this one over.
-        OwnedBignum::transfer_ownership([key], |[key]| unsafe {
-            DH_set0_key(self, Some(key), None)
-        })
+        transfer_ownership(key, |key| unsafe { DH_set0_key(self, Some(key), None) })
     }
 
     pub fn set_private_key(&mut self, key: OwnedBignum) -> bool {
         // SAFETY: as in `set_public_key`.
-        OwnedBignum::transfer_ownership([key], |[key]| unsafe {
-            DH_set0_key(self, None, Some(key))
-        })
+        transfer_ownership(key, |key| unsafe { DH_set0_key(self, None, Some(key)) })
     }
 }
 
@@ -117,11 +105,10 @@ impl DH {
         (DH_check_pub_key(self, key, &mut flags) == 1).then_some(flags)
     }
 
-    /// As long as the prime.
-    pub fn compute_key(&self, peer: &BIGNUM) -> Option<SensitiveBytes> {
-        // SAFETY: it writes as many bytes as the prime has.
+    pub fn compute_key_padded(&self, peer: &BIGNUM) -> Option<SensitiveBytes> {
+        // SAFETY: it writes `DH_size` bytes.
         unsafe {
-            output::with_capacity(self.p().num_bytes(), |out, _| {
+            output::alloc_and_fill(DH_size(self) as usize, |out, _| {
                 DH_compute_key_padded(out, peer, self).try_into().ok()
             })
         }

@@ -4,75 +4,83 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use bun_alloc::AllocError;
+use bun_boringssl::{Charset, print_alt_name};
 use bun_boringssl_sys::{
     ASN1_OBJECT, ASN1_STRFLGS_ESC_2253, ASN1_STRFLGS_ESC_CTRL, ASN1_STRFLGS_ESC_MSB,
     ASN1_STRFLGS_UTF8_CONVERT, BIGNUM, BioBytes, ClearErrorOnReturn, ERR_LIB_PEM, ERR_PACK,
-    ERR_get_error, ERR_peek_last_error, EXFLAG_BCONS, GENERAL_NAME, GeneralName,
-    MarkPopErrorOnReturn, MemBio, OBJ_nid2sn, ObjectFormat, OpensslBytes, OwnedX509,
-    PEM_R_NO_START_LINE, SanLookup, X509, X509_NAME, X509_NAME_ENTRY, XN_FLAG_FN_SN,
-    XN_FLAG_RFC2253, XN_FLAG_SEP_MULTILINE,
+    ERR_get_error, ERR_peek_last_error, EXFLAG_BCONS, GeneralName, MarkPopErrorOnReturn,
+    OBJ_nid2sn, OidFormat, OpensslBytes, OwnedX509, PEM_R_NO_START_LINE, SanLookup, X509,
+    X509_NAME, X509_NAME_ENTRY, XN_FLAG_FN_SN, XN_FLAG_RFC2253, XN_FLAG_SEP_MULTILINE,
 };
 use bun_core::RacyBytes;
-use bun_core::vec::{try_concat, try_extend};
+use bun_core::vec::{try_concat, try_extend_from_slices};
 
-use crate::{ErrorQueue, ParseCertificatesError, SubjectAltNameError};
+use crate::CryptoErrorStore;
 
 const UNSUPPORTED: &[u8] = b"<unsupported>";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Charset {
-    Latin1,
-    Utf8,
-}
+// They bound the text of an object identifier, and include the NUL. Node 26 has no bound.
+const OID_BUFFER_SIZE: usize = 256;
+const OBJECT_NAME_BUFFER_SIZE: usize = 80;
+const SIGNATURE_ALGORITHM_OID_BUFFER_SIZE: usize = 128;
 
-/// DER or PEM.
-pub fn parse(data: RacyBytes<'_>) -> Result<OwnedX509, ErrorQueue> {
+/// DER or PEM. Exact DER skips the PEM reader, and reports the error that the reader would have left.
+pub fn parse(data: RacyBytes<'_>) -> Result<OwnedX509, CryptoErrorStore> {
     let _clear = ClearErrorOnReturn::new();
-    let data = crate::without_utf8_bom(data);
-    let der = crate::der::first_sequence(data);
+    let data = crate::skip_byte_order_mark(data);
+    let der = crate::der::leading_sequence(data);
     let cert = match der.filter(|it| it.len() == data.len()) {
         Some(der) => OwnedX509::from_der(der).ok_or(ERR_PACK(ERR_LIB_PEM, PEM_R_NO_START_LINE)),
         None => (OwnedX509::from_pem(data).or_else(|| OwnedX509::from_der(der?)))
             .ok_or_else(ERR_get_error),
     };
-    cert.map_err(ErrorQueue::from_packed_error)
+    cert.map_err(CryptoErrorStore::from_primary_error)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ParseCertificatesError {
+    #[error("Failed to parse certificate")]
+    Parse(CryptoErrorStore),
+    #[error(transparent)]
+    Alloc(#[from] AllocError),
 }
 
 /// Skips PEM blocks that are not certificates.
-pub fn parse_all(
+pub fn for_each_pem_certificate(
     pems: RacyBytes<'_>,
     f: impl FnMut(OwnedX509) -> Result<(), AllocError>,
 ) -> Result<(), ParseCertificatesError> {
     let _clear = ClearErrorOnReturn::new();
-    OwnedX509::iter_from_pem(MemBio::new(pems).ok_or(AllocError)?).try_for_each(f)?;
+    (OwnedX509::iter_from_pem(pems).ok_or(AllocError)?).try_for_each(f)?;
     let error = ERR_peek_last_error();
     if error == 0 || error == ERR_PACK(ERR_LIB_PEM, PEM_R_NO_START_LINE) {
         return Ok(());
     }
-    Err(ParseCertificatesError::Openssl(
-        ErrorQueue::from_packed_error(error),
+    Err(ParseCertificatesError::Parse(
+        CryptoErrorStore::from_primary_error(error),
     ))
 }
 
-/// In dotted decimals, truncated to 255 bytes.
+/// In dotted decimals, truncated.
 pub fn oid_to_text(object: &ASN1_OBJECT) -> Option<Vec<u8>> {
-    (object.to_text(&mut [0; 256], ObjectFormat::Oid)).map(<[u8]>::to_vec)
+    (object.to_text(&mut [0; OID_BUFFER_SIZE], OidFormat::Dotted)).map(<[u8]>::to_vec)
 }
 
-/// `None` if it is longer than 127 bytes.
+/// `None` if it is too long.
 pub fn signature_algorithm_oid(cert: &X509) -> Option<Vec<u8>> {
     let _pop = MarkPopErrorOnReturn::new();
-    oid_to_text(cert.signature_algorithm()).filter(|it| it.len() < 128)
+    oid_to_text(cert.signature_algorithm())
+        .filter(|it| it.len() < SIGNATURE_ALGORITHM_OID_BUFFER_SIZE)
 }
 
-/// Like `CN`, or the object identifier, truncated to 79 bytes, if it has no name.
-pub fn attribute_type(entry: &X509_NAME_ENTRY) -> Option<Cow<'static, [u8]>> {
+/// Like `CN`, or the truncated object identifier if it has no name.
+pub fn attribute_type_name(entry: &X509_NAME_ENTRY) -> Option<Cow<'static, [u8]>> {
     let object = entry.object();
     match object.nid().and_then(OBJ_nid2sn) {
         Some(name) => Some(name.to_cstr().to_bytes().into()),
         None => Some(
             object
-                .to_text(&mut [0; 80], ObjectFormat::Oid)?
+                .to_text(&mut [0; OBJECT_NAME_BUFFER_SIZE], OidFormat::Dotted)?
                 .to_vec()
                 .into(),
         ),
@@ -95,17 +103,17 @@ fn print_name_rfc2253_within_json(name: &X509_NAME) -> Option<BioBytes> {
     name.print(XN_FLAG_RFC2253 & !ASN1_STRFLGS_ESC_MSB & !ASN1_STRFLGS_ESC_CTRL)
 }
 
-pub struct AltName<'a> {
+pub struct PrintableGeneralName<'a> {
     pub prefix: &'static str,
     pub text: Cow<'a, [u8]>,
     pub charset: Charset,
 }
 
-impl<'a> AltName<'a> {
+impl<'a> PrintableGeneralName<'a> {
     /// `None` if it cannot be printed.
-    fn from_general_name(name: &'a GENERAL_NAME) -> Result<Option<Self>, AllocError> {
+    fn from_general_name(name: GeneralName<'a>) -> Result<Option<Self>, AllocError> {
         let unsupported = Cow::from(UNSUPPORTED);
-        let (prefix, text) = match name.value() {
+        let (prefix, text) = match name {
             GeneralName::Dns(name) => ("DNS", name.into()),
             GeneralName::Email(name) => ("email", name.into()),
             GeneralName::Uri(name) => ("URI", name.into()),
@@ -125,35 +133,18 @@ impl<'a> AltName<'a> {
             GeneralName::X400 => ("X400Name", unsupported),
             GeneralName::EdiParty => ("EdiPartyName", unsupported),
         };
-        let charset = Charset::Latin1;
         Ok(Some(Self {
             prefix,
             text,
-            charset,
+            charset: Charset::Latin1,
         }))
     }
 
-    /// JSON-quotes the text if it has unsafe characters.
     fn print(&self, out: &mut Vec<u8>) -> Result<(), AllocError> {
-        try_extend(out, &[self.prefix.as_bytes(), b":"])?;
-        let is_printable =
-            |byte| matches!(byte, b' '..=b'~') || (self.charset == Charset::Utf8 && byte >= 0x80);
-        let is_safe = |&byte| is_printable(byte) && !matches!(byte, b'"' | b'\\' | b',' | b'\'');
-        if self.text.iter().all(is_safe) {
-            return try_extend(out, &[&self.text]);
-        }
-        let escaped_count = self.text.iter().filter(|it| !is_safe(it)).count();
-        (out.try_reserve(2 + self.text.len() + 5 * escaped_count)).map_err(|_| AllocError)?;
-        out.push(b'"');
-        for &byte in &*self.text {
-            match byte {
-                b'\\' | b'"' => out.extend_from_slice(&[b'\\', byte]),
-                _ if byte != b',' && is_printable(byte) => out.push(byte),
-                _ => _ = write!(out, "\\u00{byte:02x}"),
-            }
-        }
-        out.push(b'"');
-        Ok(())
+        try_extend_from_slices(out, &[self.prefix.as_bytes(), b":"])?;
+        print_alt_name(&self.text, self.charset, |it| {
+            try_extend_from_slices(out, &[it])
+        })
     }
 }
 
@@ -172,6 +163,17 @@ fn ip_to_text(octets: &[u8]) -> Cow<'static, [u8]> {
     text.into()
 }
 
+/// One error for every failure, so that a host is never matched against a partial list.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("Failed to format subject alternative name")]
+pub struct SubjectAltNameError;
+
+impl From<AllocError> for SubjectAltNameError {
+    fn from(_: AllocError) -> Self {
+        Self
+    }
+}
+
 pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, SubjectAltNameError> {
     let _pop = MarkPopErrorOnReturn::new();
     let names = match cert.subject_alt_names() {
@@ -182,9 +184,9 @@ pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, SubjectAlt
     let mut text = Vec::new();
     for name in names.iter() {
         if !text.is_empty() {
-            try_extend(&mut text, &[b", "])?;
+            try_extend_from_slices(&mut text, &[b", "])?;
         }
-        AltName::from_general_name(name)?
+        PrintableGeneralName::from_general_name(name)?
             .ok_or(SubjectAltNameError)?
             .print(&mut text)?;
     }
@@ -194,17 +196,17 @@ pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, SubjectAlt
 /// `false` if there is no entry, or one cannot be printed.
 pub fn for_each_info_access(
     cert: &X509,
-    mut f: impl FnMut(&[u8], AltName<'_>) -> Result<(), AllocError>,
+    mut f: impl FnMut(&[u8], PrintableGeneralName<'_>) -> Result<(), AllocError>,
 ) -> Result<bool, AllocError> {
     let _pop = MarkPopErrorOnReturn::new();
     let info_access = cert.info_access();
     let mut has_any = false;
     for (method, location) in info_access.iter().flat_map(|it| it.iter()) {
-        let Some(location) = AltName::from_general_name(location)? else {
+        let Some(location) = PrintableGeneralName::from_general_name(location)? else {
             return Ok(false);
         };
-        let mut buf = [0; 80];
-        let method = method.to_text(&mut buf, ObjectFormat::NameOrOid);
+        let mut buf = [0; OBJECT_NAME_BUFFER_SIZE];
+        let method = method.to_text(&mut buf, OidFormat::NameOrDotted);
         f(method.unwrap_or_default(), location)?;
         has_any = true;
     }
@@ -213,15 +215,15 @@ pub fn for_each_info_access(
 
 pub fn print_info_access(cert: &X509) -> Result<Option<Vec<u8>>, AllocError> {
     let mut text = Vec::new();
-    let ok = for_each_info_access(cert, |method, location| {
-        try_extend(&mut text, &[method, b" - "])?;
+    let has_printed = for_each_info_access(cert, |method, location| {
+        try_extend_from_slices(&mut text, &[method, b" - "])?;
         location.print(&mut text)?;
-        try_extend(&mut text, &[b"\n"])
+        try_extend_from_slices(&mut text, &[b"\n"])
     })?;
-    Ok(ok.then_some(text))
+    Ok(has_printed.then_some(text))
 }
 
-/// Two digits for each byte.
+/// In upper case, as OpenSSL's `BN_bn2hex`.
 pub fn serial_number_hex(cert: &X509) -> Option<OpensslBytes> {
     let _pop = MarkPopErrorOnReturn::new();
     let mut hex = cert.serial_number()?.to_hex()?;
@@ -229,8 +231,8 @@ pub fn serial_number_hex(cert: &X509) -> Option<OpensslBytes> {
     Some(hex)
 }
 
-/// Without a leading zero.
-pub fn to_minimal_hex(number: &BIGNUM) -> Option<Vec<u8>> {
+/// As OpenSSL's `BN_print`: in upper case, without a leading zero.
+pub fn print_bignum(number: &BIGNUM) -> Option<Vec<u8>> {
     let hex = number.to_hex()?;
     let digits = match &*hex {
         [b'0', rest @ ..] if !rest.is_empty() => rest,

@@ -8,8 +8,8 @@ use core::ptr;
 use std::borrow::Cow;
 use std::cell::Cell;
 
-use boring::CheckMatch;
 pub use bun_boringssl_sys as boring;
+use bun_core::fmt::hex_byte_lower;
 use bun_core::ip_address::IpText;
 use bun_core::{CStrRef, strings};
 
@@ -428,15 +428,15 @@ pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool 
         boring::SanLookup::Invalid => return false,
         boring::SanLookup::Absent => {}
         boring::SanLookup::Names(names) => {
-            for entry in names.subject_alt_names() {
+            for entry in names.iter() {
                 match entry {
-                    boring::SubjectAltName::Dns(name) => {
+                    boring::GeneralName::Dns(name) => {
                         has_dns_san = true;
                         if host_is_dns_name && match_dns_name(name, hostname) {
                             return true;
                         }
                     }
-                    boring::SubjectAltName::Ip(octets) => {
+                    boring::GeneralName::Ip(octets) => {
                         // As in Node.js, `::ffff:1.2.3.4` is not `1.2.3.4`: the 16 octets are not the 4.
                         let is_host_ip = match host_ip {
                             Some(IpAddr::V4(ip)) => ip.octets() == *octets,
@@ -447,7 +447,7 @@ pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool 
                             return true;
                         }
                     }
-                    boring::SubjectAltName::Uri(_) => {}
+                    _ => {}
                 }
             }
         }
@@ -494,9 +494,13 @@ fn match_dot_subdomain(pattern: &[u8], host: &[u8], single_label: bool) -> bool 
 }
 
 /// OpenSSL's `X509_check_host`. BoringSSL's ignores most of the flags, and the subject if there is a SAN extension.
-pub fn check_x509_host(x509: &boring::X509, host: &[u8], flags: u32) -> CheckMatch<Vec<u8>> {
+pub fn check_x509_host(
+    x509: &boring::X509,
+    host: &[u8],
+    flags: u32,
+) -> boring::CheckMatch<Vec<u8>> {
     if host.is_empty() || strings::index_of_char(host, 0).is_some() {
-        return CheckMatch::InvalidName;
+        return boring::CheckMatch::InvalidName;
     }
 
     let opts = MatchOpts {
@@ -525,11 +529,11 @@ pub fn check_x509_host(x509: &boring::X509, host: &[u8], flags: u32) -> CheckMat
         // As in OpenSSL, an invalid SAN counts as absent here. TLS verification rejects it.
         boring::SanLookup::Absent | boring::SanLookup::Invalid => {}
         boring::SanLookup::Names(names) => {
-            for entry in names.subject_alt_names() {
-                if let boring::SubjectAltName::Dns(name) = entry {
+            for entry in names.iter() {
+                if let boring::GeneralName::Dns(name) = entry {
                     has_dns_san = true;
                     if matches(name) {
-                        return CheckMatch::Match(name.to_vec());
+                        return boring::CheckMatch::Match(name.to_vec());
                     }
                 }
             }
@@ -539,26 +543,63 @@ pub fn check_x509_host(x509: &boring::X509, host: &[u8], flags: u32) -> CheckMat
     // OpenSSL falls back to the Subject CN when no dNSName SAN was present,
     // or unconditionally with ALWAYS_CHECK_SUBJECT, unless NEVER_CHECK_SUBJECT.
     if flags & host_check::NEVER_CHECK_SUBJECT != 0 {
-        return CheckMatch::NoMatch;
+        return boring::CheckMatch::NoMatch;
     }
     if has_dns_san && flags & host_check::ALWAYS_CHECK_SUBJECT == 0 {
-        return CheckMatch::NoMatch;
+        return boring::CheckMatch::NoMatch;
     }
     for cn in x509.common_names() {
         if matches(&cn) {
-            return CheckMatch::Match(cn.to_vec());
+            return boring::CheckMatch::Match(cn.to_vec());
         }
     }
-    CheckMatch::NoMatch
+    boring::CheckMatch::NoMatch
 }
 
-/// Node's `IsSafeAltName` for IA5/Latin-1 entries: true when `name` contains
-/// only printable ASCII with no `"`, `\\`, `,`, or `'`, so it can be rendered
-/// in a subjectAltName list without JSON-style quoting.
+/// A DNS name that matches no host, so `tls.checkServerIdentity()` does not fall back to the common name.
+pub const MALFORMED_SUBJECT_ALT_NAME: &str = "DNS:";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Charset {
+    Latin1,
+    Utf8,
+}
+
+impl Charset {
+    fn is_printable(self, byte: u8) -> bool {
+        matches!(byte, b' '..=b'~') || (self == Self::Utf8 && !byte.is_ascii())
+    }
+}
+
+/// Node's `IsSafeAltName`: whether `name` needs no quoting in a subjectAltName list.
 #[inline]
-fn is_safe_alt_name(name: &[u8]) -> bool {
+fn is_safe_alt_name(name: &[u8], charset: Charset) -> bool {
     name.iter()
-        .all(|&c| matches!(c, b' '..=b'~') && !matches!(c, b'"' | b'\\' | b',' | b'\''))
+        .all(|&c| charset.is_printable(c) && !matches!(c, b'"' | b'\\' | b',' | b'\''))
+}
+
+/// Node's `PrintAltName`, after the prefix: JSON-quotes `name` unless it is safe.
+pub fn print_alt_name<E>(
+    name: &[u8],
+    charset: Charset,
+    mut write: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    if is_safe_alt_name(name, charset) {
+        return write(name);
+    }
+    write(b"\"")?;
+    for &byte in name {
+        match byte {
+            b'\\' | b'"' => write(&[b'\\', byte])?,
+            // Commas are escaped for code that splits the list at them.
+            _ if byte != b',' && charset.is_printable(byte) => write(&[byte])?,
+            _ => {
+                let [high, low] = hex_byte_lower(byte);
+                write(&[b'\\', b'u', b'0', b'0', high, low])?;
+            }
+        }
+    }
+    write(b"\"")
 }
 
 /// Certificate name bytes (IA5 / Latin-1) for error messages.
@@ -566,23 +607,9 @@ struct NameBytes<'a>(&'a [u8]);
 
 impl core::fmt::Display for NameBytes<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        use core::fmt::Write;
-        if is_safe_alt_name(self.0) {
-            for &byte in self.0 {
-                f.write_char(char::from(byte))?;
-            }
-            return Ok(());
-        }
-        f.write_char('"')?;
-        for &byte in self.0 {
-            match byte {
-                b'\\' => f.write_str("\\\\")?,
-                b'"' => f.write_str("\\\"")?,
-                b' '..=b'~' if byte != b',' => f.write_char(char::from(byte))?,
-                _ => write!(f, "\\u00{byte:02x}")?,
-            }
-        }
-        f.write_char('"')
+        print_alt_name(self.0, Charset::Latin1, |ascii| {
+            f.write_str(core::str::from_utf8(ascii).map_err(|_| core::fmt::Error)?)
+        })
     }
 }
 
@@ -634,21 +661,21 @@ impl core::fmt::Display for AltNameList<'_> {
                 f.write_str(", ")
             }
         };
-        for entry in self.0.subject_alt_names() {
+        for entry in self.0.iter() {
             match entry {
-                boring::SubjectAltName::Dns(name) => {
+                boring::GeneralName::Dns(name) => {
                     sep(f)?;
                     write!(f, "DNS:{}", NameBytes(name))?;
                 }
-                boring::SubjectAltName::Ip(octets) if matches!(octets.len(), 4 | 16) => {
+                boring::GeneralName::Ip(octets) if matches!(octets.len(), 4 | 16) => {
                     sep(f)?;
                     write!(f, "IP Address:{}", AltNameIp(octets))?;
                 }
-                boring::SubjectAltName::Uri(uri) => {
+                boring::GeneralName::Uri(uri) => {
                     sep(f)?;
                     write!(f, "URI:{}", NameBytes(uri))?;
                 }
-                boring::SubjectAltName::Ip(_) => {}
+                _ => {}
             }
         }
         Ok(())
@@ -663,8 +690,8 @@ impl core::fmt::Display for CanonicalIpList<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Some(names) = self.0 else { return Ok(()) };
         let mut first = true;
-        for entry in names.subject_alt_names() {
-            let boring::SubjectAltName::Ip(octets) = entry else {
+        for entry in names.iter() {
+            let boring::GeneralName::Ip(octets) = entry else {
                 continue;
             };
             let v4 = <[u8; 4]>::try_from(octets).map(IpAddr::from);
@@ -713,14 +740,16 @@ pub fn write_server_identity_mismatch_reason(
     if is_shorthand {
         return out.write_str("Host is a non-canonical IP address");
     }
-    // What `tls.checkServerIdentity()` makes of `MALFORMED_SUBJECT_ALT_NAME`.
     if matches!(lookup, boring::SanLookup::Invalid) {
-        return write!(out, "Host: {host}. is not in the cert's altnames: DNS:");
+        return write!(
+            out,
+            "Host: {host}. is not in the cert's altnames: {MALFORMED_SUBJECT_ALT_NAME}"
+        );
     }
     if let Some(names) = names {
         if names
-            .subject_alt_names()
-            .any(|e| matches!(e, boring::SubjectAltName::Dns(_)))
+            .iter()
+            .any(|e| matches!(e, boring::GeneralName::Dns(_)))
         {
             return write!(
                 out,
@@ -814,10 +843,15 @@ pub fn server_identity(ssl: &mut boring::SSL, host: Option<&[u8]>) -> ServerIden
 
 #[cfg(test)]
 mod tests {
-    use super::{NameBytes, is_safe_alt_name};
+    use super::{Charset, NameBytes};
 
     #[test]
     fn safe_alt_name_matches_node() {
+        assert!(super::is_safe_alt_name(
+            "exämple.com".as_bytes(),
+            Charset::Utf8
+        ));
+        let is_safe_alt_name = |name: &[u8]| super::is_safe_alt_name(name, Charset::Latin1);
         assert!(is_safe_alt_name(b"good.example.com"));
         assert!(is_safe_alt_name(b"http://example.com/a%2Cb"));
         assert!(is_safe_alt_name(b" ~"));

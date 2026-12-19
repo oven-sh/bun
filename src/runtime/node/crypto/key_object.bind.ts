@@ -1,17 +1,18 @@
 import * as b from "../../../codegen/bindgen-lib.ts";
+import { CryptoKey } from "../../../jsc/webcore/SubtleCrypto.bind.ts";
 
 const js = { capability: "js", throws: true } as const;
 const method = { enumerable: false, invalidThis: "throwAsNode", ...js } as const;
 /** Rust checks `this`: the error names `KeyObject` for a non-key, and the subclass for the wrong kind. */
 const accessor = { invalidThis: "accept", capability: "heap", throws: true } as const;
-/** https://github.com/nodejs/node/blob/95b0f9d448832eeb75586c89fab0777a1a4b0610/lib/internal/crypto/keys.js#L146 */
+/** Inherits the `toStringTag` of `KeyObject`: https://github.com/nodejs/node/blob/95b0f9d448832eeb75586c89fab0777a1a4b0610/lib/internal/crypto/keys.js#L146 */
 const subclass = { configurable: true, inheritsToStringTag: true } as const;
-const construct = { args: { handle: b.any }, rustName: "construct_subclass", ...js } as const;
+const construct = { args: { handle: b.any }, rustName: "constructor_with_handle", ...js } as const;
 const exportMethod = (rustName: string) =>
   ({ args: { options: b.any }, returns: b.any.returning("string", "object"), rustName, ...method }) as const;
 
 export const KeyObjectType = b.enumeration(["public", "private", "secret"]);
-export const AsymmetricKeyType = b.enumeration([
+export const AsymmetricKeyTypeName = b.enumeration([
   "rsa",
   "dsa",
   "dh",
@@ -37,14 +38,24 @@ export const KeyObject = b.class({
   configurable: true,
   estimatedSize: true,
   construct: { args: { type: b.any, handle: b.any }, ...js },
-  static: { from: { args: { key: b.any }, returns: b.self, enumerable: false, ...js } },
+  static: {
+    from: {
+      args: { key: b.instance(() => CryptoKey) },
+      expected: { key: ["CryptoKey"] },
+      returns: b.self,
+      enumerable: false,
+      ...js,
+    },
+  },
   proto: {
     /** The argument is checked first: https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/lib/internal/crypto/keys.js#L225-L228 */
     equals: {
       rustName: "do_equals",
-      args: { otherKeyObject: b.any },
+      args: { otherKeyObject: b.self },
+      expected: { otherKeyObject: ["KeyObject"] },
       returns: b.bool,
       ...method,
+      capability: "heap",
       invalidThis: "accept",
     },
     type: { getter: KeyObjectType, invalidThis: "throwAsNode" },
@@ -69,7 +80,7 @@ export const AsymmetricKeyObject = b.class({
   ...subclass,
   construct: { args: { type: b.any, handle: b.any }, length: 0, rustName: "constructor", ...js },
   proto: {
-    asymmetricKeyType: { getter: AsymmetricKeyType.optional, ...accessor },
+    asymmetricKeyType: { getter: AsymmetricKeyTypeName.optional, ...accessor },
     asymmetricKeyDetails: { getter: b.any, ...accessor },
   },
 });

@@ -3,7 +3,7 @@
 use bun_alloc::AllocError;
 use bun_boringssl_sys::OwnedX509;
 use bun_core::RacyBytes;
-use bun_crypto::key::Key;
+use bun_crypto::key::KeyObjectData;
 use bun_jsc::JSValue;
 use bun_jsc::bindgen::{JsHeap, JsLocal};
 use bun_jsc::webcore_types::serializable::{Class, Shared};
@@ -30,7 +30,7 @@ impl Shared for SharedBlockList {
     }
 }
 
-struct SharedKeyObject(Key);
+struct SharedKeyObject(KeyObjectData);
 
 impl Shared for SharedKeyObject {
     fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
@@ -59,7 +59,7 @@ fn __bun_share_with_clones(value: JSValue) -> Option<Box<dyn Shared>> {
         return Some(Box::new(SharedBlockList(list)));
     }
     if let Some(object) = js_KeyObject::from_js(&value) {
-        return Some(Box::new(SharedKeyObject(object.key().clone())));
+        return Some(Box::new(SharedKeyObject(object.data().clone())));
     }
     let histogram = js_Histogram::from_js(&value)?;
     Some(Box::new(histogram::Shared::new(&histogram, value)))
@@ -88,13 +88,13 @@ fn __bun_read_blob(
 }
 
 #[bun_core::define_linked(bun_jsc)]
-fn __bun_key_from_js(value: JSValue) -> Option<Key> {
-    Some(js_KeyObject::from_js(&value)?.key().clone())
+fn __bun_key_object_data_from_js(value: JSValue) -> Option<KeyObjectData> {
+    Some(js_KeyObject::from_js(&value)?.data().clone())
 }
 
 #[bun_core::define_linked(bun_jsc)]
-fn __bun_create_key_object(heap: &JsHeap<'_>, key: Key) -> JSValue {
-    KeyObject::create(heap, key).to_js()
+fn __bun_create_key_object(heap: &JsHeap<'_>, data: KeyObjectData) -> JSValue {
+    KeyObject::create(heap, data).to_js()
 }
 
 #[bun_core::define_linked(bun_jsc)]
@@ -105,6 +105,6 @@ fn __bun_x509_from_js(value: JSValue) -> Option<OwnedX509> {
 }
 
 #[bun_core::define_linked(bun_jsc)]
-fn __bun_create_x509_certificate(heap: &JsHeap<'_>, x509: OwnedX509) -> JSValue {
-    X509Certificate::create(heap, x509).to_js()
+fn __bun_create_x509_certificate(heap: &JsHeap<'_>, cert: OwnedX509) -> JSValue {
+    X509Certificate::create(heap, cert).to_js()
 }

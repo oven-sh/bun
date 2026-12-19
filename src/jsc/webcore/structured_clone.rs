@@ -17,12 +17,12 @@ use crate::{DOMExceptionCode, JSArray, JSObject, JsError, MarkedList, SerializeF
 
 #[path = "structured_clone/copier.rs"]
 mod copier;
+#[path = "structured_clone/crypto_key.rs"]
+mod crypto_key;
 #[path = "structured_clone/deserializer.rs"]
 mod deserializer;
 #[path = "structured_clone/format.rs"]
 mod format;
-#[path = "structured_clone/key.rs"]
-mod key;
 #[path = "structured_clone/message.rs"]
 mod message;
 #[path = "structured_clone/names.rs"]

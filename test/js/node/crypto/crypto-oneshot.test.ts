@@ -159,7 +159,17 @@ describe("crypto.hash", () => {
     expect(() => hash("sha256", "x", new Uint8Array(31))).toThrow("TypedArray must be at least 32 bytes");
   });
 
-  test("does not read an input that it does not need", () => {
+  test.each([[undefined], ["buffer"], [{ outputEncoding: "base64" }], [Buffer.alloc(20)]])(
+    "with %p as options, reads the value of a String object, whatever its toString() says",
+    options => {
+      const hash = crypto.hash as any;
+      const boxed = Object.assign(new String("value"), { toString: () => "other" });
+      const expected = Buffer.from(hash("sha1", "value", options));
+      expect(Buffer.from(hash("sha1", boxed, options))).toEqual(expected);
+    },
+  );
+
+  test("does not resolve a rope for an unknown digest, an invalid outputLength or an outputLength of 0", () => {
     const input = Buffer.alloc(100, "a").toString() + Buffer.alloc(100, "b").toString();
     expect(() => crypto.hash("nope", input)).toThrow("Digest method nope is not supported");
     expect(() => crypto.hash("sha256", input, { outputLength: 5 })).toThrow("Output length 5 is invalid");

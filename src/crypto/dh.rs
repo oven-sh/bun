@@ -3,16 +3,13 @@
 use core::ffi::c_int;
 
 use bun_boringssl_sys::{
-    BIGNUM, ClearErrorOnReturn, DH, DH_CHECK_PUBKEY_TOO_LARGE, DH_CHECK_PUBKEY_TOO_SMALL, EVP_PKEY,
+    BIGNUM, ClearErrorOnReturn, DH, DH_CHECK_PUBKEY_TOO_LARGE, DH_CHECK_PUBKEY_TOO_SMALL,
     OwnedBignum, Rfc3526Prime,
 };
-use bun_core::SensitiveBytes;
-
-use crate::DhPublicKeyError;
 
 pub const STANDARD_GENERATOR: u64 = 2;
 
-const GROUPS: [(&[u8], Rfc3526Prime); 6] = [
+const MODP_GROUPS: [(&[u8], Rfc3526Prime); 6] = [
     (b"modp5", Rfc3526Prime::Bits1536),
     (b"modp14", Rfc3526Prime::Bits2048),
     (b"modp15", Rfc3526Prime::Bits3072),
@@ -22,25 +19,39 @@ const GROUPS: [(&[u8], Rfc3526Prime); 6] = [
 ];
 
 pub fn find_group(name: &[u8]) -> Option<Rfc3526Prime> {
-    let group = GROUPS.iter().find(|it| it.0.eq_ignore_ascii_case(name));
-    group.map(|it| it.1)
+    (MODP_GROUPS.into_iter())
+        .find(|(group_name, _)| group_name.eq_ignore_ascii_case(name))
+        .map(|(_, prime)| prime)
 }
 
-fn is_known_group(dh: &DH) -> bool {
-    dh.g().to_word() == Some(STANDARD_GENERATOR)
-        && (GROUPS.iter().find(|it| it.1 as u32 == dh.p().num_bits()))
-            .and_then(|it| OwnedBignum::rfc3526_prime(it.1))
+fn is_rfc3526_group(dh: &DH) -> bool {
+    dh.g().to_u64() == Some(STANDARD_GENERATOR)
+        && (MODP_GROUPS.into_iter())
+            .find(|&(_, prime)| prime as u32 == dh.p().num_bits())
+            .and_then(|(_, prime)| OwnedBignum::rfc3526_prime(prime))
             .is_some_and(|prime| prime.cmp(dh.p()).is_eq())
 }
 
-/// `DH_CHECK_*`
+/// `DH_CHECK_*` flags. `None` if the check cannot run.
 pub fn verify_error(dh: &DH) -> Option<c_int> {
     let _clear = ClearErrorOnReturn::new();
     // https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/deps/ncrypto/ncrypto.cc#L2619
-    if is_known_group(dh) {
+    if is_rfc3526_group(dh) {
         return Some(0);
     }
     dh.check()
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum DhPublicKeyError {
+    #[error("Supplied key is too small")]
+    TooSmall,
+    #[error("Supplied key is too large")]
+    TooLarge,
+    #[error("Supplied key is invalid")]
+    Invalid,
+    #[error("Unspecified validation error")]
+    CheckFailed,
 }
 
 pub fn check_public_key(dh: &DH, key: &BIGNUM) -> Result<(), DhPublicKeyError> {
@@ -52,19 +63,4 @@ pub fn check_public_key(dh: &DH, key: &BIGNUM) -> Result<(), DhPublicKeyError> {
         Some(_) => Err(DhPublicKeyError::Invalid),
         None => Err(DhPublicKeyError::CheckFailed),
     }
-}
-
-/// For DH, EC and X25519 keys. Restores the leading zeros that `EVP_PKEY_derive` drops.
-pub fn derive_shared_secret(
-    private_key: &EVP_PKEY,
-    public_key: &EVP_PKEY,
-) -> Option<SensitiveBytes> {
-    let (secret, len) = private_key.derive(public_key)?;
-    let padding = len - secret.len();
-    if padding == 0 {
-        return Some(secret);
-    }
-    let mut padded = SensitiveBytes::try_zeroed(len).ok()?;
-    padded.get_mut(padding..)?.copy_from_slice(&secret);
-    Some(padded)
 }

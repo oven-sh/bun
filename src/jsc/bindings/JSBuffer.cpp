@@ -591,9 +591,9 @@ extern "C" JSC::EncodedJSValue JSBuffer__bufferFromLength(JSC::JSGlobalObject* l
 }
 
 // With an ArrayBuffer from the start, so the bytes never move.
-extern "C" EncodedJSValue JSBuffer__createWithArrayBuffer(JSGlobalObject* globalObject, ArrayBuffer& contents)
+extern "C" EncodedJSValue JSBuffer__createWithArrayBuffer(JSGlobalObject* globalObject, ArrayBuffer& backingStore)
 {
-    return JSValue::encode(WebCore::createBuffer(globalObject, Ref { contents }));
+    return JSValue::encode(WebCore::createBuffer(globalObject, Ref { backingStore }));
 }
 
 // https://github.com/nodejs/node/blob/v22.9.0/lib/buffer.js#L404

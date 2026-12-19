@@ -6,15 +6,20 @@ use bun_boringssl_sys::{
     EVP_aes_256_cbc, EVP_des_ede3_cbc, EVP_get_cipherbyname,
 };
 
+pub(crate) type EvpCipherGetter = extern "C" fn() -> &'static EVP_CIPHER;
+
+/// BoringSSL does not know them.
+const OPENSSL_ALIASES: [(&[u8], EvpCipherGetter); 4] = [
+    (b"des3", EVP_des_ede3_cbc),
+    (b"aes128", EVP_aes_128_cbc),
+    (b"aes192", EVP_aes_192_cbc),
+    (b"aes256", EVP_aes_256_cbc),
+];
+
 pub fn by_name(name: &[u8]) -> Option<&'static EVP_CIPHER> {
-    let eq = |alias: &[u8]| name.eq_ignore_ascii_case(alias);
-    // OpenSSL's aliases, which BoringSSL does not know.
-    match name.len() {
-        4 if eq(b"des3") => Some(EVP_des_ede3_cbc()),
-        6 if eq(b"aes128") => Some(EVP_aes_128_cbc()),
-        6 if eq(b"aes192") => Some(EVP_aes_192_cbc()),
-        6 if eq(b"aes256") => Some(EVP_aes_256_cbc()),
-        _ => crate::with_cstr(name, EVP_get_cipherbyname),
+    match (OPENSSL_ALIASES.iter()).find(|(alias, _)| alias.eq_ignore_ascii_case(name)) {
+        Some((_, getter)) => Some(getter()),
+        None => crate::with_cstr(name, EVP_get_cipherbyname),
     }
 }
 

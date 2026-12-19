@@ -1144,9 +1144,9 @@ impl FetchTasklet {
         if certificate_info.cert.is_empty() {
             return Err(None);
         }
-        let x509 = OwnedX509::from_der(&*certificate_info.cert).ok_or(None)?;
+        let cert = OwnedX509::from_der(&*certificate_info.cert).ok_or(None)?;
         let global_object = self.global_this;
-        let js_cert = jsc::legacy_certificate::to_js(&x509, &global_object)
+        let js_cert = jsc::x509_jsc::to_legacy_object(&cert, &global_object)
             .map_err(|e| Some(global_object.take_exception(e)))?;
         let js_hostname: JSValue =
             bun_string_jsc::create_utf8_for_js(&global_object, &certificate_info.hostname)

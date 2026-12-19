@@ -1,13 +1,13 @@
 //! The records of `CryptoKey` and `KeyObject`. `bun_crypto` validates the keys.
 
 use bun_boringssl_sys::{
-    Asn1Format, BIGNUM, ClearErrorOnReturn, OwnedEvpPkey, PointConversionForm, RsaPrivateComponents,
+    BIGNUM, ClearErrorOnReturn, DerOrPem, OwnedEvpPkey, PointConversionForm, RsaPrivateComponents,
 };
 use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes};
 use bun_crypto::ec::NamedCurve;
-use bun_crypto::key::{self, Key};
-use bun_crypto::web::{
-    self, Algorithm, HashAlgorithm, KeyClass, KeyUsage, KeyUsages, SerializedKey,
+use bun_crypto::key::{self, KeyObjectData};
+use bun_crypto::webcrypto::{
+    self, Algorithm, HashAlgorithm, KeyClass, KeyUsage, KeyUsages, StructuredCloneKey,
 };
 
 use super::format::{self, Reader, Text, Writer, tag};
@@ -57,7 +57,7 @@ impl KeyClassTag {
     }
 }
 
-const USAGES: [(u8, KeyUsage); 12] = [
+const USAGE_TAGS: [(u8, KeyUsage); 12] = [
     (0, KeyUsage::Encrypt),
     (1, KeyUsage::Decrypt),
     (2, KeyUsage::Sign),
@@ -72,7 +72,8 @@ const USAGES: [(u8, KeyUsage); 12] = [
     (11, KeyUsage::DecapsulateBits),
 ];
 
-const ALGORITHMS: [(u8, Algorithm); 21] = [
+// Algorithms and hashes share the numbers.
+const ALGORITHM_TAGS: [(u8, Algorithm); 21] = [
     (1, Algorithm::RsassaPkcs1V15),
     (2, Algorithm::RsaPss),
     (3, Algorithm::RsaOaep),
@@ -96,7 +97,7 @@ const ALGORITHMS: [(u8, Algorithm); 21] = [
     (32, Algorithm::MlKem1024),
 ];
 
-const HASHES: [(u8, HashAlgorithm); 8] = [
+const HASH_TAGS: [(u8, HashAlgorithm); 8] = [
     (14, HashAlgorithm::Sha1),
     (15, HashAlgorithm::Sha224),
     (16, HashAlgorithm::Sha256),
@@ -128,23 +129,23 @@ fn write_bignums(writer: &mut Writer, numbers: &[&BIGNUM]) -> Option<()> {
     Some(())
 }
 
-fn write_key_data(writer: &mut Writer, key: &web::CryptoKey) -> Option<()> {
+fn write_key_data(writer: &mut Writer, key: &webcrypto::CryptoKey) -> Option<()> {
     let (algorithm, class) = (
         key.algorithm(),
         KeyClassTag::from_algorithm(key.algorithm()),
     );
-    let algorithm_tag = to_tag(&ALGORITHMS, &algorithm)?;
-    let hash_tag = key.hash().and_then(|it| to_tag(&HASHES, &it));
+    let algorithm_tag = to_tag(&ALGORITHM_TAGS, &algorithm)?;
+    let hash_tag = key.hash().and_then(|it| to_tag(&HASH_TAGS, &it));
     writer.u8(class as u8);
-    let (pkey, key_type) = match key.key() {
-        Key::Public(pkey) => (pkey, AsymmetricTypeTag::Public),
-        Key::Private(pkey) => (pkey, AsymmetricTypeTag::Private),
-        Key::Secret(secret) if class == KeyClassTag::Hmac => {
+    let (pkey, key_type) = match key.handle() {
+        KeyObjectData::Public(pkey) => (pkey, AsymmetricTypeTag::Public),
+        KeyObjectData::Private(pkey) => (pkey, AsymmetricTypeTag::Private),
+        KeyObjectData::Secret(secret) if class == KeyClassTag::Hmac => {
             writer.counted(secret);
             writer.u8(hash_tag?);
             return Some(());
         }
-        Key::Secret(secret) => {
+        KeyObjectData::Secret(secret) => {
             writer.u8(algorithm_tag);
             writer.counted(secret);
             return Some(());
@@ -152,8 +153,8 @@ fn write_key_data(writer: &mut Writer, key: &web::CryptoKey) -> Option<()> {
     };
     writer.u8(algorithm_tag);
     if let Some(rsa) = pkey.rsa() {
-        // It has a hash.
-        writer.boolean(true);
+        let has_hash = true;
+        writer.boolean(has_hash);
         writer.slice(&[hash_tag?, key_type as u8]);
         write_bignums(writer, &[rsa.n(), rsa.e()])?;
         if key_type == AsymmetricTypeTag::Private {
@@ -193,12 +194,12 @@ fn write_key_data(writer: &mut Writer, key: &web::CryptoKey) -> Option<()> {
             writer.slice(&private);
             writer.slice(&public);
         }
-        _ => writer.counted(&web::export_pkcs8(pkey)?),
+        _ => writer.counted(&webcrypto::to_pkcs8_der_with_public_key(pkey)?),
     }
     Some(())
 }
 
-pub(super) fn write_crypto_key(writer: &mut Writer, key: &web::CryptoKey) -> Result<()> {
+pub(super) fn write_crypto_key(writer: &mut Writer, key: &webcrypto::CryptoKey) -> Result<()> {
     let _clear = ClearErrorOnReturn::new();
     let usages = key.usages();
     writer.holds_secret = true;
@@ -209,8 +210,8 @@ pub(super) fn write_crypto_key(writer: &mut Writer, key: &web::CryptoKey) -> Res
     writer.u32(KEY_FORMAT_VERSION);
     writer.boolean(key.is_extractable());
     writer.u32(usages.len() as u32);
-    for (tag, _) in USAGES.iter().filter(|it| usages.contains(it.1)) {
-        writer.u8(*tag);
+    for (usage_tag, _) in USAGE_TAGS.iter().filter(|it| usages.contains(it.1)) {
+        writer.u8(*usage_tag);
     }
     write_key_data(writer, key).ok_or(Failure::DataClone)?;
     if !writer.has_failed {
@@ -222,105 +223,126 @@ pub(super) fn write_crypto_key(writer: &mut Writer, key: &web::CryptoKey) -> Res
     Ok(())
 }
 
-fn read_key_type(input: &mut Reader<'_>) -> Result<AsymmetricTypeTag> {
+fn read_asymmetric_type(input: &mut Reader<'_>) -> Result<AsymmetricTypeTag> {
     AsymmetricTypeTag::from_repr(input.u8()?).ok_or(Failure::Invalid)
 }
 
-fn read_counted(input: &mut Reader<'_>) -> Result<SensitiveBytes> {
+fn copy_counted(input: &mut Reader<'_>) -> Result<SensitiveBytes> {
     Ok(SensitiveBytes::try_copy(input.counted()?)?)
 }
 
 fn read_curve(input: &mut Reader<'_>) -> Result<NamedCurve> {
-    const PREFIX_LENGTH: usize = "P-256".len() + 1;
+    const MAX_CURVE_NAME_LENGTH: usize = "P-256".len();
+    // One more, so that a longer name matches none.
+    let max_units = MAX_CURVE_NAME_LENGTH + 1;
     let text = input.inline_text()?;
     let name: Vec<u16> = match text.encoding {
-        TextEncoding::Latin1 => (text.bytes.chunks::<u8>().take(PREFIX_LENGTH))
+        TextEncoding::Latin1 => (text.bytes.chunks::<u8>().take(max_units))
             .map(u16::from)
             .collect(),
-        TextEncoding::Utf16 => text.bytes.chunks().take(PREFIX_LENGTH).collect(),
+        TextEncoding::Utf16 => text.bytes.chunks().take(max_units).collect(),
     };
     NamedCurve::from_name(EncodedSlice::utf16(&name)).ok_or(Failure::Invalid)
 }
 
-pub(super) fn read_crypto_key(record: RacyBytes<'_>) -> Result<web::CryptoKey> {
+pub(super) fn read_crypto_key(record: RacyBytes<'_>) -> Result<webcrypto::CryptoKey> {
     use AsymmetricTypeTag::{Private, Public};
     let input = &mut Reader { rest: record };
-    input.u32()?;
+    let _version = input.u32()?;
     if input.u32()? > KEY_FORMAT_VERSION {
         return Err(Failure::Invalid);
     }
     let is_extractable = input.u32()? != 0;
     let mut usages = KeyUsages::empty();
-    for tag in input.counted()?.chunks::<u8>() {
-        usages |= from_tag(&USAGES, tag)?;
+    for usage_tag in input.counted()?.chunks::<u8>() {
+        usages |= from_tag(&USAGE_TAGS, usage_tag)?;
     }
     let class_tag = input.u8()?;
     let algorithm = if class_tag == KeyClassTag::Hmac as u8 {
         Algorithm::Hmac
     } else {
-        from_tag(&ALGORITHMS, input.u8()?)?
+        from_tag(&ALGORITHM_TAGS, input.u8()?)?
     };
     let class = KeyClassTag::from_algorithm(algorithm);
     if class as u8 != class_tag {
         return Err(Failure::Invalid);
     }
-    let import = |hash, serialized: SerializedKey<'_>| {
-        web::import_serialized_key(algorithm, hash, is_extractable, usages, serialized)
+    let import = |hash, cloned: StructuredCloneKey<'_>| {
+        webcrypto::import_structured_clone_key(algorithm, hash, is_extractable, usages, cloned)
             .ok_or(Failure::Invalid)
     };
     match class {
         KeyClassTag::Hmac => {
-            let secret = read_counted(input)?;
+            let secret = copy_counted(input)?;
             import(
-                Some(from_tag(&HASHES, input.u8()?)?),
-                SerializedKey::Secret(&secret),
+                Some(from_tag(&HASH_TAGS, input.u8()?)?),
+                StructuredCloneKey::Secret(&secret),
             )
         }
         KeyClassTag::Aes | KeyClassTag::Raw => {
-            import(None, SerializedKey::Secret(&read_counted(input)?))
+            import(None, StructuredCloneKey::Secret(&copy_counted(input)?))
         }
-        KeyClassTag::Akp => match read_key_type(input)? {
-            Private => import(None, SerializedKey::Pkcs8(&read_counted(input)?)),
-            Public => import(None, SerializedKey::RawPublic(&read_counted(input)?)),
+        KeyClassTag::Akp => match read_asymmetric_type(input)? {
+            Private => import(None, StructuredCloneKey::AkpPrivate(&copy_counted(input)?)),
+            Public => import(
+                None,
+                StructuredCloneKey::OkpOrAkpPublic(&copy_counted(input)?),
+            ),
         },
-        KeyClassTag::Ec => match (read_curve(input)?, read_key_type(input)?) {
-            (curve, Private) => import(None, SerializedKey::EcPkcs8(curve, &read_counted(input)?)),
-            (curve, Public) => import(None, SerializedKey::EcPoint(curve, &read_counted(input)?)),
+        KeyClassTag::Ec => match (read_curve(input)?, read_asymmetric_type(input)?) {
+            (curve, Private) => import(
+                None,
+                StructuredCloneKey::EcPrivate(curve, &copy_counted(input)?),
+            ),
+            (curve, Public) => import(
+                None,
+                StructuredCloneKey::EcPublic(curve, &copy_counted(input)?),
+            ),
         },
         KeyClassTag::Okp => {
             let key_type = match (input.u8()?, algorithm) {
-                (CURVE_X25519, Algorithm::X25519) => read_key_type(input)?,
+                (CURVE_X25519, Algorithm::X25519) => read_asymmetric_type(input)?,
                 // A private key always has this usage, and a public key never.
                 (CURVE_ED25519, Algorithm::Ed25519) if usages.contains(KeyUsage::Sign) => Private,
                 (CURVE_ED25519, Algorithm::Ed25519) => Public,
                 _ => return Err(Failure::Invalid),
             };
             match key_type {
-                Private => import(None, SerializedKey::RawPrivate(&read_counted(input)?)),
-                Public => import(None, SerializedKey::RawPublic(&read_counted(input)?)),
+                Private => import(None, StructuredCloneKey::OkpPrivate(&copy_counted(input)?)),
+                Public => import(
+                    None,
+                    StructuredCloneKey::OkpOrAkpPublic(&copy_counted(input)?),
+                ),
             }
         }
         KeyClassTag::Rsa => {
-            // Only an RSAES-PKCS1-v1_5 key has no hash, and nothing can create one.
-            if input.u32()? == 0 {
+            let has_hash = input.u32()? != 0;
+            // Only an RSAES-PKCS1-v1_5 key has none, and nothing can create one.
+            if !has_hash {
                 return Err(Failure::Invalid);
             }
-            let hash = Some(from_tag(&HASHES, input.u8()?)?);
-            let key_type = read_key_type(input)?;
-            let (n, e) = (&read_counted(input)?, &read_counted(input)?);
+            let hash = Some(from_tag(&HASH_TAGS, input.u8()?)?);
+            let key_type = read_asymmetric_type(input)?;
+            let (n, e) = (&copy_counted(input)?, &copy_counted(input)?);
             if key_type == Public {
-                let private = None;
-                return import(hash, SerializedKey::Rsa { n, e, private });
+                return import(
+                    hash,
+                    StructuredCloneKey::Rsa {
+                        n,
+                        e,
+                        private: None,
+                    },
+                );
             }
-            let d = &read_counted(input)?;
+            let d = &copy_counted(input)?;
             if input.u32()? != RSA_PRIME_COUNT {
                 return Err(Failure::Invalid);
             }
-            let (p, dp) = (&read_counted(input)?, &read_counted(input)?);
+            let (p, dp) = (&copy_counted(input)?, &copy_counted(input)?);
             let (q, dq, qi) = (
-                &read_counted(input)?,
-                &read_counted(input)?,
-                &read_counted(input)?,
+                &copy_counted(input)?,
+                &copy_counted(input)?,
+                &copy_counted(input)?,
             );
             let [d, p, q, dp, dq, qi] = [d, p, q, dp, dq, qi].map(|it| &it[..]);
             let private = Some(RsaPrivateComponents {
@@ -331,21 +353,21 @@ pub(super) fn read_crypto_key(record: RacyBytes<'_>) -> Result<web::CryptoKey> {
                 dq,
                 qi,
             });
-            import(hash, SerializedKey::Rsa { n, e, private })
+            import(hash, StructuredCloneKey::Rsa { n, e, private })
         }
     }
 }
 
-pub(super) fn write_key_object(writer: &mut Writer, key: &Key) -> Result<()> {
+pub(super) fn write_key_object(writer: &mut Writer, key: &KeyObjectData) -> Result<()> {
     let _clear = ClearErrorOnReturn::new();
     writer.holds_secret = true;
     let (key_type, pem) = match key {
-        Key::Public(key) => (KeyObjectTypeTag::Public, key.to_spki(Asn1Format::Pem)),
-        Key::Private(key) => (
+        KeyObjectData::Public(pkey) => (KeyObjectTypeTag::Public, pkey.to_spki(DerOrPem::Pem)),
+        KeyObjectData::Private(pkey) => (
             KeyObjectTypeTag::Private,
-            key.to_pkcs8(Asn1Format::Pem, None),
+            pkey.to_pkcs8(DerOrPem::Pem, None),
         ),
-        Key::Secret(secret) => {
+        KeyObjectData::Secret(secret) => {
             writer.tagged_u8(tag::KEY_OBJECT, KeyObjectTypeTag::Secret as u8);
             writer.counted(secret);
             return Ok(());
@@ -358,16 +380,18 @@ pub(super) fn write_key_object(writer: &mut Writer, key: &Key) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn read_key_object(input: &mut Reader<'_>) -> Result<Key> {
+pub(super) fn read_key_object(input: &mut Reader<'_>) -> Result<KeyObjectData> {
     let _clear = ClearErrorOnReturn::new();
     let key_type = KeyObjectTypeTag::from_repr(input.u8()?).ok_or(Failure::Invalid)?;
     let mut read_pem = || input.u64().and_then(|length| input.take(length));
     let key = match key_type {
-        KeyObjectTypeTag::Public => OwnedEvpPkey::from_spki_pem(read_pem()?).map(Key::Public),
-        KeyObjectTypeTag::Private => {
-            OwnedEvpPkey::from_private_key_pem(read_pem()?, None).map(Key::Private)
+        KeyObjectTypeTag::Public => {
+            OwnedEvpPkey::from_spki_pem(read_pem()?).map(KeyObjectData::Public)
         }
-        KeyObjectTypeTag::Secret => return read_counted(input).map(Key::new_secret),
+        KeyObjectTypeTag::Private => {
+            OwnedEvpPkey::from_private_key_pem(read_pem()?, None).map(KeyObjectData::Private)
+        }
+        KeyObjectTypeTag::Secret => return copy_counted(input).map(KeyObjectData::new_secret),
     };
     key.ok_or(Failure::Invalid)
 }

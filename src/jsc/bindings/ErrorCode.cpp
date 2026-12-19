@@ -879,7 +879,7 @@ static void appendOutOfRangeReceived(JSC::JSGlobalObject* globalObject, MessageB
     JSValueToStringSafe(globalObject, builder, input);
 }
 
-extern "C" BunString Bun__ErrorCode__inspectForOutOfRange(JSC::JSGlobalObject* globalObject, EncodedJSValue value)
+extern "C" BunString Bun__ErrorCode__inspectForOutOfRangeMessage(JSC::JSGlobalObject* globalObject, EncodedJSValue value)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     MessageBuilder builder;

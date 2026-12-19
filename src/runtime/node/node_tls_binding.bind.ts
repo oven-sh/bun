@@ -16,5 +16,5 @@ export const parseCACertificates = b.fn({
   returns: b.array(b.string.utf8),
   capability: "js",
   throws: true,
-  rustPath: "crate::node::crypto::x509_certificate::parse_ca_certificates",
+  rustPath: "crate::node::crypto::ca_certificates::parse_ca_certificates",
 });

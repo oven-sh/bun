@@ -113,6 +113,10 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         len: usize,
     ) -> Option<ExternalShared<JSCArrayBuffer>>;
+    pub(crate) fn JSC__ArrayBuffer__tryCreateUninitialized(
+        length: usize,
+        start: &mut *mut u8,
+    ) -> Option<ExternalShared<JSCArrayBuffer>>;
     safe fn JSC__ArrayBuffer__toJS(self_: &JSCArrayBuffer, global: &JSGlobalObject) -> JSValue;
     fn JSC__ArrayBuffer__asBunArrayBuffer(self_: &JSCArrayBuffer, out: *mut ArrayBuffer);
     // safe: `JSCArrayBuffer` is an `opaque_handle!` ZST handle (`!Freeze` via

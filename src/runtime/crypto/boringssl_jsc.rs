@@ -54,13 +54,7 @@ pub(crate) fn err_to_js(global: &JSGlobalObject, err_code: u32) -> JSValue {
             EncodedSlice::latin1(reason).to_js(global),
         );
 
-        let lib = bun_crypto::library_prefix(boring::ERR_GET_LIB(err_code));
-        // Don't generate codes like "ERR_OSSL_SSL_".
-        let prefix = if lib == "SSL_" { "" } else { "OSSL_" };
-        let mut code = Vec::with_capacity(4 + prefix.len() + lib.len() + reason.len());
-        code.extend_from_slice(b"ERR_");
-        code.extend_from_slice(prefix.as_bytes());
-        code.extend_from_slice(lib.as_bytes());
+        let mut code = bun_crypto::error_code_prefix(err_code);
         code.extend_from_slice(reason);
         err.put(global, b"code", EncodedSlice::latin1(&code).to_js(global));
     }

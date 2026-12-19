@@ -27,10 +27,6 @@
 #include "wtf/text/ASCIILiteral.h"
 #include <JavaScriptCore/ThrowScope.h>
 
-namespace JSC {
-class TopExceptionScope;
-}
-
 namespace WebCore {
 
 WEBCORE_EXPORT void throwNonFiniteTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&);
@@ -50,8 +46,6 @@ void throwSetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::Prop
 JSC::EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject&);
 
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(JSC::JSGlobalObject&, ASCIILiteral interfaceName, ASCIILiteral operationName);
-
-String retrieveErrorMessage(JSC::JSGlobalObject&, JSC::VM&, JSC::JSValue exception, JSC::TopExceptionScope&);
 
 JSC::JSValue createDOMException(JSC::JSGlobalObject&, Exception&&);
 JSC::JSValue createDOMException(JSC::JSGlobalObject*, ExceptionCode, const String& = emptyString());

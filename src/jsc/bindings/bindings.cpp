@@ -7058,13 +7058,6 @@ extern "C" uint64_t Bun__JSArray__nextPresentIndex(
     }
 }
 
-extern "C" JSC::ArrayBuffer* JSC__ArrayBuffer__tryCreateUninitialized(size_t length, void*& start)
-{
-    RefPtr contents = JSC::ArrayBuffer::tryCreateUninitialized(length, 1);
-    if (contents)
-        start = contents->data();
-    return contents.leakRef();
-}
 extern "C" void JSC__ArrayBuffer__ref(JSC::ArrayBuffer* self) { self->ref(); }
 extern "C" void JSC__ArrayBuffer__deref(JSC::ArrayBuffer* self) { self->deref(); }
 extern "C" void JSC__ArrayBuffer__asBunArrayBuffer(JSC::ArrayBuffer* self, Bun__ArrayBuffer* out)

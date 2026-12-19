@@ -111,6 +111,8 @@ const StringPrototypeValueOf = String.prototype.valueOf;
 
 const kHandle = Symbol("kHandle");
 const kFromStream = true;
+const kCipher = false;
+const kDecipher = true;
 
 type CryptoData = string | $Node.AnyView;
 type DoneCallback = (error?: Error | null) => void;
@@ -227,15 +229,14 @@ const maybeEmitDeprecationWarning = getDeprecationWarningEmitter(
   },
 );
 
-/** Type-checks the cSHAKE options, which BoringSSL lacks, and returns whether one is set. */
-function hasCShakeOptions({ functionName, customization }: HashOptions): boolean {
+/** They are for cSHAKE, which BoringSSL lacks. */
+function validateDigestOptions(functionName?: string | BufferSource, customization?: string | BufferSource): void {
   if (functionName !== undefined && typeof functionName !== "string") {
     getArrayBufferOrView(functionName, "options.functionName");
   }
   if (customization !== undefined && typeof customization !== "string") {
     getArrayBufferOrView(customization, "options.customization");
   }
-  return functionName !== undefined || customization !== undefined;
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/crypto/hash.js#L323-L391
@@ -246,6 +247,7 @@ crypto_exports.hash = function hash(algorithm, input, options) {
     if (!$isObject(input)) {
       throw $ERR_INVALID_ARG_TYPE("input", ["Buffer", "TypedArray", "DataView", "string"], input);
     }
+    // Not in Node: a String object.
     if (isStringObject(input)) input = StringPrototypeValueOf.$call(input);
   }
   if (options === undefined) {
@@ -266,7 +268,9 @@ crypto_exports.hash = function hash(algorithm, input, options) {
     validateObject(options, "options");
     outputLength = options.outputLength;
     outputEncoding = options.outputEncoding;
-    hasDigestOptions = hasCShakeOptions(options);
+    const { functionName, customization } = options;
+    validateDigestOptions(functionName, customization);
+    hasDigestOptions = functionName !== undefined || customization !== undefined;
   }
 
   outputEncoding ??= "hex";
@@ -387,7 +391,11 @@ function Hash(this: $Node.Hash, algorithm: string | $Bindgen.Hash, options?: Has
   this[kHandle] = new NativeHash(algorithm, options);
 
   if (typeof algorithm === "string") {
-    if (options != null && hasCShakeOptions(options)) throw new Error("Digest method not supported");
+    if (options != null) {
+      const { functionName, customization } = options;
+      validateDigestOptions(functionName, customization);
+      if (functionName !== undefined || customization !== undefined) throw new Error("Digest method not supported");
+    }
     if (typeof options !== "object" || options === null || options.outputLength === undefined) {
       maybeEmitDeprecationWarning(algorithm);
     }
@@ -664,7 +672,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return new Cipheriv(cipher, key, iv, options) as any;
     }
 
-    this[kHandle] = new NativeCipher(/* isDecipher */ false, cipher, key, iv, options);
+    this[kHandle] = new NativeCipher(kCipher, cipher, key, iv, options);
     LazyTransform.$apply(this, [options]);
     this._decoder = null;
   }
@@ -732,7 +740,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return new Decipheriv(cipher, key, iv, options) as any;
     }
 
-    this[kHandle] = new NativeCipher(/* isDecipher */ true, cipher, key, iv, options);
+    this[kHandle] = new NativeCipher(kDecipher, cipher, key, iv, options);
     LazyTransform.$apply(this, [options]);
     this._decoder = null;
   }

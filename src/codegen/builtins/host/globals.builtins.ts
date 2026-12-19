@@ -1278,7 +1278,7 @@ const mainModulePath = {
   },
 } satisfies b.GetterField;
 
-// legacy_certificate.rs
+// x509_jsc.rs
 const legacyCertificate = b.anyMadeOf("Object", "Array", "Buffer", "ArrayBuffer");
 
 const sentWithRequest = [

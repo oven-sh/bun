@@ -3,8 +3,8 @@
 use core::ffi::c_int;
 
 use bun_boringssl_sys::{
-    BIGNUM, EC_GROUP, NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, OBJ_nid2sn, OwnedBignum,
-    OwnedEcKey, OwnedEvpPkey, nid_by_nist_name,
+    BIGNUM, EC_GROUP, EVP_PKEY, NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, OBJ_nid2sn,
+    OwnedBignum, OwnedEcKey, OwnedEvpPkey, nist2nid, sn2nid,
 };
 use bun_core::EncodedSlice;
 use strum::VariantArray as _;
@@ -21,17 +21,17 @@ pub enum NamedCurve {
 }
 
 impl NamedCurve {
-    fn find(predicate: impl Fn(Self) -> bool) -> Option<Self> {
-        Self::VARIANTS.iter().copied().find(|&it| predicate(it))
-    }
-
     pub fn from_name(name: EncodedSlice<'_>) -> Option<Self> {
-        Self::find(|it| name.eq_ascii(it.name().as_bytes()))
+        (Self::VARIANTS.iter().copied()).find(|it| name.eq_ascii(it.name().as_bytes()))
     }
 
     pub(crate) fn from_group(group: &EC_GROUP) -> Option<Self> {
         let nid = group.curve_nid();
-        Self::find(|it| it.nid() == nid)
+        (Self::VARIANTS.iter().copied()).find(|it| it.nid() == nid)
+    }
+
+    pub(crate) fn from_pkey(key: &EVP_PKEY) -> Option<Self> {
+        Self::from_group(key.ec_key()?.group())
     }
 
     pub fn name(self) -> &'static str {
@@ -57,23 +57,21 @@ impl NamedCurve {
 }
 
 /// It may be the NID of something that is not a curve.
-pub fn nid_by_name(name: &[u8]) -> Option<c_int> {
-    crate::with_cstr(name, |name| {
-        nid_by_nist_name(name).or_else(|| bun_boringssl_sys::nid_by_short_name(name))
-    })
+pub fn curve_nid_from_name(name: &[u8]) -> Option<c_int> {
+    crate::with_cstr(name, |name| nist2nid(name).or_else(|| sn2nid(name)))
 }
 
-/// As [`nid_by_name`], without NIST names.
-pub fn nid_by_short_name(name: &[u8]) -> Option<c_int> {
-    crate::with_cstr(name, bun_boringssl_sys::nid_by_short_name)
+/// As [`curve_nid_from_name`], without NIST names.
+pub fn curve_nid_from_short_name(name: &[u8]) -> Option<c_int> {
+    crate::with_cstr(name, sn2nid)
 }
 
-pub fn short_name(group: &EC_GROUP) -> Option<&'static [u8]> {
+pub fn curve_short_name(group: &EC_GROUP) -> Option<&'static [u8]> {
     OBJ_nid2sn(group.curve_nid()).map(|name| name.to_cstr().to_bytes())
 }
 
 /// Whether it is in `[1, n - 1]`.
-pub fn is_valid_private_key(group: &EC_GROUP, scalar: &BIGNUM) -> bool {
+pub fn is_key_valid_for_curve(group: &EC_GROUP, scalar: &BIGNUM) -> bool {
     !scalar.is_zero() && scalar.cmp(group.order()).is_lt()
 }
 
@@ -91,12 +89,11 @@ pub fn import_raw_private(nid: c_int, scalar: &[u8]) -> Option<OwnedEvpPkey> {
     if EC_GROUP::from_curve_nid(nid)?.order().num_bytes() != scalar.len() {
         return None;
     }
-    let scalar = OwnedBignum::from_be_bytes(scalar.into())?;
-    OwnedEvpPkey::from_ec_key(key_from_scalar(nid, &scalar)?)
+    let scalar = OwnedBignum::from_be_bytes(scalar)?;
+    OwnedEvpPkey::from_ec_key(key_pair_from_scalar(nid, &scalar)?)
 }
 
-/// Also computes the public key.
-pub fn key_from_scalar(nid: c_int, scalar: &BIGNUM) -> Option<OwnedEcKey> {
+pub fn key_pair_from_scalar(nid: c_int, scalar: &BIGNUM) -> Option<OwnedEcKey> {
     let mut key = OwnedEcKey::from_curve_nid(nid)?;
     if !key.set_private_key(scalar) {
         return None;

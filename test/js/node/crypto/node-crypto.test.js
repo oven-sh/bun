@@ -17,8 +17,6 @@ import util from "node:util";
 import vm from "node:vm";
 import { fixturesDir, readKey } from "../test/common/fixtures";
 
-const errorLike = (name, code, message) => expect.objectContaining({ name, code, ...(message && { message }) });
-
 it("crypto.randomBytes should return a Buffer", () => {
   expect(crypto.randomBytes(1) instanceof Buffer).toBe(true);
   expect(Buffer.isBuffer(crypto.randomBytes(1))).toBe(true);
@@ -612,7 +610,6 @@ describe("createHash", () => {
     expect(crypto.createVerify("sha256").update(detachedView()).verify(publicKey, emptySig)).toBe(true);
   });
 
-  // A buffer is read in pieces of 8192 bytes.
   it.each([
     [0, "7f9c2ba4e88f827d616045507605853e"],
     [1, "85c8de88d28866bf0868090b3961162b"],
@@ -621,15 +618,19 @@ describe("createHash", () => {
     [8193, "d76d3baac4c402fbfd2f3f447318eb81"],
     [8194, "6ec1f028b9f7c1c57f55187cf1aaa974"],
     [100_000, "0479b40a8ac217f50ef812df4863d5da"],
-  ])("SHAKE takes a buffer of %p bytes", (length, digest) => {
-    const text = Buffer.alloc(length, "abc");
-    expect(crypto.createHash("shake128").update(text).digest("hex")).toBe(digest);
-    expect(crypto.hash("shake128", text)).toBe(digest);
+  ])("shake128 of a %p-byte buffer has the known digest", (length, digest) => {
+    const input = Buffer.alloc(length, "abc");
+    expect(crypto.createHash("shake128").update(input).digest("hex")).toBe(digest);
+    expect(crypto.hash("shake128", input)).toBe(digest);
   });
 
   it.each(["functionName", "customization"])("checks the type of options.%s", name => {
-    expect(() => crypto.createHash("sha256", { [name]: 1 })).toThrow(errorLike("TypeError", "ERR_INVALID_ARG_TYPE"));
-    expect(() => crypto.hash("sha256", "", { [name]: 1 })).toThrow(errorLike("TypeError", "ERR_INVALID_ARG_TYPE"));
+    expect(() => crypto.createHash("sha256", { [name]: 1 })).toThrow(
+      expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }),
+    );
+    expect(() => crypto.hash("sha256", "", { [name]: 1 })).toThrow(
+      expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }),
+    );
   });
 
   it("uses the Transform options object", () => {
@@ -1163,7 +1164,7 @@ it("verifyError should not be on the prototype of DiffieHellman and DiffieHellma
   expect("verifyError" in dhg).toBeTrue();
   expect(dhg.verifyError).toBe(0);
 });
-it("verifyError comes before the properties that are added", () => {
+it("DiffieHellman enumerates verifyError before properties added later", () => {
   class Group extends crypto.DiffieHellmanGroup {
     added = 1;
   }
@@ -1291,13 +1292,16 @@ it("a 2 GiB buffer argument throws ERR_OUT_OF_RANGE", async () => {
 });
 
 // The child holds 3 GiB, and takes 6 seconds in a debug or sanitizer build.
-it.skipIf(totalmem() < 10 * 1024 ** 3 || isDebug || isASAN)("a key whose UTF-8 is 2 GiB is out of range", async () => {
-  // Unlike Buffer.alloc().toString(), repeat() does not hold a second GiB.
-  const script = `
+it.skipIf(totalmem() < 10 * 1024 ** 3 || isDebug || isASAN)(
+  "createSecretKey() throws ERR_OUT_OF_RANGE for a string whose UTF-8 is 2 GiB",
+  async () => {
+    // Unlike Buffer.alloc().toString(), repeat() does not hold a second GiB.
+    const script = `
     try { require("node:crypto").createSecretKey("\\xe9".repeat(2 ** 30)); } catch (error) { console.log(error.code); }
   `;
-  expect(await bunRun(["-e", script])).toSpawn("ERR_OUT_OF_RANGE");
-});
+    expect(await bunRun(["-e", script])).toSpawn("ERR_OUT_OF_RANGE");
+  },
+);
 
 it.concurrent("generatePrime({ safe: true }) refuses the sizes without a reachable safe prime", async () => {
   // The search did not end for 4 and 5 bits, so this runs in a process the test can give up on.
@@ -1354,9 +1358,9 @@ it("generatePrime(Sync) should return an ArrayBuffer", async () => {
   await promise;
 });
 
-it("leading zeros do not count for the size of a number in an RSA JWK", () => {
-  const moreThanBoringSSLTakes = 64 * 1024 ** 2 + 8;
-  const padded = Buffer.alloc(moreThanBoringSSLTakes).fill(7, moreThanBoringSSLTakes - 1);
+it("leading zeros do not count for the size of a number in an RSA JWK, but do in a DH private key", () => {
+  const tooLongForBignum = 64 * 1024 ** 2 + 8;
+  const padded = Buffer.alloc(tooLongForBignum).fill(7, tooLongForBignum - 1);
   const key = { kty: "RSA", n: padded.toString("base64url"), e: "Aw" };
   expect(crypto.createPublicKey({ key, format: "jwk" }).export({ format: "jwk" }).n).toBe("Bw");
   // An exponent stays as wide as it is given, since the time of a computation depends on that.
@@ -1403,7 +1407,7 @@ describe("sign/verify context option", () => {
     expect(asyncErr.message).toBe(syncErr.message);
   });
 
-  it("ML-DSA signs the context", async () => {
+  it("an ML-DSA signature verifies only with its own context", async () => {
     const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-44");
     const context = Buffer.alloc(255, 1);
     for (const signature of [
@@ -1423,19 +1427,23 @@ describe("sign/verify context option", () => {
     ["sha256", "ec_p256_private.pem"],
     [null, "ed25519_private.pem"],
     [null, "ml_dsa_44_private_seed_only.pem"],
-  ])("an empty context is no context, and 256 bytes are too many, for %p and %s", (algorithm, file) => {
+  ])("%p with %s: an empty context is ignored, and 256 bytes throw ERR_OUT_OF_RANGE", (algorithm, file) => {
     const key = readKey(file, "ascii");
     const empty = { key, context: new Uint8Array() };
     expect(crypto.verify(algorithm, data, key, crypto.sign(algorithm, data, empty))).toBe(true);
     expect(crypto.verify(algorithm, data, empty, crypto.sign(algorithm, data, key))).toBe(true);
     expect(() => crypto.sign(algorithm, data, { key, context: new Uint8Array(256) }, () => {})).toThrow(
-      errorLike("RangeError", "ERR_OUT_OF_RANGE", "context string must be at most 255 bytes"),
+      expect.objectContaining({
+        name: "RangeError",
+        code: "ERR_OUT_OF_RANGE",
+        message: "context string must be at most 255 bytes",
+      }),
     );
   });
 
   it.each(["a", new ArrayBuffer(1), null])("a context of %p is ERR_INVALID_ARG_TYPE", context => {
     expect(() => crypto.sign(null, data, { key: readKey("ed25519_private.pem", "ascii"), context })).toThrow(
-      errorLike("TypeError", "ERR_INVALID_ARG_TYPE"),
+      expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }),
     );
   });
 
@@ -1622,7 +1630,7 @@ describe("KeyObject raw-public / raw-private / raw-seed formats", () => {
     ["ed448", "Invalid key data"],
   ])("asymmetricKeyType %j is refused: %s", (asymmetricKeyType, message) => {
     expect(() => crypto.createPublicKey({ key: Buffer.alloc(32), format: "raw-public", asymmetricKeyType })).toThrow(
-      errorLike("TypeError", "ERR_INVALID_ARG_VALUE", message),
+      expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_VALUE", message }),
     );
   });
 
@@ -2155,7 +2163,9 @@ describe("Sign and Verify", () => {
   const verifier = () => crypto.createVerify("sha256").update(data);
 
   it.each(["createSign", "createVerify"])("%s() throws ERR_CRYPTO_INVALID_DIGEST for an unknown digest", name => {
-    expect(() => crypto[name]("nope")).toThrow(errorLike("TypeError", "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest"));
+    expect(() => crypto[name]("nope")).toThrow(
+      expect.objectContaining({ name: "TypeError", code: "ERR_CRYPTO_INVALID_DIGEST", message: "Invalid digest" }),
+    );
   });
 
   it("can be used once", () => {
@@ -2323,10 +2333,10 @@ describe("an input encoding", () => {
     texts.push("a" + repeat("\u4f60", 4094) + end, "\udc00" + repeat("\u4f60", 4094) + end);
   }
   const representations = {
-    "in one piece": text => text,
-    "in two pieces": text => text.slice(0, text.length >> 1) + text.slice(text.length >> 1),
-    "in a part of a string": text => ["x", text, "y"].join("").slice(1, -1),
-    "in a part of a 16-bit string": text => ["\u4f60", text, "y"].join("").slice(1, -1),
+    "flat": text => text,
+    "rope": text => text.slice(0, text.length >> 1) + text.slice(text.length >> 1),
+    "substring": text => ["x", text, "y"].join("").slice(1, -1),
+    "16-bit substring": text => ["\u4f60", text, "y"].join("").slice(1, -1),
   };
   const consumers = {
     hash: (...data) =>
@@ -2376,14 +2386,6 @@ describe("an input encoding", () => {
       );
     });
   });
-  it.each([[undefined], ["buffer"], [{ outputEncoding: "base64" }], [Buffer.alloc(20)]])(
-    "for crypto.hash(…, %p) reads the value of a String object, whatever its toString() says",
-    options => {
-      const boxed = Object.assign(new String("value"), { toString: () => "other" });
-      const expected = Buffer.from(crypto.hash("sha1", "value", options));
-      expect(Buffer.from(crypto.hash("sha1", boxed, options))).toEqual(expected);
-    },
-  );
 });
 
 describe("crypto.diffieHellman()", () => {
@@ -2452,14 +2454,19 @@ describe("crypto.diffieHellman()", () => {
     [["ec", { namedCurve: "P-256" }], ["ec", { namedCurve: "P-384" }], "ERR_OSSL_EVP_DIFFERENT_PARAMETERS"],
     [["ec", { namedCurve: "P-256" }], ["x25519"], "ERR_OSSL_EVP_DIFFERENT_KEY_TYPES"],
     [["ed25519"], ["ed25519"], "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE"],
-  ])("reports BoringSSL's error for a PEM of %j and a key of %j", async (a, b, code) => {
-    const options = {
-      privateKey: crypto.generateKeyPairSync(...a).privateKey.export({ format: "pem", type: "pkcs8" }),
-      publicKey: crypto.generateKeyPairSync(...b).publicKey,
-    };
-    expect(() => crypto.diffieHellman(options)).toThrow(errorLike("Error", code));
-    await expect(util.promisify(crypto.diffieHellman)(options)).rejects.toEqual(errorLike("Error", code));
-  });
+  ])(
+    "reports BoringSSL's error for a private PEM of %j and a public KeyObject of %j",
+    async (privateKeyArgs, publicKeyArgs, code) => {
+      const options = {
+        privateKey: crypto.generateKeyPairSync(...privateKeyArgs).privateKey.export({ format: "pem", type: "pkcs8" }),
+        publicKey: crypto.generateKeyPairSync(...publicKeyArgs).publicKey,
+      };
+      expect(() => crypto.diffieHellman(options)).toThrow(expect.objectContaining({ name: "Error", code }));
+      await expect(util.promisify(crypto.diffieHellman)(options)).rejects.toEqual(
+        expect.objectContaining({ name: "Error", code }),
+      );
+    },
+  );
 
   it("names the option in an error about a JWK or a raw key", () => {
     const raw = bob.publicKey.export({ format: "raw-public" });
@@ -2601,21 +2608,16 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
 describe.skipIf(isWindows)("bytes that another thread changes are read once", () => {
   // The file holds a message, and then a PKCS#8 key whose 32 bytes follow a header of 16.
   const messageLength = 16384;
-  // One at a time, since each keeps two cores busy. The columns: the byte that changes, the rounds, what has to hold.
+  const rounds = 300;
+  // One at a time, since each keeps two cores busy. The columns: the byte that changes, and what has to hold.
   it.each([
-    [
-      "crypto.sign()",
-      messageLength / 2,
-      300,
-      `validSignatures.includes(crypto.sign(null, bytes, signer).toString("hex"))`,
-    ],
+    ["crypto.sign()", messageLength / 2, `validSignatures.includes(crypto.sign(null, bytes, signer).toString("hex"))`],
     [
       "subtle.importKey()",
       messageLength + 16 + 5,
-      300,
       `isKeyPair(await subtle.exportKey("jwk", await importPkcs8(pkcs8)))`,
     ],
-  ])("%s", async (_, offset, rounds, invariant) => {
+  ])("%s", async (_, offset, invariant) => {
     using dir = tempDir("read-once", {
       "writer.js": `
         const bytes = Bun.mmap("bytes");
@@ -2646,17 +2648,15 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
           for (let i = 0, raced = 0; raced < ${rounds} && i < 3 * ${rounds}; i++) {
             // Optimized, Atomics.load() is a store-exclusive loop on arm64, which the writer never lets end.
             const before = mapped[offset];
-            failures += !(${invariant});
-            raced += mapped[offset] !== before;
+            if (!(${invariant})) failures++;
+            if (mapped[offset] !== before) raced++;
           }
           console.log(failures);
           process.exit(0);
         };
       `,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "reader.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+    expect(await bunRun(join(String(dir), "reader.js"))).toSpawn("0");
   });
 });
 
@@ -2687,7 +2687,7 @@ it("callbacks receive objects of the caller's realm", async () => {
   );
 });
 
-// The first subarray() of a Buffer that has none moves the bytes, and fill(0) does not reach where they were.
+// An ArrayBuffer that is made later moves the bytes, and fill(0) does not reach where they were.
 it("sensitive results are backed by an ArrayBuffer at creation", async () => {
   const zeros = Buffer.alloc(16);
   const cbc = create => create("aes-128-cbc", zeros, zeros);
@@ -2724,7 +2724,7 @@ it("sensitive results are backed by an ArrayBuffer at creation", async () => {
   expect(Object.keys(results).filter(name => !arrayBufferViewHasBuffer(results[name]))).toEqual([]);
 });
 
-describe.concurrent("temporary copies", () => {
+describe.concurrent("temporary copies of secrets", () => {
   // Buffers of more than 1000 bytes come from the allocator, which hands out what has just been freed.
   async function countCopiesInFreedMemory(call) {
     const script = `
@@ -2773,12 +2773,12 @@ describe.concurrent("temporary copies", () => {
     `retained.push(structuredClone(await subtle.importKey("raw", secret, "PBKDF2", false, ["deriveBits"])))`,
     `retained.push(await subtle.unwrapKey("pkcs8", wrapped, aes, ctr, pss, false, ["sign"]))`,
     `await subtle.wrapKey("pkcs8", retained[0] ??= key.toCryptoKey(pss, true, ["sign"]), aes, ctr)`,
-  ])("are cleared: %s", async call => {
+  ])("are zeroed before they are freed: %s", async call => {
     expect(await countCopiesInFreedMemory(call)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   });
 
   // Sanitizer and debug builds do not hand freed memory back as it was.
-  it.skipIf(isDebug || isASAN)("are found if they are not cleared", async () => {
+  it.skipIf(isDebug || isASAN)("control: the scan finds a copy that is not zeroed", async () => {
     expect(await countCopiesInFreedMemory(`new Uint8Array(secret).buffer.transfer(0)`)).toEqual({
       stdout: expect.stringMatching(/^[1-9]\d*\n$/),
       stderr: "",

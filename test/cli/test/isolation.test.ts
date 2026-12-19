@@ -766,7 +766,7 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("with --isolate, crypto.subtle stays pending for a leaked socket's close handler", async () => {
+  test("with --isolate, crypto.subtle promises made in a leaked socket's close handler never settle", async () => {
     using dir = tempDir("isolate-close-handler-subtle", {
       "a-leak.test.ts": `
         import { test } from "bun:test";

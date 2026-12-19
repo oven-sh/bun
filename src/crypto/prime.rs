@@ -14,7 +14,7 @@ pub fn generate(
     rem: Option<&BIGNUM>,
     should_continue: impl FnMut() -> bool,
 ) -> Option<OwnedBignum> {
-    // BoringSSL sets the two highest bits, which 11 and 23 do not have, and would search forever.
+    // The only safe primes of 4 and 5 bits, 11 and 23, lack the second-highest bit. BoringSSL sets it, and would search forever.
     if kind == PrimeKind::Safe && add.is_none() && bits < 6 && bits != 3 {
         put_error(ERR_LIB_BN, BN_R_BITS_TOO_SMALL);
         return None;
@@ -23,7 +23,7 @@ pub fn generate(
 }
 
 /// At least `BN_prime_checks_for_validation` rounds: the candidate may be adversarial.
-pub fn check(
+pub fn is_prime(
     candidate: &BIGNUM,
     checks: c_int,
     should_continue: impl FnMut() -> bool,

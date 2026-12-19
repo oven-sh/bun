@@ -424,19 +424,19 @@ describe("TLS certificate name matching: fetch() / checkServerIdentity / checkHo
   const dn = (cn: string) => seq(set(seq(oid("550403"), tlv(0x0c, Buffer.from(cn)))));
 
   type San = ["dns" | "ip" | "email" | "uri", string];
-  // No names means no extension. "empty" is an extension without names.
-  function makeCert(cn: string, sans: San[] | "empty") {
+  // No names means no extension.
+  function makeCert(cn: string, sans: San[] | "emptyExtension") {
     const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     const subject = dn(cn);
     let exts = Buffer.alloc(0);
-    if (sans === "empty" || sans.length > 0) {
+    if (sans === "emptyExtension" || sans.length > 0) {
       const enc: Record<San[0], (v: string) => Buffer> = {
         dns: v => tlv(0x82, Buffer.from(v)),
         ip: v => tlv(0x87, Buffer.from(v.split(".").map(Number))),
         email: v => tlv(0x81, Buffer.from(v)),
         uri: v => tlv(0x86, Buffer.from(v)),
       };
-      const names = sans === "empty" ? [] : sans.map(([t, v]) => enc[t](v));
+      const names = sans === "emptyExtension" ? [] : sans.map(([t, v]) => enc[t](v));
       exts = tlv(0xa3, seq(seq(oid("551d11"), tlv(0x04, seq(...names)))));
     }
     const tbs = seq(
@@ -1079,7 +1079,7 @@ describe("TLS certificate name matching: fetch() / checkServerIdentity / checkHo
 
     // Node v26.12.1.
     it("an empty SAN extension suppresses it", async () => {
-      const m = makeCert("empty.a.test", "empty");
+      const m = makeCert("empty.a.test", "emptyExtension");
       expect({ csi: csi(m.x509, "empty.a.test"), fetch: await fetchOk(m, "empty.a.test") }).toEqual({
         csi: false,
         fetch: { ok: false, code: "ERR_TLS_CERT_ALTNAME_INVALID" },

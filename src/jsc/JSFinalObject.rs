@@ -258,6 +258,8 @@ impl<'a> JsLocal<'a, JSCompiledObject> {
 }
 
 const FIRST_OUT_OF_LINE_SLOT: i32 = 64;
+/// `JSFinalObject::defaultInlineCapacity`
+pub(crate) const DEFAULT_INLINE_CAPACITY: usize = 6;
 
 /// The first slots of an object, which are in its cell. A cell keeps its size.
 pub struct InlineSlots<'a, T> {

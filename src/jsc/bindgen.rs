@@ -17,6 +17,8 @@ use crate::{
     ThreadIsolated, ThreadIsolatedArg, WrapperGuard,
 };
 
+#[path = "bindgen/argument_validators.rs"]
+mod argument_validators;
 #[path = "bindgen/cells.rs"]
 mod cells;
 pub use cells::{
@@ -479,6 +481,25 @@ impl<'a> JsHeap<'a> {
         })
     }
 
+    /// As [`error_with_code_of_parts`](Self::error_with_code_of_parts), around a JS string.
+    #[cold]
+    pub fn error_with_code_around(
+        &self,
+        code: ErrorCode,
+        prefix: &str,
+        string: JsLocal<'a, JSString>,
+        suffix: &str,
+    ) -> Error<'a> {
+        let [prefix, suffix] =
+            [prefix, suffix].map(|it| bun_core::EncodedSlice::latin1(it.as_bytes()));
+        match string.view(self) {
+            Ok(string) => {
+                self.error_with_code_of_parts(code, [prefix, string.to_encoded_slice(), suffix])
+            }
+            Err(error) => error,
+        }
+    }
+
     /// As [`type_error_of_parts`](Self::type_error_of_parts), with an own `code`: what Node's Web IDL conversions throw.
     #[cold]
     pub(crate) fn coded_type_error<const N: usize>(
@@ -488,9 +509,15 @@ impl<'a> JsHeap<'a> {
     ) -> Error<'a> {
         Error::with_message_of_parts(&parts, |message| {
             let error = crate::StringJsc::to_type_error_instance(message, self.global_object());
-            let name = self.create_latin1_atom_string(b"code");
-            let code = self.create_latin1_string(code.code_str().as_bytes());
-            extern_types::JSC__ErrorInstance__putUnderAtom(error, self, name, code.as_value());
+            if let Some(object) = JsLocal::new(self, error).downcast::<JSObject>() {
+                let code = self.create_latin1_string(code.code_str().as_bytes());
+                object.define(
+                    self,
+                    crate::BuiltinName::code,
+                    code,
+                    crate::js_object::Enumerable::Yes,
+                );
+            }
             error
         })
     }
@@ -627,6 +654,26 @@ impl<'a> JsScope<'a> {
             Ok(())
         } else {
             Err(Stopped)
+        }
+    }
+
+    /// Appends `value` to `message`, formatted like `%s` in `util.format()`.
+    #[cold]
+    pub fn error_with_code_appending(
+        &mut self,
+        code: ErrorCode,
+        message: &str,
+        value: JsLocal<'a>,
+    ) -> Error<'a> {
+        if let Some(text) = value.as_string() {
+            return self.heap.error_with_code_around(code, message, text, "");
+        }
+        let message = bun_core::EncodedSlice::latin1(message.as_bytes());
+        match JSGlobalObject::inspect_for_error_message(self.global(), value.to_js()) {
+            Ok(text) => {
+                (self.heap).error_with_code_of_parts(code, [message, text.to_encoded_slice()])
+            }
+            Err(error) => error.into(),
         }
     }
 
@@ -1097,27 +1144,31 @@ impl<'a> JsLocal<'a, JSString> {
         cell.view(heap.global_object()).map_err(Error::pending)
     }
 
-    /// Calls `find` with at most the first 64 characters, so its keys must be shorter ASCII.
+    /// At most 64, so what `f` compares them with must be shorter ASCII.
     #[inline]
-    pub fn lookup<T>(self, heap: &JsHeap<'a>, find: impl FnOnce(&[u8]) -> T) -> Result<'a, T> {
-        const PREFIX_LENGTH: usize = 64;
+    pub fn with_first_characters<T>(
+        self,
+        heap: &JsHeap<'a>,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Result<'a, T> {
+        const MAX_CHARACTERS: usize = 64;
         let copy;
-        let name = match self.flat_latin1() {
-            Some(name) => name.characters(),
+        let characters = match self.flat_latin1() {
+            Some(latin1) => latin1.characters(),
             None => {
-                copy = self.utf8_prefix(heap, PREFIX_LENGTH)?;
+                copy = self.utf8_prefix(heap, MAX_CHARACTERS)?;
                 &copy
             }
         };
-        let found = find(&name[..name.len().min(PREFIX_LENGTH)]);
+        let result = f(&characters[..characters.len().min(MAX_CHARACTERS)]);
         self.keep_alive();
-        Ok(found)
+        Ok(result)
     }
 
     #[cold]
-    fn utf8_prefix(self, heap: &JsHeap<'a>, units: usize) -> Result<'a, Vec<u8>> {
+    fn utf8_prefix(self, heap: &JsHeap<'a>, max_units: usize) -> Result<'a, Vec<u8>> {
         let text = self.view(heap)?;
-        Ok(text.to_encoded_slice().trunc(units).to_utf8().to_vec())
+        Ok(text.to_encoded_slice().trunc(max_units).to_utf8().to_vec())
     }
 
     /// How many of the first characters were written to `characters`: all that fit. Nothing is resolved.
@@ -1510,7 +1561,7 @@ pub unsafe trait JsPayload: Sized + 'static {
     /// It is [`JsDerived`], so an object takes two payloads.
     #[doc(hidden)]
     const FOLLOWS_PAYLOAD_OF_BASE: bool = false;
-    /// Left to JavaScriptCore, `Object.keys()` lists them first and `Object.values()` after what was added.
+    /// Defined lazily, `Object.keys()` and `Object.values()` would disagree on their order.
     #[doc(hidden)]
     const DEFINES_OWN_ACCESSORS_AT_CREATION: bool = false;
     /// # Safety

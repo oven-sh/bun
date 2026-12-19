@@ -1,4 +1,4 @@
-//! lib/internal/validators.js of Node, and the errors about arguments of lib/internal/errors.js.
+//! lib/internal/validators.js of Node, and the errors about arguments of lib/internal/errors.js, for bodies that have a `JsScope`.
 #![forbid(unsafe_code)]
 
 use core::fmt::Display;
@@ -6,7 +6,7 @@ use core::ops::{RangeFrom, RangeInclusive};
 
 use bun_core::EncodedSlice;
 
-use crate::bindgen::{Callable, Error, JsHeap, JsLocal, JsScope, Result};
+use crate::bindgen::{Callable, Error, JsLocal, JsScope, Result};
 use crate::{ErrorCode, JSArray, JSGlobalObject, JSObject, JSString, JSValue, JsResult};
 
 fn argument_or_property(name: &str) -> &'static str {
@@ -14,26 +14,6 @@ fn argument_or_property(name: &str) -> &'static str {
         "property"
     } else {
         "argument"
-    }
-}
-
-impl<'a> JsHeap<'a> {
-    /// Does not abort when `string` has the maximum length.
-    #[cold]
-    pub fn error_with_string(
-        &self,
-        code: ErrorCode,
-        prefix: &str,
-        string: JsLocal<'a, JSString>,
-        suffix: &str,
-    ) -> Error<'a> {
-        let [prefix, suffix] = [prefix, suffix].map(|it| EncodedSlice::latin1(it.as_bytes()));
-        match string.view(self) {
-            Ok(string) => {
-                self.error_with_code_of_parts(code, [prefix, string.to_encoded_slice(), suffix])
-            }
-            Err(error) => error,
-        }
     }
 }
 
@@ -58,37 +38,17 @@ impl<'a> JsScope<'a> {
         }
     }
 
-    /// Appends `value` to `message`, formatted like `%s` in `util.format()`.
-    #[cold]
-    pub fn error_with_value(
-        &mut self,
-        code: ErrorCode,
-        message: &str,
-        value: JsLocal<'a>,
-    ) -> Error<'a> {
-        if let Some(text) = value.as_string() {
-            return self.heap.error_with_string(code, message, text, "");
-        }
-        let message = EncodedSlice::latin1(message.as_bytes());
-        match JSGlobalObject::inspect_for_error_message(self.global(), value.to_js()) {
-            Ok(text) => {
-                (self.heap).error_with_code_of_parts(code, [message, text.to_encoded_slice()])
-            }
-            Err(error) => error.into(),
-        }
-    }
-
-    /// `expected` is what follows "must be", like "of type string" or "an instance of Buffer".
+    /// `must_be` is like "of type string" or "an instance of Buffer".
     #[cold]
     pub fn invalid_arg_type(
         &mut self,
         name: &dyn Display,
-        expected: &str,
+        must_be: &str,
         value: JsLocal<'a>,
     ) -> Error<'a> {
         let name = name.to_string();
         let message = format!(
-            "The \"{name}\" {} must be {expected}",
+            "The \"{name}\" {} must be {must_be}",
             argument_or_property(&name)
         );
         let describe = JSGlobalObject::determine_specific_type;
@@ -121,7 +81,7 @@ impl<'a> JsScope<'a> {
         value: JsLocal<'a>,
     ) -> Error<'a> {
         let message = format!("The value of \"{name}\" is out of range. It must be {range}");
-        let describe = JSGlobalObject::inspect_for_out_of_range;
+        let describe = JSGlobalObject::inspect_for_out_of_range_message;
         self.error_with_received(ErrorCode::OUT_OF_RANGE, &message, value, describe)
     }
 
@@ -145,10 +105,8 @@ impl<'a> JsScope<'a> {
 
     #[inline]
     pub fn validate_boolean(&mut self, value: JsLocal<'a>, name: &dyn Display) -> Result<'a, bool> {
-        if !value.to_js().is_boolean() {
-            return Err(self.invalid_arg_type(name, "of type boolean", value));
-        }
-        Ok(value.to_js().as_boolean())
+        (value.to_js().get_boolean())
+            .ok_or_else(|| self.invalid_arg_type(name, "of type boolean", value))
     }
 
     /// Neither an array nor a function.
@@ -199,5 +157,55 @@ impl<'a> JsScope<'a> {
     #[inline]
     pub fn validate_uint32(&mut self, value: JsLocal<'a>, name: &dyn Display) -> Result<'a, u32> {
         Ok(self.validate_integer(value, name, 0..=u32::MAX.into())? as u32)
+    }
+
+    /// `None` for `undefined`.
+    #[inline]
+    fn validate_optional<T>(
+        &mut self,
+        value: JsLocal<'a>,
+        name: &dyn Display,
+        validate: impl FnOnce(&mut Self, JsLocal<'a>, &dyn Display) -> Result<'a, T>,
+    ) -> Result<'a, Option<T>> {
+        if value.is_undefined() {
+            return Ok(None);
+        }
+        validate(self, value, name).map(Some)
+    }
+
+    #[inline]
+    pub fn validate_optional_string(
+        &mut self,
+        value: JsLocal<'a>,
+        name: &dyn Display,
+    ) -> Result<'a, Option<JsLocal<'a, JSString>>> {
+        self.validate_optional(value, name, Self::validate_string)
+    }
+
+    #[inline]
+    pub fn validate_optional_function(
+        &mut self,
+        value: JsLocal<'a>,
+        name: &dyn Display,
+    ) -> Result<'a, Option<JsLocal<'a, Callable>>> {
+        self.validate_optional(value, name, Self::validate_function)
+    }
+
+    #[inline]
+    pub fn validate_optional_object(
+        &mut self,
+        value: JsLocal<'a>,
+        name: &dyn Display,
+    ) -> Result<'a, Option<JsLocal<'a, JSObject>>> {
+        self.validate_optional(value, name, Self::validate_object)
+    }
+
+    #[inline]
+    pub fn validate_optional_uint32(
+        &mut self,
+        value: JsLocal<'a>,
+        name: &dyn Display,
+    ) -> Result<'a, Option<u32>> {
+        self.validate_optional(value, name, Self::validate_uint32)
     }
 }

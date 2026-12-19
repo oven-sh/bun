@@ -95,7 +95,7 @@ const observed = [
 const ofJSC = (name: string, operands = "") => [`import { ${name} } from "bun:jsc";\n${name}(${operands})`];
 const ofCrypto = (name: string, ...calls: string[]) =>
   calls.map(call => `import { ${name} } from "node:crypto";\n${call}`);
-const handleOf = (name: string, operands: string) =>
+const ofCryptoHandle = (name: string, operands: string) =>
   ofCrypto(
     name,
     `const handleOf = object => object[Object.getOwnPropertySymbols(object).find(key => key.description === "kHandle")];\nhandleOf(${name}(${operands}))`,
@@ -424,8 +424,8 @@ export const calls: Record<string, string[]> = {
   "%SecureContext%": ['import { createSecureContext } from "node:tls";\ncreateSecureContext().context'],
   "%HTTPParser%": ['import { HTTPParser } from "node:_http_common";\nnew HTTPParser()'],
   "%Cipher%": [
-    ...handleOf("createCipheriv", '"aes-128-gcm", "0123456789abcdef", "0123456789ab"'),
-    ...handleOf("createDecipheriv", '"aes-128-gcm", "0123456789abcdef", "0123456789ab"'),
+    ...ofCryptoHandle("createCipheriv", '"aes-128-gcm", "0123456789abcdef", "0123456789ab"'),
+    ...ofCryptoHandle("createDecipheriv", '"aes-128-gcm", "0123456789abcdef", "0123456789ab"'),
   ],
   "%DiffieHellman%": ofCrypto("DiffieHellman", 'new DiffieHellman("17", "hex", 5)', 'DiffieHellman("17", "hex", 5)'),
   "%DiffieHellmanGroup%": ofCrypto(
@@ -434,10 +434,10 @@ export const calls: Record<string, string[]> = {
     'DiffieHellmanGroup("modp14")',
   ),
   "%ECDH%": ofCrypto("ECDH", 'new ECDH("prime256v1")', 'ECDH("prime256v1")'),
-  "%Hash%": handleOf("createHash", '"sha256"'),
-  "%Hmac%": handleOf("createHmac", '"sha256", "key"'),
-  "%Sign%": handleOf("createSign", '"sha256"'),
-  "%Verify%": handleOf("createVerify", '"sha256"'),
+  "%Hash%": ofCryptoHandle("createHash", '"sha256"'),
+  "%Hmac%": ofCryptoHandle("createHmac", '"sha256", "key"'),
+  "%Sign%": ofCryptoHandle("createSign", '"sha256"'),
+  "%Verify%": ofCryptoHandle("createVerify", '"sha256"'),
   "%X509Certificate%": [`${certificatePreamble}\nnew X509Certificate(pem)`],
   "%X509Certificate%.prototype.validFromDate": [`${certificatePreamble}\nnew X509Certificate(pem).validFromDate`],
   "%X509Certificate%.prototype.validToDate": [`${certificatePreamble}\nnew X509Certificate(pem).validToDate`],
@@ -452,6 +452,9 @@ export const calls: Record<string, string[]> = {
     'getCipherInfo("rc4")',
     'getCipherInfo("unknown")',
   ),
+  "%NodeCryptoBindingCrypto%.getCiphers": ofCrypto("getCiphers", "getCiphers()"),
+  "%NodeCryptoBindingCrypto%.getCurves": ofCrypto("getCurves", "getCurves()"),
+  "%NodeCryptoBindingCrypto%.getHashes": ofCrypto("getHashes", "getHashes()"),
   CompressionStream: ['new CompressionStream("gzip")'],
   DecompressionStream: ['new DecompressionStream("gzip")'],
   FinalizationRegistry: ["new FinalizationRegistry(() => {})"],

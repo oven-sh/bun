@@ -6,25 +6,24 @@ use bun_boringssl_sys::{
 use bun_core::SensitiveBytes;
 
 use super::error::{PRIVATE_KEY_REQUIRED, PUBLIC_KEY_REQUIRED, ensure};
-use super::jwk::export_jwk;
-use super::{CryptoKey, Error, ErrorKind, KeyClass, KeyFormat, Result};
+use super::json_web_key::export_jwk;
+use super::{Cause, CryptoKey, Error, ErrorKind, KeyClass, KeyFormat, Result};
 use crate::jwk::Members;
-use crate::key::{self, Key};
+use crate::key::{self, KeyObjectData};
 
 pub enum ExportedKey<'k> {
     Bytes(SensitiveBytes),
-    /// Alphabetical.
     Jwk(Members<'k>),
 }
 
-/// Includes the uncompressed public key.
-pub fn export_pkcs8(key: &EVP_PKEY) -> Option<OpensslBytes> {
-    let Some(ec) = key.ec_key() else {
-        return key.to_pkcs8_der();
+/// The public key is uncompressed.
+pub fn to_pkcs8_der_with_public_key(key: &EVP_PKEY) -> Option<OpensslBytes> {
+    let Some(ec_key) = key.ec_key() else {
+        return key.marshal_pkcs8();
     };
-    let mut copy = ec.try_clone()?;
-    copy.reset_encoding();
-    OwnedEvpPkey::from_ec_key(copy)?.to_pkcs8_der()
+    let mut copy = ec_key.try_clone()?;
+    copy.include_uncompressed_public_key();
+    OwnedEvpPkey::from_ec_key(copy)?.marshal_pkcs8()
 }
 
 pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>> {
@@ -42,25 +41,28 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>>
     if !matches!(
         format,
         KeyFormat::RawPublic | KeyFormat::RawPrivate | KeyFormat::RawSeed
-    ) && (key.key.as_asymmetric()).is_some_and(|it| it.rsa().is_some() && it.size() == 0)
+    ) && (key.handle.as_asymmetric()).is_some_and(|it| it.rsa().is_some() && it.size() == 0)
     {
         return Err(Error::operation_failed());
     }
     let _clear = ClearErrorOnReturn::new();
     let copy = |bytes: &[u8]| SensitiveBytes::try_copy(bytes).ok();
-    let bytes = match (format, class, &key.key) {
+    let bytes = match (format, class, &key.handle) {
         (KeyFormat::Jwk, ..) => {
             return export_jwk(key)
                 .map(ExportedKey::Jwk)
                 .ok_or_else(Error::operation_failed);
         }
-        (KeyFormat::RawSecret, _, Key::Secret(secret))
-        | (KeyFormat::Raw, KeyClass::Aes | KeyClass::Hmac, Key::Secret(secret)) => copy(secret),
-        (KeyFormat::Spki, _, Key::Public(_) | Key::Private(_)) => {
-            (key.require_public(PUBLIC_KEY_REQUIRED)?.to_spki_der()).and_then(|it| copy(&it))
+        (KeyFormat::RawSecret, _, KeyObjectData::Secret(secret))
+        | (KeyFormat::Raw, KeyClass::Aes | KeyClass::Hmac, KeyObjectData::Secret(secret)) => {
+            copy(secret)
         }
-        (KeyFormat::Pkcs8, _, Key::Public(_) | Key::Private(_)) => {
-            export_pkcs8(key.require_private(PRIVATE_KEY_REQUIRED)?).and_then(|it| copy(&it))
+        (KeyFormat::Spki, _, KeyObjectData::Public(_) | KeyObjectData::Private(_)) => {
+            (key.require_public(PUBLIC_KEY_REQUIRED)?.marshal_spki()).and_then(|it| copy(&it))
+        }
+        (KeyFormat::Pkcs8, _, KeyObjectData::Public(_) | KeyObjectData::Private(_)) => {
+            to_pkcs8_der_with_public_key(key.require_private(PRIVATE_KEY_REQUIRED)?)
+                .and_then(|it| copy(&it))
         }
         (KeyFormat::Raw | KeyFormat::RawPublic, KeyClass::Ec | KeyClass::Okp(_), _)
         | (KeyFormat::RawPublic, KeyClass::Akp(_), _) => {
@@ -80,6 +82,7 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>>
             )));
         }
     };
-    let failed = || Error::from_error_queue("Failed to encode key");
+    let failed =
+        || Error::operation_failed_with(Cause::capture_openssl_error("Failed to encode key"));
     bytes.map(ExportedKey::Bytes).ok_or_else(failed)
 }

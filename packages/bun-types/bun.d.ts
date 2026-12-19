@@ -7619,6 +7619,10 @@ declare module "bun" {
     resolve(path: string, options: PluginResolveOptions): Promise<Required<OnResolveResult>>;
     /**
      * The config object passed to `Bun.build` as is. Can be mutated.
+     *
+     * For a plugin of `[serve.static]` in `bunfig.toml`, `Bun.serve` makes this object. It has the
+     * `define` table of `[serve.static]`, and `define` is the only field that `Bun.serve` reads
+     * after `setup()`.
      */
     config: BuildConfig & { plugins: BunPlugin[] };
 

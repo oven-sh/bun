@@ -233,7 +233,29 @@ impl DevServer {
     ) {
         self.plugins = Some(Plugins::Borrowed(plugins));
         self.plugin_state = PluginState::Loaded;
+        self.apply_plugin_define();
         self.start_next_bundle_if_present();
+    }
+
+    /// Overlays what the plugins of the server set in `build.config.define` on the defines of
+    /// every graph, as `ServerConfig` does for `[serve.static] define`. The workers of a bundle
+    /// take the tables when it starts, so this runs before the first bundle.
+    pub(super) fn apply_plugin_define(&mut self) {
+        use bun_bundler::defines::{insert_define, parse_define_expr};
+
+        debug_assert!(self.current_bundle.is_none());
+        let Some(server) = self.server else { return };
+        let define = server.plugin_define();
+        bun_core::scoped_log!(DevServer, "apply {} plugin define(s)", define.len());
+        for transpiler in self.transpilers_mut() {
+            let (log, arena) = (transpiler.log(), transpiler.arena);
+            for (key, value) in define {
+                // `ServePlugins` failed the load of the plugins for what does not parse.
+                if let Ok(data) = parse_define_expr(value, log, arena) {
+                    insert_define(&mut transpiler.options.define, key, data, log);
+                }
+            }
+        }
     }
 
     pub(crate) fn on_plugins_rejected(&mut self) {

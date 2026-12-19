@@ -416,6 +416,11 @@ impl Route {
                 }
             }
         }
+        for (k, v) in server.plugin_define() {
+            if is_development || !bun_bundler::defines::is_node_env_key(k) {
+                config.define.put(k, v);
+            }
+        }
 
         // `--tsconfig-override` wins over these on the server, and a page doesn't read it.
         if let Some(jsx) = &args.jsx

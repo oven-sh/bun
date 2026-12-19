@@ -35,3 +35,9 @@ globalThis.noDFG = jsc.noFTL;
 
 // drainMicrotasks: runs the jobs of settled promises before it returns.
 globalThis.drainMicrotasks = jsc.drainMicrotasks;
+
+// is8BitString: whether the characters of a string are 8-bit, as in the jsc shell. A fixture asks `typeof` first:
+// a release build has bun:internal-for-testing only in the environment of the tests.
+try {
+  globalThis.is8BitString = require("bun:internal-for-testing").jscInternals.isLatin1String;
+} catch {}

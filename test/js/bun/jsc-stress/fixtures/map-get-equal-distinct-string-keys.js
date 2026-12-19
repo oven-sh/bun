@@ -163,7 +163,9 @@ const rounds = Math.max(20, testLoopCount / 50);
 for (let i = 0; i < rounds; ++i)
     check(map, set);
 
-// Two strings with the same hash in one chain, stored in both orders.
+// Two strings with the same hash in one chain, stored in both orders. A script cannot read the hash of a string, so
+// nothing here tells if the two no longer have one hash. To check that they do: without the comparison of the last
+// word in AssemblyHelpers::compareCharactersOfStringImpls(), this part fails in a run with FTL.
 for (const [first, second] of [['key-1655', 'key-3647'], ['key-3647', 'key-1655']]) {
     const sameHash = new Map([[first, 1], [second, 2]]);
     const sameHashSet = new Set([first]);
@@ -208,7 +210,14 @@ for (const [first, second] of [['key-1655', 'key-3647'], ['key-3647', 'key-1655'
 
 // A stored key whose StringImpl has no hash yet. The compiler folds the hash of a constant key and does not store
 // it in the string, so the key must be stored first by compiled code, as a constant. Each of these functions has a
-// string of its own as that constant, and it runs with null in place of the map until it is compiled.
+// string of its own as that constant, and it runs with null in place of the map until it is compiled: a call with
+// a map before that would compute the hash in C++. DFG compares the map with null as a value of any type, so the
+// first call with a map stays in the compiled code.
+//
+// A script cannot tell if a string has a hash. To check that these keys have none: without one of the comparisons
+// in compareCharactersOfStringImpls(), this part fails in a run with --useFTLJIT=0. A key that differs from the
+// stored one gets to a comparison of characters only if the hash of the stored one is not there to tell them apart.
+// (A string of one 8-bit character is a shared string, which has its hash.)
 function setInMap(map, key, value) {
     if (map === null)
         return;

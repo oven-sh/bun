@@ -249,5 +249,25 @@ const CASES = {
   expectation: () => served(new Response("a"), "GET / HTTP/1.1\r\nExpect: x"),
   laterVersion: () => served(new Response("a"), "GET / HTTP/1.2"),
   resetContent: () => served(new Response("a", { status: 205 })),
+  async compressedAgain() {
+    const first = new Response("abc", { status: 201 });
+    const second = new Response(first.body.pipeThrough(new CompressionStream("gzip")), first);
+    log(second.status, Bun.gunzipSync(await second.bytes()).length);
+  },
+  async copiedAfterUse() {
+    const request = new Request("http://a.test/", { method: "POST", body: ReadableStream.from([Buffer.from("abc")]) });
+    Bun.inspect(request);
+    log(await request.text());
+    await outcome(() => new Request(request).text());
+    log(request.bodyUsed, request.body.locked);
+  },
+  async clonedOnBothSides() {
+    const request = new Request("http://a.test/", { method: "POST", body: ReadableStream.from([Buffer.from("abc")]) });
+    log(await new Request(request, { method: "PROPFIND" }).text(), await outcome(() => request.text()));
+    const response = await fetch(await answering(() => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na"));
+    Bun.inspect(response);
+    for (const copy of [response.clone(), response.clone()]) log(copy.url === response.url, await copy.text());
+    log(await outcome(() => Bun.write("a", response)), response.bodyUsed, await outcome(() => response.clone()));
+  },
 };
 process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

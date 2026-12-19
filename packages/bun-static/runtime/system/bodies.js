@@ -109,6 +109,8 @@ const noteDecoded = (bytes, { source }) => (
 const alreadyUsed = message => codedTypeError("ERR_BODY_ALREADY_USED", message);
 class Body {
   isTaken = false;
+  /** The engine's version of the message has the same stream. */
+  isShared = false;
   /** The content is a string or bytes. Once there is a stream, that has it. */
   constructor(content, type, stream) {
     [this.content, this.type, this.stream] = [content, type, stream];
@@ -146,6 +148,7 @@ class Body {
   }
   async consume(convert) {
     if (this.isUsed) throw alreadyUsed("Body already used");
+    if (this.isShared && this.isUsable) this.isShared = false;
     return convert(this.stream ? await require("./readable").chunksOf(this.source, true) : [this.take()]);
   }
   clone() {
@@ -185,18 +188,28 @@ function headersFor(fields, { type }) {
 function makeReal(o, state, make) {
   const { headers, body } = state;
   const fields = fieldsIn(headers);
-  const pairs = fields && (state.status && body.isUsable ? body.describedBy(pairsOf(fields)) : pairsOf(fields));
-  const real = make(body.isUsable ? (body.stream ?? body.content) : "", pairs ?? headers);
-  if (!body.isUsable) real.text();
+  // A reader of the engine only locks the stream here once it reads.
+  const isUsable = body.isUsable && !body.stream?.locked;
+  const pairs = fields && (state.status && isUsable ? body.describedBy(pairsOf(fields)) : pairsOf(fields));
+  const real = make(isUsable ? (body.stream ?? body.content) : "", pairs ?? headers);
+  if (!isUsable) real.text();
   // Reading the headers of the engine's object is not free of effects, so that waits for their next use.
   if (fields && state.hasLentHeaders)
     ($prelude.crossesAs(headers, () => real.headers), $prelude.engine("list", headers));
-  state.hasMoved = !body.stream;
+  [state.hasMoved, body.isShared] = [!body.stream, isUsable && !!body.stream];
   state.hasMovedHeaders = !state.hasLentHeaders;
   return withOwnProperties(real, o);
 }
+/** A clone leaves the original with another stream. Only the engine can give its version one. */
+const hasMoved = (o, state) =>
+  (state.hasMoved ||= state.body.isShared && $prelude.crossed(o).body !== state.body.stream);
+function cloneOfShared(o, body) {
+  const { sourceOf, streamOf } = require("./readable");
+  const source = sourceOf($prelude.crossed(o).clone().body);
+  return ((source.decoded = body.source.decoded), new Body(undefined, body.type, streamOf(source)));
+}
 function withBody(C, stateOf) {
-  const using = (o, f) => (stateOf(o).hasMoved ? IN_ENGINE : f(stateOf(o).body));
+  const using = (o, f) => (hasMoved(o, stateOf(o)) ? IN_ENGINE : f(stateOf(o).body));
   const consume = (o, convert) => using(o, body => body.consume(convert));
   const members = {
     arrayBuffer() {
@@ -223,10 +236,11 @@ function withBody(C, stateOf) {
     clone() {
       const state = stateOf(this);
       const fields = !state.hasMoved && !state.hasMovedHeaders ? fieldsIn(state.headers) : undefined;
-      if (state.hasMoved) return IN_ENGINE;
+      const { body } = state;
+      if (state.hasMoved && !body.isShared) return IN_ENGINE;
       const copy = new State(
         state,
-        state.body.clone(),
+        body.isShared && (hasMoved(this, state) || body.isUsable) ? cloneOfShared(this, body) : body.clone(),
         new Headers(fields?.copy() ?? [...this.headers].map(pair => [...pair])),
       );
       return new C(copy);

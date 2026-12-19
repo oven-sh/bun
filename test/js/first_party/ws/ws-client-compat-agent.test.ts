@@ -520,6 +520,13 @@ describe.each(implementations)("ws client connection options ($name)", ({ ws: im
       expect(client.ws.readyState).toBe(WebSocket.OPEN);
     });
 
+    test.skipIf(!isLinux)("agent.options.localAddress is honored", async () => {
+      await using peer = await createPeer();
+      using client = connect(peer.url, { agent: new http.Agent({ localAddress: "127.0.0.2" }) });
+      await nextEvent(client.ws, "open");
+      expect((await peer.connection()).socket.remoteAddress).toBe("127.0.0.2");
+    });
+
     const certRejected = ["error Error DEPTH_ZERO_SELF_SIGNED_CERT rs=2", abnormalClose];
     test.each([
       { label: "none", agent: {}, options: {}, events: certRejected },

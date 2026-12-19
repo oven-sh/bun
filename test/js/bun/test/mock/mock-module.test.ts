@@ -3791,6 +3791,16 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect([required.a, required.b]).toEqual(["mocked-again", "real-b"]);
           });
         `,
+        "1-again.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as dep from "./dep";
+          test("as for import, an export that the next mock.module() leaves out keeps what the last one gave it", () => {
+            mock.module("./dep", () => ({ a: "mocked-a", b: "mocked-b" }));
+            mock.module("./dep", () => ({ a: "mocked-again" }));
+            expect(require("./dep")).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["mocked-again", "mocked-b"]);
+          });
+        `,
         "2.test.ts": `
           import { expect, mock, test } from "bun:test";
           import * as dep from "./dep";
@@ -3838,7 +3848,7 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
           });
         `,
       },
-      7,
+      8,
       args,
     );
   });
@@ -3868,6 +3878,42 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
       ["--preload", "./preload.ts", ...args],
     );
   });
+
+  test.each(isolationFlags)(
+    "returns the module that a preload has mocked, until a reset undoes the patch %j",
+    async args => {
+      await expectFixturesToPass(
+        {
+          ...files,
+          "preload.ts": `
+          import { mock } from "bun:test";
+          import * as dep from "./dep";
+          globalThis.dep = dep;
+          mock.module("./dep", () => ({ a: "mocked-a" }));
+        `,
+          "1.test.ts": `
+          import { expect, jest, test } from "bun:test";
+          test("returns the preload's", () => {
+            expect(require("./dep")).toBe(dep);
+            expect([dep.a, dep.b]).toEqual(["mocked-a", "real-b"]);
+          });
+          test("returns what the factory returns after jest.resetModules()", () => {
+            jest.resetModules();
+            expect({ ...require("./dep") }).toEqual({ a: "mocked-a" });
+          });
+        `,
+          "2.test.ts": `
+          import { expect, test } from "bun:test";
+          test("the next file gets the mock", () => {
+            expect(require("./dep").a).toBe("mocked-a");
+          });
+        `,
+        },
+        3,
+        ["--preload", "./preload.ts", ...args],
+      );
+    },
+  );
 
   test.each(isolationFlags)("returns it after an async factory and after an unmock %j", async args => {
     await expectFixturesToPass(
@@ -3942,25 +3988,23 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect(require("./again")).toBe(exports);
           });
         `,
-        "reset.test.ts": `
-          import { expect, mock, test, vi } from "bun:test";
-          import * as dep from "./dep";
-          test("after vi.resetModules(), when the module is loaded as the mock", async () => {
-            const exports = { a: "mocked-a" };
-            mock.module("./dep", () => exports);
-            expect(require("./dep")).toBe(dep);
-            vi.resetModules();
-            expect(require("./dep")).toBe(exports);
-            expect({ ...(await import("./dep")) }).toEqual({ a: "mocked-a" });
-          });
-          test("after vi.resetModules() and an import(), which has loaded the module as the mock", async () => {
-            const exports = { a: "mocked-a" };
-            mock.module("./dep", () => exports);
-            vi.resetModules();
-            expect({ ...(await import("./dep")) }).toEqual({ a: "mocked-a" });
-            expect(require("./dep")).toBe(exports);
-          });
-        `,
+        ...Object.fromEntries(
+          ["vi", "jest"].map(name => [
+            `reset-${name}.test.ts`,
+            `
+              import { expect, mock, test, ${name} } from "bun:test";
+              import * as dep from "./dep";
+              test("after ${name}.resetModules(), when the module is loaded as the mock", async () => {
+                const exports = { a: "mocked-a" };
+                mock.module("./dep", () => exports);
+                expect(require("./dep")).toBe(dep);
+                ${name}.resetModules();
+                expect(require("./dep")).toBe(exports);
+                expect({ ...(await import("./dep")) }).toEqual({ a: "mocked-a" });
+              });
+            `,
+          ]),
+        ),
         "graph.test.ts": `
           import { expect, mock, test } from "bun:test";
           import * as dep from "./dep";
@@ -3970,6 +4014,28 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect(dep.a).toBe("mocked-a");
             using graph = new Bun.ModuleGraph();
             expect((await graph.import("./lazy.cjs")).lazy()).toBe(exports);
+          });
+          test("in a Bun.ModuleGraph, which has loaded an instance of its own", async () => {
+            using graph = new Bun.ModuleGraph();
+            const own = await graph.import("./own-instance");
+            await import("./own-instance");
+            const exports = { a: "mocked-a" };
+            mock.module("./own-instance", () => exports);
+            expect(own.a).toBe("real-a");
+            expect((await graph.import("./lazy-own-instance.cjs")).lazy()).toBe(exports);
+          });
+        `,
+        "own-instance.ts": dep,
+        "lazy-own-instance.cjs": `exports.lazy = () => require("./own-instance");`,
+        "function.ts": dep,
+        "function.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as ns from "./function";
+          test("of a factory that returns a function", () => {
+            const exports = Object.assign(() => "called", { a: "mocked-a" });
+            mock.module("./function", () => exports);
+            expect(ns.a).toBe("mocked-a");
+            expect(require("./function")).toBe(exports);
           });
         `,
         "throws.ts": `export const a = "real-a"; throw new Error("failed to evaluate");`,
@@ -4090,7 +4156,7 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
           });
         `,
       },
-      18,
+      20,
       args,
     );
   });

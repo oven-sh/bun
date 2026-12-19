@@ -10135,6 +10135,9 @@ bool requireReturnsPatchedESModule(Zig::GlobalObject* globalObject, JSC::JSModul
     // Until its own patch lands, a mock has the namespace object that the mock before it patched.
     if (!mock->patchedNamespace || mock->hasPendingPatch)
         return false;
+    // Cleared by a reset, which evicts the patched module. A preload gets that module back without the patch.
+    if (!mock->originalExports)
+        return false;
     // Null for a builtin and for a file of data such as JSON, whose records are of another kind: require() gets what the factory returned.
     auto* record = dynamicDowncast<JSC::JSModuleRecord>(mock->patchedNamespace->moduleRecord());
     // require() would run the body of any other record ahead of its turn and over the patch, or throw again what it threw.

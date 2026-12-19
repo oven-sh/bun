@@ -448,6 +448,9 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
 
     if (auto* mockedCommonJSModule = moduleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
         RELEASE_AND_RETURN(scope, mockedCommonJSModule->exportsObject());
+    // No namespace object can be called.
+    if (moduleMock && object->isCallable())
+        return object;
 
     auto esModuleValue = object->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
     RETURN_IF_EXCEPTION(scope, {});

@@ -1304,7 +1304,7 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     },
   });
 
-  // The client of the harness cannot take this update: it has the page itself, for which a browser loads again.
+  // Reads the socket itself. This update has the page, and the client of the harness exits when a page loads again.
   devTest("a saved module is in the update of the build that a request for a failed page starts", {
     files,
     async test(dev) {

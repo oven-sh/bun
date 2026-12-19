@@ -2507,6 +2507,32 @@ for (const [form, other] of Object.entries({
   });
 }
 
+// `outer-lib` hands on Gamma, and both barrels are parsed before the last file asks for it.
+devTest("barrel optimization: server: a name asked for through another barrel is there after a save", {
+  framework: minimalFramework,
+  files: {
+    ...barrelLib,
+    "node_modules/outer-lib/package.json": JSON.stringify({ name: "outer-lib", version: "1.0.0", sideEffects: false }),
+    "node_modules/outer-lib/index.js": `export { Own } from './own.js'; export { Gamma } from 'barrel-lib';`,
+    "node_modules/outer-lib/own.js": `export const Own = "OWN";`,
+    "alpha.ts": `import { Alpha } from 'barrel-lib'; export const alpha = Alpha;`,
+    "own.ts": `import { Own } from 'outer-lib'; export const own = Own;`,
+    ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`deep${i}.ts`, `export * from './deep${i + 1}';`])),
+    "deep8.ts": `import { Gamma } from 'outer-lib'; export const gamma = () => Gamma;`,
+    "routes/index.ts": `
+      import { alpha } from '../alpha';
+      import { own } from '../own';
+      import { gamma } from '../deep0';
+      export default () => Response.json([alpha, own, gamma()]);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(JSON.stringify(["ALPHA", "OWN", "GAMMA"]));
+    await dev.patch("alpha.ts", { find: "= Alpha", replace: `= "2" + Alpha` });
+    await dev.fetch("/").equals(JSON.stringify(["2ALPHA", "OWN", "GAMMA"]));
+  },
+});
+
 devTest("barrel optimization: export star target not deferred (#27521)", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

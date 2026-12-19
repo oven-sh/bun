@@ -1313,6 +1313,7 @@ class ChildProcess extends EventEmitter {
 
     const handle = this.#handle;
     const io = this.#stdioOptions[i];
+    if (!handle && io === "pipe" && this.#createBrokenPipe) return this.#createBrokenPipe(i);
     switch (i) {
       case 0: {
         switch (io) {
@@ -1430,8 +1431,9 @@ class ChildProcess extends EventEmitter {
   #stdioObject: (StdioStream | null | undefined)[] | undefined;
   #hasStdioFromBeforeSpawn = false;
   #stdioOptions;
-  // The process did not start, and its channel has yet to read EOF.
-  #hasBrokenChannel = false;
+  // For a process that did not start. The second is set until its channel disconnects.
+  #createBrokenPipe: ((i: number) => StdioStream) | undefined;
+  #serializationOfBrokenChannel: string | undefined;
 
   #createStdioObject() {
     const opts = this.#stdioOptions;
@@ -1482,7 +1484,7 @@ class ChildProcess extends EventEmitter {
   }
 
   get connected(): boolean {
-    return this.#handle?.connected ?? this.#hasBrokenChannel;
+    return this.#handle?.connected ?? this.#serializationOfBrokenChannel !== undefined;
   }
 
   get [kHandle]() {
@@ -1705,7 +1707,7 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
         } else {
-          this.#openPipesOfFailedSpawn(has_ipc);
+          this.#openPipesOfFailedSpawn(has_ipc ? serialization : undefined);
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
@@ -1732,68 +1734,88 @@ class ChildProcess extends EventEmitter {
 
   // Node keeps the pipes, whose other ends are closed: the next poll reads EOF, and they close after the immediates.
   // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L448-L546
-  #openPipesOfFailedSpawn(hasIpc: boolean) {
-    const reads: (() => void)[] = [];
-    let closes: (() => void)[] | undefined = [];
-
-    for (let i = 0; i < 3; i++) {
-      if (this.#stdioOptions[i] !== "pipe") continue;
-      const destroy = (error: Error | null, callback: (error: Error | null) => void) => {
-        const close = () => {
-          if (i > 0) this.#maybeClose();
-          (i === 0 ? this.#stdin : i === 1 ? this.#stdout : this.#stderr)!.emit("close", !!error);
-        };
-        callback(error);
-        if (closes) $arrayPush(closes, close);
-        else process.nextTick(close);
-      };
-      if (i === 0) {
-        const Writable = require("internal/streams/writable");
-        this.#stdin = new Writable({ emitClose: false, destroy, write: writeToBrokenPipe, final: noop });
-        continue;
-      }
-      const Readable = require("internal/streams/readable");
-      const stream = new Readable({ emitClose: false, destroy, read: noop });
-      if (i === 1) this.#stdout = stream;
-      else this.#stderr = stream;
-      this.#closesNeeded++;
-      $arrayPush(reads, () => {
-        if (stream.destroyed) return;
-        stream.push(null);
-        stream.read(0);
-      });
-    }
-    if (hasIpc) {
+  #openPipesOfFailedSpawn(serialization: string | undefined) {
+    const hasStdout = this.#stdioOptions[1] === "pipe";
+    const hasStderr = this.#stdioOptions[2] === "pipe";
+    if (!hasStdout && !hasStderr && !serialization) return;
+    if (hasStdout || hasStderr) this.#closesNeeded++;
+    if (serialization) {
       this.send = this.#send;
       this.disconnect = this.#disconnect;
       this.channel = new Control();
-      this.#hasBrokenChannel = true;
+      this.#serializationOfBrokenChannel = serialization;
       this.#closesNeeded++;
-      $arrayPush(reads, () => {
-        if (this.#hasBrokenChannel) this.#disconnect();
-        this.#maybeClose();
-      });
     }
-    if (reads.length === 0 && !this.#stdin) return;
+
+    const streams: any[] = [];
+    let lastAtEOF = 0;
+    let haveClosed = false;
+    this.#createBrokenPipe = i => {
+      let stream;
+      if (i === 0) {
+        const Writable = require("internal/streams/writable");
+        stream = new Writable({ emitClose: haveClosed, write: writeToBrokenPipe, final: noop });
+        if (this.exitCode !== null) stream.destroy();
+      } else {
+        const Readable = require("internal/streams/readable");
+        stream = new Readable({ emitClose: haveClosed, read: noop });
+        if (i <= lastAtEOF) {
+          stream._readableState.ended = stream._readableState.endEmitted = true;
+          stream.destroy();
+        } else if (this.exitCode !== null) {
+          stream.resume();
+        }
+      }
+      $arrayPush(streams, stream);
+      return stream;
+    };
 
     const { hooks } = asyncWrap;
     const resource = hooks?.initHandle({}, "PIPEWRAP");
     // A native immediate runs ahead of the immediates, or behind them all if one of them set it.
     const schedule = (callback: () => void) => setNativeImmediate(hooks?.bindCallback(resource!, callback) ?? callback);
-    const poll = () => {
-      setNativeImmediate(() => (isPollingFailedSpawn = true));
-      for (let i = 0; i < reads.length; i++) schedule(reads[i]);
-      setNativeImmediate(() => (isPollingFailedSpawn = false));
+
+    const readEOF = (i: 1 | 2) => {
+      lastAtEOF = i;
+      const stream = i === 1 ? this.#stdout : this.#stderr;
+      if (!stream || stream.destroyed) return;
+      stream.push(null);
+      stream.read(0);
     };
-    const closeLastFirst = () => {
-      for (let i = closes!.length - 1; i >= 0; i--) schedule(closes![i]);
-      closes = undefined;
+    const close = () => {
+      haveClosed = true;
+      for (let i = 0; i < streams.length; i++) {
+        const stream = streams[i];
+        schedule(() => {
+          if (stream.destroyed) stream.emit("close", !!stream.errored);
+          else stream._readableState.emitClose = true;
+        });
+      }
       if (hooks) setNativeImmediate(() => hooks.destroyResource(resource));
+      if (hasStdout || hasStderr) this.#maybeClose();
+    };
+    const poll = () => {
+      // What is destroyed by now may have closed before this poll in Node, so its listeners do not wait for the immediates.
+      let closesNow = (!hasStdout || this.#stdout?.destroyed) && (!hasStderr || this.#stderr?.destroyed);
+      for (let i = 0; i < streams.length; i++)
+        closesNow ||= streams[i].destroyed && streams[i].listenerCount("close") > 0;
+
+      setNativeImmediate(() => (isPollingFailedSpawn = true));
+      schedule(() => readEOF(1));
+      schedule(() => readEOF(2));
+      if (serialization) {
+        schedule(() => {
+          if (this.connected) this.#disconnect();
+          this.#maybeClose();
+        });
+      }
+      setNativeImmediate(() => (isPollingFailedSpawn = false));
+      if (closesNow) schedule(close);
+      else setImmediate(schedule, close);
     };
     // A listener that tries again at EOF must let the event loop turn.
-    if (isPollingFailedSpawn) setImmediate(poll);
-    else poll();
-    setImmediate(() => setNativeImmediate(closeLastFirst));
+    if (isPollingFailedSpawn) setImmediate(schedule, poll);
+    else schedule(poll);
   }
 
   #emitIpcMessage(message, _, handle) {
@@ -1867,6 +1889,9 @@ class ChildProcess extends EventEmitter {
       if (typeof message === "function" || typeof message === "symbol" || typeof message === "bigint") {
         throw $ERR_INVALID_ARG_TYPE("message", ["string", "object", "number", "boolean"], message);
       }
+      if (handle && !isSocket && typeof handle.close !== "function") throw $ERR_INVALID_HANDLE_TYPE();
+      // For what it throws.
+      if (this.#serializationOfBrokenChannel === "json") JSON.stringify(message);
       if (isSocket && !options?.keepOpen) handle.destroy();
       process.nextTick(onSent, brokenPipeError());
       return true;
@@ -1895,7 +1920,7 @@ class ChildProcess extends EventEmitter {
     if (this.#handle) {
       this.#handle.disconnect();
     } else {
-      this.#hasBrokenChannel = false;
+      this.#serializationOfBrokenChannel = undefined;
       process.nextTick(() => this.emit("disconnect"));
     }
     this.channel = null;

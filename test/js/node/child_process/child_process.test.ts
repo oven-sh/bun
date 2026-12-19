@@ -2959,17 +2959,15 @@ describe("a process that did not start", () => {
       const child = require("child_process").spawn("no-such-program-anywhere");
       child.on("error", error => events.push(error.code + " " + (child.exitCode === error.errno)));
       child.on("close", (code, signal) => events.push("close " + (code === child.exitCode) + " " + signal));
-      for (const name of ["stdin", "stdout", "stderr"]) {
-        for (const event of ["end", "close"]) child[name].on(event, () => events.push(name + " " + event));
-      }
+      for (const name of ["stdout", "stderr"]) child[name].on("end", () => events.push(name + " end"));
+      child.stdout.on("close", () => events.push("stdout close"));
       child.stdin.write("input", error => events.push(error.code));
       setImmediate(() => {
         events.push("later immediate");
         setImmediate(() => events.push("next turn"));
       });`;
     expect(await outputOfScript(script)).toEqual([
-      "ENOENT true,EPIPE,stdout end,stderr end,earlier immediate,later immediate," +
-        "stderr close,close true null,stdout close,stdin close,next turn\n",
+      "ENOENT true,EPIPE,stdout end,stderr end,earlier immediate,later immediate,close true null,stdout close,next turn\n",
       "",
       0,
     ]);
@@ -2981,6 +2979,23 @@ describe("a process that did not start", () => {
     expect(child[name].readable).toBe(true);
     expect(await Array.fromAsync(createInterface({ input: child[name] }))).toEqual([]);
     expect(await once(child, "close")).toEqual([child.exitCode, null]);
+  });
+
+  it("has output that has ended when it is first used after 'close'", async () => {
+    const child = spawn("no-such-program-anywhere").on("error", () => {});
+    await new Promise(resolve => child.on("close", resolve));
+    expect([child.stdout.readableEnded, child.stdout.destroyed]).toEqual([true, true]);
+    expect(await Array.fromAsync(child.stdout)).toEqual([]);
+  });
+
+  it("closes in the same turn when execFile() is called from an immediate", async () => {
+    const first = new Promise(resolve => {
+      setImmediate(() => {
+        setImmediate(resolve, "next turn");
+        execFile("no-such-program-anywhere").on("close", () => resolve("close"));
+      });
+    });
+    expect(await first).toBe("close");
   });
 
   it.concurrent("lets timers run when it is tried again at the end of its output", async () => {

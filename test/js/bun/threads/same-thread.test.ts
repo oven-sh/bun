@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "same-thread-fixture.js");
@@ -354,7 +354,15 @@ describe.skipIf(!isLinux)("Threads that await for good", () => {
     ],
     ["with a timeout", leave("AbortSignal.timeout(1e6)"), 0],
     ["beside a blocked one", `new Thread(() => Atomics.wait({ word: 0 }, "word", 0)); ${leave("0")}`, 30],
-  ])("leave their native threads to the next file under --isolate, %s", async (_, body, terminated) => {
+    [
+      // The joiner tends to take the core from a Thread that has been computing, before its carrier is idle.
+      "as does one that has just ended, on one core",
+      `new Thread(() => Atomics.wait({ word: 0 }, "word", 0));
+      await Bun.sleep(10);
+      new Thread(() => { for (const end = performance.now() + 10; performance.now() < end; ); }).join();`,
+      30,
+    ],
+  ])("leave their native threads to the next file under --isolate, %s", async (name, body, terminated) => {
     const source = `test("awaits", async () => {
       ${body}
       console.log("tasks", require("node:fs").readdirSync("/proc/self/task").length);
@@ -364,7 +372,12 @@ describe.skipIf(!isLinux)("Threads that await for good", () => {
       Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`${i}.test.js`, source])),
     );
     const env = { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_numberOfGCMarkers: "1", UV_THREADPOOL_SIZE: "2" };
-    const { stdout, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--isolate", String(dir)], env);
+    const cmd = [bunExe(), "test", "--useJSThreads", "--isolate", String(dir)];
+    if (name.endsWith("on one core") && Bun.which("taskset")) {
+      const [, core] = /Cpus_allowed_list:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"))!;
+      cmd.unshift("taskset", "-c", core);
+    }
+    const { stdout, exitCode } = await run(cmd, env);
     const counts = stdout.match(/(?<=tasks )\d+/g)!.map(Number);
     expect(counts[39] - counts[9]).toBeLessThan(terminated + 15);
     expect(exitCode).toBe(0);

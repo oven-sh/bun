@@ -50,6 +50,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__isStillAwaiting(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitWhileDormant(vm: &VM, work: UnrefedWork, wait: extern "C" fn());
     safe fn Bun__JSThreads__endDormant(vm: &VM);
+    safe fn Bun__JSThreads__letCarriersBecomeIdle(vm: &VM);
     safe fn Bun__JSThreads__hasTurnToEnd(vm: &VM) -> bool;
     safe fn Bun__JSThreads__judgeDeferredErrors(vm: &VM, runs_reactions: bool) -> bool;
     safe fn Bun__JSThreads__takeOverdueErrors(global: &JSGlobalObject, is_exit: bool) -> JSValue;
@@ -549,6 +550,7 @@ impl VirtualMachine {
             let errors = self.unhandled_error_counter.get();
             Bun__JSThreads__endDormant(self.jsc_vm());
             super::alarms::cancel_all(self);
+            Bun__JSThreads__letCarriersBecomeIdle(self.jsc_vm());
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
             Bun__JSThreads__warnOfDeferredErrors(self.jsc_vm(), true);
             // A Thread can have ended by itself meanwhile.

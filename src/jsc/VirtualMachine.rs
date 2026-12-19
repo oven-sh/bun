@@ -3627,6 +3627,7 @@ fn normalize_source(source: &[u8]) -> &[u8] {
 // `JSGlobalObject` / `VM` are opaque `UnsafeCell`-backed ZST handles, so
 // `&T` is ABI-identical to a non-null `T*`.
 unsafe extern "C" {
+    safe fn Bun__pathAndQueryOfFileURL(input: &bun_core::String) -> bun_core::String;
     safe fn Bun__promises__isErrorLike(global: &JSGlobalObject, reason: JSValue) -> bool;
     safe fn Bun__promises__emitUnhandledRejectionWarning(
         global: &JSGlobalObject,
@@ -7171,7 +7172,7 @@ fn run_on_resolve(
     let key = if !user_namespace.eq_ascii(b"file") {
         bun_core::String::create_format(format_args!("{}:{}", user_namespace, file_path))
     } else if file_path.starts_with_ascii(b"file://") {
-        let path = bun_url::path_from_file_url(&file_path);
+        let path = Bun__pathAndQueryOfFileURL(&file_path);
         if path.is_dead() { file_path } else { path }
     } else {
         file_path

@@ -9817,6 +9817,15 @@ extern "C" BunString Bun__resolveVirtualModule(Zig::GlobalObject* globalObject, 
     return { BunStringTag::Dead };
 }
 
+extern "C" BunString Bun__pathAndQueryOfFileURL(const BunString* input)
+{
+    auto url = WTF::URL(input->toWTFString());
+    if (!url.isValid() || url.isEmpty())
+        return { BunStringTag::Dead };
+
+    return Bun::toStringRef(Bun::pathAndQueryOfFileURL(url)).leak();
+}
+
 extern "C" bool Bun__hasOnLoad(Zig::GlobalObject* globalObject, const BunString* namespaceString, const BunString* path)
 {
     auto* group = globalObject->onLoadPlugins.group(namespaceString ? namespaceString->toWTFString(BunString::ZeroCopy) : String());

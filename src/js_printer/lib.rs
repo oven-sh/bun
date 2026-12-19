@@ -5965,6 +5965,17 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// A function statement without a name is one that the parser removed.
+        #[cold]
+        #[inline(never)]
+        fn expect_removed_function(func: &G::Fn) {
+            if !func.flags.contains(G::FnFlags::IsRemoved) {
+                Output::panic(format_args!(
+                    "Internal error: expected func to have a name ref"
+                ));
+            }
+        }
+
         pub(crate) fn print_stmt(&mut self, stmt: Stmt) {
             if !self.stack_check.is_safe_to_recurse() {
                 self.stack_overflowed = true;
@@ -5990,14 +6001,13 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 StmtData::SFunction(s) => {
+                    let Some(name) = s.func.name.as_ref() else {
+                        // As if the statement were not in the list: `prev_stmt_tag` stays.
+                        return Self::expect_removed_function(&s.func);
+                    };
                     self.print_no_side_effects_comment_line(&s.func);
                     self.print_indent();
                     self.print_space_before_identifier();
-                    let name = s.func.name.as_ref().unwrap_or_else(|| {
-                        Output::panic(format_args!(
-                            "Internal error: expected func to have a name ref"
-                        ))
-                    });
                     let name_ref = name.ref_;
 
                     // `stmt.loc` is what follows `export`.

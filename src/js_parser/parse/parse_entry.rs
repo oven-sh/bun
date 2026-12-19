@@ -2197,6 +2197,10 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
         }
 
+        if !p.kept_overwritten_block_functions.is_empty() {
+            p.settle_overwritten_block_functions(wrap_mode);
+        }
+
         if reject_import_statements {
             p.reject_eager_import_meta_globs();
         }

@@ -892,6 +892,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ));
         } else if !mark_as_dead {
             if remove_overwritten {
+                p.keep_overwritten_block_function(stmts, *stmt, data);
                 return;
             }
 

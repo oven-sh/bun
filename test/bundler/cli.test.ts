@@ -2126,6 +2126,18 @@ export default {
     expect(output()).toContain('"second hello from loader"');
   });
 
+  test.each([
+    ["a module that is not there", "./not-there.ts"],
+    ["a package that is not installed", "not-installed-plugin"],
+  ])("--watch: %s ends the build, because no change to a watched file can follow", async (_, name) => {
+    using dir = tempDir("build-cli-plugins", project);
+    const args = ["--watch", "--no-clear-screen", "--plugin", name, "entry.ts", "--outdir", "out"];
+    const { stdout, stderr, exitCode } = await build(String(dir), ...args);
+    expect(stdout).toBe("");
+    expect(stderr).toStartWith(ofFlag);
+    expect(exitCode).toBe(1);
+  });
+
   // The plugin says when it is imported.
   const imported = { ...project, "index.html": page, "plugin.ts": `${tell}tell("imported");\n${plugin}` };
 

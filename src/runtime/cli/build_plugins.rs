@@ -39,7 +39,10 @@ pub(crate) struct BuildPlugins {
 }
 
 /// The plugins did not load. Their thread has printed why.
-pub(crate) struct NotLoaded;
+pub(crate) struct NotLoaded {
+    /// A module of a plugin is in the watcher of `bun build --watch`, so a change to it can start the next build.
+    pub(crate) is_watched: bool,
+}
 
 /// The command line runs one build, so it has no turn to give up while it waits.
 struct NoTurn;
@@ -130,21 +133,18 @@ impl BuildPlugins {
                         (error,),
                     );
                     Output::flush();
-                    let _ = started.send(None);
-                    // `watcher` stops when it is dropped, and `bun build --watch` waits for it.
-                    let _watcher = watcher;
-                    sleep_forever()
+                    let _ = started.send(Err(NotLoaded { is_watched: false }));
                 }
             },
         );
         if thread.is_err() {
             Output::err_generic("Could not start a thread for the bundler plugins", ());
-            return Err(NotLoaded);
+            return Err(NotLoaded { is_watched: false });
         }
 
-        let Ok(Some(started)) = has_started.recv() else {
-            return Err(NotLoaded);
-        };
+        let started = has_started
+            .recv()
+            .unwrap_or(Err(NotLoaded { is_watched: false }))?;
         Ok(Some(BuildPlugins {
             plugin: started.plugin,
             context: started.context,
@@ -203,7 +203,7 @@ fn sleep_forever() -> ! {
 fn serve(
     vm: &'static VirtualMachine,
     inputs: &Inputs,
-    started: &SyncSender<Option<Started>>,
+    started: &SyncSender<Result<Started, NotLoaded>>,
     asks: &Receiver<()>,
     answers: &SyncSender<bool>,
 ) -> ! {
@@ -212,12 +212,14 @@ fn serve(
         print_which_list(inputs);
         vm.run_error_handler(error, None);
         Output::flush();
-        let _ = started.send(None);
+        let watcher = vm.bun_watcher.get().as_ref();
+        let is_watched = watcher.is_some_and(|watcher| watcher.watches_files());
+        let _ = started.send(Err(NotLoaded { is_watched }));
         sleep_forever()
     }
     plugin.freeze_filters();
     Output::flush();
-    let _ = started.send(Some(Started {
+    let _ = started.send(Ok(Started {
         // SAFETY: this thread keeps `plugin` and never frees the VM.
         plugin: unsafe { JsPtr::new(plugin.as_non_null()) },
         context: vm.root_context().id(),

@@ -139,7 +139,7 @@ On the command line, these rules apply:
 - The plugins run on their own thread, so `Bun.isMainThread` is `false` inside a plugin. When the build ends, Bun does not run the `process.on("exit")` handlers of a plugin.
 - If a plugin throws an error that nothing catches, or leaves a promise rejection unhandled, Bun prints the error and the command exits with code 1.
 - With `--compile --target`, a plugin module still sees the `process.platform` and `process.arch` of the machine that builds.
-- With `--watch`, Bun builds again when a plugin module changes. If the plugins do not load, Bun waits for the next change.
+- With `--watch`, Bun builds again when a plugin module changes. If a plugin module fails after Bun loads it, Bun waits for the next change. If Bun finds no plugin module to load, it exits with code 1.
 - When the bundle goes to stdout, anything that a plugin writes to stdout is mixed into it. Write to stderr, or pass `--outdir` or `--outfile`.
 - Bun expands a `*` in an entry point before it asks the plugins, so `onResolve` receives each file and not the pattern.
 - `bun build --no-bundle` and `bun build --app` do not load these plugins. `--plugin` with either flag is an error.

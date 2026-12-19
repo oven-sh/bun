@@ -755,7 +755,9 @@ impl BuildCommand {
                 let jsc = Default::default();
                 plugins =
                     BuildPlugins::start(ctx, this_transpiler, jsc, builds_pages, &mut watcher)
-                        .unwrap_or_else(|_| exit_or_watch(1, is_watch));
+                        .unwrap_or_else(|not_loaded| {
+                            exit_or_watch(1, is_watch && not_loaded.is_watched)
+                        });
             }
             _watcher = watcher;
 

@@ -735,6 +735,21 @@ const cases = {
     same([...heard].sort(), ["again", "any", "listener", "pipeTo", "request"]);
   },
 
+  async "a signal is let go once another thread's any() has stopped following it"() {
+    const shutdown = new AbortController();
+    const followBriefly = signal => {
+      const own = new AbortController();
+      const dependent = AbortSignal.any([signal, own.signal]);
+      own.abort();
+      assert(dependent.aborted);
+    };
+    for (let i = 0; i < 150; i++) await new Thread(followBriefly, AbortSignal.any([shutdown.signal])).asyncJoin();
+    const count = countSignals();
+    assert(count < 100, String(count));
+    // Without a source that can still abort them, the signals would go anyway.
+    shutdown.abort();
+  },
+
   async "a collection does not lose another thread's abort of what only any() or a Response follows"() {
     using server = Bun.serve({ port: 0, fetch: () => new Response("body") });
     const controllers = Array.from({ length: 20 }, () => new AbortController());
@@ -750,8 +765,8 @@ const cases = {
     // A new signal makes this thread read of the aborts, and until then that news keeps the signals.
     AbortSignal.abort().onabort = null;
     countSignals();
-    while (!caughtUp.aborted) await sleep(1);
-    assert(last.signal.aborted);
+    for (const end = Date.now() + 20_000; !caughtUp.aborted && Date.now() < end;) await sleep(1);
+    same([last.signal.aborted, caughtUp.aborted], [true, true]);
     same([...new Set(dependents.map(it => it.aborted))], [true]);
     same([...new Set(await Promise.all(responses.map(textOrError)))], ["AbortError"]);
   },
@@ -766,8 +781,8 @@ const cases = {
       const responses = await Promise.all(signals.splice(0).map(signal => fetch(url, { signal })));
       const caughtUp = AbortSignal.any([last.signal]);
       fetched.open();
-      while (!caughtUp.aborted) await sleep(1);
-      assert(last.signal.aborted);
+      for (const end = Date.now() + 20_000; !caughtUp.aborted && Date.now() < end;) await sleep(1);
+      same([last.signal.aborted, caughtUp.aborted], [true, true]);
       return Promise.all(responses.map(textOrError));
     });
     await Promise.race([fetched.opened(), results]);

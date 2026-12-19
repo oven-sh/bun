@@ -1185,7 +1185,6 @@ fn fetch_impl(
                         remain: (blob_offset + original_size) as usize,
                         offset: blob_offset as usize,
                         content_size: original_size.min(stat_size) as usize,
-                        has_room: false,
                     };
 
                     let stat_size_usize = stat_size as usize;

@@ -183,17 +183,9 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
     "Bun.readableStreamToText()": async stream => (await Bun.readableStreamToText(stream)).length,
     "new Response()": async stream => (await new Response(stream).bytes()).length,
   };
-  const parts: Record<string, (file: Bun.BunFile) => { part: Blob; size: number }> = {
-    "a whole file": file => ({ size: file.size, part: file }),
-    "slice(10) of a file whose size was asked for": file => ({ size: file.size - 10, part: file.slice(10) }),
-    "slice(10) whose own size was asked for": file => {
-      const part = file.slice(10);
-      return { size: part.size, part };
-    },
-    "slice(10, 2 ** 40) whose own size was asked for": file => {
-      const part = file.slice(10, 2 ** 40);
-      return { size: part.size, part };
-    },
+  const parts: Record<string, (file: Bun.BunFile) => Blob> = {
+    "a whole file": file => file,
+    "slice(10)": file => file.slice(10),
   };
 
   describe.each(Object.keys(parts))("%s", name => {
@@ -204,8 +196,8 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       for (const [reader, read] of Object.entries(readers)) {
         writeFileSync(path, Buffer.alloc(3000, "a"));
         const file = Bun.file(path);
-        const { part, size } = parts[name](file);
-        expect(size).toBe(name === "a whole file" ? 3000 : 2990);
+        expect(file.size).toBe(3000);
+        const part = parts[name](file);
         appendFileSync(path, Buffer.alloc(3000, "b"));
         const stream = streams[kind](part);
         appendFileSync(path, Buffer.alloc(3000, "c"));
@@ -220,8 +212,8 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       const path = join(String(dir), "source");
       writeFileSync(path, Buffer.alloc(mebibyte, "a"));
       const file = Bun.file(path);
-      const { part, size } = parts[name](file);
-      const headers = { "Content-Length": String(size) };
+      const headers = { "Content-Length": String(file.size - (name === "a whole file" ? 0 : 10)) };
+      const part = parts[name](file);
       const grow = () => appendFileSync(path, Buffer.alloc(mebibyte, "b"));
       const received = Promise.withResolvers<number>();
       if (sender === "Bun.serve()") {
@@ -286,7 +278,7 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
     expect(Buffer.concat(await Array.fromAsync(file.stream())).toString()).toBe("written later");
   });
 
-  it("but text() and bytes() of a slice read what there is now", async () => {
+  it("but a slice whose own size was asked for is read as it is now", async () => {
     using dir = tempDir("bun-file-slice-now", { source: "0123456789" });
     const path = join(String(dir), "source");
     const part = Bun.file(path).slice(3);
@@ -295,17 +287,8 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
     expect(await part.text()).toBe("3456789abc");
     expect((await part.bytes()).length).toBe(10);
     expect(await part.slice(2).text()).toBe("56789abc");
-    expect(await Bun.readableStreamToText(part.stream())).toBe("3456789");
+    expect(await new Response(new Response(part).body).text()).toBe("3456789abc");
     expect(part.size).toBe(10);
-    expect(await Bun.readableStreamToText(part.stream())).toBe("3456789abc");
-  });
-
-  it("but Bun.inspect() of a slice doesn't ask for its size", async () => {
-    using dir = tempDir("bun-file-slice-inspected", { source: "0123456789" });
-    const path = join(String(dir), "source");
-    const part = Bun.file(path).slice(3);
-    expect(Bun.inspect(part)).toContain("FileRef");
-    appendFileSync(path, "abc");
     expect(await Bun.readableStreamToText(part.stream())).toBe("3456789abc");
   });
 

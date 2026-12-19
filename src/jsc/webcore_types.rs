@@ -206,7 +206,7 @@ pub struct Blob {
     pub reported_estimated_size: Cell<usize>,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
-    /// What a slice of a file said when the program asked for its `size`, or `MAX_SIZE`. A stream of it ends there.
+    /// What the file had of a slice when it became a body whose stream was asked for, or `MAX_SIZE`. The stream ends there.
     pub asked_size: Cell<SizeType>,
     pub store: JsCell<Option<RefPtr<Store>>>,
     pub content_type: JsCell<BlobContentType>,

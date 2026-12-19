@@ -4505,19 +4505,13 @@ fn size_of_part(blob: &Blob) -> Option<f64> {
     if !blob.is_file_slice.get() {
         return None;
     }
-    let (offset, size) = part_of_file(blob);
+    let (offset, size) = (blob.offset.get(), blob.size.get());
     let available = match stat_file(blob.store()?.data.as_file()) {
         Ok(stat) => size_of_regular_file(&stat).map(|size| size.saturating_sub(offset)),
         Err(_) => Some(0),
     };
     Some(match available {
-        Some(available) => {
-            let size = size.min(available);
-            if !blob.ends_like_stream.get() {
-                (blob.asked_size).set(if size > 0 { size } else { MAX_SIZE });
-            }
-            size as f64
-        }
+        Some(available) => size.min(available) as f64,
         None if is_open_ended(blob) => f64::INFINITY,
         None => size as f64,
     })

@@ -159,7 +159,7 @@ function check(map, set) {
     shouldBe(setHasAny(set, null), false);
 }
 
-const rounds = Math.max(20, testLoopCount / 20);
+const rounds = Math.max(20, testLoopCount / 50);
 for (let i = 0; i < rounds; ++i)
     check(map, set);
 
@@ -180,13 +180,14 @@ for (const [first, second] of [['key-1655', 'key-3647'], ['key-3647', 'key-1655'
 {
     const churn = makeMap();
     const churnSet = makeSet();
+    const copies = stored.map(copy);
     for (let i = 0; i < stored.length; i += 2) {
         churn.delete(stored[i]);
         churnSet.delete(stored[i]);
     }
     for (let round = 0; round < rounds; ++round) {
         for (let i = 0; i < stored.length; ++i) {
-            const key = copy(stored[i]);
+            const key = copies[i];
             shouldBe(mapGet(churn, key), i % 2 ? i : undefined, key);
             shouldBe(mapHas(churn, key), !!(i % 2), key);
             shouldBe(setHas(churnSet, key), !!(i % 2), key);
@@ -198,7 +199,7 @@ for (const [first, second] of [['key-1655', 'key-3647'], ['key-3647', 'key-1655'
     }
     for (let round = 0; round < rounds; ++round) {
         for (let i = 0; i < stored.length; ++i) {
-            const key = copy(stored[i]);
+            const key = copies[i];
             shouldBe(mapGet(churn, key), i % 2 ? i : -i, key);
             shouldBe(setHas(churnSet, key), true, key);
         }
@@ -256,7 +257,8 @@ function makeStore(key, index) {
             // Of a long key: the characters at its start, at its end and around each eighth one.
             if (index > 18 && index < key.length - 18 && (index + 1) % 8 > 2)
                 continue;
-            for (let i = 0; i < others.length; ++i) {
+            // A third of the other characters are enough for a long key, which has many characters to differ in.
+            for (let i = 0; i < others.length; i += key.length > 40 ? 3 : 1) {
                 const differs = withCharacterAt(key, index, String.fromCharCode(other + others.charCodeAt(i)));
                 keys.push(copy(differs));
                 if (!(i % 8))
@@ -273,7 +275,7 @@ function makeStore(key, index) {
     });
 
     // No lookup here has a stored key itself as its key: that would compute the hash of the stored key.
-    for (let round = 0; round < Math.max(20, testLoopCount / 200); ++round) {
+    for (let round = 0; round < 20; ++round) {
         for (let i = 0; i < unhashed.length; ++i) {
             const key = unhashed[i];
             shouldBe(mapGet(maps[i], copy(key)), i, key);

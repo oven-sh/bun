@@ -467,6 +467,7 @@ impl Response {
             global: GlobalRef::new(global),
             context,
         });
+        listener.abort_handle.set_passive();
         // SAFETY: on the heap until it drops.
         unsafe { bun_jsc::AbortHandle::follow_owner(listener.as_ptr(), signal.ref_()) };
         let _ = this.abort_listener.set(listener);

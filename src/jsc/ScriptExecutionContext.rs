@@ -349,6 +349,8 @@ pub struct AbortHandle {
     seat: Cell<SeatId>,
     /// The owner calls no script when `signal` fires.
     aborts_silently: Cell<bool>,
+    /// The owner follows `signal` until it is collected, so a root for its sake could keep the owner itself alive.
+    is_passive: Cell<bool>,
 }
 
 /// The handles that follow an `AbortSignal`, oldest first. Each holds a ref on the signal, which owns this.
@@ -356,6 +358,8 @@ pub struct AbortHandle {
 pub(crate) struct AbortFollowers {
     head: Cell<*mut AbortHandle>,
     tail: Cell<*mut AbortHandle>,
+    /// How many are not passive.
+    active: Cell<u32>,
 }
 
 impl AbortFollowers {
@@ -364,12 +368,19 @@ impl AbortFollowers {
         self.head.get().is_null()
     }
 
+    pub(crate) fn has_active(&self) -> bool {
+        self.active.get() > 0
+    }
+
     /// # Safety
     /// `node` is as [`AbortHandle::arm`] takes it, is not linked, and holds what owns `self`.
     unsafe fn push(&self, node: *mut AbortHandle) {
         let tail = self.tail.replace(node);
         // SAFETY: fn contract, and a linked handle is live.
         unsafe {
+            if !(*node).is_passive.get() {
+                self.active.update(|it| it + 1);
+            }
             (*node).followers.set(self);
             (*node).prev_follower.set(tail);
             tail.as_ref().map_or(&self.head, |it| &it.next_follower)
@@ -378,6 +389,9 @@ impl AbortFollowers {
     }
 
     fn unlink(&self, handle: &AbortHandle) {
+        if !handle.is_passive.get() {
+            self.active.update(|it| it - 1);
+        }
         handle.followers.set(ptr::null());
         let (prev, next) = (handle.prev_follower.take(), handle.next_follower.take());
         // SAFETY: neighbours of a linked handle are linked, hence live.
@@ -432,6 +446,7 @@ impl AbortHandle {
             only_waits_to_be_closed: core::cell::Cell::new(false),
             seat: Cell::new(SeatId::FIRST),
             aborts_silently: Cell::new(false),
+            is_passive: Cell::new(false),
         };
         AbortHandleOf(handle, PhantomData)
     }
@@ -442,6 +457,11 @@ impl AbortHandle {
 
     pub fn set_aborts_silently(&self) {
         self.aborts_silently.set(true);
+    }
+
+    pub fn set_passive(&self) {
+        debug_assert!(self.followers.get().is_null());
+        self.is_passive.set(true);
     }
 
     #[inline]

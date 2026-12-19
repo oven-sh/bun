@@ -294,8 +294,10 @@ fn catch_up<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
 }
 
 impl AbortSignal {
-    fn is_followed(&self) -> bool {
+    /// An abort crosses threads through JS objects, so passive followers and dependents count too.
+    pub(super) fn is_followed(&self) -> bool {
         self.has_listener()
+            || !self.followers.is_empty()
             || self.pending.get() > 0
             || self.links.get().is_some_and(|links| {
                 !links.listeners_to_remove.borrow().is_empty()

@@ -52,6 +52,7 @@ function latch() {
 }
 
 const refusal = name => ({ name: "ConcurrentAccessError", message: `This ${name} belongs to another thread` });
+const textOrError = response => response.text().catch(error => error.name);
 const streamOf = text => new ReadableStream({ pull: it => (it.enqueue(Buffer.from(text)), it.close()) });
 
 const cases = {
@@ -732,6 +733,51 @@ const cases = {
     shutdown.abort();
     for (const end = Date.now() + 20_000; heard.size < 5 && Date.now() < end;) await sleep(1);
     same([...heard].sort(), ["again", "any", "listener", "pipeTo", "request"]);
+  },
+
+  async "a collection does not lose another thread's abort of what only any() or a Response follows"() {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("body") });
+    const controllers = Array.from({ length: 20 }, () => new AbortController());
+    const dependents = controllers.slice(0, 10).map(({ signal }) => AbortSignal.any([signal]));
+    const responses = await Promise.all(controllers.slice(10).map(({ signal }) => fetch(server.url, { signal })));
+    const last = new AbortController();
+    const caughtUp = AbortSignal.any([last.signal]);
+    await new Promise(setImmediate);
+    new Thread(() => {
+      while (controllers.length) controllers.pop().abort();
+      last.abort();
+    }).join();
+    // A new signal makes this thread read of the aborts, and until then that news keeps the signals.
+    AbortSignal.abort().onabort = null;
+    countSignals();
+    while (!caughtUp.aborted) await sleep(1);
+    assert(last.signal.aborted);
+    same([...new Set(dependents.map(it => it.aborted))], [true]);
+    same([...new Set(await Promise.all(responses.map(textOrError)))], ["AbortError"]);
+  },
+
+  async "a signal is kept for the Response of another thread"() {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("body") });
+    const url = server.url.href;
+    const shutdown = new AbortController();
+    const signals = Array.from({ length: 10 }, () => AbortSignal.any([shutdown.signal]));
+    const [fetched, last] = [latch(), new AbortController()];
+    const results = onThread(async () => {
+      const responses = await Promise.all(signals.splice(0).map(signal => fetch(url, { signal })));
+      const caughtUp = AbortSignal.any([last.signal]);
+      fetched.open();
+      while (!caughtUp.aborted) await sleep(1);
+      assert(last.signal.aborted);
+      return Promise.all(responses.map(textOrError));
+    });
+    await Promise.race([fetched.opened(), results]);
+    // The owner looks at which signals are still followed when it is told of others.
+    for (let i = 0; i < 50; i++)
+      await new Thread(signal => void (signal.onabort = () => {}), new AbortController().signal).asyncJoin();
+    countSignals();
+    shutdown.abort();
+    last.abort();
+    same([...new Set(await results)], ["AbortError"]);
   },
 
   async "a timeout fires after its thread has ended, which does not wait for it"() {

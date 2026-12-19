@@ -131,6 +131,8 @@ class Process : public WebCore::JSEventEmitter {
     WTF::Deque<HeldChannelValue> m_heldChannelMessages;
     bool m_holdsChannelEvents = false;
     bool m_heldDisconnect = false;
+    // Pairs that found no 'message' listener: a message and its handle, which is parsed because the parent's server asks about its sockets.
+    WTF::Deque<HeldChannelValue> m_pendingMessages;
 
     // process.stdout (0) and process.stderr (1) with the `write` each had when built, and the cached own slot.
     WriteBarrier<JSObject> m_stdioWriteStream[2];
@@ -215,6 +217,10 @@ public:
     bool m_isDisconnectingForParent = false;
     bool holdDisconnect() { return m_heldDisconnect = m_holdsChannelEvents; }
     void releaseChannelEvents();
+    bool deferMessage(JSValue message, JSValue handle);
+    bool emitPendingMessage();
+    void schedulePendingMessages();
+    void finishPendingMessages();
 
     void reallyExit(Zig::GlobalObject*, uint8_t exitCode);
 

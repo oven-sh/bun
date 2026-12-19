@@ -1193,6 +1193,9 @@ class ChildProcess extends EventEmitter {
   #isHandleClosed = false;
   #closesNeeded = 1;
   #closesGot = 0;
+  // Messages that wait for a 'message' listener.
+  #pendingMessages:
+    InstanceType<typeof import("internal/fifo").default<{ message: unknown; handle: unknown }>> | undefined;
 
   declare send?: (message, handle?, options?, callback?) => boolean;
   declare disconnect?: () => void;
@@ -1690,8 +1693,29 @@ class ChildProcess extends EventEmitter {
 
   #emitIpcMessage(message, _, handle) {
     if (handle) require("internal/socket_list").didReceive(this, handle);
+    if (isInternalIpcMessage(message)) return this.#emitMessage("internalMessage", message, handle);
+    if (this.#pendingMessages === undefined) {
+      if (this.listenerCount("message") > 0) return this.#emitMessage("message", message, handle);
+      this.#pendingMessages = $createFIFO() as any;
+      this.on("newListener", event => {
+        if (event === "message") process.nextTick(() => this.#emitPendingMessages());
+      });
+    }
+    this.#pendingMessages!.push({ message, handle });
+    this.#emitPendingMessages();
+  }
+
+  #emitPendingMessages() {
+    const pending = this.#pendingMessages;
+    while (pending?.isNotEmpty() && this.listenerCount("message") > 0) {
+      const { message, handle } = pending.shift()!;
+      this.#emitMessage("message", message, handle);
+    }
+  }
+
+  #emitMessage(event: string, message: unknown, handle: unknown) {
     try {
-      this.emit(isInternalIpcMessage(message) ? "internalMessage" : "message", message, handle);
+      this.emit(event, message, handle);
     } catch (err) {
       reportUncaughtException(err);
     }
@@ -1751,7 +1775,10 @@ class ChildProcess extends EventEmitter {
       return;
     }
     $assert(!this.connected);
-    process.nextTick(() => this.emit("disconnect"));
+    process.nextTick(() => {
+      this.#pendingMessages = undefined;
+      this.emit("disconnect");
+    });
     process.nextTick(() => this.#maybeClose());
   }
   #disconnect() {

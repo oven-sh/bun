@@ -5,6 +5,7 @@ import { fork } from "node:child_process";
 import { createSecretKey } from "node:crypto";
 import { once } from "node:events";
 import { symlinkSync } from "node:fs";
+import net from "node:net";
 
 test("child_process ipc", async () => {
   const output = await $`${bunExe()} ${import.meta.dir}/fixtures/ipc_fixture.js`.text();
@@ -170,4 +171,105 @@ test.concurrent("the error of process.send() goes to errorMonitor listeners firs
   const [stdout, [exitCode]] = await Promise.all([Array.fromAsync(child.stdout), once(child, "close")]);
   expect(stdout.join("")).toBe("monitor ERR_IPC_CHANNEL_CLOSED\nlistener ERR_IPC_CHANNEL_CLOSED\n");
   expect(exitCode).toBe(0);
+});
+
+describe.each(["json", "advanced"])("%s messages wait for a 'message' listener", serialization => {
+  // An internal message does not wait, so it tells that those before it have arrived.
+  const marker = { cmd: "NODE_MARKER" };
+
+  test.concurrent("in the parent", async () => {
+    using dir = tempDir("ipc-pending", {
+      "child.cjs": `
+        for (const message of [1, 2, ${JSON.stringify(marker)}]) process.send(message);
+        process.once("message", message => process.send(message));`,
+    });
+    const child = fork(`${dir}/child.cjs`, { env: bunEnv, serialization });
+    await once(child, "internalMessage");
+    const messages = [];
+    child.on("message", message => messages.push(message)).send(3);
+    const [exitCode] = await once(child, "close");
+    expect({ messages, exitCode }).toEqual({ messages: [1, 2, 3], exitCode: 0 });
+  });
+
+  test.concurrent.each([
+    ["child.cjs", "", [1, 2, 3]],
+    ["child.mjs", "", [1, 2, 3]],
+    ["once.cjs", `process.once("message", () => {});`, [2, 3]],
+  ])("in %s", async (file, first, expected) => {
+    using dir = tempDir("ipc-pending", {
+      [file]: `
+        ${first}
+        const messages = [];
+        process.on("disconnect", () => {});
+        process.once("internalMessage", () => {
+          process.on("message", message => {
+            messages.push(message);
+            if (message === 3) process.send(messages, () => process.disconnect());
+          });
+          process.send("listening");
+        });
+        process.send("ready");`,
+    });
+    const child = fork(`${dir}/${file}`, { env: bunEnv, serialization });
+    let messages;
+    child.on("message", message => {
+      if (message === "ready") for (const early of [1, 2, marker]) child.send(early);
+      else if (message === "listening") child.send(3);
+      else messages = message;
+    });
+    const [exitCode] = await once(child, "close");
+    expect({ messages, exitCode }).toEqual({ messages: expected, exitCode: 0 });
+  });
+
+  test.concurrent("until the channel closes", async () => {
+    using dir = tempDir("ipc-pending", {
+      "child.cjs": `
+        const take = code => (process.exitCode = code);
+        process.once("internalMessage", () => {
+          process.once("message", take);
+          process.send("listening");
+        });
+        process.on("disconnect", () => process.on("message", take));
+        process.send("ready");`,
+    });
+    const child = fork(`${dir}/child.cjs`, { env: bunEnv, serialization });
+    child.on("message", message => {
+      if (message === "ready") for (const early of [7, marker]) child.send(early);
+      else child.send(8, () => child.disconnect());
+    });
+    expect(await once(child, "exit")).toEqual([7, null]);
+  });
+
+  test.concurrent.each(["child.cjs", "child.mjs"])("while their sockets count for the server (%s)", async file => {
+    using dir = tempDir("ipc-pending", {
+      [file]: `
+        process.on("disconnect", () => {});
+        process.on("internalMessage", ({ cmd }) => {
+          if (cmd !== "NODE_MARKER") return;
+          process.on("message", (message, socket) => process.send([message, socket?.destroyed]));
+          process.send("listening");
+        });
+        process.send("ready");`,
+    });
+    const child = fork(`${dir}/${file}`, { env: bunEnv, serialization });
+    const server = net.createServer().listen(0, "127.0.0.1");
+    try {
+      await Promise.all([once(child, "message"), once(server, "listening")]);
+      const client = net.connect(server.address().port, "127.0.0.1");
+      const [socket] = await once(server, "connection");
+      await new Promise(resolve => child.send("socket", socket, resolve));
+      expect(await new Promise(resolve => server.getConnections((error, count) => resolve(error ?? count)))).toBe(1);
+      client.end();
+      await once(server.close(), "close");
+
+      const { promise, resolve } = Promise.withResolvers();
+      child
+        .on("message", message => (message === "listening" ? child.send("later", () => {}) : resolve(message)))
+        .send(marker);
+      expect(await promise).toEqual(["socket", true]);
+    } finally {
+      child.kill();
+      server.close();
+    }
+  });
 });

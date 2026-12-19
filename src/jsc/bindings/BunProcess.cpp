@@ -2091,6 +2091,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                     Bun__refChannelUnlessOverridden(global);
                     global->processObject()->releaseChannelEvents();
                 }
+                global->processObject()->schedulePendingMessages();
             } else {
                 if (Bun__GlobalObject__hasIPC(global)
                     && totalListenerCount == 0) {
@@ -5979,6 +5980,8 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         Locker locker { thisObject->cellLock() };
         for (auto& held : thisObject->m_heldChannelMessages)
             visitor.append(held.value);
+        for (auto& pending : thisObject->m_pendingMessages)
+            visitor.append(pending.value);
         if (thisObject->m_asyncContextsOfSignals) {
             for (auto& asyncContext : *thisObject->m_asyncContextsOfSignals)
                 visitor.append(asyncContext);
@@ -7552,6 +7555,8 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
 
     JSValue message = JSValue::decode(value);
     auto ident = isInternalIpcMessage(vm, message) ? WebCore::builtinNames(vm).internalMessagePublicName() : vm.propertyNames->message;
+    if (ident == vm.propertyNames->message && process->deferMessage(message, JSValue::decode(handle)))
+        return;
 
     if (process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;
@@ -7566,6 +7571,7 @@ extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
     auto* process = global->processObject();
     if (process->holdDisconnect())
         return;
+    process->finishPendingMessages();
     auto& vm = JSC::getVM(global);
     auto ident = Identifier::fromString(vm, "disconnect"_s);
     // When the parent closes the channel, Node.js calls process.disconnect(), which the program may have replaced.
@@ -7584,6 +7590,49 @@ extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
         JSC::MarkedArgumentBuffer args;
         process->wrapped().emit(ident, args);
     }
+}
+
+bool Process::deferMessage(JSValue message, JSValue handle)
+{
+    if (m_pendingMessages.isEmpty() && wrapped().hasEventListeners(vm().propertyNames->message)) [[likely]]
+        return false;
+    Locker locker { cellLock() };
+    m_pendingMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
+    m_pendingMessages.append({ WriteBarrier<Unknown>(vm(), this, handle) });
+    return true;
+}
+
+bool Process::emitPendingMessage()
+{
+    if (m_pendingMessages.isEmpty() || !wrapped().hasEventListeners(vm().propertyNames->message))
+        return false;
+    MarkedArgumentBuffer args;
+    {
+        Locker locker { cellLock() };
+        args.append(m_pendingMessages.takeFirst().value.get());
+        args.append(m_pendingMessages.takeFirst().value.get());
+    }
+    wrapped().emit(vm().propertyNames->message, args);
+    return true;
+}
+
+void Process::schedulePendingMessages()
+{
+    if (m_pendingMessages.isEmpty()) [[likely]]
+        return;
+    wrapped().scriptExecutionContext()->postTask([](ScriptExecutionContext& context) {
+        auto* process = defaultGlobalObject(context.globalObject())->processObject();
+        if (process->emitPendingMessage())
+            process->schedulePendingMessages();
+    });
+}
+
+void Process::finishPendingMessages()
+{
+    while (emitPendingMessage()) {
+    }
+    Locker locker { cellLock() };
+    m_pendingMessages.clear();
 }
 
 void Process::openChannelToParent(Zig::GlobalObject* global)

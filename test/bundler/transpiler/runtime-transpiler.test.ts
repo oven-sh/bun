@@ -419,3 +419,49 @@ test.concurrent("a block function named arguments does not change what default p
   ]);
   expect(exitCode).toBe(0);
 });
+
+test.concurrent.each([
+  `if (process.env?.MODE !== "a") require("node:path")`,
+  `if (process?.env.MODE === "a"); else require("node:path")`,
+  `process.env?.MODE !== "a" && require("node:path")`,
+  `process.env?.MODE || require("node:path")`,
+  `process.env?.MODE ? 0 : require("node:path")`,
+  `switch (process.env?.MODE) { case "b": module.require("node:path") }`,
+  `if ((process.env?.MODE || "b") !== "a") require("node:path")`,
+  `const mode = process.env?.MODE || "b"; if (mode !== "a") require("node:path")`,
+  `(process.env?.MODE || "b") ?? require("node:path")`,
+  `if (process.env?.MODE !== "a") console.log(__dirname)`,
+  `if (process.env?.MODE !== "a") module.exports = 1`,
+  `if (process.env?.MODE !== "a") return`,
+])("a define that is read with ?. keeps a file CommonJS: %s", async code => {
+  using dir = tempDir("define-keeps-commonjs", {
+    "index.js": `${code};\nconsole.log(typeof (function () { return this })());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), `--define=process.env.MODE="a"`, "index.js"],
+    cwd: String(dir),
+    env: { ...bunEnv, MODE: "a" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  `if (process.env?.MODE && false) module.exports = 1`,
+  `if (process.env?.MODE || true); else module.exports = 1`,
+  `if (process.env?.MODE, false) module.exports = 1`,
+  `if (process.env?.MODE !== "a") module.require("node:path")`,
+])("a define that is read with ?. leaves an .mjs file an ES module: %s", async code => {
+  using dir = tempDir("define-keeps-esm", {
+    "index.mjs": `${code};\nconsole.log(typeof (function () { return this })());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), `--define=process.env.MODE="a"`, "index.mjs"],
+    cwd: String(dir),
+    env: { ...bunEnv, MODE: "a" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
+});

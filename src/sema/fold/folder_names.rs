@@ -193,7 +193,14 @@ impl<'s> Folder<'_, 's> {
             let bind = &[known::Function, known::prototype, known::bind];
             return self.decide(e, Decision::GlobalPath(bind));
         }
+        // `a["b-c"]` and `a["ñ"]` never become a dot, so the parser treats them as it does `a?.b`.
+        let is_skipped = self.inputs.skips_optional_links
+            && state.is_some_and(|it| self.inputs.value_of(it).is_some())
+            && form.is_index
+            && !(self.atoms.bytes(name).is_ascii()
+                && crate::verify::is_identifier_text(self.atoms.bytes(name)));
         if state.is_some()
+            && !is_skipped
             && let Some(folded) = self.try_decide_define(e, state)
         {
             return folded;

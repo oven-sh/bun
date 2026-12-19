@@ -43,13 +43,24 @@ pub(crate) fn decide_module_format(
     decisions: &Decisions<'_>,
     scan: &ImportScan<'_>,
 ) -> FormatDecision {
+    decide_with_fewer_defines(hir, bound, decisions, decisions, scan)
+}
+
+/// As in the parser, a `module.require()` that any define rules out does not count.
+pub(crate) fn decide_with_fewer_defines(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    decisions: &Decisions<'_>,
+    with_every_define: &Decisions<'_>,
+    scan: &ImportScan<'_>,
+) -> FormatDecision {
     if let Some(format) = find_format_by_syntax(hir) {
         return FormatDecision {
             formats: FormatByDeclaredType::decided_by_text(format),
             error: None,
         };
     }
-    let uses = find_variable_uses(hir, bound, decisions, scan);
+    let uses = find_variable_uses(hir, bound, decisions, with_every_define, scan);
     let evidence = uses.evidence
         | find_redeclared_variable_evidence(hir, bound, decisions)
         | find_statement_evidence(hir, bound, decisions);
@@ -109,6 +120,7 @@ fn find_variable_uses(
     hir: &File<'_>,
     bound: &Bound<'_>,
     decisions: &Decisions<'_>,
+    with_every_define: &Decisions<'_>,
     scan: &ImportScan<'_>,
 ) -> VariableUses {
     let mut uses = VariableUses::default();
@@ -124,7 +136,9 @@ fn find_variable_uses(
                 } else if is_live {
                     // A call of `module.require` counts as a call of `require`.
                     match scan.module_require_objects.binary_search(&ident) {
-                        Ok(_) => uses.uses_require_or_path = true,
+                        Ok(_) => {
+                            uses.uses_require_or_path |= !with_every_define.is_dead_expr(ident)
+                        }
                         Err(_) => uses.evidence |= CommonJsEvidence::MODULE,
                     }
                 }

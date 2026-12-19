@@ -108,15 +108,18 @@ impl BinaryExpressionVisitor {
     pub(crate) fn visit_right_and_finish<'a, const TYPESCRIPT: bool>(
         v: &mut Self,
         p: &mut P<'a, '_, TYPESCRIPT>,
+        prev_loose_define_count: u32,
     ) -> Expr {
         let e_ = &mut *v.e;
+        let loose_define_count = p.loose_define_count;
+        let is_loose = p.rests_on_loose_define(prev_loose_define_count);
 
         // Mark the control flow as dead if the branch is never taken
         match e_.op {
             Op::Code::BinLogicalOr => {
                 if SideEffects::to_boolean(p, &e_.left.data).is_some_and(|k| k.value) {
                     // "true || dead"
-                    let was_dead = p.enter_dead_branch();
+                    let was_dead = p.enter_branch_not_taken(is_loose);
                     p.visit_expr(&mut e_.right);
                     (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 } else {
@@ -126,7 +129,7 @@ impl BinaryExpressionVisitor {
             Op::Code::BinLogicalAnd => {
                 if SideEffects::to_boolean(p, &e_.left.data).is_some_and(|k| !k.value) {
                     // "false && dead"
-                    let was_dead = p.enter_dead_branch();
+                    let was_dead = p.enter_branch_not_taken(is_loose);
                     p.visit_expr(&mut e_.right);
                     (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 } else {
@@ -136,7 +139,8 @@ impl BinaryExpressionVisitor {
             Op::Code::BinNullishCoalescing => {
                 if SideEffects::to_null_or_undefined(p, &e_.left.data).is_some_and(|k| !k.value) {
                     // "notNullOrUndefined ?? dead"
-                    let was_dead = p.enter_dead_branch();
+                    let is_loose = loose_define_count != prev_loose_define_count;
+                    let was_dead = p.enter_branch_not_taken(is_loose);
                     p.visit_expr(&mut e_.right);
                     (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 } else {
@@ -146,6 +150,21 @@ impl BinaryExpressionVisitor {
             op if op.names_anonymous_function() => p.visit_value_of_target(&e_.left, &mut e_.right),
             _ => {
                 p.visit_expr(&mut e_.right);
+            }
+        }
+
+        if p.loose_define_count != prev_loose_define_count {
+            let right = SideEffects::to_boolean(p, &e_.right.data)
+                .filter(|_| !p.rests_on_loose_define(loose_define_count));
+            match (e_.op, right.map(|it| it.value)) {
+                (Op::Code::BinLogicalAnd, Some(false))
+                | (Op::Code::BinLogicalOr, Some(true))
+                | (Op::Code::BinComma, Some(_)) => {
+                    p.overruled_loose_defines = (prev_loose_define_count, p.loose_define_count);
+                }
+                (Op::Code::BinLogicalAnd | Op::Code::BinLogicalOr, _) => {}
+                // "(a?.b || 'c') === 'd'" reads the value
+                _ => p.overruled_loose_defines = (0, 0),
             }
         }
 

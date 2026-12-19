@@ -138,8 +138,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// Removing a dead clause must not turn a CommonJS file into an ES module.
     #[cold]
     pub(crate) fn count_commonjs_use_in_dead_clause(&mut self, ref_: Ref, change: i32) {
-        if !self.has_es_module_syntax
-            && [self.exports_ref, self.module_ref, self.require_ref].contains(&ref_)
+        let is_loose = self.loose_define_count > 0;
+        if ((is_loose || !self.has_es_module_syntax)
+            && [self.exports_ref, self.module_ref, self.require_ref].contains(&ref_))
+            || (is_loose && [self.dirname_ref, self.filename_ref].contains(&ref_))
         {
             let count = &mut self.symbols[ref_.inner_index() as usize].use_count_estimate;
             *count = count.saturating_add_signed(change);

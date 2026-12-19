@@ -361,6 +361,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             if let Some(mut val) = decl.value {
                 let prev_require_to_convert_count = self.imports_to_convert_from_require.len();
+                let prev_loose_define_count = self.loose_define_count;
                 let prev_macro_call_count = self.macro_call_count;
                 let orig_dead = self.is_control_flow_dead;
                 let orig_in_deleted = self.in_deleted_export;
@@ -412,8 +413,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
-                if let BData::BIdentifier(_) = decl.binding.data {
+                if let BData::BIdentifier(id) = decl.binding.data {
                     self.keep_unnamed(written, &mut val);
+                    if self.loose_define_count != prev_loose_define_count {
+                        self.loose_define_constants.insert(id.r#ref, ());
+                    }
                 }
                 decl.value = Some(val);
 

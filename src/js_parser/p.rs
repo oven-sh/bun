@@ -525,8 +525,14 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// The parameters that the default value being checked cannot read yet: its own and the later ones.
     uninitialized_args: Vec<Ref>,
     pub(crate) is_control_flow_dead: bool,
-    /// In a "case" or "catch" that never runs, of a statement that does.
+    /// In a "case" or "catch" that never runs, of a statement that does. Or behind a loose define.
     pub(crate) is_in_dead_clause: bool,
+    /// Under `bun run`, goes up with each define that is read as "a?.b" or "a['b-c']", so a change tells that a condition rests on one.
+    pub(crate) loose_define_count: u32,
+    /// The count before and after the last "a?.b && false", whose value rests on one but whose truthiness does not.
+    pub(crate) overruled_loose_defines: (u32, u32),
+    /// The constants whose value rests on one.
+    pub(crate) loose_define_constants: HashMap<Ref, ()>,
     /// See `Define::insert_in_specifiers`.
     pub(crate) uses_specifier_defines: bool,
     /// The next expression is a condition that chooses between paths.
@@ -2205,6 +2211,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && !used_as.is_assigned_or_deleted()
                 && !self.could_be_shadowed_by_direct_eval(ref_)
             {
+                if self.loose_define_constants.contains_key(&ref_) {
+                    self.count_loose_define();
+                }
                 self.ignore_usage(ref_);
                 return replacement;
             }
@@ -8727,6 +8736,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             uninitialized_args: Vec::new(),
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            loose_define_count: 0,
+            overruled_loose_defines: (0, 0),
+            loose_define_constants: Default::default(),
             uses_specifier_defines: false,
             is_choice_of_path: false,
             open_labels: Default::default(),

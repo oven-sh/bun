@@ -5,11 +5,11 @@ use super::{
 use crate::atom::Interner;
 use crate::bind::{BindOptions, Bound, bind_below_defines};
 use crate::fold::{FoldError, FoldInputs, FoldResult, fold_file};
-use crate::hir::{File, FileKind, Strictness};
+use crate::hir::{ExprId, File, FileKind, Strictness};
 use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites, macro_import_symbols};
 use crate::module_format::{
-    EsmSyntax, FormatDecision, ModuleFormat, decide_module_format, file_esm_syntax,
-    find_format_by_syntax,
+    DeclaredModuleType, EsmSyntax, FormatDecision, ModuleFormat, decide_module_format,
+    decide_with_fewer_defines, file_esm_syntax, find_format_by_syntax,
 };
 use crate::session::Arena;
 use bun_core::file_steps::{self, FileStep};
@@ -81,7 +81,7 @@ pub(super) fn run<'s>(
         bound.runtime.reset_module_goal();
     }
     let mut scan = scan_folded_file(hir, &bound, inputs, file, &folded, atoms, arena);
-    let decision = decide_format(hir, &bound, &folded, &scan);
+    let decision = decide_format(hir, &bound, inputs, file, &folded, &scan, atoms, arena);
     let format = decision.formats.get(file.declared_module_type);
     let has_sloppy_functions = hir.makes_sloppy_functions();
     if format == ModuleFormat::Esm && hir.strictness != Strictness::BySyntax {
@@ -145,7 +145,7 @@ pub(super) fn run_again<'s>(
         });
     }
     let scan = scan_folded_file(hir, bound, inputs, file, &folded, atoms, arena);
-    let decision = decide_format(hir, bound, &folded, &scan);
+    let decision = decide_format(hir, bound, inputs, file, &folded, &scan, atoms, arena);
     let is_same_tree = decision.formats.get(file.declared_module_type) == previous.module_format
         && scan.pending_macro_calls.is_empty();
     is_same_tree.then(|| AnalyzedAgain {
@@ -157,11 +157,27 @@ pub(super) fn run_again<'s>(
 fn decide_format<'s>(
     hir: &File<'s>,
     bound: &Bound<'s>,
+    inputs: &FoldInputs<'s>,
+    file: &FileInputs<'s>,
     folded: &FoldResult<'s>,
     scan: &ImportScan<'s>,
+    atoms: &Interner<'s>,
+    arena: &'s Arena,
 ) -> FormatDecision {
     let decisions_of_bun_run = folded.decisions.as_folded_under_minify_syntax();
-    let decision = decide_module_format(hir, bound, &decisions_of_bun_run, scan);
+    let mut decision = decide_module_format(hir, bound, &decisions_of_bun_run, scan);
+    // As `enter_branch_not_taken` of the parser: what a define read as `a?.b` rules out still counts.
+    if decision.formats.get(DeclaredModuleType::Esm) == ModuleFormat::Esm
+        && find_format_by_syntax(hir).is_none()
+        && ([&b"?."[..], b"["].iter()).any(|it| bun_core::strings::contains(&hir.text, it))
+        && (0..hir.exprs.len() as u32).any(|it| decisions_of_bun_run.is_dead_expr(ExprId(it)))
+    {
+        let inputs = inputs.skipping_optional_links();
+        let again = fold_bound_file(hir, bound, &inputs, file, atoms, arena);
+        let decisions = again.decisions.as_folded_under_minify_syntax();
+        let scan = scan_folded_file(hir, bound, &inputs, file, &again, atoms, arena);
+        decision = decide_with_fewer_defines(hir, bound, &decisions, &decisions_of_bun_run, &scan);
+    }
     match decision.error {
         Some(_) => decide_module_format(hir, bound, &folded.decisions, scan),
         None => decision,

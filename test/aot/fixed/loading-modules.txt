@@ -415,6 +415,34 @@ by default {"0":"stored through this","length":2}
 a package that says nothing object
 names exports object true
 commonjs by name object true
+#### kind-of-a-file-behind-a-define-in-brackets.js
+if (process.env["BUILD-MODE"] !== "a") { require("node:path"); }
+function typeOfThis() { return typeof this; }
+console.log(typeOfThis());
+#### kind-of-a-file-behind-a-define-in-brackets.js flags --define=process.env["BUILD-MODE"]="a"
+#### kind-of-a-file-behind-a-define-in-brackets.js prints
+object
+#### kind-of-a-file-with-module-require-behind-a-define.js
+if (process.env?.MODE !== "a") { module.require("node:path"); }
+function typeOfThis() { return typeof this; }
+console.log(typeOfThis(), typeof import.meta.url);
+#### kind-of-a-file-with-module-require-behind-a-define.js flags --define=process.env.MODE="a"
+#### kind-of-a-file-with-module-require-behind-a-define.js prints
+undefined string
+#### kind-of-a-file-behind-a-define-with-spaces.js
+if (process.env[ "BUILD-MODE" ] !== "a") { require("node:path"); }
+function typeOfThis() { return typeof this; }
+console.log(typeOfThis());
+#### kind-of-a-file-behind-a-define-with-spaces.js flags --define=process.env["BUILD-MODE"]="a"
+#### kind-of-a-file-behind-a-define-with-spaces.js prints
+object
+#### kind-of-a-file-behind-a-define-that-is-not-ascii.js
+if (process.env["ñ"] !== "a") { require("node:path"); }
+function typeOfThis() { return typeof this; }
+console.log(typeOfThis());
+#### kind-of-a-file-behind-a-define-that-is-not-ascii.js flags --define=process.env["ñ"]="a"
+#### kind-of-a-file-behind-a-define-that-is-not-ascii.js prints
+object
 #### kind-of-a-file-behind-defines/main.js
 if (process.env.NODE_ENV !== "production") { require("node:path"); }
 function typeOfThis() { return typeof this; }
@@ -463,9 +491,9 @@ import "./module-36.js";
 import "./module-37.js";
 import "./module-38.js";
 import "./module-39.js";
-import "./module-40.js";
 import "./script-00.js";
 import "./script-01.js";
+import "./script-02.js";
 import "./script-03.js";
 import "./script-04.js";
 import "./script-05.js";
@@ -723,12 +751,6 @@ function typeOfThis() { return typeof this; }
 let stored;
 try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
 (globalThis.kinds ??= []).push("module-39 " + typeOfThis() + " " + stored);
-#### kind-of-a-file-behind-defines/module-40.js
-if (process.env?.NODE_ENV !== "production") { require("node:path"); }
-function typeOfThis() { return typeof this; }
-let stored;
-try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
-(globalThis.kinds ??= []).push("module-40 " + typeOfThis() + " " + stored);
 #### kind-of-a-file-behind-defines/script-00.js
 if (process.env.NODE_ENV === "production") { require("node:path"); }
 function typeOfThis() { return typeof this; }
@@ -741,6 +763,12 @@ function typeOfThis() { return typeof this; }
 let stored;
 try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
 (globalThis.kinds ??= []).push("script-01 " + typeOfThis() + " " + stored);
+#### kind-of-a-file-behind-defines/script-02.js
+if (process.env?.NODE_ENV !== "production") { require("node:path"); }
+function typeOfThis() { return typeof this; }
+let stored;
+try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
+(globalThis.kinds ??= []).push("script-02 " + typeOfThis() + " " + stored);
 #### kind-of-a-file-behind-defines/script-03.js
 if (globalThis.process.env.NODE_ENV !== "production") { require("node:path"); }
 function typeOfThis() { return typeof this; }
@@ -886,9 +914,9 @@ module-36 undefined ReferenceError
 module-37 undefined ReferenceError
 module-38 undefined ReferenceError
 module-39 undefined ReferenceError
-module-40 undefined ReferenceError
 script-00 object stored
 script-01 object stored
+script-02 object stored
 script-03 object stored
 script-04 object stored
 script-05 object stored

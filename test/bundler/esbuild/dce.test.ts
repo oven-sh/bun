@@ -1622,6 +1622,20 @@ describe("bundler", () => {
       });
     }
   }
+  itBundled("dce/BranchBehindOptionalDefineKeepsNamedExports", {
+    files: {
+      "/entry.js": /* js */ `
+        exports.check = function () {};
+        exports.add = function (a, b) {
+          if (process.env?.NODE_ENV !== "production") exports.check(a, module.id);
+          return a + b;
+        };
+      `,
+    },
+    define: { "process.env.NODE_ENV": '"production"' },
+    runtimeFiles: { "/test.js": `import { add } from "./out.js"; console.log(add(1, 2))` },
+    run: { file: "/test.js", stdout: "3" },
+  });
   itBundled("dce/DeadCodeInsideEmptyTry", {
     files: {
       "/entry.js": /* js */ `

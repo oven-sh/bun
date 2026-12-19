@@ -1588,7 +1588,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     where_,
                     b"Top-level return cannot be used inside an ECMAScript module",
                 );
-            } else if !p.is_control_flow_dead {
+            } else if !p.is_control_flow_dead || p.may_be_behind_loose_define() {
                 // The dev server puts each file in a function already
                 p.has_top_level_return = !p.options.features.hot_module_reloading;
             }
@@ -1741,7 +1741,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
+        let prev_loose_define_count = p.loose_define_count;
         p.visit_expr(&mut data.test);
+        let is_loose = p.rests_on_loose_define(prev_loose_define_count);
         p.in_branch_condition = prev_in_branch;
         p.ignore_namespace_local_test_use(&data.test);
 
@@ -1764,7 +1766,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if effects.is_some_and(|k| !k.value) {
-            let was_dead = p.enter_dead_branch();
+            let was_dead = p.enter_branch_not_taken(is_loose);
             data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
         } else {
@@ -1774,7 +1776,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // The "else" clause is optional
         if let Some(no) = data.no {
             if effects.is_some_and(|k| k.value) {
-                let was_dead = p.enter_dead_branch();
+                let was_dead = p.enter_branch_not_taken(is_loose);
                 data.no = Some(p.visit_single_stmt(no, StmtsKind::None));
                 (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             } else {
@@ -2023,6 +2025,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // A value that `Define::insert_in_specifiers` inlines can change, so no branch on it is dead
         self.is_control_flow_dead |= !self.uses_specifier_defines;
         self.is_in_dead_clause = false;
+        was_dead
+    }
+
+    /// What a loose define rules out was live before Bun 1.5, so it still decides whether the file is CommonJS.
+    pub(super) fn enter_branch_not_taken(&mut self, is_loose: bool) -> (bool, bool) {
+        if !is_loose {
+            return self.enter_dead_branch();
+        }
+        let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
+        self.enter_dead_clause();
         was_dead
     }
 

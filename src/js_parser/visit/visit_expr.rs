@@ -646,6 +646,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // should almost always be very small, and almost all visits should reuse
         // existing memory without allocating anything.
         let stack_bottom = p.binary_expression_stack.len();
+        let prev_loose_define_count = p.loose_define_count;
 
         // Assigned on every `break` arm of the loop below; the initial input
         // `expr` is never read directly.
@@ -675,7 +676,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // statement).
             if left_binary.is_none() || left_used_as.is_assigned() {
                 p.visit_expr_as(&mut v.e.left, left_used_as);
-                current = BinaryExpressionVisitor::visit_right_and_finish(&mut v, p);
+                current = BinaryExpressionVisitor::visit_right_and_finish(
+                    &mut v,
+                    p,
+                    prev_loose_define_count,
+                );
                 break;
             }
 
@@ -695,7 +700,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         while p.binary_expression_stack.len() > stack_bottom {
             v = p.binary_expression_stack.pop().unwrap();
             v.e.left = current;
-            current = BinaryExpressionVisitor::visit_right_and_finish(&mut v, p);
+            current =
+                BinaryExpressionVisitor::visit_right_and_finish(&mut v, p, prev_loose_define_count);
         }
 
         *e = current;
@@ -1300,7 +1306,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.uses_specifier_defines &= !is_path;
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
+        let prev_loose_define_count = p.loose_define_count;
         p.visit_expr(&mut e_.test);
+        let is_loose = p.rests_on_loose_define(prev_loose_define_count);
         p.in_branch_condition = prev_in_branch;
         p.uses_specifier_defines |= is_path;
         p.ignore_namespace_local_test_use(&e_.test);
@@ -1323,7 +1331,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if side_effects.value {
             // "true ? live : dead"
             p.visit_branch(&mut e_.yes, is_path);
-            let was_dead = p.enter_dead_branch();
+            let was_dead = p.enter_branch_not_taken(is_loose);
             p.visit_branch(&mut e_.no, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
 
@@ -1337,7 +1345,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *e = e_.yes;
         } else {
             // "false ? dead : live"
-            let was_dead = p.enter_dead_branch();
+            let was_dead = p.enter_branch_not_taken(is_loose);
             p.visit_branch(&mut e_.yes, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             p.visit_branch(&mut e_.no, is_path);

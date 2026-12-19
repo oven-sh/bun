@@ -398,7 +398,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
 
-                    if !p.is_control_flow_dead && id.ref_.eql(p.module_ref) {
+                    if p.may_be_behind_loose_define() {
+                        // "module.require()" did not make a file CommonJS before Bun 1.5
+                        if id.ref_.eql(p.module_ref)
+                            && used_as == UsedAs::CallTarget
+                            && name == b"require"
+                        {
+                            p.ignore_usage(p.module_ref);
+                        }
+                    } else if !p.is_control_flow_dead && id.ref_.eql(p.module_ref) {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.

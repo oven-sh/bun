@@ -17,7 +17,7 @@ public:
 
     using BaseVMOptions::BaseVMOptions;
 
-    bool fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSC::JSValue optionsArg, JSValue* importer);
+    bool fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSC::JSValue optionsArg, JSValue* importer, JSValue* cachedDataValue);
 };
 
 class NodeVMScriptConstructor final : public JSC::InternalFunction {
@@ -66,6 +66,10 @@ public:
     void cacheBytecode();
     JSC::JSUint8Array* getBytecodeBuffer();
 
+    void setAcceptedCachedData(JSC::JSArrayBufferView*, std::span<const uint8_t> acceptedBytes);
+    // Empty if there is none, or if the program has changed its buffer since.
+    std::span<const uint8_t> acceptedCachedData() const;
+
     // The source compiled the way globalObject compiles programs (see ProgramExecutable::initializeGlobalProperties):
     // m_unlinkedCodeBlock if it qualifies, otherwise a fresh compile that replaces it. Null with `error` set if
     // that compile fails.
@@ -74,8 +78,7 @@ public:
 
     const JSC::SourceCode& source() const { return m_source; }
     const ScriptOptions& options() const { return m_options; }
-    JSC::CachedBytecode* acceptedBytecode() const { return m_acceptedBytecode.get(); }
-    void acceptedBytecode(Ref<JSC::CachedBytecode>&& value) { m_acceptedBytecode = WTF::move(value); }
+    WTF::Vector<uint8_t>& cachedData() { return m_options.cachedData; }
     bool cachedDataProduced() const { return m_cachedDataProduced; }
     void cachedDataProduced(bool value) { m_cachedDataProduced = value; }
     TriState cachedDataRejected() const { return m_cachedDataRejected; }
@@ -86,8 +89,10 @@ public:
 private:
     JSC::SourceCode m_source;
     RefPtr<JSC::CachedBytecode> m_cachedBytecode;
-    RefPtr<JSC::CachedBytecode> m_acceptedBytecode;
     JSC::WriteBarrier<JSC::JSUint8Array> m_cachedBytecodeBuffer;
+    // The program's buffer, not a copy: many Scripts can be made from one.
+    JSC::WriteBarrier<JSC::JSArrayBufferView> m_acceptedCachedData;
+    uint64_t m_acceptedCachedDataHash = 0;
     // The compile every run links. Only recompiled (and replaced) when a global object with a different
     // CodeGenerationMode, i.e. a debugger attached, runs the Script.
     JSC::WriteBarrier<JSC::UnlinkedProgramCodeBlock> m_unlinkedCodeBlock;

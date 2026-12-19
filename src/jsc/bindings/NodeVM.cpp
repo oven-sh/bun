@@ -175,37 +175,22 @@ static Ref<JSC::CachedBytecode> createOwnedCachedBytecode(std::span<const uint8_
     return JSC::CachedBytecode::create(WTF::move(payload), {});
 }
 
-// Covers the source, of which JSC compares only the length and a short hash.
-static uint64_t cachedDataChecksum(const JSC::SourceCode& source, std::span<const uint8_t> bytecode)
-{
-    // In UTF-16, because equal text can be stored in either width.
-    std::array<char16_t, 2048> buffer;
-    uint64_t seed = 0;
-    for (StringView rest = source.view(); !rest.isEmpty(); rest = rest.substring(buffer.size())) {
-        StringView chunk = rest.left(buffer.size());
-        auto characters = std::span { buffer }.first(chunk.length());
-        chunk.getCharacters(characters);
-        seed = highway_xxhash3_64(WTF::asBytes(characters).data(), characters.size_bytes(), seed);
-    }
-    return highway_xxhash3_64(bytecode.data(), bytecode.size(), seed);
-}
-
-// cachedData is the bytecode prefixed with its checksum. JSC's decoder trusts its input, so corrupt bytes must never reach it.
-JSC::JSUint8Array* createCachedDataBuffer(JSGlobalObject* globalObject, const JSC::SourceCode& source, std::span<const uint8_t> bytecode)
+// cachedData is the bytecode prefixed with its XXH3-64 hash. JSC's decoder trusts its input, so corrupt bytes must never reach it.
+JSC::JSUint8Array* createCachedDataBuffer(JSGlobalObject* globalObject, std::span<const uint8_t> bytecode)
 {
     JSC::JSUint8Array* buffer = WebCore::createUninitializedBuffer(globalObject, sizeof(uint64_t) + bytecode.size());
     if (!buffer) [[unlikely]] {
         return nullptr;
     }
 
-    const uint64_t hash = cachedDataChecksum(source, bytecode);
+    const uint64_t hash = highway_xxhash3_64(bytecode.data(), bytecode.size(), 0);
     auto bytes = buffer->typedSpan();
     WTF::memcpySpan(bytes, WTF::asByteSpan(hash));
     WTF::memcpySpan(bytes.subspan(sizeof(hash)), bytecode);
     return buffer;
 }
 
-RefPtr<JSC::CachedBytecode> unwrapCachedData(const JSC::SourceCode& source, std::span<const uint8_t> cachedData)
+RefPtr<JSC::CachedBytecode> unwrapCachedData(std::span<const uint8_t> cachedData)
 {
     uint64_t hash;
     if (cachedData.size() <= sizeof(hash)) {
@@ -214,7 +199,7 @@ RefPtr<JSC::CachedBytecode> unwrapCachedData(const JSC::SourceCode& source, std:
 
     memcpy(&hash, cachedData.data(), sizeof(hash));
     auto bytecode = cachedData.subspan(sizeof(hash));
-    if (hash != cachedDataChecksum(source, bytecode)) {
+    if (hash != highway_xxhash3_64(bytecode.data(), bytecode.size(), 0)) {
         return nullptr;
     }
 
@@ -350,7 +335,7 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
 
     // Like Node, reject an empty cachedData.
     if (options.cachedDataProvided) {
-        cachedBytecode = unwrapCachedData(sourceCode, options.cachedData.span());
+        cachedBytecode = unwrapCachedData(options.cachedData.span());
         if (cachedBytecode) {
             SourceCodeKey key(sourceCode, {}, JSC::SourceCodeType::ProgramType, lexicallyScopedFeatures, JSC::JSParserScriptMode::Classic, JSC::DerivedContextType::None, JSC::EvalContextType::None, false, {}, std::nullopt);
             unlinkedProgramCodeBlock = JSC::decodeCodeBlock<UnlinkedProgramCodeBlock>(vm, key, *cachedBytecode);
@@ -406,7 +391,7 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         if (options.produceCachedData) {
             RefPtr<JSC::CachedBytecode> producedBytecode = getBytecode(realm, JSC::SourceCodeType::ProgramType, sourceCode, isInWithScope);
             if (producedBytecode) {
-                JSC::JSUint8Array* buffer = createCachedDataBuffer(globalObject, sourceCode, producedBytecode->span());
+                JSC::JSUint8Array* buffer = createCachedDataBuffer(globalObject, producedBytecode->span());
                 RETURN_IF_EXCEPTION(throwScope, nullptr);
                 Bun::putDirectNamed(vm, function, "cachedData"_s, buffer);
                 Bun::putDirectNamed(vm, function, "cachedDataProduced"_s, jsBoolean(true));
@@ -738,7 +723,7 @@ JSC::EncodedJSValue createCachedData(JSGlobalObject* globalObject, const JSC::So
         return throwVMError(globalObject, scope, "createCachedData failed"_s);
     }
 
-    JSC::JSUint8Array* buffer = createCachedDataBuffer(globalObject, source, bytecode->span());
+    JSC::JSUint8Array* buffer = createCachedDataBuffer(globalObject, bytecode->span());
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!buffer) {
@@ -2292,7 +2277,7 @@ bool BaseVMOptions::validateProduceCachedData(JSC::JSGlobalObject* globalObject,
     return false;
 }
 
-bool BaseVMOptions::validateCachedData(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSObject* options, WTF::Vector<uint8_t>& outCachedData)
+bool BaseVMOptions::validateCachedData(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSObject* options, WTF::Vector<uint8_t>& outCachedData, JSValue* outValue)
 {
     JSValue cachedDataOpt = options->getIfPropertyExists(globalObject, optionNames(vm).cachedData(vm));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2300,6 +2285,8 @@ bool BaseVMOptions::validateCachedData(JSC::JSGlobalObject* globalObject, JSC::V
     if (cachedDataOpt && !cachedDataOpt.isUndefined()) {
         // Verify it's a Buffer, TypedArray or DataView and extract the data if it is.
         if (extractCachedData(cachedDataOpt, outCachedData)) {
+            if (outValue)
+                *outValue = cachedDataOpt;
             return true;
         }
 

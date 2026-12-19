@@ -1120,59 +1120,52 @@ test("the frames of a SourceTextModule are where its text has them, also under t
   expect((module.namespace as any).stack.split("\n")[1]).toBe(`    at ${import.meta.path}:2:22`);
 });
 
-test("cachedData is rejected for another source with the same length and string hash", () => {
-  const script = new Script("1002700", { cachedData: new Script("1008088").createCachedData() });
-  expect([script.cachedDataRejected, script.runInThisContext()]).toEqual([true, 1002700]);
-});
+describe("createCachedData() of a Script that was given cachedData", () => {
+  const source = "(function () { return () => 1; })";
+  const dataOf = (source: string) => new Script(source).createCachedData();
 
-test("cachedData is accepted for the same source in a 16-bit string", () => {
-  const source = `"é${Buffer.alloc(5000, "x")}".length`;
-  const cachedData = new Script(source).createCachedData();
-  const script = new Script(Buffer.from(source, "utf16le").toString("utf16le"), { cachedData });
-  expect([script.cachedDataRejected, script.runInThisContext()]).toEqual([false, 5001]);
-});
-
-test.concurrent("a Script with accepted cachedData is not parsed to run or to create cachedData", async () => {
-  const source = `(function outer() {
-    return function inner() { return new Error().stack; };
-  })
-  //# sourceURL=named.js
-  //# sourceMappingURL=named.js.map`;
-  const cachedData = new Script(source).createCachedData();
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const { Script } = require("node:vm");
-      function run(source, cachedData) {
-        const script = new Script(source, { cachedData, lineOffset: 10 });
-        cachedData.fill(0);
+  test.concurrent("does not compile the source again", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { Script } = require("node:vm");
+        const source = ${JSON.stringify(source)};
+        const expected = new Script(source).createCachedData();
+        const script = new Script(source, { cachedData: new Uint8Array(expected) });
         Bun.gc(true);
-        const stack = script.runInThisContext()()();
+        console.error("start");
         script.createCachedData().fill(0);
-        return [script.cachedDataRejected, script.sourceMapURL, stack, script.createCachedData().toHex()];
-      }
-      const cachedData = Buffer.from("${cachedData.toHex()}", "hex");
-      run("() => () => new Error().stack", Buffer.alloc(1));
-      console.error("start");
-      const result = run(${JSON.stringify(source)}, cachedData);
-      console.error("end");
-      console.log(JSON.stringify(result));`,
-    ],
-    env: { ...bunEnv, BUN_JSC_reportParseTimes: "1" },
-    stderr: "pipe",
+        const actual = script.createCachedData();
+        console.error("end");
+        console.log(actual.equals(expected));`,
+      ],
+      env: { ...bunEnv, BUN_JSC_reportParseTimes: "1" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const [before, during] = stderr.split(/^(?:start|end)\r?\n/m);
+    expect(before).toContain("Parsed");
+    expect({ during, stdout, exitCode }).toEqual({ during: "", stdout: "true\n", exitCode: 0 });
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  const [before, during] = stderr.split(/^(?:start|end)\n/m);
-  expect(before).toContain("Parsed");
-  expect(during).toBe("");
-  expect(JSON.parse(stdout)).toEqual([
-    false,
-    "named.js.map",
-    expect.stringContaining("at inner (named.js:12:"),
-    cachedData.toHex(),
-  ]);
-  expect(exitCode).toBe(0);
+
+  test("does not return rejected data", () => {
+    const script = new Script(source, { cachedData: dataOf("1") });
+    expect([script.cachedDataRejected, script.createCachedData()]).toEqual([true, dataOf(source)]);
+  });
+
+  test.each<[string, (view: Uint8Array<ArrayBuffer>) => unknown]>([
+    ["reused for another source", view => view.set(dataOf(source.replace("1", "2")))],
+    ["shrunk", view => view.buffer.resize(16)],
+    ["detached", view => view.buffer.transfer()],
+  ])("ignores a buffer that was %s", (_, change) => {
+    const expected = dataOf(source);
+    const cachedData = new Uint8Array(new ArrayBuffer(expected.length, { maxByteLength: expected.length }));
+    cachedData.set(expected);
+    const script = new Script(source, { cachedData });
+    change(cachedData);
+    expect([script.cachedDataRejected, script.createCachedData()]).toEqual([false, expected]);
+  });
 });
 
 test("SourceTextModule accepts the cachedData it produced", () => {

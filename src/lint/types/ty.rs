@@ -9,6 +9,7 @@ use super::{
 use crate::ast::{File, MappedModifier};
 use bun_sema::check::services::{Relation, Structure, TupleInfo, TypeOp, TypeTest};
 use bun_sema::types::TypeId;
+use smallvec::SmallVec;
 
 /// `type.value` of a literal type: a string, a number, or a `PseudoBigInt`.
 pub use bun_sema::check::services::LiteralValue as Literal;
@@ -513,6 +514,18 @@ impl<'a> Type<'a> {
     pub fn is_assignable_to(self, target: Type<'a>) -> bool {
         self.file
             .query(|q| q.is_related(Relation::Assignable, self.id, target.id))
+    }
+
+    /// `isDeeplyNestedType(type, stack, stack.length, max_depth)`, which ends TypeScript's comparisons: true if `stack`,
+    /// the types around this one from the outermost on, has `max_depth` instantiations of the declaration that this is
+    /// another instantiation of, each created later than the one before.
+    pub fn is_deeply_nested_in(self, stack: &[Type<'a>], max_depth: usize) -> bool {
+        if stack.len() < max_depth {
+            return false;
+        }
+        let stack: SmallVec<[TypeId; 16]> = stack.iter().map(|it| it.id).collect();
+        self.file
+            .query(|q| q.is_deeply_nested_type(self.id, &stack, max_depth))
     }
 
     // ───────────────────────────── derived types ─────────────────────────────

@@ -261,16 +261,22 @@ fn get_type_arguments<'a>(ty: Type<'a>) -> impl ExactSizeIterator<Item = Type<'a
     }
 }
 
+/// How many instantiations of one declaration [`type_contains`] follows into each other. TypeScript's comparisons follow as
+/// many of a conditional type, which can also have a few levels and then end. They end after 3 of any other type.
+const MAX_DEPTH: usize = 10;
+
 /// The types [`type_contains`] has visited.
 #[derive(Default)]
 struct Visited<'a> {
     seen: IdSet<Type<'a>>,
+    /// The types around the one being examined, the outermost first.
+    stack: SmallVec<[Type<'a>; 8]>,
     /// The declarations of the signatures currently being examined. Only used for tsgolint.
     active_signatures: SmallVec<[TsNode<'a>; 8]>,
 }
 
-/// `None` if the type is infinite. Upstream runs out of stack, which ends the walk. Continuing with the rest of each
-/// level instead would take exponential time.
+/// `None` if the type is infinite: it contains larger and larger instantiations of one declaration. Upstream runs out of
+/// stack, which ends the walk. Continuing with the rest of each level instead would take exponential time.
 fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mut Visited<'a>) -> Option<bool> {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
         return None;
@@ -281,6 +287,17 @@ fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mu
     if predicate(ty) {
         return Some(true);
     }
+    if ty.is_deeply_nested_in(&visited.stack, MAX_DEPTH) {
+        return None;
+    }
+    visited.stack.push(ty);
+    let is_found = part_contains(ty, predicate, visited)?;
+    visited.stack.pop();
+    Some(is_found)
+}
+
+/// [`type_contains`] for what `ty` consists of.
+fn part_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mut Visited<'a>) -> Option<bool> {
     if ty.is_union_or_intersection() {
         for part in ty.types() {
             if type_contains(part, predicate, visited)? {

@@ -22,10 +22,17 @@ const isSample = isDebug || isASAN;
 // `every` is [n, m]: run every n-th untyped case and every m-th typed case. A typed case loads a program, so it takes a
 // thousand times as long: all 144,000 untyped cases take 8 seconds of CPU time, and the 8,200 typed cases in "upstream"
 // take 600. `expected*.txt` are written with [1, 1] and [1, 10].
-const suites = [
+const suites: { suite: string; rule?: string; expected: string; every: [number, number] }[] = [
   { suite: "upstream", expected: "expected.txt", every: isSample ? [50, 2000] : [1, 20] },
   { suite: "more", expected: "expected-more.txt", every: isSample ? [100, 5000] : [1, 200] },
   { suite: "oxlint", expected: "expected-oxlint.txt", every: isSample ? [50, 1] : [1, 1] },
+  // This rule looks at all types that a type consists of. One of its cases has a type without an end.
+  {
+    suite: "upstream",
+    rule: "no-unnecessary-type-assertion",
+    expected: "expected.txt",
+    every: isSample ? [1, 50] : [1, 1],
+  },
 ];
 
 let dir: ReturnType<typeof tempDir> | undefined;
@@ -41,9 +48,11 @@ beforeAll(async () => {
 
 afterAll(() => dir?.[Symbol.dispose]());
 
-test.skipIf(!hasRunner).each(suites)(
-  "the $suite suite has no new failures",
-  async ({ suite, expected: file, every }) => {
+test
+  .skipIf(!hasRunner)
+  .each(suites.map(it => [it.rule ? `${it.suite} suite of ${it.rule}` : `${it.suite} suite`, it] as const))(
+  "the %s has no new failures",
+  async (_, { suite, rule, expected: file, every }) => {
     // Some cases are files in a project, which the runner extracts to this directory. Their paths are POSIX paths.
     const projects = isWindows ? [] : [`--projects=${join(root, "projects")}`, "--extract", "--types"];
     await using proc = spawn({
@@ -54,6 +63,7 @@ test.skipIf(!hasRunner).each(suites)(
         "--run-eslint-tests",
         join(root, "bundle.txt"),
         `--suite=${suite}`,
+        ...(rule ? [`--rule=${rule}`] : []),
         ...projects,
         `--every=${every[0]}`,
         `--every-typed=${every[1]}`,

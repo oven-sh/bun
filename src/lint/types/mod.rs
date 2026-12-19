@@ -286,6 +286,7 @@ queries! {
     fn type_op(op: TypeOp, ty: TypeId) -> Option<TypeId>;
     fn type_test(test: TypeTest, ty: TypeId) -> bool;
     fn is_related(relation: Relation, source: TypeId, target: TypeId) -> bool;
+    fn is_deeply_nested_type(ty: TypeId, stack: &[TypeId], max_depth: usize) -> bool;
     fn base_types(ty: TypeId) -> &'a [TypeId];
     fn properties_of_type(ty: TypeId) -> &'a [SymbolRef];
     fn property_of_type(ty: TypeId, name: &[u8]) -> Option<SymbolRef>;

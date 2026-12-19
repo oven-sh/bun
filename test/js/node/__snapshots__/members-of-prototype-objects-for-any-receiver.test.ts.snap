@@ -4983,18 +4983,26 @@ exports[`members of the prototype objects of node:child_process 1`] = `
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdin, stored to
+  undefined <- every receiver
 node:child_process.ChildProcess.prototype stdout, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdout, stored to
+  undefined <- every receiver
 node:child_process.ChildProcess.prototype stderr, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stderr, stored to
+  undefined <- every receiver
 node:child_process.ChildProcess.prototype stdio, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdio, stored to
+  undefined <- every receiver
 node:child_process.ChildProcess.prototype connected, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined

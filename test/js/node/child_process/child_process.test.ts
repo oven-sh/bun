@@ -2955,3 +2955,27 @@ it.each(["stdout", "stderr"] as const)("%s of a process that did not start ends"
   const input = spawn("no-such-program-anywhere").on("error", () => {})[name];
   expect(await Array.fromAsync(createInterface({ input }))).toEqual([]);
 });
+
+it("the streams of a process that has not started can be assigned", () => {
+  const streams = { stdin: null, stdout: {}, stderr: {}, stdio: [] };
+  for (const child of [new ChildProcess(), spawn("no-such-program-anywhere").on("error", () => {})]) {
+    const copy = { ...Object.assign(child, streams) };
+    for (const name in streams) expect(copy[name]).toBe(streams[name]);
+  }
+});
+
+it.concurrent.each(["child", "ChildProcess.prototype", "Subclass.prototype"])(
+  "spawn() replaces the streams assigned to %s",
+  async target => {
+    const script = `
+    const { ChildProcess } = require("child_process");
+    class Subclass extends ChildProcess {}
+    const child = new Subclass();
+    Object.assign(${target}, { stdin: null, stdout: null, stderr: null, stdio: null });
+    child.spawn({ file: process.execPath, args: ["child", "-e", "process.stdin.pipe(process.stdout)"], stdio: "pipe" });
+    child.stdin.end(String(child.stderr.readable && child.stdio.length));
+    child.stdout.pipe(process.stdout);`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["3", "", 0]);
+  },
+);

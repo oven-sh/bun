@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/code-from-disk-behind-a-resolve-hook.test.ts": {
+    "default": 4500,
+    "asan": 18000
+  },
   "aot/init-paths-in-an-executable.test.ts": {
     "default": 4400,
     "asan": 17600

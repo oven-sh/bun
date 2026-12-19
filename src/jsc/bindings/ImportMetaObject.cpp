@@ -27,6 +27,7 @@
 #include <JavaScriptCore/JSDestructibleObjectHeapCellType.h>
 #include <JavaScriptCore/SlotVisitorMacros.h>
 #include <JavaScriptCore/SubspaceInlines.h>
+#include <wtf/FileSystem.h>
 #include <wtf/GetPtr.h>
 #include <wtf/PointerPreparations.h>
 #include <wtf/URL.h>
@@ -371,7 +372,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                     if (!prefixed.isNull())
                         RELEASE_AND_RETURN(scope, keyToRequire(globalObject, jsString(vm, prefixed), from));
                     // In an ahead-of-time executable Module._resolveFilename() answers, as require.resolve() does, with where the file lay when the program was built.
-                    if (Bun::hasCompiledModules()) [[unlikely]] {
+                    if (Bun::hasCompiledModules() && !(Bun::requiresFilesFromDisk(parentModule) && WTF::FileSystemImpl::fileExists(str.data))) [[unlikely]] {
                         if (WTF::String known = Bun::pathInExecutable(str.data); !known.isNull() && Bun::compiledModuleForPath(known))
                             string = jsString(vm, known);
                     }

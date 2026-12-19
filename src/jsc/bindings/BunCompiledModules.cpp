@@ -1551,13 +1551,19 @@ String requesterForRequire(JSCommonJSModule* target, const String& written)
     return requirer && (compiledModuleOf(requirer) || requirer->isCreatedByImageCode) ? AOT::compiledCodeRequester() : written;
 }
 
+bool requiresFilesFromDisk(JSValue requirer)
+{
+    if (!keepsFilesFromCodeFromDisk())
+        return false;
+    auto* module = dynamicDowncast<JSCommonJSModule>(requirer);
+    return module && !compiledModuleOf(module) && !module->isCreatedByImageCode;
+}
+
 std::optional<bool> willResolveName(JSGlobalObject* globalObject, JSValue requirer)
 {
     if (!keepsFilesFromCodeFromDisk())
         return std::nullopt;
-    auto* module = dynamicDowncast<JSCommonJSModule>(requirer);
-    bool isCodeFromDisk = module && !compiledModuleOf(module) && !module->isCreatedByImageCode;
-    return Bun__AOT__setResolvesForCodeFromDisk(globalObject, isCodeFromDisk);
+    return Bun__AOT__setResolvesForCodeFromDisk(globalObject, requiresFilesFromDisk(requirer));
 }
 
 void didResolveName(JSGlobalObject* globalObject, bool previous)

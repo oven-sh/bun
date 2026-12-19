@@ -27,6 +27,13 @@ for await (const chunk of uint8stream) {
   expectType(chunk).is<Uint8Array<ArrayBuffer>>();
 }
 
+expectType(ReadableStream.from([1, 2, 3])).is<ReadableStream<number>>();
+
+async function* asyncNumbers() {
+  yield 1;
+}
+expectType(ReadableStream.from(asyncNumbers())).is<ReadableStream<number>>();
+
 declare const uint8Array: Uint8Array<ArrayBuffer>;
 expectType(uint8Array).is<Uint8Array<ArrayBuffer>>();
 

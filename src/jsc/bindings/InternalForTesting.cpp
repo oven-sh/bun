@@ -14,6 +14,7 @@
 #include "webcore/streams/WebStreamsInternals.h"
 #include <JavaScriptCore/MicrotaskQueue.h>
 #include "node/JSNodeHTTPServerSocket.h"
+#include "vm/NodeVMRunTermination.h"
 #include <bun-usockets/src/internal/internal.h>
 #include <bun-uws/src/AsyncSocketData.h>
 #include <wtf/Deque.h>
@@ -61,6 +62,12 @@ extern "C" us_loop_t* uws_get_loop();
 namespace Bun {
 
 using namespace JSC;
+
+JSC_DEFINE_HOST_FUNCTION(jsFunction_expireCurrentVMDeadline, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    NodeVMRunTermination::expireCurrentDeadlineForTesting(globalObject->vm());
+    return JSValue::encode(jsUndefined());
+}
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_arrayBufferViewHasBuffer, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {

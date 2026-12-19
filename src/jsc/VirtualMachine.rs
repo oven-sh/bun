@@ -1790,8 +1790,7 @@ impl VirtualMachine {
             return true;
         }
 
-        // The errors of a worker are its own and its parent's, not the runner's.
-        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) && self.is_main_thread() {
+        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
             // What a listener throws comes back here, and is the runner's.
             if self.is_running_vitest_entry.get() && !self.is_handling_uncaught_exception.get() {
                 let _handling = self.is_handling_uncaught_exception.raise_for_scope();
@@ -3969,7 +3968,7 @@ impl VirtualMachine {
             return;
         }
 
-        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) && self.is_main_thread() {
+        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
             if self.is_running_vitest_entry.get()
                 && Bun__handleUnhandledRejection(global_object, reason, promise) > 0
             {

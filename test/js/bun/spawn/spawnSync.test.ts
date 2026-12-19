@@ -410,25 +410,22 @@ describe("a pipe at stdio index >= 3", () => {
   });
 
   // Windows: what one turn of the loop reads from a pipe has no bound that this test could name.
-  it.skipIf(isWindows)(
-    "spawnSync does not keep what the child writes to the pipe",
-    async () => {
-      const payload = 128 * 1024 * 1024;
-      const fixture = `
+  it.skipIf(isWindows)("spawnSync does not keep what the child writes to the pipe", async () => {
+    const payload = 128 * 1024 * 1024;
+    // The call only returns at its timeout when the child is blocked.
+    const fixture = `
       const { exitCode, stdout, exitedDueToTimeout } = Bun.spawnSync({
         cmd: ["/bin/sh", "-c", "head -c ${payload} /dev/zero >&3; printf done"],
         stdio: ["ignore", "pipe", "ignore", "pipe"],
-        timeout: 10000,
+        timeout: 4000,
       });
       console.log(JSON.stringify({ exitCode, stdout: stdout.toString(), exitedDueToTimeout }));
     `;
-      const [fixtureMaxRSS, baselineMaxRSS] = await Promise.all([
-        runFixtureMaxRSS(fixture, { exitCode: 0, stdout: "done", exitedDueToTimeout: false }),
-        emptyProcessMaxRSS(),
-      ]);
-      // A call that keeps the bytes holds all of the payload when the child exits.
-      expect((fixtureMaxRSS - baselineMaxRSS) / 1024 / 1024).toBeLessThan(isASAN || isDebug ? 96 : 64);
-    },
-    30_000,
-  );
+    const [fixtureMaxRSS, baselineMaxRSS] = await Promise.all([
+      runFixtureMaxRSS(fixture, { exitCode: 0, stdout: "done", exitedDueToTimeout: false }),
+      emptyProcessMaxRSS(),
+    ]);
+    // A call that keeps the bytes holds all of the payload when the child exits.
+    expect((fixtureMaxRSS - baselineMaxRSS) / 1024 / 1024).toBeLessThan(isASAN || isDebug ? 96 : 64);
+  });
 });

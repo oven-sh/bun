@@ -51,7 +51,7 @@ column(function A(a) { return this; });
 column(function A(a) { this.callee = arguments.callee; });
 column(function A(a) { f.caller; });
 column(function A(a) { label: function lf() {} f(); });
-column(function A(a) { var yield = 1; f(yield); });
+column(function A(a) { var package = 1; f(package); });
 column(function A(a) { var static = f(); });
 column(function A(a) { var let = f(); });
 column(function A(a) { (function () { return this; })(); });

@@ -528,6 +528,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) overruled_loose_defines: (u32, u32),
     /// The constants whose value rests on one.
     pub(crate) loose_define_constants: HashMap<Ref, ()>,
+    /// See `Define::insert_in_specifiers`.
+    pub(crate) uses_specifier_defines: bool,
+    /// The next expression is a condition that chooses between paths.
+    pub(crate) is_choice_of_path: bool,
 
     /// The labels around the statement being visited, those of outer functions included.
     pub(crate) open_labels: HashMap<&'a [u8], ()>,
@@ -8691,6 +8695,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             loose_define_count: 0,
             overruled_loose_defines: (0, 0),
             loose_define_constants: Default::default(),
+            uses_specifier_defines: false,
+            is_choice_of_path: false,
             open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,

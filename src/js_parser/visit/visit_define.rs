@@ -52,6 +52,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         define: &DotDefine,
         used_as: UsedAs,
     ) -> bool {
+        if (define.data.flags).contains(DefineFlags::ONLY_IN_SPECIFIERS)
+            && !self.uses_specifier_defines
+        {
+            return false;
+        }
+
         // "delete a?.b" stays. So does "delete a['b']", unless `minify_syntax` has made it "delete a.b".
         let only_plain_dot = used_as == UsedAs::DeleteTarget
             || (define.data.flags).contains(DefineFlags::ONLY_MATCHES_PLAIN_DOT);

@@ -10,21 +10,21 @@ use bun_bundler::bundle_v2::dispatch;
 use bun_bundler::options::{Format, OutputFile, OutputKind, Side, SourceMapOption};
 use bun_bundler::output_file::Value as OutputFileValue;
 use bun_bundler::transpiler::Transpiler;
-use bun_core::{EncodedSlice, Global, Output, StringView};
+use bun_core::{Global, Output, StringView};
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_jsc::js_promise::Status;
 use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine, VmThread};
 use bun_jsc::{
-    ContextId, InitializeOptions, JSGlobalObject, JSPromise, JSValue, JsPtr, JsResult, LogJsc as _,
-    Strong, VirtualMachineInitOptions, VmHandle, bun_string_jsc,
+    ContextId, InitializeOptions, JSGlobalObject, JSPromise, JSValue, JsPtr, JsResult, Strong,
+    VirtualMachineInitOptions, VmHandle, bun_string_jsc,
 };
 use bun_options_types::schema::api::{StringMap, TransformOptions};
 use bun_paths::Path;
 use bun_resolver::fs::FileSystem;
 
 use crate::api::bundler_plugin::next_build_id;
+use crate::api::js_bundle_completion_task::build_output_for_cli;
 use crate::api::js_bundler::{BunPluginTarget, OwnedPlugin, Plugin, PluginJscExt as _};
-use crate::api::output_file_jsc::OutputFileJsc as _;
 use crate::cli::command::ContextData;
 
 /// The plugins that bunfig.toml and `--plugin` name, loaded. The bundle asks them from its own thread.
@@ -148,10 +148,14 @@ impl BuildPlugins {
         } else {
             bun_paths::dirname_or_root(&ctx.args.bunfig_path)
         };
-        // These say what the bundle leaves out. The imports of a plugin module must still resolve.
+        // These describe the bundle. A plugin module is not part of it: its imports must still resolve, and its code
+        // is not rewritten.
         let mut transform_options = ctx.args.clone();
         let external = core::mem::take(&mut transform_options.external);
+        let define = transform_options.define.take();
         transform_options.packages = None;
+        transform_options.drop.clear();
+        transform_options.loaders = None;
         let options = &transpiler.options;
         let bundler = &ctx.bundler_options;
         let inputs = Inputs {
@@ -173,7 +177,7 @@ impl BuildPlugins {
                 minify_syntax: options.minify_syntax,
                 sourcemap: options.source_map,
                 splitting: options.code_splitting,
-                define: ctx.args.define.clone(),
+                define,
                 external,
                 entry_naming: bundler.entry_naming.clone(),
                 chunk_naming: bundler.chunk_naming.clone(),
@@ -465,7 +469,9 @@ impl Config {
         let define = JSValue::create_empty_object(global, 0);
         if let Some(map) = &self.define {
             for (key, value) in map.keys.iter().zip(&map.values) {
-                define.put(global, EncodedSlice::from_bytes(key), string(value)?);
+                // `--define 0=1` is refused only after the plugins are loaded.
+                let key = bun_core::String::clone_utf8(key);
+                define.put_may_be_index(global, &key, string(value)?)?;
             }
         }
         config.put(global, "define", define);
@@ -513,13 +519,13 @@ fn end(vm: &VirtualMachine, plugin: &Plugin, disposed: &Strong, request: Finish)
 fn run_on_end(vm: &VirtualMachine, plugin: &Plugin, request: Finish) -> JsResult<bool> {
     let global = vm.global();
     let Finish { log, mut outcome } = request;
-    let logs = log.to_js_array(global)?;
-    let printed = logs.get_length(global)?;
+    let result = {
+        let outputs = outputs_of(&mut outcome);
+        build_output_for_cli(global, log, outputs.as_deref())?
+    };
     let built = matches!(outcome, BuildOutcome::Built { .. });
-    let result = JSValue::create_empty_object(global, 3);
-    result.put(global, "outputs", outputs_of(global, &mut outcome)?);
-    result.put(global, "success", JSValue::from(built));
-    result.put(global, "logs", logs);
+    let logs = result.get(global, "logs")?.unwrap_or(JSValue::UNDEFINED);
+    let printed = logs.get_length(global)?;
 
     let promise = JSPromise::create(global);
     promise.set_handled();
@@ -547,58 +553,74 @@ fn run_on_end(vm: &VirtualMachine, plugin: &Plugin, request: Finish) -> JsResult
     Ok(succeeded)
 }
 
-/// `result.outputs` of `onEnd`. It takes the bytes out of the files that it lists.
-fn outputs_of(global: &JSGlobalObject, outcome: &mut BuildOutcome<'_>) -> JsResult<JSValue> {
-    let outputs = JSValue::create_empty_array(global, 0)?;
+/// The files of `result.outputs` of `onEnd`: each has the path that the command wrote it to as its `dest_path`, and
+/// `source_map_index` indexes this list. It takes the bytes out of the files that it lists. `None`: the build failed.
+fn outputs_of(outcome: &mut BuildOutcome<'_>) -> Option<Vec<OutputFile>> {
     let BuildOutcome::Built { files, written } = outcome else {
-        return Ok(outputs);
+        return None;
     };
     let cwd = FileSystem::get().top_level_dir();
-    let add = |file: &mut OutputFile, path: &[u8]| {
-        let artifact = file.to_js(Some(path), global);
-        if artifact.is_undefined() {
-            return Ok(());
-        }
-        outputs.push(global, artifact)
-    };
+    let mut listed: Vec<(usize, Box<[u8]>)> = Vec::new();
     match *written {
         Written::Nowhere => {
-            for file in files.iter_mut() {
-                let path = file.dest_path.clone();
-                add(file, &path)?;
+            for (index, file) in files.iter().enumerate() {
+                listed.push((index, file.dest_path.clone()));
             }
         }
         Written::Folder(folder) => {
-            for file in files.iter_mut() {
+            for (index, file) in files.iter().enumerate() {
                 let path = Path::resolve(&[cwd, folder, &file.dest_path]);
-                add(file, path.as_bytes())?;
+                listed.push((index, path.as_bytes().into()));
             }
         }
         Written::Executable { path, maps } => {
             let executable = Path::resolve(&[cwd, path]);
-            let program = files.iter_mut().find(|file| {
+            let program = files.iter().position(|file| {
                 file.output_kind == OutputKind::EntryPoint
                     && matches!(file.side, None | Some(Side::Server))
             });
             if let Some(program) = program {
-                add(program, executable.as_bytes())?;
+                listed.push((program, executable.as_bytes().into()));
             }
             let folder = bun_paths::dirname_or_root(executable.as_bytes());
-            let external_maps = files
-                .iter_mut()
-                .filter(|file| maps && is_external_map(file));
-            for file in external_maps {
+            for (index, file) in files.iter().enumerate() {
+                if !maps || !is_external_map(file) {
+                    continue;
+                }
                 let name = if file.dest_path.is_empty() {
                     [bun_paths::basename(path), b".map"].concat()
                 } else {
                     bun_paths::basename(&file.dest_path).to_vec()
                 };
                 let path = Path::resolve(&[folder, &name]);
-                add(file, path.as_bytes())?;
+                listed.push((index, path.as_bytes().into()));
             }
         }
     }
-    Ok(outputs)
+    listed.retain(|&(index, _)| !matches!(files[index].value, OutputFileValue::Noop));
+
+    let mut positions = vec![u32::MAX; files.len()];
+    for (position, &(index, _)) in listed.iter().enumerate() {
+        positions[index] = position as u32;
+    }
+    let outputs = listed.into_iter().map(|(index, path)| {
+        let file = &mut files[index];
+        let map = positions.get(file.source_map_index as usize);
+        let taken = OutputFileValue::Buffer {
+            bytes: Box::default(),
+        };
+        OutputFile {
+            loader: file.loader,
+            input_loader: file.input_loader,
+            value: core::mem::replace(&mut file.value, taken),
+            hash: file.hash,
+            output_kind: file.output_kind,
+            source_map_index: map.copied().unwrap_or(u32::MAX),
+            dest_path: path,
+            ..OutputFile::zero_value()
+        }
+    });
+    Some(outputs.collect())
 }
 
 fn is_external_map(file: &OutputFile) -> bool {

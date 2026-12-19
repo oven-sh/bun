@@ -39,6 +39,7 @@ RUN apt-get update -qq \
       --speed-limit 1 \
       --speed-time 30 \
       --retry 5 \
+      --retry-connrefused \
       || (echo "error: failed to download: $tag" && exit 1) \
     && printf '%s\n' \
       '-----BEGIN PGP PUBLIC KEY BLOCK-----' \

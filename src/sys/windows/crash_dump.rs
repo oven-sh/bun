@@ -41,7 +41,8 @@ fn query_image_name(process: HANDLE) -> Option<Vec<u16>> {
     name.map(<[u16]>::to_vec)
 }
 
-fn query_default_folder() -> Option<Vec<u16>> {
+/// Where Windows keeps the files of the user's that belong to this machine.
+fn query_local_app_data() -> Option<Vec<u16>> {
     type SHGetKnownFolderPath =
         extern "system" fn(&[u32; 4], DWORD, HANDLE, &mut *mut u16) -> HRESULT;
     const FOLDERID_LOCAL_APP_DATA: [u32; 4] = [0xF1B3_2785, 0x4FCF_6FBA, 0x8E7B_559D, 0x9170_157F];
@@ -52,16 +53,15 @@ fn query_default_folder() -> Option<Vec<u16>> {
     let result = get_folder(&FOLDERID_LOCAL_APP_DATA, 0, ptr::null_mut(), &mut path);
     // SAFETY: `path` is NUL-terminated on success, and is to be freed in either case.
     unsafe {
-        let folder = (result == 0).then(|| {
-            [
-                bun_core::ffi::wstr_units(path),
-                bun_core::w!("\\CrashDumps"),
-            ]
-            .concat()
-        });
+        let folder = (result == 0).then(|| bun_core::ffi::wstr_units(path).to_vec());
         CoTaskMemFree(path.cast());
         folder
     }
+}
+
+fn query_default_folder() -> Option<Vec<u16>> {
+    let local_app_data = query_local_app_data()?;
+    Some([&local_app_data[..], bun_core::w!("\\CrashDumps")].concat())
 }
 
 /// `None` unless local dumps are enabled and the handle allows reading the memory of the process.

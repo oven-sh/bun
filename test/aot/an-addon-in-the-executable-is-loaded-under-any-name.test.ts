@@ -3,8 +3,8 @@
 // An addon on disk stays refused, and so does a script that lies in the executable as a file: that is text that nobody has compiled.
 // ./addons-named-by-the-platform/addon.c is built with the system's C compiler against the headers in src/runtime/napi, without node-gyp.
 import { expect } from "bun:test";
-import { copyFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { copyFileSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isMusl, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
 import { cCompiler, without } from "./harness/capabilities";
 import { built, slot, spawned } from "./harness/commands";
@@ -161,6 +161,70 @@ describe.skipIf(!!without("C compiler") || isWindows)("compile/aot/an-addon-in-t
         renameSync(repo, join(String(dir), "moved-away"));
         expect(said(await spawned([executable], elsewhere, bunEnv))).toEqual({
           lines: ["42 42"],
+          stderr: "",
+          exitCode: 0,
+        });
+      }),
+    600_000,
+  );
+
+  // The package of the addon names the library that the addon loads, as sharp does, so that a build finds it.
+  // musl finds a library that is loaded by its path alone.
+  test.each(isMusl ? ["npm"] : ["npm", "pnpm"])(
+    "it loads a library of another package by a path relative to itself, as %s lays them out",
+    layout =>
+      slot(async () => {
+        const isMac = process.platform === "darwin";
+        const library = isMac ? "libanswer.1.dylib" : "libanswer.so.1";
+        using dir = tempDir("aot-addon-with-a-library", {
+          "repo/app/main.cjs": `console.log(require("native").add(40, 2));`,
+          "repo/node_modules/native/package.json": `{ "name": "native", "version": "1.0.0", "main": "index.js" }`,
+          "repo/node_modules/native/index.js": `try { require.resolve("library/binary"); } catch {}
+module.exports = require("./lib/addon.node");
+`,
+          "repo/node_modules/native/lib/empty.txt": "",
+          "repo/node_modules/library/package.json": `{ "name": "library", "version": "1.0.0", "exports": { "./binary": "./lib/${library}" } }`,
+          "repo/node_modules/library/lib/answer.c": "int answer(void) { return 42; }",
+        });
+        const repo = join(String(dir), "repo");
+        const packages = join(repo, "node_modules");
+        if (layout === "pnpm") {
+          const inStore = (name: string) => join(packages, ".pnpm", name, "node_modules");
+          for (const name of ["native", "library"]) {
+            mkdirSync(inStore(name), { recursive: true });
+            renameSync(join(packages, name), join(inStore(name), name));
+          }
+          symlinkSync("../../library/node_modules/library", join(inStore("native"), "library"));
+          symlinkSync(".pnpm/native/node_modules/native", join(packages, "native"));
+          symlinkSync(".pnpm/library/node_modules/library", join(packages, "library"));
+        }
+        const folder = join(packages, "library", "lib");
+        const compileC = async (...args: string[]) => {
+          const { stderr, exitCode } = await spawned([cCompiler!, "-shared", "-fPIC", ...args], repo, bunEnv);
+          expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringContaining("error"), exitCode: 0 });
+        };
+        const name = isMac ? `-Wl,-install_name,@rpath/${library}` : `-Wl,-soname,${library}`;
+        await compileC(name, join(folder, "answer.c"), "-o", join(folder, library));
+        await compileC(
+          ...(isMac ? ["-undefined", "dynamic_lookup"] : ["-Wl,--no-as-needed"]),
+          "-I" + resolve(import.meta.dir, "../../src/runtime/napi"),
+          join(import.meta.dir, "addons-named-by-the-platform", "addon.c"),
+          join(folder, library),
+          `-Wl,-rpath,${isMac ? "@loader_path" : "$ORIGIN"}/../../library/lib`,
+          "-o",
+          join(packages, "native", "lib", "addon.node"),
+        );
+        const executable = join(String(dir), "main");
+        built(
+          await spawned(
+            [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", executable],
+            join(repo, "app"),
+            bunEnv,
+          ),
+        );
+        renameSync(repo, join(String(dir), "moved-away"));
+        expect(said(await spawned([executable], elsewhere, { ...bunEnv, BUN_TMPDIR: String(dir) }))).toEqual({
+          lines: ["42"],
           stderr: "",
           exitCode: 0,
         });

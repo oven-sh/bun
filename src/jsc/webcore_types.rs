@@ -206,6 +206,11 @@ pub struct Blob {
     pub reported_estimated_size: Cell<usize>,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
+    /// Whether this is a slice of a file, whose `size` was asked for. The `size` of a whole file is what it had when somebody
+    /// looked, and it may have changed.
+    pub is_file_slice: Cell<bool>,
+    /// Whether it's a slice only because it was a stream of the file, which ended at the size that somebody had asked for.
+    pub ends_like_stream: Cell<bool>,
     pub store: JsCell<Option<RefPtr<Store>>>,
     pub content_type: JsCell<BlobContentType>,
     pub content_type_was_set: Cell<bool>,
@@ -226,6 +231,8 @@ impl Default for Blob {
             reported_estimated_size: Cell::new(0),
             size: Cell::new(0),
             offset: Cell::new(0),
+            is_file_slice: Cell::new(false),
+            ends_like_stream: Cell::new(false),
             store: JsCell::new(None),
             content_type: JsCell::new(BlobContentType::default()),
             content_type_was_set: Cell::new(false),
@@ -366,6 +373,8 @@ impl Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
             offset: Cell::new(self.offset.get()),
+            is_file_slice: Cell::new(self.is_file_slice.get()),
+            ends_like_stream: Cell::new(self.ends_like_stream.get()),
             store: JsCell::new(self.store.get().clone()),
             content_type: JsCell::new(self.content_type.get().clone()),
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
@@ -792,10 +801,8 @@ pub mod store {
             } else if let Some(rest) = path_name.strip_suffix(b"\\") {
                 path_name = rest;
             }
-            if bun_core::strings::starts_with(path_name, b"/")
-                || bun_core::strings::starts_with(path_name, b"\\")
-            {
-                path_name = &path_name[1..];
+            if let [b'/' | b'\\', rest @ ..] = path_name {
+                path_name = rest;
             }
             path_name
         }

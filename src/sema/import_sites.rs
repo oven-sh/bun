@@ -181,6 +181,8 @@ pub struct CallerRelativeRead {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum DiskUse {
     Path,
+    /// A process is started from it, and an executable that holds the file writes it to the disk for that.
+    Program,
     /// A process starts in it.
     WorkingFolder,
 }

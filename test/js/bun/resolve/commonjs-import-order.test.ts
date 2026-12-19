@@ -459,6 +459,20 @@ describe.concurrent("a plugin answers later for a module", () => {
     expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
   });
 
+  // It isn't transpiled on another thread, unlike the other files.
+  test("what needs reflect-metadata waits for it", async () => {
+    const result = await run(["--preload", "./plugin.js", "main.mjs"], {
+      "plugin.js": plugin("0"),
+      "main.mjs": `import "./long.mjs"; import "reflect-metadata"; import "./service.ts";`,
+      "long.mjs": `export {};` + long,
+      "service.ts": `import "./container.cjs";`,
+      "container.cjs": says("container"),
+      "node_modules/reflect-metadata/package.json": `{ "name": "reflect-metadata" }`,
+      "node_modules/reflect-metadata/index.js": says("polyfill"),
+    });
+    expect(result).toEqual({ stdout: "polyfill container", stderr: "", exitCode: 0 });
+  });
+
   test("what two modules of the last file lead to runs in order", async () => {
     const result = await run(["--preload", "./plugin.js", "main.mjs"], {
       "plugin.js": plugin("0"),
@@ -482,30 +496,6 @@ describe.concurrent("a plugin answers later for a module", () => {
       "c.cjs": says("c"),
     });
     expect(result).toEqual({ stdout: "a b c", stderr: "", exitCode: 0 });
-  });
-});
-
-describe.concurrent("reflect-metadata does not wait for the modules before it", () => {
-  const files = {
-    "node_modules/reflect-metadata/package.json": `{ "name": "reflect-metadata" }`,
-    "node_modules/reflect-metadata/index.js": says("polyfill"),
-    "main.mjs": `import "./service.mjs"; import "reflect-metadata";`,
-    "service.mjs": `import "./container.cjs";`,
-    "container.cjs": says("container"),
-  };
-
-  test.each<Record<string, string>>([{}, { NODE_COMPILE_CACHE: "cache" }])("with %j", async env => {
-    expect(await run(["main.mjs"], files, env)).toEqual({ stdout: "polyfill container", stderr: "", exitCode: 0 });
-  });
-
-  test("in every test file of a run with --isolate", async () => {
-    const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
-    const tests = { "1.test.mjs": testFile, "2.test.mjs": testFile };
-    const { stdout, exitCode } = await run(["test", "--isolate"], { ...files, ...tests });
-    expect({ words: stdout.match(/polyfill|container/g), exitCode }).toEqual({
-      words: ["polyfill", "container", "polyfill", "container"],
-      exitCode: 0,
-    });
   });
 });
 

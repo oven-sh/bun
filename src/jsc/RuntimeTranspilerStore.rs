@@ -182,8 +182,6 @@ pub struct RuntimeTranspilerStore {
     pub jobs_completed: Cell<u64>,
     /// JS thread only.
     import_order: RefCell<ImportOrder>,
-    /// The keys of the files that run ahead of `import_order`, also when they come from the cache of `--isolate`.
-    polyfills: RefCell<bun_collections::StringHashMap<()>>,
     /// The fetches that have begun. A plugin may begin another one.
     fetches: RefCell<Vec<Fetch>>,
 }
@@ -206,7 +204,6 @@ impl Default for RuntimeTranspilerStore {
             jobs_scheduled: Cell::new(0),
             jobs_completed: Cell::new(0),
             import_order: RefCell::default(),
-            polyfills: RefCell::default(),
             fetches: RefCell::default(),
         }
     }
@@ -257,14 +254,6 @@ impl RuntimeTranspilerStore {
     fn put(&self, job: Unique<TranspilerJob>) {
         // SAFETY: only `transpile` makes a job, in the store of this thread's only VM.
         unsafe { self.store.put(job.into_raw()) };
-    }
-
-    pub fn add_polyfill(&self, key: &String) {
-        self.polyfills.borrow_mut().put(key.to_utf8().slice(), ());
-    }
-
-    fn is_polyfill(&self, key: &String) -> bool {
-        self.polyfills.borrow().contains_key(key.to_utf8().slice())
     }
 
     fn take_any_held(&self) -> Option<Held> {
@@ -606,7 +595,7 @@ pub(crate) extern "C" fn Bun__importIsPending(vm: &VirtualMachine, key: &String)
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__waitsForOtherImports(vm: &VirtualMachine, key: &String) -> bool {
     let store = &vm.transpiler_store;
-    if vm.runs_macros() || store.is_polyfill(key) {
+    if vm.runs_macros() {
         return false;
     }
     let (graph, Some(importer)) = store.take_importer() else {

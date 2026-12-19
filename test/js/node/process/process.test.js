@@ -3944,6 +3944,12 @@ describe("default 'warning' listener is registered at startup", () => {
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
   });
 
+  it.concurrent("a deprecation points to --trace-deprecation", async () => {
+    const { stderr, exitCode } = await run(["-e", `process.emitWarning("made up", "DeprecationWarning");`]);
+    expect(stderr).toEndWith(" --trace-deprecation ...` to show where the warning was created)\n");
+    expect(exitCode).toBe(0);
+  });
+
   it.concurrent("the first warning names the program without .exe", async () => {
     const { stderr, exitCode } = await run(["-e", `process.argv0 = "/a/tool.exe"; process.emitWarning("made up");`]);
     expect(stderr).toContain("(Use `tool --trace-warnings");

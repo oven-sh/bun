@@ -905,7 +905,8 @@ export function createOnWarning(
           program = require("node:path").basename(argv0);
         } catch {}
       }
-      msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;
+      const flag = isDeprecation ? "--trace-deprecation" : "--trace-warnings";
+      msg += `\n(Use \`${program} ${flag} ...\` to show where the warning was created)`;
     }
     writeOut(msg);
   };

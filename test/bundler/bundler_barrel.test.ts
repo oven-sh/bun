@@ -2312,4 +2312,23 @@ describe("bundler", () => {
       expect(text).toContain("THE_SIDE_EFFECT_RAN");
     });
   });
+
+  // Where a package is both imported and required, its imports take the file that "main" names. That goes for an
+  // import by path too, whether it or the import by name comes first.
+  test.each(["by-name.js", "by-path.js"])("a required package is bundled once, %s parsed last", async last => {
+    const files: Record<string, string> = {
+      "entry.js": `import "./by-name.js";\nimport "./by-path.js";\nconsole.log(require("dual").kind);\n`,
+      "by-name.js": `import { kind } from "dual";\nconsole.log(kind);\n`,
+      "by-path.js": `import { kind } from "./node_modules/dual/index.mjs";\nconsole.log(kind);\n`,
+      "node_modules/dual/package.json": JSON.stringify({ name: "dual", main: "./index.cjs", module: "./index.mjs" }),
+      "node_modules/dual/index.cjs": `exports.kind = "FROM_MAIN";\n`,
+      "node_modules/dual/index.mjs": `export const kind = "FROM_MODULE";\n`,
+    };
+    files[last] = "// " + Buffer.alloc(4_000_000, "x").toString() + "\n" + files[last];
+    using dir = tempDir("dual-package-order", files);
+    const out = await Bun.build({ entrypoints: [join(String(dir), "entry.js")] });
+    const text = await out.outputs[0].text();
+    expect(text).toContain("FROM_MAIN");
+    expect(text).not.toContain("FROM_MODULE");
+  });
 });

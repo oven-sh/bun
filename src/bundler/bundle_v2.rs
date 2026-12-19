@@ -6791,11 +6791,22 @@ pub mod bv2_impl {
                     for_dev_server,
                 );
 
+                let secondary = (resolve_result.path_pair.secondary)
+                    .filter(|it| !it.is_disabled && !strings::eql_long(it.text, path.text));
+
                 if let Some(id) = self
                     .path_to_source_index_map(target)
                     .get_keyed(path, key_loader)
                 {
                     self.merge_side_effects(id, resolve_result.primary_side_effects_data);
+                    if let Some(secondary) = secondary {
+                        let known =
+                            &mut self.graph.input_files.items_secondary_path_mut()[id as usize];
+                        if known.is_empty() {
+                            *known = bun_alloc::AstAlloc::vec_from_slice(secondary.text);
+                            self.graph.has_any_secondary_paths = true;
+                        }
+                    }
                     if self.dev_server.is_some() && loader != Loader::Html {
                         import_record.path =
                             self.graph.input_files.items_source()[id as usize].path;
@@ -6823,6 +6834,8 @@ pub mod bv2_impl {
                     EntryRef::Occupied(task) => {
                         task.side_effects = (task.side_effects)
                             .merged_with(resolve_result.primary_side_effects_data);
+                        task.secondary_path_for_commonjs_interop =
+                            task.secondary_path_for_commonjs_interop.or(secondary);
                         import_record.path = task.path;
                         continue;
                     }
@@ -6857,14 +6870,7 @@ pub mod bv2_impl {
 
                 resolve_task.loader = Some(import_record_loader);
                 resolve_task.import_attributes = Some(import_record.attributes);
-                if let Some(secondary) = &resolve_result.path_pair.secondary {
-                    if !secondary.is_disabled
-                        && !core::ptr::eq(secondary, path)
-                        && !strings::eql_long(secondary.text, path.text)
-                    {
-                        resolve_task.secondary_path_for_commonjs_interop = Some(*secondary);
-                    }
-                }
+                resolve_task.secondary_path_for_commonjs_interop = secondary;
 
                 match html_import {
                     HtmlImport::No => {}

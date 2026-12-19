@@ -160,8 +160,8 @@ impl CompactString {
     pub fn clone_for_js(&self) -> Self {
         if let CompactRef::Allocated(string) = self.get()
             && string.length() <= 1
-            && string.is_8bit()
-            && let Some(inline) = InlineString::from_latin1(string.latin1_slice())
+            && let CodeUnits::U8(latin1) = string.to_encoded_slice().code_units()
+            && let Some(inline) = InlineString::from_latin1(latin1)
         {
             return inline.into();
         }

@@ -2,7 +2,10 @@
 
 use core::cell::Cell;
 
-use bun_core::{CompactRef, CompactString, WTFStringImplExt as _, WTFStringImplStruct};
+use bun_core::strings::CodeUnits;
+use bun_core::{
+    CompactRef, CompactString, InlineString, WTFStringImplExt as _, WTFStringImplStruct,
+};
 
 use super::{JsHeap, JsLocal};
 use crate::{JSString, JSValue};
@@ -54,10 +57,15 @@ fn mix(word: usize) -> usize {
     word.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-#[inline]
+#[inline(always)]
 fn hash_of_name(name: &WTFStringImplStruct) -> Option<usize> {
-    let latin1 =
-        (name.is_8bit().then(|| name.latin1_slice())).filter(|it| it.len() <= MAX_NAME_LENGTH)?;
+    let latin1 = match name.to_encoded_slice().code_units() {
+        CodeUnits::U8(latin1) if latin1.len() <= MAX_NAME_LENGTH => latin1,
+        _ => return None,
+    };
+    if let Some(inline) = InlineString::from_latin1(latin1) {
+        return Some(inline.bits() << 1);
+    }
     let [first, last] = [*latin1.first_chunk()?, *latin1.last_chunk()?].map(usize::from_be_bytes);
     Some((mix(first).rotate_left(32) ^ last) << 2 | 2)
 }
@@ -148,8 +156,10 @@ impl<'a> StringReuse<'_, 'a> {
             }
             CompactRef::Allocated(string) => string,
         };
-        if string.length() <= 1 && string.is_8bit() {
-            return Ok(self.heap.create_latin1_string(string.latin1_slice()));
+        if string.length() <= 1
+            && let CodeUnits::U8(latin1) = string.to_encoded_slice().code_units()
+        {
+            return Ok(self.heap.create_latin1_string(latin1));
         }
         let hash = (role == StringRole::Name)
             .then(|| hash_of_name(string))

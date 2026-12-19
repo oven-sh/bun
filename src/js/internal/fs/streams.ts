@@ -580,6 +580,14 @@ function writeAll(data, size, pos, cb, retries = 0) {
   });
 }
 
+// The stream has put the chunks together, not the program, which hears of a failed write(), as in Node.js.
+function nameAsWrite(er) {
+  const { syscall, message } = er;
+  if (syscall !== "writev" && syscall !== "pwritev") return;
+  er.syscall = "write";
+  if (message?.endsWith(syscall)) er.message = message.slice(0, -syscall.length) + "write";
+}
+
 function writevAll(chunks, size, pos, cb, retries = 0) {
   this[kFs].writev(this.fd, chunks, pos, (er, bytesWritten, buffers) => {
     // No data currently available and operation should be retried later.
@@ -589,6 +597,7 @@ function writevAll(chunks, size, pos, cb, retries = 0) {
     }
 
     if (this.destroyed || er) {
+      if (er && this[kFs] === fs) nameAsWrite(er);
       return cb(er || $ERR_STREAM_DESTROYED("writev"));
     }
 

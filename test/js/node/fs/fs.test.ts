@@ -1930,6 +1930,20 @@ describe("a WriteStream writes the chunks that wait together", () => {
       expect(readFileSync(path, "utf8")).toBe("a");
     });
   });
+
+  it.skipIf(!isLinux)("and a failure is one of write()", async () => {
+    for (const start of [undefined, 0]) {
+      const stream = createWriteStream("/dev/full", { start });
+      const failed = once(stream, "error");
+      for (const chunk of ["a", "b", "c"]) stream.write(chunk);
+      const [{ code, syscall, message }] = await failed;
+      expect({ code, syscall, message }).toEqual({
+        code: "ENOSPC",
+        syscall: "write",
+        message: "ENOSPC: no space left on device, write",
+      });
+    }
+  });
 });
 
 it("readdirSync works on directories with under 32 files", () => {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c4acd771d5eb8f71deb6fb0d46fa604b1976aab461c6c4f099826095acecc0e6.
+// Written against that file with the SHA-256 8fffa3ba06aa1a8d51d6f642dc6d4773c984d23a0c369a1b5577979fc141b3da.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -723,6 +723,14 @@ function writeAll(
   );
 }
 
+// The stream has put the chunks together, not the program, which hears of a failed write(), as in Node.js.
+function nameAsWrite(er: NodeJS.ErrnoException) {
+  const { syscall, message } = er;
+  if (syscall !== "writev" && syscall !== "pwritev") return;
+  er.syscall = "write";
+  if (message?.endsWith(syscall)) er.message = message.slice(0, -syscall.length) + "write";
+}
+
 function writevAll(
   this: $Node.WriteStream,
   chunks: Buffer[],
@@ -739,6 +747,7 @@ function writevAll(
     }
 
     if (this.destroyed || er) {
+      if (er && this[kFs] === fs) nameAsWrite(er);
       return cb(er || $ERR_STREAM_DESTROYED("writev"));
     }
 

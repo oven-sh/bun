@@ -398,6 +398,7 @@ describe("Bun.Transpiler replMode", () => {
         ["const g = () => typeof f; let r; { r = g(); function f() {} } r", "typeof f"],
         ["undefined", "function"],
       ],
+      ["eval", [';{ function f() {} eval("") } typeof f', "typeof f"], ["function", "function"]],
       [
         "nothing, in a switch",
         ["switch (1) { case 1: function f() {} } typeof f", "typeof f"],

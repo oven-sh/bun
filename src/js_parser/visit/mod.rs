@@ -1695,10 +1695,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         if let Some(function) = functions_beside_eval.remove(&name.ref_) {
                             with_vars.extend_from_slice(&visited[function]);
                         }
-                        if p.will_use_renamer() || p.current_scope.contains_direct_eval {
-                            var_decls.extend(p.hoisted_decl_for_block_level_fn(*name));
+                        let is_stored = if p.current_scope.contains_direct_eval {
+                            p.is_in_block_of_repl()
                         } else {
+                            !p.will_use_renamer()
+                        };
+                        if is_stored {
                             with_vars.extend(p.store_block_function_of_repl(*name));
+                        } else {
+                            var_decls.extend(p.hoisted_decl_for_block_level_fn(*name));
                         }
                     }
                     with_vars.extend(p.hoisted_decls_to_stmt(&var_decls));

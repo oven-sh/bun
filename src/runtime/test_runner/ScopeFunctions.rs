@@ -329,6 +329,10 @@ pub(crate) fn call_as_function<'a>(
     let Some(this) = this_value.as_class_ref::<ScopeFunctions>() else {
         return Err(global.throw(format_args!("Expected callee to be ScopeFunctions")));
     };
+    // Wrappers such as @effect/vitest read .only when building their API, even in suites that never call it.
+    if this.cfg.self_only {
+        error_in_ci(global, b".only")?;
+    }
     let line_no = jest::capture_test_line_number(global);
 
     let buntest = bun_test::js_fns::clone_active_strong(global, Signature::ScopeFunctions(&this))?;
@@ -692,9 +696,6 @@ impl ScopeFunctions {
 
         if matches!(cfg.self_mode, SelfMode::Failing | SelfMode::Fails) && self.mode == Mode::Describe {
             return Err(global.throw(format_args!("Cannot {} on {}", bstr::BStr::new(name), self)));
-        }
-        if cfg.self_only {
-            error_in_ci(global, b".only")?;
         }
         // As in Jest and Vitest, modifiers form a set. Repeating one is a no-op, and skip beats todo beats failing.
         let (mut base, mut added) = (self.cfg, cfg);

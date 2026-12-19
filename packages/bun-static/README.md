@@ -562,6 +562,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Differs silently:** the order of the keys of a built-in, patched iteration
   protocols that the source does not spell, `return()` through a `yield*` whose source yields again, and other corners. `test/corpus.ts` lists the programs that differ.
 - A weak collection keeps a key that is a symbol. Unless the program is in parts, one that has never had more than eight entries keeps them.
+- **Unless the program is in parts, an object that the build has made is never freed**, nor is what it leads to. A linked queue that gets its first node at the top level therefore grows without bound, unless it clears the link of a node that it removes.
 - A dead symbol keeps its description until its place is used again. Millions with computed descriptions take hundreds of MB.
 - Unless the program is in parts, a finished generator keeps its last value.
 - **Modules are linked during the build.** As in AOT, plugins only see names that are computed or that the build has not found. Code from strings does not reach the modules, and a hook gets no source text. An ES module runs once, whatever happens to `require.cache`. One in a package may see the `exports` of a CommonJS entry.

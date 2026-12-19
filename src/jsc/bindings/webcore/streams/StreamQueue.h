@@ -4,11 +4,13 @@
 //
 // cellLock DISCIPLINE (same pattern as src/jsc/bindings/WriteBarrierList.h): every mutation
 // of `m_queue` AND the visitChildren iteration run under
-// `WTF::Locker locker { owner->cellLock() }`, where `owner` is the GC cell embedding this
+// `owner->cellLock()` whenever the collector is marking, where `owner` is the GC cell embedding this
 // queue. The lock is taken by the CALLER and proven by the `const WTF::AbstractLocker&`
 // first parameter of every mutator and of visit(), with ONE exception: enqueueValueWithSize
 // validates (and can throw, a GC allocation) BEFORE taking the owner's cell lock itself, so
 // callers must NOT hold the lock around it (JSCellLock is non-recursive).
+// Adding or taking one value or one read or write request uses LockerDuringMarking. Byte queues,
+// direct streams, readMany() and resets use a WTF::Locker, which always locks.
 //
 //   *** JSCellLock (`cellLock()`) is NON-RECURSIVE. ***
 //   An internal-lock design would either deadlock (the owning cell takes cellLock() around
@@ -30,6 +32,7 @@
 #include "VectorSizeLimit.h"
 
 #include <JavaScriptCore/ArrayBuffer.h>
+#include <JavaScriptCore/DeferGC.h>
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/JSCJSValue.h>
@@ -44,6 +47,18 @@
 
 namespace Bun {
 namespace WebStreams {
+
+// Only the collector reads a queue from another thread. Marking begins at a safepoint, so the holder must not reach one.
+class LockerDuringMarking : public WTF::Locker<JSC::JSCellLock> {
+public:
+    LockerDuringMarking(JSC::VM& vm, JSC::JSCell* owner)
+        : WTF::Locker<JSC::JSCellLock>(vm.heap.mutatorShouldBeFenced() ? &owner->cellLock() : nullptr)
+    {
+    }
+
+private:
+    JSC::AssertNoGC m_assertNoGC;
+};
 
 // One entry of a default (value-with-size) queue.
 // An EMPTY `value` barrier is the WritableStream close sentinel (`undefined` is a legal
@@ -172,7 +187,7 @@ public:
             JSC::throwOutOfMemoryError(globalObject, scope);
             return;
         }
-        WTF::Locker locker { owner->cellLock() };
+        LockerDuringMarking locker { vm, owner };
         m_queue.append(Entry { JSC::WriteBarrier<JSC::Unknown>(vm, owner, value), size });
         m_totalSize += size;
     }

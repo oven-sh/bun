@@ -215,7 +215,7 @@ void readableStreamAddReadRequest(JSGlobalObject* globalObject, JSReadableStream
         return;
     }
     auto* reader = static_cast<JSReadableStreamDefaultReader*>(stream->m_reader.get());
-    WTF::Locker locker { reader->cellLock() };
+    LockerDuringMarking locker { vm, reader };
     reader->m_readRequests.append(WriteBarrier<JSReadRequest>(vm, reader, readRequest));
 }
 
@@ -231,7 +231,7 @@ void readableStreamAddReadIntoRequest(JSGlobalObject* globalObject, JSReadableSt
         throwOutOfMemoryError(globalObject, scope);
         return;
     }
-    WTF::Locker locker { reader->cellLock() };
+    LockerDuringMarking locker { vm, reader };
     reader->m_readIntoRequests.append(WriteBarrier<JSReadIntoRequest>(vm, reader, readRequest));
 }
 
@@ -247,7 +247,7 @@ void readableStreamFulfillReadRequest(JSGlobalObject* globalObject, JSReadableSt
         return;
     JSReadRequest* readRequest = nullptr;
     {
-        WTF::Locker locker { reader->cellLock() };
+        LockerDuringMarking locker { getVM(globalObject), reader };
         readRequest = reader->m_readRequests.takeFirst().get();
     }
     if (done)
@@ -267,7 +267,7 @@ void readableStreamFulfillReadIntoRequest(JSGlobalObject* globalObject, JSReadab
         return;
     JSReadIntoRequest* readIntoRequest = nullptr;
     {
-        WTF::Locker locker { reader->cellLock() };
+        LockerDuringMarking locker { getVM(globalObject), reader };
         readIntoRequest = reader->m_readIntoRequests.takeFirst().get();
     }
     if (done)

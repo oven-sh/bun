@@ -6193,3 +6193,33 @@ describe("a byte stream gets a chunk that fs.write() is reading", () => {
     expect(() => controller.enqueue(new Uint8Array(0))).toThrow(TypeError);
   });
 });
+
+// collectContinuously is prohibitively slow on Windows CI.
+test.skipIf(isWindows)("queued chunks and requests survive a collector that is always marking", async () => {
+  const src = `
+    const count = 64;
+    let intact = 0;
+    const check = chunk => void (intact += chunk.text[0] === "chunk " + chunk.index);
+    const source = () =>
+      new ReadableStream({
+        pull(controller) {
+          for (let index = 0; index < count; index++) controller.enqueue({ index, text: ["chunk " + index] });
+          controller.close();
+        },
+      });
+    for (let round = 0; round < Number(process.argv[1]); round++) {
+      await source().pipeTo(new WritableStream({ write: check }, { highWaterMark: count }));
+      const reader = source().getReader();
+      for (const { value } of await Promise.all(Array.from({ length: count }, () => reader.read()))) check(value);
+    }
+    console.log(intact / (2 * count));
+  `;
+  const rounds = isDebug || isASAN ? 10 : 1000;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", src, String(rounds)],
+    env: { ...bunEnv, BUN_JSC_collectContinuously: "1" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${rounds}\n`, stderr: "", exitCode: 0 });
+});

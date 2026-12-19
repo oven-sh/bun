@@ -108,15 +108,14 @@ static void registerPipeReaction(JSGlobalObject* globalObject, JSPromise* promis
     promise->performPromiseThenWithContext(vm, globalObject, onFulfilled ? onFulfilled : runtime->onReturnUndefined(), onRejected ? onRejected : runtime->onReturnUndefined(), jsUndefined(), context);
 }
 
-// [reaction-convention] deferral: runs handler(value, context) as its own microtask,
+// [reaction-convention] deferral: runs job(value, context) as its own microtask,
 // carrying the current async context, without allocating a promise.
-static void queuePipeReactionJob(JSC::VM& vm, JSGlobalObject* globalObject, JSFunction* handler, JSValue value, JSValue context)
+static void queuePipeReactionJob(JSGlobalObject* globalObject, JSStreamsRuntime::Job job, JSValue value, JSValue context)
 {
     JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
     if (asyncContext.isEmpty())
         asyncContext = jsUndefined();
-    QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, handler, asyncContext, value, context };
-    vm.queueMicrotask(WTF::move(task));
+    JSStreamsRuntime::from(globalObject)->queueJob(globalObject, job, value, context, asyncContext);
 }
 
 // The shutdown paths wait for currentWrite. A failure reaches the pipe through the writer's closed promise.
@@ -332,7 +331,7 @@ void JSStreamPipeToOperation::shutdownWithAction(JSGlobalObject* globalObject, S
         }
         // Step 3.2's write-drain wait is ALWAYS a reaction ("In parallel"): with no pending
         // write, defer so no shutdown effect is observable inside the pipeTo() call.
-        queuePipeReactionJob(vm, globalObject, JSStreamsRuntime::from(globalObject)->onPipeWritesFinishedForShutdown(), jsUndefined(), this);
+        queuePipeReactionJob(globalObject, JSStreamsRuntime::Job::onPipeWritesFinishedForShutdown, jsUndefined(), this);
         return;
     }
     performPipeShutdownAction(globalObject, this);
@@ -506,11 +505,21 @@ WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE_WITH_VALUE(onPipeSourceClosedRejecte
 WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(onPipeDestClosedFulfilled, onDestClosedFulfilled)
 WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE_WITH_VALUE(onPipeDestClosedRejected, onDestClosedRejected)
 WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(onPipeWriterReadyFulfilled, onWriterReadyFulfilled)
-WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE_WITH_VALUE(onPipeChunkDeferredWrite, onChunkDeferredWrite)
-WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(onPipeWritesFinishedForShutdown, onWritesFinishedForShutdown)
 
 #undef WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE
 #undef WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE_WITH_VALUE
+
+void webStreamsJob_onPipeChunkDeferredWrite(JSGlobalObject* globalObject, JSValue chunk, JSValue context)
+{
+    if (auto* op = dynamicDowncast<JSStreamPipeToOperation>(context)) [[likely]]
+        op->onChunkDeferredWrite(globalObject, chunk);
+}
+
+void webStreamsJob_onPipeWritesFinishedForShutdown(JSGlobalObject* globalObject, JSValue, JSValue context)
+{
+    if (auto* op = dynamicDowncast<JSStreamPipeToOperation>(context)) [[likely]]
+        op->onWritesFinishedForShutdown(globalObject);
+}
 
 // [reaction-convention] shutdown-action settlement. The context is the op cell; the
 // AbortBoth wait-for-all is the op's m_pendingShutdownActions counter.
@@ -617,7 +626,7 @@ void pipeToReadRequestChunkSteps(JSGlobalObject* globalObject, JSStreamPipeToOpe
     // The sink write is deferred by one microtask so an enqueue() inside the source never
     // synchronously reenters the destination's write algorithm.
     op->m_holdsChunk = true;
-    queuePipeReactionJob(getVM(globalObject), globalObject, JSStreamsRuntime::from(globalObject)->onPipeChunkDeferredWrite(), chunk, op);
+    queuePipeReactionJob(globalObject, JSStreamsRuntime::Job::onPipeChunkDeferredWrite, chunk, op);
 }
 
 void pipeToReadRequestCloseSteps(JSGlobalObject* globalObject, JSStreamPipeToOperation* op)

@@ -17,7 +17,6 @@ const parts: Record<string, Part> = {
   "slice(0, size)": { of: file => file.slice(0, before.length), expected: text => text.slice(0, before.length) },
   "slice(0, 9999)": { of: file => file.slice(0, 9999), expected: (text, end) => text.slice(0, end) },
   "slice(-100)": { of: file => file.slice(-100), expected: text => text.slice(before.length - 100, before.length) },
-  "slice(-99999)": { of: file => file.slice(-99999), expected: text => text.slice(0, before.length) },
   "slice(5, 5)": { of: file => file.slice(5, 5), expected: () => "" },
   "slice(90000)": { of: file => file.slice(90000), expected: () => "" },
   "slice(10).slice(5, 50)": { of: file => file.slice(10).slice(5, 50), expected: text => text.slice(15, 60) },
@@ -76,17 +75,6 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
     expect(wrong).toEqual([]);
   });
 
-  it("a slice from the end of an empty one stays empty", async () => {
-    using dir = tempDir("bun-file-slice-empty", { source: "" });
-    const path = join(String(dir), "source");
-    const part = Bun.file(path).slice(-100);
-    appendFileSync(path, "abc");
-    expect(part.size).toBe(0);
-    expect(await part.text()).toBe("");
-    expect(await Bun.readableStreamToText(part.stream())).toBe("");
-    expect(await Bun.write(path + ".copy", part)).toBe(0);
-  });
-
   it("as the stdin of a child", async () => {
     using dir = tempDir("bun-file-slice", { source: before });
     const path = join(String(dir), "source");
@@ -98,6 +86,45 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
     await using proc = Bun.spawn({ ...options, stdout: "pipe", stderr: "inherit" });
     const { stdout } = Bun.spawnSync({ ...options, stderr: "inherit" });
     expect([await proc.stdout.text(), stdout.toString()]).toEqual([before, before]);
+  });
+});
+
+describe("a kept slice from the end of a file that was shorter than it gets what is written later", () => {
+  const reads: Record<string, (tail: Blob, target: string) => Promise<string>> = {
+    "text()": tail => tail.text(),
+    "stream()": tail => Bun.readableStreamToText(tail.stream()),
+    "Response.body": tail => Bun.readableStreamToText(new Response(tail).body!),
+    "another Response of the body": tail => new Response(new Response(tail).body).text(),
+    "Bun.write()": async (tail, target) => {
+      await Bun.write(target, tail);
+      return readFileSync(target, "utf8");
+    },
+    "the stdin of a child": async tail => {
+      const cmd = [bunExe(), "-e", "process.stdin.pipe(process.stdout)"];
+      await using proc = Bun.spawn({ cmd, env: bunEnv, stdin: tail, stdout: "pipe", stderr: "inherit" });
+      return await proc.stdout.text();
+    },
+  };
+  describe.each([
+    ["empty", ""],
+    ["9 bytes long", "starting\n"],
+  ])("a file that was %s", (_, start) => {
+    describe.each(["nothing", "exists()", "lastModified"])("%s asked before", asked => {
+      it.each(Object.entries(reads))("%s", async (_, read) => {
+        using dir = tempDir("bun-file-tail", { log: start });
+        const path = join(String(dir), "log");
+        const file = Bun.file(path);
+        if (asked === "exists()") expect(await file.exists()).toBe(true);
+        if (asked === "lastModified") expect(file.lastModified).toBeGreaterThan(0);
+        const tail = file.slice(-20);
+        let log = start;
+        for (const line of ["line 1 of the log\n", "line 2 of the log\n", "line 3 of the log\n"]) {
+          appendFileSync(path, line);
+          log += line;
+          expect(await read(tail, path + ".copy")).toBe(log);
+        }
+      });
+    });
   });
 });
 

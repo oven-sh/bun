@@ -720,6 +720,30 @@ devTest("export star through a CommonJS module", {
     await c.expectMessage("PASS");
   },
 });
+devTest("non-enumerable properties of a CommonJS module can be read but are not listed", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import * as object from '../object.cjs';
+      import * as fn from '../function.cjs';
+      import * as barrel from '../barrel';
+      const keys = ns => Object.keys({ ...ns }).sort().join();
+      export default () => new Response([keys(object), keys(fn), keys(barrel), barrel.lazy, barrel.added].join('|'));
+    `,
+    "barrel.ts": `export * from './object.cjs'; export * from './function.cjs';`,
+    "object.cjs": `
+      Object.defineProperty(exports, 'removed', { get() { throw new Error('removed'); } });
+      Object.defineProperty(exports, 'lazy', { get: () => 1 });
+      Object.defineProperty(exports, 'value', { value: 2 });
+    `,
+    "function.cjs": `module.exports = function () {}; module.exports.own = 1;`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("default,value|default,own|default,own,value|1|");
+    await dev.write("object.cjs", `module.exports = Object.defineProperty({ lazy: 3 }, 'added', { get: () => 4 });`);
+    await dev.fetch("/").equals("default,lazy|default,own|default,lazy,own|3|4");
+  },
+});
 devTest("later CommonJS star re-export wins for a duplicate name", {
   files: {
     "index.html": emptyHtmlFile({

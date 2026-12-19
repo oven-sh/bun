@@ -1729,7 +1729,7 @@ describe("bundler", () => {
     snapshotSourceMap: {
       "entry.js.map": {
         files: ["../node_modules/react/index.js", "../entry.js"],
-        mappingsExactMatch: "2lBAAA,sBACA,WAAW,IAAQ,CAAC,CAAC,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
+        mappingsExactMatch: "21BAAA,sBACA,WAAW,IAAQ,CAAC,CAAC,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
       },
     },
   });

@@ -12,6 +12,7 @@ import {
   __decoratorMetadata,
   __decoratorStart,
   __EARLY_RETURN_SENTINEL,
+  __forEachExport,
   __legacyDecorateClassTS,
   __legacyDecorateParamTS,
   __legacyMetadataTS,
@@ -853,11 +854,13 @@ function starSources(mod: HMRModule): Id[] {
 function defineStarExports(mod: HMRModule, only?: string[]) {
   const wanted = only && new Set(only);
   const getters = new Map<string, () => any>();
-  const add = (name: string, get: () => any, source: HMRModule | null) => {
+  const hidden = new Set<() => any>();
+  const add = (name: string, get: () => any, source: HMRModule | null, enumerable = true) => {
     const earlier = getters.get(name);
     if (earlier) get = unlessCircular(get, earlier);
     starGetters.set(get, earlier ? null : source);
     getters.set(name, get);
+    if (!enumerable) hidden.add(get);
   };
   const namesOf = (exports: any) =>
     only?.filter(name => Object.prototype.propertyIsEnumerable.call(exports, name)) ?? Object.keys(exports);
@@ -872,10 +875,13 @@ function defineStarExports(mod: HMRModule, only?: string[]) {
         if (!wanted || wanted.has(name)) add(name, reexportGetter(source, name), source);
       }
     } else if (!source.esm || source.exports) {
-      for (const name of namesOf(peekEsmExports(source))) {
+      const exports = peekEsmExports(source);
+      for (const name of only ?? Object.getOwnPropertyNames(exports)) {
+        const own = Object.getOwnPropertyDescriptor(exports, name);
+        if (!own) continue;
         // The `name` and `length` of a function do not hide an export.
         const desc = getters.has(name) && Object.getOwnPropertyDescriptor(source.cjs?.exports ?? {}, name);
-        if (!desc || desc.enumerable) add(name, reexportGetter(source, name), source);
+        if (!desc || desc.enumerable) add(name, reexportGetter(source, name), source, own.enumerable);
       }
     }
   }
@@ -883,16 +889,18 @@ function defineStarExports(mod: HMRModule, only?: string[]) {
   const { namespace } = mod;
   // Own exports win (the body adds some later).
   for (const name of mod.instantiated![ESMProps.exports]) getters.delete(name);
-  for (const name of only ?? Object.keys(namespace)) {
+  for (const name of only ?? Object.getOwnPropertyNames(namespace)) {
     const desc = Object.getOwnPropertyDescriptor(namespace, name);
     if (!desc) continue;
     const source = starGetters.get(desc.get!);
+    const get = getters.get(name)!;
     // A getter that reads the same binding stays: to redefine it makes each read of the namespace object slow.
-    if (source === undefined || (source && source === starGetters.get(getters.get(name)!))) getters.delete(name);
+    const isSame = source && source === starGetters.get(get) && desc.enumerable === !hidden.has(get);
+    if (source === undefined || isSame) getters.delete(name);
     else if (!getters.has(name)) Reflect.deleteProperty(namespace, name);
   }
   for (const [name, get] of getters) {
-    Reflect.defineProperty(namespace, name, { get, enumerable: true, configurable: true });
+    Reflect.defineProperty(namespace, name, { get, enumerable: !hidden.has(get), configurable: true });
   }
   if (mod.cjs && mod.exports === namespace) forwardNames(mod.cjs, namespace, getters.keys());
 }
@@ -919,7 +927,7 @@ function updateStarImporters(mod: HMRModule) {
   epoch++;
   if (!barrels) return;
   const only = previous
-    ? [...new Set(["default", ...Object.getOwnPropertyNames(previous), ...Object.keys(peekEsmExports(mod))])]
+    ? [...new Set(["default", ...[previous, peekEsmExports(mod)].flatMap(Object.getOwnPropertyNames)])]
     : undefined;
   for (const barrel of barrels) {
     defineStarExports(barrel, only);
@@ -1462,13 +1470,11 @@ function forwardNames(to: any, from: any, names: Iterable<string>) {
 
 function toESM({ cjs: { exports: mod }, bytes }: HMRModule) {
   const to = Object.defineProperty(Object.create(null), "default", { value: mod, enumerable: true });
-  if ((mod && typeof mod === "object" && mod !== bytes) || typeof mod === "function")
-    for (let key of Object.getOwnPropertyNames(mod))
+  if (mod !== bytes)
+    __forEachExport(mod, (key: string, enumerable: boolean) => {
       if (!Object.prototype.hasOwnProperty.call(to, key))
-        Object.defineProperty(to, key, {
-          get: () => mod[key],
-          enumerable: true,
-        });
+        Object.defineProperty(to, key, { get: () => mod[key], enumerable });
+    });
   return to;
 }
 

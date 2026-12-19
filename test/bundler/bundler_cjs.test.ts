@@ -973,6 +973,135 @@ describe("bundler", () => {
   });
 
   // ============================================================================
+  // Non-enumerable properties of `module.exports`
+  // ============================================================================
+
+  const hiddenPropertiesDep = /* js */ `
+    exports.first = 1;
+    Object.defineProperty(exports, "removed", { get() { throw new Error("removed"); } });
+    Object.defineProperty(exports, "lazy", { get: () => 2 });
+    Object.defineProperty(exports, "setter", { set() {} });
+    Object.defineProperty(exports, "value", { value: 3 });
+    Object.defineProperty(exports, "last", { get: () => 4, enumerable: true });
+  `;
+
+  for (const [name, options] of Object.entries({
+    esm: {},
+    splitting: { splitting: true },
+    cjs: { format: "cjs" },
+    iife_minified: { format: "iife", minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true },
+  } as const)) {
+    itBundled(`cjs/NonEnumerablePropertiesAreNotListed_${name}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import * as object from "./object.cjs";
+          import * as fn from "./function.cjs";
+          import * as array from "./array.cjs";
+          import * as marked from "./marked.cjs";
+          import * as barrel from "./barrel.js";
+          const keys = ns => Object.keys({ ...ns }).join();
+          console.log(keys(object), object.lazy);
+          console.log(keys(fn), fn.length, fn.method());
+          console.log(keys(array), array.length);
+          console.log(keys(marked), marked.default);
+          console.log(keys(barrel), barrel.lazy, barrel.method());
+          import("./dynamic.cjs").then(ns => console.log(keys(ns), ns.lazy));
+        `,
+        "/object.cjs": hiddenPropertiesDep,
+        "/dynamic.cjs": hiddenPropertiesDep,
+        "/function.cjs": /* js */ `
+          module.exports = class { static method() { return 5; } };
+          module.exports.own = 1;
+        `,
+        "/array.cjs": `module.exports = ["a"];`,
+        "/marked.cjs": /* js */ `
+          module.exports = Object.defineProperties(() => {}, { __esModule: { value: true }, default: { value: 6 } });
+        `,
+        "/barrel.js": /* js */ `
+          export * from "./object.cjs";
+          export * from "./function.cjs";
+        `,
+      },
+      ...options,
+      outdir: "/out",
+      run: {
+        file: "/out/entry.js",
+        stdout: `
+          default,first,value,last 2
+          default,own 0 5
+          0,default 1
+          default 6
+          first,value,last,own 2 5
+          default,first,value,last 2
+        `,
+      },
+    });
+  }
+
+  itBundled("cjs/NonEnumerablePropertiesOfExternalExportStar", {
+    files: { "/entry.js": `export * from "ext";` },
+    runtimeFiles: {
+      "/node_modules/ext/index.js": hiddenPropertiesDep,
+      "/test.js": /* js */ `
+        import { value } from "./out.js";
+        const out = require("./out.js");
+        console.log(JSON.stringify(out), out.lazy, value);
+      `,
+    },
+    external: ["ext"],
+    target: "node",
+    format: "cjs",
+    run: { file: "/test.js", stdout: `{"first":1,"value":3,"last":4} 2 3` },
+  });
+
+  itBundled("cjs/__toESM_proxy_without_descriptors", {
+    files: {
+      "/entry.mjs": `import * as ns from "./dep.cjs"; console.log(Object.keys(ns).join(), ns.a);`,
+      "/dep.cjs": `module.exports = new Proxy({ a: 1 }, { getOwnPropertyDescriptor() { throw new Error("trap"); } });`,
+    },
+    run: { stdout: "default,a 1" },
+  });
+
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled(`cjs/LazyPropertiesOfBuiltinStayLazy_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { heapStats } from "bun:jsc";
+          import * as barrel from "./barrel.js";
+          import console from "node:console";
+          const sinks = () => heapStats().objectTypeCounts.FileSink ?? 0;
+          const before = sinks();
+          console.log(barrel.stdout.fd, sinks() > before);
+        `,
+        "/barrel.js": `export * from "node:process";`,
+      },
+      target: "bun",
+      format,
+      run: { stdout: "1 true" },
+    });
+  }
+
+  // To ask a namespace object whether an uninitialized export is enumerable throws.
+  itBundled("cjs/__reExport_external_namespace_in_import_cycle", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as barrel from "./barrel.js";
+        export const copy = () => ({ ...barrel });
+      `,
+      "/barrel.js": `export * from "ext";`,
+    },
+    runtimeFiles: {
+      "/node_modules/ext/index.js": /* js */ `
+        import { copy } from "../../out.js";
+        export const late = 1;
+        console.log(JSON.stringify(copy()));
+      `,
+    },
+    external: ["ext"],
+    run: { file: "/node_modules/ext/index.js", stdout: `{"late":1}` },
+  });
+
+  // ============================================================================
   // isNodeMode follows the importer's module type: the file extension first,
   // then the nearest package.json "type". One test per importer kind.
   //

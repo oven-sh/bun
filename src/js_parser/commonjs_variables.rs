@@ -128,6 +128,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Whether the `module.require` at this place is not that of the CommonJS wrapper, or may not be.
     pub(crate) fn is_module_require_hidden(&self, loc: Loc) -> bool {
+        // Where the file runs, `module` has a `require`, and the file can have set another one.
+        if !self.options.bundle {
+            return self.is_module_initialized;
+        }
         let end = self.module_require_hidden_from.start;
         // "module.require('x'); var module = {}"
         let runs_before = loc.start < end

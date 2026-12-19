@@ -120,12 +120,18 @@ const cases = {
     const [gzip, zstd] = [many(zlib.gzipSync), zlib.zstdCompressSync(Buffer.alloc(400 * MB))];
     Bun.gc(true);
     leave(128);
-    assert.throws(() => zlib.gunzipSync(gzip), { code: "Z_MEM_ERROR" });
-    assert.throws(() => zlib.zstdDecompressSync(zstd), { code: "Z_MEM_ERROR" });
-    await assert.rejects(promisify(zlib.gunzip)(gzip), { code: "Z_MEM_ERROR" });
+    // Either the pieces or their sum find no room, depending on the gaps.
+    assert.throws(() => zlib.gunzipSync(gzip), { message: "Out of memory" });
+    assert.throws(() => zlib.zstdDecompressSync(zstd), { message: "Out of memory" });
+    await assert.rejects(promisify(zlib.gunzip)(gzip), { message: "Out of memory" });
     let size = 0;
     for await (const chunk of zlib.createGunzip().end(gzip)) size += chunk.length;
     assert.equal(size, 400 * MB);
+  },
+  async "output of a codec that only fits in pieces"() {
+    const gzip = Buffer.concat(Array(300).fill(zlib.gzipSync(Buffer.alloc(MB))));
+    leave(512);
+    await assert.rejects(promisify(zlib.gunzip)(gzip), RangeError);
   },
   async "pieces in a heap that has only gaps"() {
     const gzip = zlib.gzipSync(Buffer.alloc(4 * MB));

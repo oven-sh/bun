@@ -40,5 +40,7 @@ export const patches: Area["patches"] = {
       `require("./errors").codedError(RangeError, "ERR_BUFFER_TOO_LARGE", "Cannot create a Buffer larger than " + $1 + " bytes")`,
     ],
     ["!input.buffer.resizable && ", ""],
+    // The pieces may fit into the heap where the whole does not.
+    [/buf = .*Buffer\.concat\(bufs, this\.nread\);/, "try { $& } catch (error) { return void this.destroy(error); }"],
   ],
 };

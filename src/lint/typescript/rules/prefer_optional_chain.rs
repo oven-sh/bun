@@ -2,13 +2,13 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{intersection_constituents, union_constituents};
 use bun_lint::types::utils::{
-    get_constrained_type_at_location, get_type_flags, is_type_flag_set,
+    get_constrained_type_at_location, get_type_flags, is_possibly_falsy, is_type_flag_set,
 };
 use bun_lint::types::{Literal as LiteralValue, Type, TypeFlags};
 use bun_lint::utils::ts_scope::is_reference_to_global_function;
 use bun_lint::utils::ts_utils::{
     FixOrSuggest, OperatorPrecedence, get_fix_or_suggest, get_operator_precedence,
-    get_operator_precedence_for_node, ts_operator_kind, ts_syntax_kind,
+    get_operator_precedence_for_node, is_only_tested, ts_operator_kind, ts_syntax_kind,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -1330,6 +1330,33 @@ fn is_valid_last_chain_operand(operator: BinOp, comparison_value: Expr, comparis
     }
 }
 
+/// True if the optional chain gives what `chain` gave where it ended early, or if only its truthiness matters. `a?.b` is
+/// `undefined` then, while `a && a.b` was `a`, and `a !== undefined && a.b` was `false`.
+fn keeps_result(node: Expr, operator: BinOp, chain: &[ValidOperand]) -> bool {
+    use NullishComparisonType as T;
+    let Some((last, earlier)) = chain.split_last() else {
+        return true;
+    };
+    let gives_boolean = |it: &ValidOperand| it.comparison_type != T::Boolean;
+    match (operator, gives_boolean(last)) {
+        // `a == null || a.b` is true without an `a`.
+        (BinOp::Or, false) => false,
+        (_, true) => earlier.iter().all(gives_boolean) || is_only_tested(node),
+        (_, false) => {
+            let is_undefined_or_truthy = |it: &ValidOperand| {
+                let ty = it.compared_name.expr().ty();
+                let unsure = TypeFlags::ANY | TypeFlags::UNKNOWN | TypeFlags::INSTANTIABLE_NON_PRIMITIVE;
+                let mut types = union_constituents(ty).iter();
+                !gives_boolean(it)
+                    && types.all(|it| {
+                        it.has_flags(TypeFlags::UNDEFINED) || !it.has_flags(unsure) && !is_possibly_falsy(it)
+                    })
+            };
+            earlier.iter().all(is_undefined_or_truthy) || is_only_tested(node)
+        }
+    }
+}
+
 /// `analyzeAndChainOperand` and `analyzeOrChainOperand` for `chain[index]`. Returns how many operands, starting there,
 /// form one unit of the chain, or `None` if it can't be part of a chain.
 fn analyze_operand(comparer: &Comparer, operator: BinOp, index: usize, chain: &[ValidOperand]) -> Option<usize> {
@@ -1941,15 +1968,15 @@ impl PreferOptionalChain {
         };
         let report_range = get_report_range(cx.file(), fixed, node.span());
         // oxlint reports the whole logical expression.
-        get_fix_or_suggest(
-            cx.report(if is_oxlint { node.span() } else { report_range }, PREFER_OPTIONAL_CHAIN),
-            fix_or_suggest,
-            OPTIONAL_CHAIN_SUGGEST,
-            |fixer| {
-                let new_code = get_new_code(fixer.file(), chain)?;
-                Some(fix_chain(fixer, node.span(), report_range, new_code))
-            },
-        );
+        let report = cx.report(if is_oxlint { node.span() } else { report_range }, PREFER_OPTIONAL_CHAIN);
+        let fix = |fixer: Fixer<'a>| {
+            let new_code = get_new_code(fixer.file(), chain)?;
+            Some(fix_chain(fixer, node.span(), report_range, new_code))
+        };
+        match fix_or_suggest {
+            FixOrSuggest::Fix => report.fix_where_safe(|| keeps_result(node, operator, chain), fix),
+            _ => get_fix_or_suggest(report, fix_or_suggest, OPTIONAL_CHAIN_SUGGEST, fix),
+        };
     }
 
     /// `new_chain_seed` is what the next chain starts with. Returns true if there was a chain of more than one operand.

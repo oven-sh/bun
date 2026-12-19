@@ -854,3 +854,28 @@ test("css module: a composes chain too deep for the stack is an error", async ()
     [steps.at(-1)![0], "RangeError: Maximum call stack size exceeded."],
   ]);
 });
+
+// A browser drops a whole rule if it doesn't know one of its selectors, but only that selector in the list of :is(). The
+// minifier writes :is(:user-valid) as :user-valid.
+test.concurrent.each([
+  [".a{color:red}.b:is(:user-valid){color:red}", ".a"],
+  [".b:is(:user-valid){color:red}.a{color:red}", ".a"],
+  [".a,.b:is(:user-valid){color:red}", ".a"],
+])("bun build --minify: %s keeps the rule of another selector apart", async (css, selector) => {
+  using dir = tempDir("css-unwrapped-is", { "s.css": css });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "./s.css", "--minify"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const selectors = stdout
+    .trim()
+    .split("}")
+    .filter(Boolean)
+    .map(rule => rule.slice(0, rule.indexOf("{")));
+  expect(selectors).toContain(selector);
+  expect(exitCode).toBe(0);
+});

@@ -1043,14 +1043,6 @@ pub enum Library {
 }
 
 impl Library {
-    pub fn new(is_library: bool, writes_typed_files: bool) -> Library {
-        match (is_library, writes_typed_files) {
-            (false, _) => Library::No,
-            (true, false) => Library::Declarations,
-            (true, true) => Library::TypedFiles,
-        }
-    }
-
     /// See `Features::is_library` of the parser.
     pub fn is_library(self) -> bool {
         self != Library::No

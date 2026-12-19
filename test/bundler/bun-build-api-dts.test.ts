@@ -408,7 +408,9 @@ export const b = () => helper();
 
     test("aot must be a boolean", () => {
       // @ts-expect-error
-      expect(() => Bun.build({ entrypoints: ["./index.ts"], dts: { aot: 1 } })).toThrow(/aot/);
+      expect(() => Bun.build({ entrypoints: ["./index.ts"], dts: { aot: 1 } })).toThrow(
+        'The "aot" property must be of type boolean, got number',
+      );
     });
   });
 

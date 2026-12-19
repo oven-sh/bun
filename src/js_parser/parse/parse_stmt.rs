@@ -1781,13 +1781,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let path = p.parse_path()?;
         p.lexer.expect_or_insert_semicolon()?;
 
-        Ok(p.process_import_statement(
+        let stmt = p.process_import_statement(
             stmt,
             path,
             ImportPhase::Evaluation,
             loc,
             was_originally_bare_import,
-        ))
+        );
+        if p.options.features.macros_minify_syntax && !p.macro_.refs.is_empty() {
+            p.options.features.minify_syntax = true;
+        }
+        Ok(stmt)
     }
 
     /// Out-of-line tail for the (uncommon) `label: stmt` form reached from

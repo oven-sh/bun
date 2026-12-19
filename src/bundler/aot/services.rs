@@ -864,12 +864,9 @@ impl SourceProvider for BundlerServices {
             .collect()
     }
 
-    fn data_url_loader(&self, url: &[u8], kind: CodeImportKind) -> Option<Loader> {
+    fn data_url_loader(&self, url: &[u8]) -> Option<Loader> {
         use bun_http_types::MimeType::Category;
         let url = DataURL::parse(url).ok().flatten()?;
-        if kind == CodeImportKind::Require {
-            return url.is_script().then_some(Loader::Tsx);
-        }
         match url.decode_mime_type().category {
             Category::Javascript => Some(Loader::Tsx),
             Category::Json => Some(Loader::Json),

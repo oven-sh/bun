@@ -638,8 +638,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         if !self.is_whole_alternative || !site.is_written_in_load || site.type_attribute.is_some() {
             return None;
         }
-        let path =
-            (self.resolver.code_host()).create_module_from_data_url(url, self.request.kind)?;
+        let path = (self.resolver.code_host()).create_module_from_data_url(url)?;
         Some(self.resolver.code_file(&path, None))
     }
 

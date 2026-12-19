@@ -41,7 +41,6 @@ fn has_module_operation(
     match site.kind {
         ImportSiteKind::Require(_) | ImportSiteKind::ImportMetaRequire(_) => match answer {
             SiteAnswer::Computed(_) => argument_count <= 1 || is_type_settled,
-            SiteAnswer::Module(ModuleRef::External { .. }) => argument_count <= 1,
             SiteAnswer::Module(_) | SiteAnswer::Failed(_) | SiteAnswer::Erased => true,
         },
         ImportSiteKind::GetBuiltinModule(_) => match answer {
@@ -611,7 +610,7 @@ impl Walker<'_, '_> {
             return false;
         };
         let names = analysis.alternatives_of(&site.specifier);
-        let is_type_settled = has_settled_type(hir, &site, names, given, answer);
+        let is_type_settled = has_settled_type(hir, &site, names, given);
         has_module_operation(&site, answer, given.len(), is_type_settled)
             && self.is_bound_module_callee(call.callee)
     }

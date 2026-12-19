@@ -126,7 +126,7 @@ pub trait CodeHost: Host {
         None
     }
 
-    fn create_module_from_data_url(&self, _url: &[u8], _kind: CodeImportKind) -> Option<Vec<u8>> {
+    fn create_module_from_data_url(&self, _url: &[u8]) -> Option<Vec<u8>> {
         None
     }
 

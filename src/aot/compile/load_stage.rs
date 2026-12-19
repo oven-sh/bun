@@ -33,7 +33,6 @@ use crate::load::sources::{
     may_evaluate_text, parsed_source,
 };
 use crate::load::{PerProject, ProjectId, Sources};
-use crate::module_keys::is_url_with_text;
 use crate::modules::asks_for_original_beside_mock;
 use crate::statistics::{Stage, StepClock};
 use bun_builtin_sources::{Archive, Manifest, VIRTUAL_ROOT};
@@ -306,8 +305,7 @@ fn warn_of_types_unread_at_loads(diagnostics: &mut Diagnostics, view: ProgramVie
     for &file in files.compiled_files() {
         let (analysis, hir) = (files.analysis(file), files.hir(file));
         for site in analysis.import_sites {
-            let code = if let ImportSpecifier::Constant(name) = site.specifier
-                && !is_url_with_text(files.atoms.bytes(name))
+            let code = if matches!(site.specifier, ImportSpecifier::Constant(_))
                 && may_name_type_at_run_time(hir, files.bound(file), &analysis.decisions, site)
             {
                 Code::RequiredTypeIsNotRead

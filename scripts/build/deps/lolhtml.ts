@@ -21,12 +21,13 @@
 import type { Dependency } from "../source.ts";
 
 // oven-sh/lol-html is cloudflare/lol-html plus content-handler suspension
-// (`HtmlRewriter::resume()`), maintained on the `bun` branch. The upstream
-// base commit is recorded here so a rebase onto a new upstream tag is
-// `git rebase --onto <new-tag> <LOLHTML_UPSTREAM_BASE> bun` in the fork.
+// (`HtmlRewriter::resume()`). Its `bun` branch is on a v3 base. The v2.7.2
+// line pinned here is the `bun-v2.7.2` branch. The upstream base commit is
+// recorded here so a rebase onto a new upstream tag is
+// `git rebase --onto <new-tag> <LOLHTML_UPSTREAM_BASE> <branch>` in the fork.
 const LOLHTML_UPSTREAM_BASE = "77127cd2b8545998756e8d64e36ee2313c4bb312"; // v2.7.2
-const LOLHTML_COMMIT = "725ce499aa9b71e38b7a2d0a9fbb6d7294a4079e";
-const LOLHTML_SHA256 = "0c110af99a036acff0e30aec86c8c82888d414e317cbae04a6501742e6abd7ae";
+const LOLHTML_COMMIT = "52a2a7b509c1f7484271ce182f9e035517ea41c7";
+const LOLHTML_SHA256 = "67faae4210b969efb02a781464fc379aa25acaa23061bdb31b0f46be3fadc000";
 void LOLHTML_UPSTREAM_BASE;
 
 export const lolhtml: Dependency = {

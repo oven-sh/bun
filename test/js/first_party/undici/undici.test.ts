@@ -1813,6 +1813,33 @@ describe("dispatcher", () => {
         expect(proxy.connections).toHaveLength(1);
       });
 
+      it("sends a Proxy-Authorization header of the request on a direct hop, and on no later one", async () => {
+        const seen: (string | null)[] = [];
+        const handler = (request: Request) => {
+          seen.push(request.headers.get("proxy-authorization"));
+          const to = new URL(request.url).search.slice(1);
+          return to ? Response.redirect(to, 302) : new Response();
+        };
+        await using direct = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: handler });
+        await using tunneled = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: agent1, fetch: handler });
+        await using proxy = await createAdversarialProxy();
+        const headers = { "proxy-authorization": "secret" };
+        for (const options of [
+          { httpProxy: proxy.url, noProxy: direct.url.host },
+          { httpProxy: "", httpsProxy: proxy.url },
+        ]) {
+          const dispatcher = new EnvHttpProxyAgent({ ...options, requestTls: lax });
+          const response = await globalFetch(`${direct.url}?${tunneled.url}`, {
+            dispatcher,
+            headers,
+            keepalive: false,
+          });
+          expect(response.status).toBe(200);
+        }
+        expect(seen).toEqual(["secret", null, "secret", null]);
+        expect(proxy.connectCount()).toBe(2);
+      });
+
       it("runs the checkServerIdentity of the hop, or else the default one", async () => {
         await using server = serve({ tls: agent1 });
         await using proxy = await createAdversarialProxy();

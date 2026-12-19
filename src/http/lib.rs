@@ -706,6 +706,33 @@ impl<'a> ProxySettings<'a> {
         };
         Self::new(Some(proxy_href), Some(proxy_href), no_proxy)
     }
+
+    /// Whether a hop to `url` goes through a proxy.
+    pub fn applies_to(&self, url: &URL<'_>) -> bool {
+        let (proxies, no_proxy) = self.buf.split_at(self.no_proxy_start);
+        proxies.is_empty()
+            || !select_proxy(proxies, self.https_proxy_start, no_proxy, url).is_empty()
+    }
+}
+
+/// Where in `proxies` the one for `url` is. Empty for none.
+fn select_proxy(
+    proxies: &[u8],
+    https_proxy_start: usize,
+    no_proxy: &[u8],
+    url: &URL<'_>,
+) -> core::ops::Range<usize> {
+    let href = if url.is_http() {
+        0..https_proxy_start
+    } else {
+        https_proxy_start..proxies.len()
+    };
+    if !href.is_empty()
+        && bun_dotenv::no_proxy::matches(no_proxy, url.hostname, url.get_port_auto())
+    {
+        return 0..0;
+    }
+    href
 }
 
 pub(crate) struct Proxy<'a> {
@@ -733,16 +760,7 @@ impl<'a> Proxy<'a> {
         if proxies.is_empty() {
             return false;
         }
-        let mut href = if url.is_http() {
-            0..self.https_proxy_start
-        } else {
-            self.https_proxy_start..proxies.len()
-        };
-        if !href.is_empty()
-            && bun_dotenv::no_proxy::matches(no_proxy, url.hostname, url.get_port_auto())
-        {
-            href = 0..0;
-        }
+        let href = select_proxy(proxies, self.https_proxy_start, no_proxy, url);
         if proxies[href.clone()] == *self.current.get().href {
             return false;
         }

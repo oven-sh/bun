@@ -1181,8 +1181,9 @@ fn fetch_impl(
     }
 
     // A tunnel would take it to the target: https://github.com/nodejs/undici/blob/v7.30.3/lib/dispatcher/proxy-agent.js#L233-L235
+    // The first hop decides: a redirect to another origin drops the header.
     if let Some(session) = session.filter(|_| dispatcher_options.is_some() && !request_has_proxy)
-        && (proxy.is_some() || proxy_per_scheme.is_some())
+        && (proxy.is_some() || (proxy_per_scheme.as_ref()).is_some_and(|it| it.applies_to(&url)))
         && (headers.as_ref()).is_some_and(|h| h.get(b"proxy-authorization").is_some())
     {
         let err = dispatcher::Refusal::ProxyAuthorization.to_js(global_this, session)?;

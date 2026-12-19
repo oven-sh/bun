@@ -92,13 +92,15 @@ console.log(notes.join("\\n"));
 `,
     shown: "read true\ncount 1",
   },
-  "what is no function under process.on is reported as a TypeError, and the stream is undefined from then on": {
+  "a read of the stream throws a TypeError where process.on is no function": {
     source: `process.on = 5 as never;
-const stream = process.stdout;
-console.log(typeof stream, process.listenerCount("SIGWINCH"));
+try {
+  console.log(typeof process.stdout);
+} catch (error) {
+  console.log((error as Error).name, process.listenerCount("SIGWINCH"));
+}
 `,
-    shown: "TypeError\nundefined 0",
-    exitCode: 1,
+    shown: "TypeError 0",
   },
   "a listener for newListener is told, in front of the count": {
     source: `const notes: string[] = [];

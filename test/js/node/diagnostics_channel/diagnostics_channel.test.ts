@@ -1045,6 +1045,32 @@ describe.concurrent("module.*", () => {
     ).toEqual(["replaced", "start node:os", "end node:os"]);
   });
 
+  // Each require() of the subscriber publishes again, until the stack is full. The error is thrown in a tick, as in Node.
+  test("a subscriber of module.require that calls require() leaves process.nextTick working", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const uncaught = new Set();
+        process.on("uncaughtException", error => uncaught.add(error.name));
+        require("node:diagnostics_channel").subscribe("tracing:module.require:start", () => {
+          require("node:path");
+        });
+        require("node:os");
+        process.nextTick(() => {
+          console.log("tick", ...uncaught);
+          process.exit();
+        });
+        `,
+      ],
+      env: bunEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "tick RangeError\n", stderr: "", exitCode: 0 });
+  });
+
   test("the stores of module.require are entered while the module is evaluated", async () => {
     using dir = tempDir("dc-require-store", { "reads.cjs": `console.log(store.getStore());` });
     expect(

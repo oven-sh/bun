@@ -68,7 +68,8 @@ for (let n = 0; n < 20; n++) work();
 let blocks = Array.from({ length: 140 }, (_, n) => filled(n + 1));
 const before = size();
 blocks = blocks.filter((_, n) => n % 20 === 19);
-for (let n = 0, start = Date.now(); size() > before - 6 && (n < 100 || Date.now() < start + 4e3); n++) work();
+const cpu = () => process.cpuUsage().user;
+for (let n = 0, start = cpu(); size() > before - 6 && (n < 100 || cpu() < start + 4e6); n++) work();
 console.log(size() <= before - 6);
 const fresh = Array.from({ length: 140 }, () => new Uint8Array(1e5));
 console.log(blocks.every((b, n) => b.every(x => x === 20 * n + 20)), fresh.every(b => !b.some(Boolean)));`,

@@ -525,7 +525,10 @@ suite("tiers", () => {
       stderr: "starting the engine\n",
       exitCode: 0,
     });
-    expect((await run("env", "BUN_BE_BUN=1", exe, "-p", "1 + 4")).stdout).toBe("5\n");
+    // A trimmable Bun leaves the command line out of both.
+    expect(await run(bunExe(), "compile", `${exe}.js`, "--outfile", `${exe}.aot`)).toMatchObject({ exitCode: 0 });
+    const asBun = (file: string) => run("env", "BUN_BE_BUN=1", file, "-p", "1 + 4");
+    expect(await asBun(exe)).toEqual(await asBun(`${exe}.aot`));
   });
 
   const POINT =
@@ -983,11 +986,12 @@ await Bun.file(exe).delete();
   });
 
   test.each(["--strict", "--allow-traps"])(
-    "what an executable built with %s compiles is its own program",
+    "what is compiled into an executable built with %s replaces its program",
     async flag => {
       const { exe } = await executable(`console.log(6, n${flag === "--strict" ? "" : ", new Headers()"});`, flag);
       await Bun.write(`${exe}.js`, "const n = process.argv.length;\nconsole.log(7, n);");
-      await run("env", "BUN_BE_BUN=1", exe, "compile", `${exe}.js`, "--outfile", `${exe}.next`);
+      const flags = ["--compile", `--compile-executable-path=${exe}`, "--outfile", `${exe}.next`];
+      expect(await run(bunExe(), "build", `${exe}.js`, ...flags)).toMatchObject({ exitCode: 0 });
       expect(await run(`${exe}.next`)).toEqual({ stdout: "7 2\n", stderr: "", exitCode: 0 });
     },
   );

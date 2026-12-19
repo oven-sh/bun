@@ -18,7 +18,13 @@ const PRELUDE = `const zero = Math.min(process.argv.length, 0), flat = (s, n) =>
   function digest(s) { let sum = s.length; for (let n = 0; n < s.length; n++) sum = (sum * 31 + s.charCodeAt(n)) | 0; return sum; }`;
 
 /** With Bun, or with "out" in little time. Parts only get their fast paths from a profile. */
-async function agrees(text: string, flags: string[], settings: Record<string, string>[] = [{}], out?: string) {
+async function agrees(
+  text: string,
+  flags: string[],
+  settings: Record<string, string>[] = [{}],
+  out?: string,
+  seconds = out ? 10 : 600,
+) {
   using directory = scratch();
   const [source, exe, profile] = ["main.mjs", "exe", "profile"].map(directory.file);
   await Bun.write(source, PRELUDE + text);
@@ -27,7 +33,7 @@ async function agrees(text: string, flags: string[], settings: Record<string, st
   for (const more of flags.includes("--sealed") ? ["--record", "--profile"].map(flag => [flag, profile]) : [[]]) {
     const command = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, ...flags, ...more];
     expect(await run(command, {}, 600)).toMatchObject({ code: 0 });
-    for (const env of settings) expect(await run([exe], env, out ? 10 : 600)).toEqual(expected);
+    for (const env of settings) expect(await run([exe], env, seconds)).toEqual(expected);
   }
 }
 
@@ -285,8 +291,9 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
       );
     if (mode === "sealed") {
       test("strings are compressed at rest", () => agrees(coldBlocks(32768, 1, "Bun.sleep(33e3)"), flags));
+      // It spins for six seconds, and times itself.
       test("strings are compressed at work, and expanded if they are read much", () =>
-        agrees(PAUSE + AT_WORK, flags, [{}], "1 true true\n"));
+        agrees(PAUSE + AT_WORK, flags, [{}], "1 true true\n", 600));
     }
     test("JSON that is only encoded takes no room", () => agrees(UNREAD_JSON, flags, [{}], "1 true 200\n"));
     test("small pieces do not keep their texts", () => agrees(SMALL_PIECES, flags, [{}], "true 400\n"));

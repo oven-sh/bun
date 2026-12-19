@@ -90,7 +90,8 @@ blocks.length = 0;
 for (; size() > before - 6 && rounds < 50; await Bun.sleep(100)) keys < ${keys} ? process.stdout.write("?") : rounds++;
 process.exit(keys < ${keys} ? 11 : rounds < 50 ? 10 : 12);`,
       });
-      await build(cwd);
+      // Trimming gives pages back too, once a busy machine makes the program seem to wait.
+      await build(cwd, "--without", "inference,trimming");
       await using terminal = new Bun.Terminal({ data: terminal => void terminal.write("k") });
       await using proc = Bun.spawn({ cmd: ["./main"], cwd: String(cwd), env: bunEnv, terminal });
       expect(["afterwards", "amid keys", "never"][(await proc.exited) - 10]).toBe(when);

@@ -14,7 +14,8 @@ function echo(socket) {
 const servers = [
   tls.createServer({ ...options, ALPNProtocols: ["two"], allowHalfOpen: true }, echo),
   tls.createServer({ ...options, maxVersion: "TLSv1.2", allowHalfOpen: true }, echo),
-  https.createServer(options, (request, response) =>
+  // A slow client would otherwise lose its idle connection, and open another.
+  https.createServer({ ...options, keepAliveTimeout: 0 }, (request, response) =>
     request.url === "/seen" ? response.end(`${leaks} ${identified}`) : request.pipe(response),
   ),
 ];

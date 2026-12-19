@@ -691,6 +691,52 @@ impl<'a> Printer<'a, '_> {
             || is_liquid_without_blank_line)
     }
 
+    /// True if what oxfmt's printer does after a line that is no columns wide applies to the paragraph `node`: a file of
+    /// Markdown whose lines are kept, and a paragraph at the top of it whose last line has only characters without a
+    /// width, like U+200B. The printer takes such a line for one that hasn't started, and prints no line break after
+    /// it.
+    fn ends_with_zero_width_line(&self, node: &Node) -> bool {
+        if !self.options.flavor.is_oxfmt()
+            || node.kind != Kind::Paragraph
+            || self.kind(node.parent) != Some(Kind::Root)
+            || self.parser != Parser::Markdown
+            || self.options.prose_wrap != ProseWrap::Preserve
+            || self.is_in_template
+            || self.options.is_in_markdown
+        {
+            return false;
+        }
+        let text = self.source(node).trim_ascii_end();
+        // Only a character that isn't ASCII is no columns wide.
+        if text.last().is_none_or(u8::is_ascii) {
+            return false;
+        }
+        let line = bun_core::strings::last_index_of_char(text, b'\n')
+            .map_or(text, |at| &text[at + 1..])
+            .trim_ascii_start();
+        crate::ir::width::string_width_as(line, self.options.flavor) == 0
+    }
+
+    /// After a line that is no columns wide, the empty line before the next block is one line break in oxfmt. That is
+    /// followed before a block that ends a paragraph wherever it starts: a heading with `#`, a block quote, a list, a
+    /// fence. Before any other block it isn't, because the paragraph would go on with the lines of that block (`---`
+    /// would make a heading of it), which oxfmt prints the next time.
+    fn zero_width_line_takes_the_empty_line(&self, id: NodeId, node: &Node) -> bool {
+        (self.node(node.previous)).is_some_and(|previous| self.ends_with_zero_width_line(previous))
+            && match node.kind {
+                Kind::Heading => !self.is_setext_heading(node),
+                Kind::Blockquote => true,
+                Kind::List => {
+                    let first = node.first_child;
+                    (self.node(first)).is_some_and(|item| item.first_child != NONE)
+                        && (!node.ordered
+                            || ordered_item_info(self.original, self.tree, first).0 == 1)
+                }
+                Kind::Code => !is_indented_code(self.original, self.tree, id),
+                _ => false,
+            }
+    }
+
     /// oxfmt's `front_matter_risk`: the document's first paragraph starts with `---` or `+++`, and what follows would
     /// close front matter when the output is parsed again.
     fn would_be_front_matter(&self, paragraph: &Node) -> bool {
@@ -767,7 +813,9 @@ impl<'a> Printer<'a, '_> {
                     parts.push(Doc::Dedent(Box::new(hardline())));
                 } else if !parts.is_empty() && self.should_pre_print_hardline(node) {
                     parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]);
-                    if self.should_pre_print_double_hardline(node) {
+                    if self.should_pre_print_double_hardline(node)
+                        && !self.zero_width_line_takes_the_empty_line(child, node)
+                    {
                         parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]);
                     }
                 }
@@ -1609,6 +1657,12 @@ impl<'a> Printer<'a, '_> {
         match node.kind {
             Kind::Root => match node.first_child {
                 NONE => Doc::EMPTY,
+                // In oxfmt the line break at the end of the file is one that isn't printed after such a line.
+                _ if (self.node(node.last_child))
+                    .is_some_and(|last| self.ends_with_zero_width_line(last)) =>
+                {
+                    self.print_root(id)
+                }
                 _ => docs![self.print_root(id), hardline()],
             },
             Kind::FrontMatter => self.print_front_matter(node),

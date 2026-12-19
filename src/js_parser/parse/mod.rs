@@ -1065,6 +1065,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             p.lexer.next()?;
+            p.check_ambiguous_await();
 
             let raw2 = p.lexer.raw();
             let mut value = if p.lexer.token == T::TIdentifier && raw2 == b"using" {
@@ -1486,6 +1487,46 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(G::DeclList::from_arena_slice(&decls))
     }
 
+    /// At the token after an `await` that is read as the keyword.
+    pub(crate) fn check_ambiguous_await(&mut self) {
+        if !self.options.purpose.rejects_ambiguity() {
+            return;
+        }
+        let data = &self.fn_or_arrow_data_parse;
+        let is_ambiguous = data.is_field_initializer
+            || data.is_top_level
+                && !self.is_module_so_far()
+                // After a name these end the statement or are an operator, which decides what a later `/` is.
+                && (self.lexer.has_newline_before
+                    || matches!(
+                        self.lexer.token,
+                        T::TSlash
+                            | T::TSlashEquals
+                            | T::TLessThan
+                            | T::TPlusPlus
+                            | T::TMinusMinus
+                    ));
+        if is_ambiguous {
+            self.log().add_range_error(
+                Some(self.source),
+                self.lexer.range(),
+                b"This has another meaning where \"await\" is a name",
+            );
+        }
+    }
+
+    /// What follows an ambiguous token does not count: it can be in a string or a comment.
+    fn is_module_so_far(&self) -> bool {
+        let path = self.source.path.text;
+        path.ends_with(b".mjs")
+            || path.ends_with(b".mts")
+            || if TYPESCRIPT {
+                self.has_esm_statement_that_is_not_erased
+            } else {
+                self.esm_import_keyword.len > 0 || self.esm_export_keyword.len > 0
+            }
+    }
+
     pub(crate) fn parse_path(&mut self) -> Result<ParsedPath<'a>, Error> {
         let p = self;
         let text = p.lexer.utf8_string_value()?;
@@ -1493,6 +1534,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             loc: p.lexer.loc(),
             text,
             is_macro: false,
+            is_assert: false,
             import_tag: bun_ast::ImportRecordTag::None,
             attributes: Default::default(),
         };
@@ -1506,7 +1548,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.lexer.token == T::TWith
             || (!p.lexer.has_newline_before && p.lexer.is_contextual_keyword(b"assert"))
         {
+            path.is_assert = p.lexer.token != T::TWith;
             path.attributes = p.parse_import_attributes()?;
+            if p.options.purpose.is_compare() {
+                return Ok(path);
+            }
             path.is_macro = path.attributes.has(b"type", b"macro");
             if let Some(graph) = path.attributes.find(b"bunBakeGraph") {
                 if graph.value == b"ssr" {
@@ -1583,7 +1629,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// What the string literal statement at `loc`, a member of a directive prologue, becomes:
     /// an `S::Directive`, or an `S::Empty` when it is dropped. `None` leaves it as it is.
-    /// `is_prologue` is false for the string that `keep_directives` keeps at the start of a
+    /// `is_prologue` is false for the string that `Purpose::Compare` keeps at the start of a
     /// list that has no prologue: it does not make the code strict.
     #[cold]
     #[inline(never)]
@@ -1602,7 +1648,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             mark_use_strict(p.current_scope, p.outer_scopes.last_mut());
         }
 
-        let value: &'a [u8] = if p.options.keep_directives {
+        let value: &'a [u8] = if p.options.purpose.is_compare() {
             // The text is kept as written because an escape makes it a different directive.
             string_token_text(source.contents(), loc)
         } else if !is_use_strict && string.eql_comptime(b"use strict") {
@@ -1643,12 +1689,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut return_without_semicolon_start: i32 = -1;
         opts.lexical_decl = LexicalDecl::AllowAll;
         let is_prologue = core::mem::take(&mut opts.allow_directive_prologue);
-        // `keep_directives` keeps the string that starts any list of statements, as it is written.
-        let mut is_directive_prologue = is_prologue || p.options.keep_directives;
+        // `Purpose::Compare` keeps the string that starts any list of statements, as it is written.
+        let mut is_directive_prologue = is_prologue || p.options.purpose.is_compare();
 
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {
-                let loc = p.lexer.loc();
+                let loc = if p.options.purpose.locates_comments() {
+                    comment.loc
+                } else {
+                    p.lexer.loc()
+                };
                 let text = p.comment_text(comment.loc, comment.text.slice()).into();
                 stmts.push(p.s(S::Comment { text }, loc));
             }
@@ -1660,6 +1710,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             let mut current_opts = opts;
             let mut stmt = p.parse_stmt(&mut current_opts)?;
+
+            if TYPESCRIPT && eend == T::TEndOfFile {
+                use js_ast::StmtData::*;
+                p.has_esm_statement_that_is_not_erased |= matches!(
+                    stmt.data,
+                    SImport(_)
+                        | SExportClause(_)
+                        | SExportDefault(_)
+                        | SExportFrom(_)
+                        | SExportStar(_)
+                );
+            }
 
             // Skip TypeScript types entirely
             if Self::IS_TYPESCRIPT_ENABLED {

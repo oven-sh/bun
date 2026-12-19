@@ -137,15 +137,21 @@ impl LineOffsetTable {
             // 1-byte path branch-only and confine the zero+copy pad to the cold
             // multibyte arm.
             // `len_` is the lead byte's *declared* width; a source whose final bytes are
-            // a truncated multibyte sequence declares more bytes than remain, so every
-            // slice below (decode, SIMD-skip offset, advance) must use the clamped width.
-            let cp_len = (len_ as usize).min(remaining.len());
-            let c: i32 = if len_ == 1 {
-                b0 as i32
+            // a truncated multibyte sequence declares more bytes than remain.
+            let (c, cp_len): (i32, usize) = if len_ == 1 {
+                (b0 as i32, 1)
             } else {
+                let take = (len_ as usize).min(remaining.len());
                 let mut cp_bytes = [0u8; 4];
-                cp_bytes[..cp_len].copy_from_slice(&remaining[..cp_len]);
-                strings::decode_wtf8_rune_t::<i32>(cp_bytes, len_, 0)
+                cp_bytes[..take].copy_from_slice(&remaining[..take]);
+                match strings::decode_wtf8_rune_t::<i32>(cp_bytes, len_, 0) {
+                    // The next byte can be a newline.
+                    0 => (
+                        strings::UNICODE_REPLACEMENT as i32,
+                        strings::utf8_codepoint_with_fffd(remaining).len.into(),
+                    ),
+                    c => (c, take),
+                }
             };
 
             let offset = (remaining.as_ptr() as usize - base) as u32;

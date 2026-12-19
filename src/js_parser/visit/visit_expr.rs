@@ -1517,6 +1517,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             return;
         }
+        if p.options.purpose.is_compare()
+            && !p.is_control_flow_dead
+            && let Data::EString(specifier) = e_.expr.data
+        {
+            let path = specifier.flattened(p.arena).string(p.arena);
+            p.add_import_record(bun_ast::ImportKind::Dynamic, e_.expr.loc, path);
+        }
         // The call is not transposed, so it stays without an import record.
         p.reject_phase_import_without_record_in_dev_server(
             e_.phase_without_record().unwrap_or_default(),

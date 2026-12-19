@@ -247,6 +247,8 @@ pub struct Lexer<'a, 'log> {
     /// `@name`, an intrinsic in the source of one of JavaScriptCore's builtins, is a name like any other.
     pub(crate) jsc_builtin_syntax: bool,
     pub(crate) all_comments: Vec<Range>,
+    /// `all_comments` also gets those in a JSX tag and after `-->`.
+    pub(crate) track_rare_comments: bool,
 }
 
 impl<'a> LexerLog<'a> for Lexer<'a, '_> {
@@ -1827,8 +1829,8 @@ impl<'a, 'log> Lexer<'a, 'log> {
         let is_multiline_comment = text.len() > 1 && text[1] == b'*';
 
         if self.track_comments {
-            // Save the original comment text so we can subtract comments from the
-            // character frequency analysis used by symbol minification
+            // For `Purpose::Compare`, and to subtract comments from the character
+            // frequency analysis used by symbol minification
             self.all_comments.push(self.range());
         }
 
@@ -1985,6 +1987,13 @@ impl<'a, 'log> Lexer<'a, 'log> {
                 _ => {}
             }
             self.step();
+        }
+        self.track_rare_comment();
+    }
+
+    fn track_rare_comment(&mut self) {
+        if self.track_rare_comments {
+            self.all_comments.push(self.range());
         }
     }
 
@@ -2167,6 +2176,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             track_react_suppressions: false,
             jsc_builtin_syntax: false,
             all_comments: Vec::new(),
+            track_rare_comments: false,
         }
     }
 
@@ -2377,6 +2387,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                     _ => {}
                                 }
                             }
+                            self.track_rare_comment();
                             continue;
                         }
                         0x2A => {
@@ -2408,6 +2419,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                     }
                                 }
                             }
+                            self.track_rare_comment();
                             continue;
                         }
                         _ => {

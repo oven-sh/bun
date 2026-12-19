@@ -1,3 +1,5 @@
+use core::cell::Cell;
+
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
 use bun_sort::{SharedSort, SortByNumber};
@@ -121,16 +123,76 @@ pub struct Parser<'a, 'log> {
     pub(crate) orig_error_count: u32,
 }
 
+#[derive(Clone, Copy)]
+pub enum Purpose<'a> {
+    /// A directive has its string value, an escaped spelling of `"use strict"` is dropped, and the
+    /// prologue of the file moves to `Ast.directives`.
+    Run,
+    /// - Keeps every directive in its original position and with its original text, and keeps
+    ///   `"use asm"`. The string that starts a block is kept the same way.
+    /// - Does not check import attributes, and lists an `import("a")` that is printed as written.
+    /// - Keeps macro imports, `bun:bundle`, `import.meta.hot` and `require.main === module`.
+    Compare {
+        /// Gets where the comments are.
+        comments: Option<&'a Cell<Vec<bun_ast::Range>>>,
+        /// An `S::Comment` has its own location, and not that of the next token.
+        locates_comments: bool,
+        ambiguity: Ambiguity,
+    },
+}
+
+/// In a script `await` is a name and `<!--` starts a comment, so a file can have other tokens
+/// there than in a module.
+#[derive(Clone, Copy, Default)]
+pub enum Ambiguity {
+    #[default]
+    Reject,
+    /// Read the file like `Purpose::Run`.
+    Guess,
+}
+
+impl Purpose<'_> {
+    pub(crate) fn is_compare(self) -> bool {
+        matches!(self, Purpose::Compare { .. })
+    }
+
+    pub(crate) fn wants_comments(self) -> bool {
+        matches!(
+            self,
+            Purpose::Compare {
+                comments: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn locates_comments(self) -> bool {
+        matches!(
+            self,
+            Purpose::Compare {
+                locates_comments: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn rejects_ambiguity(self) -> bool {
+        matches!(
+            self,
+            Purpose::Compare {
+                ambiguity: Ambiguity::Reject,
+                ..
+            }
+        )
+    }
+}
+
 /// The AST borrows `'a` and may outlive `'log`.
 pub struct Options<'a, 'log> {
     pub jsx: options::JSX::Pragma,
     pub ts: bool,
     pub ignore_dce_annotations: bool,
-    /// Keeps every directive in its original position and with its original text, and keeps
-    /// `"use asm"`. The string that starts a block is kept the same way. Otherwise a directive
-    /// has its string value, an escaped spelling of `"use strict"` is dropped, and the prologue
-    /// of the file moves to `Ast.directives`.
-    pub keep_directives: bool,
+    pub purpose: Purpose<'a>,
     pub trivia: bun_ast::trivia::TriviaOptions,
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
@@ -184,6 +246,12 @@ pub struct Options<'a, 'log> {
 }
 
 impl Options<'_, '_> {
+    pub(crate) fn tracks_comments(&self) -> bool {
+        self.features.minify_identifiers
+            || self.trivia.collects_anything()
+            || self.purpose.wants_comments()
+    }
+
     /// Field-by-field clone for the bundler's empty-file fallback
     /// (`getEmptyAST(..., opts, ...)` after `caches.js.parse(..., opts, ...)`
     /// returned null). `parse()` consumes `opts`.
@@ -204,7 +272,7 @@ impl Options<'_, '_> {
             jsx: self.jsx.clone(),
             ts: self.ts,
             ignore_dce_annotations: self.ignore_dce_annotations,
-            keep_directives: self.keep_directives,
+            purpose: self.purpose,
             trivia: self.trivia,
             use_define_for_class_fields: self.use_define_for_class_fields,
             suppress_warnings_about_weird_code: self.suppress_warnings_about_weird_code,
@@ -331,7 +399,7 @@ impl Options<'_, '_> {
             ts: loader.is_typescript(),
             jsx,
             ignore_dce_annotations: false,
-            keep_directives: false,
+            purpose: Purpose::Run,
             trivia: Default::default(),
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
@@ -422,8 +490,8 @@ impl<'a, 'log> Parser<'a, 'log> {
         let orig_error_count = log.errors.get();
         let mut lexer = js_lexer::Lexer::init_without_reading(log, source, bump);
         // Must be set before the priming `next()` so leading comments are seen.
-        lexer.track_comments =
-            options.features.minify_identifiers || options.trivia.collects_anything();
+        lexer.track_rare_comments = options.purpose.wants_comments();
+        lexer.track_comments = options.tracks_comments();
         lexer.legal_comments = options.trivia.legal_comments;
         lexer.track_react_suppressions = options.features.react_compiler.is_enabled();
         lexer.jsc_builtin_syntax = options.jsc_builtin_syntax;
@@ -1096,8 +1164,8 @@ impl<'a, 'log> Parser<'a, 'log> {
             return Err(crate::Error::SyntaxError);
         }
 
-        // `keep_directives` leaves each directive where it is written.
-        let (directives, stmts): (&'a [Stmt], &'a mut [Stmt]) = if p.options.keep_directives {
+        // `Purpose::Compare` leaves each directive where it is written.
+        let (directives, stmts): (&'a [Stmt], &'a mut [Stmt]) = if p.options.purpose.is_compare() {
             (&[], stmts)
         } else {
             split_directive_prologue(p.arena, stmts)
@@ -2766,6 +2834,13 @@ impl<'a, 'log> Parser<'a, 'log> {
         );
 
         let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
+        if let Purpose::Compare {
+            comments: Some(comments),
+            ..
+        } = p.options.purpose
+        {
+            comments.set(core::mem::take(&mut p.lexer.all_comments));
+        }
 
         if reject_import_statements {
             // An empty range marks a parser-generated record, like the JSX runtime import.

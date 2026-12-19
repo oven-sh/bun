@@ -515,6 +515,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_calls: Vec<u32>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    /// Only in TypeScript, where `import type` and the body of a `declare` also set the keywords.
+    pub(crate) has_esm_statement_that_is_not_erased: bool,
     /// Cached by `is_use_of_variable_named_await`.
     pub(crate) may_declare_await: Option<bool>,
     pub(crate) labeled_functions: Vec<Ref>,
@@ -2925,7 +2927,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             len: text.len() as i32,
         };
         let is_module = self.has_es_module_syntax || self.is_file_considered_to_have_esm_exports;
-        if is_open && (TYPESCRIPT || is_module) {
+        let is_ambiguous = self.options.purpose.rejects_ambiguity()
+            && !self.source.path.text.ends_with(b".cjs")
+            // No module starts with it.
+            && !self.source.contents[..loc.i()].trim_ascii().is_empty();
+        if is_open && (TYPESCRIPT || is_module || is_ambiguous) {
             let place = if TYPESCRIPT {
                 "TypeScript"
             } else {
@@ -3563,7 +3569,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn forbid_await_or_yield_as_name(&self, name: &[u8], loc: bun_ast::Loc) {
         let data = &self.fn_or_arrow_data_parse;
         let keyword = match name {
-            b"await" if !data.is_top_level => data.allow_await,
+            b"await" if !data.is_top_level || self.options.purpose.rejects_ambiguity() => {
+                data.allow_await
+            }
             b"yield" => data.allow_yield,
             _ => return,
         };
@@ -3621,8 +3629,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loc: bun_ast::Loc,
         was_originally_bare_import: bool,
     ) -> Stmt {
-        let is_macro =
-            Self::ALLOW_MACROS && (path.is_macro || crate::Macro::is_macro_path(path.text));
+        let is_compare = self.options.purpose.is_compare();
+        let is_macro = Self::ALLOW_MACROS
+            && !is_compare
+            && (path.is_macro || crate::Macro::is_macro_path(path.text));
         let mut stmt = stmt_;
         if is_macro {
             if phase == bun_ast::ImportPhase::Source {
@@ -3681,7 +3691,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Handle `import { feature } from "bun:bundle"` - this is a special import
         // that provides static feature flag checking at bundle time.
         // We handle it here at parse time (similar to macros) rather than at visit time.
-        if path.text == b"bun:bundle" {
+        if path.text == b"bun:bundle" && !is_compare {
             if phase == bun_ast::ImportPhase::Source {
                 self.reject_source_phase_import(loc, format_args!("\"bun:bundle\""));
             }
@@ -3966,7 +3976,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             item_refs.shrink_and_free(stmt.items.len() + usize::from(stmt.default_name.is_some()));
         }
 
-        if !path.attributes.entries.is_empty() {
+        if !path.attributes.entries.is_empty() && !is_compare {
             self.validate_and_set_import_type(&path, &mut stmt);
         }
 
@@ -4348,6 +4358,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let data = &self.fn_or_arrow_data_parse;
         data.allow_await != crate::AwaitOrYield::AllowIdent
             && (self.is_strict_mode_output_format()
+                || self.options.purpose.rejects_ambiguity()
                 || !(data.is_field_initializer || data.is_top_level && !self.is_strict_mode()))
     }
 
@@ -4715,7 +4726,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn add_statement_import_record(&mut self, path: &ParsedPath<'a>) -> u32 {
         let index = self.add_import_record(ImportKind::Stmt, path.loc, path.text);
-        self.import_records.items_mut()[index as usize].set_attributes(path.attributes);
+        let record = &mut self.import_records.items_mut()[index as usize];
+        record.set_attributes(path.attributes);
+        (record.flags).set(
+            bun_ast::ImportRecordFlags::WAS_ORIGINALLY_ASSERT,
+            path.is_assert,
+        );
         index
     }
 
@@ -8522,7 +8538,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             true
         };
 
-        lexer.track_comments = opts.features.minify_identifiers || opts.trivia.collects_anything();
+        lexer.track_comments = opts.tracks_comments();
         let track_scope_uses = opts.bundle && !opts.features.minify_identifiers;
         lexer.track_react_suppressions = opts.features.react_compiler.is_enabled();
 
@@ -8581,6 +8597,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             derived_constructor: None,
             has_await_binding: false,
+            has_esm_statement_that_is_not_erased: false,
             may_declare_await: None,
             labeled_functions: Vec::new(),
             unused_expression_names: HashMap::default(),

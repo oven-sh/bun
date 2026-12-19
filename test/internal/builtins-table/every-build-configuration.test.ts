@@ -25,7 +25,8 @@ async function generate(typesOnly: readonly string[]) {
       `--types-only=${typesOnly.join(",")}`,
     ],
     bunRoot,
-    generatorEnv,
+    // A run that writes its files prints the counts of the table only with VERBOSE.
+    { ...generatorEnv, VERBOSE: "1" },
   );
   return {
     errors: stderr.split("\n").filter(line => line !== "" && !line.startsWith("builtins table:")),

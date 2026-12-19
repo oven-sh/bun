@@ -14,6 +14,7 @@ import {
   symlinkSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
@@ -1051,6 +1052,28 @@ describe("a size of 0 that is still right is no end", () => {
     expect(await new Response(file.stream()).text()).toStartWith("Name:");
   });
 
+  it.if(isLinux)("of a file in /proc that takes several reads", async () => {
+    const script = `
+      const path = "/proc/self/environ";
+      const file = Bun.file(path);
+      const texts = [file.size];
+      texts.push(await new Response(file.stream()).text());
+      let text = "";
+      for await (const chunk of file.stream()) text += Buffer.from(chunk).toString("latin1");
+      texts.push(text);
+      const expected = require("node:fs").readFileSync(path, "latin1");
+      console.log(expected.length > 400_000, ...texts.map(text => text === expected || text));
+    `;
+    const filler = Buffer.alloc(100_000, "x").toString();
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, FILLER_1: filler, FILLER_2: filler, FILLER_3: filler, FILLER_4: filler },
+      stderr: "inherit",
+    });
+    expect(await proc.stdout.text()).toBe("true 0 true true\n");
+    expect(await proc.exited).toBe(0);
+  });
+
   it.if(isLinux).each(["size", "exists()"])("of a slice in /proc that was made before %s was asked", async asked => {
     const file = Bun.file("/proc/self/status");
     const [first, second] = [file.slice(0, 4), file.slice(1, 4)];
@@ -1118,6 +1141,29 @@ describe("a size of 0 that is still right is no end", () => {
       closeSync(writer);
     }
   });
+});
+
+it.skipIf(isWindows)("a FIFO whose size was asked for is read until its writer closes it", async () => {
+  using dir = tempDir("bun-file-fifo", {});
+  const path = join(String(dir), "fifo");
+  mkfifo(path);
+  let writer: number | undefined = openSync(path, "r+");
+  try {
+    const file = Bun.file(path);
+    expect(file.size).toBe(Infinity);
+    const reader = file.stream().getReader();
+    for (const text of ["first", "second"]) {
+      const read = reader.read();
+      writeSync(writer, text);
+      expect(Buffer.from((await read).value!).toString()).toBe(text);
+    }
+    const last = reader.read();
+    closeSync(writer);
+    writer = undefined;
+    expect((await last).done).toBe(true);
+  } finally {
+    if (writer !== undefined) closeSync(writer);
+  }
 });
 
 describe("HTMLRewriter rewrites a file in place", () => {

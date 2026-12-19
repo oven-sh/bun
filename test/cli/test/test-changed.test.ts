@@ -281,6 +281,88 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("a path with NODE_ENV in it selects the test", async () => {
+    const body = (load: string) => `
+      test("loads", async () => expect(${load}).toEqual({ port: 3000 }));`;
+    const tests = {
+      "template.test.js": body("require(`./config/${process.env.NODE_ENV}.js`)"),
+      "template-import.test.js": body("(await import(`./config/${process.env.NODE_ENV}.js`)).default"),
+      "concat.test.js": body('require("./config/" + process.env.NODE_ENV)'),
+      "default.test.js": body('require(`./config/${process.env.NODE_ENV || "development"}.js`)'),
+      "nested.test.js": body('require(`./config/${process.env.NODE_ENV === "test" ? "test" : "other"}.js`)'),
+      "resolve.test.js": body("require(require.resolve(`./config/${process.env.NODE_ENV}.js`))"),
+      "branch.test.js": body(
+        'require(process.env.NODE_ENV === "production" ? "./config/other.js" : `./config/${process.env.NODE_ENV}.js`)',
+      ),
+    };
+    using dir = tempDir("test-changed-node-env-path", {
+      "config/test.js": `module.exports = { port: 3000 };\n`,
+      "config/other.js": `module.exports = { port: 3000 };\n`,
+      ...tests,
+      "other.test.js": body('require("./config/other.js")'),
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "config/test.js"), "// touched\n");
+
+    const names = [...Object.keys(tests), "other.test.js"];
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, names)).toEqual(Object.keys(tests).sort());
+    expect(exitCode).toBe(0);
+  });
+
+  test("a path with BUN_ENV in it selects the test", async () => {
+    using dir = tempDir("test-changed-bun-env-path", {
+      "config/staging.js": `module.exports = { port: 3000 };\n`,
+      "bun-env.test.js": `test("loads", () => expect(require(\`./config/\${process.env.BUN_ENV}.js\`).port).toBe(3000));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "config/staging.js"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir), [], { BUN_ENV: "staging" });
+    expect(ranFiles(stderr, ["bun-env.test.js"])).toEqual(["bun-env.test.js"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("--define decides which file a path with NODE_ENV in it is", async () => {
+    using dir = tempDir("test-changed-define-path", {
+      "config/defined.js": `module.exports = { port: 3000 };\n`,
+      "define.test.js": `test("loads", () => expect(require(\`./config/\${process.env.NODE_ENV}.js\`).port).toBe(3000));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "config/defined.js"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir), ["--define", 'process.env.NODE_ENV="defined"']);
+    expect(ranFiles(stderr, ["define.test.js"])).toEqual(["define.test.js"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a require() of a path that NODE_ENV chooses selects the test", async () => {
+    using dir = tempDir("test-changed-node-env-choice", {
+      "prod.js": `module.exports = "prod";\n`,
+      "dev.js": `module.exports = "dev";\n`,
+      "choice.test.js": `
+        process.env.NODE_ENV = "production";
+        const loaded = require(process.env.NODE_ENV === "production" ? "./prod.js" : "./dev.js");
+        test("loads", () => expect(loaded).toBe("prod"));`,
+      "nested.test.js": `
+        process.env.NODE_ENV = "production";
+        const loaded = require((process.env.NODE_ENV === "production" && require.resolve("./prod.js")) || "./dev.js");
+        test("loads", () => expect(loaded).toBe("prod"));`,
+      "constant.test.js": `
+        const loaded = require(true ? "./dev.js" : "./prod.js");
+        test("loads", () => expect(loaded).toBe("dev"));`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "prod.js"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, ["choice.test.js", "constant.test.js", "nested.test.js"])).toEqual([
+      "choice.test.js",
+      "nested.test.js",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   test.each(["production", "development"])("loads no other .env files with NODE_ENV=%s", async NODE_ENV => {
     using dir = tempDir("test-changed-dotenv", {
       ".env.test": "FROM_TEST=1",

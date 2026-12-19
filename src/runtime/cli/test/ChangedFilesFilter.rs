@@ -156,6 +156,7 @@ pub(crate) fn filter<'a>(
     scan_transpiler.options.env.disable_default_env_files = true;
     scan_transpiler.configure_from_tsconfig();
     let _ = scan_transpiler.configure_defines();
+    scan_transpiler.define_node_env_in_specifiers();
     // `Transpiler::init` already projected resolver.opts, so sync only the
     // fields we changed above.
     scan_transpiler.resolver.opts.target = scan_transpiler.options.target;

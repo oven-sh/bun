@@ -12,6 +12,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/NumberObject.h>
+#include <JavaScriptCore/ObjectConstructorInlines.h>
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/PropertySlot.h>
 #include <JavaScriptCore/SymbolObject.h>
@@ -411,10 +412,27 @@ extern "C" bool JSC__JSObject__setProperty(JSObject* object, JSGlobalObject* glo
     return !scope.exception();
 }
 
+static bool objectPrototypeMayHaveEnumerableProperties(JSGlobalObject* globalObject)
+{
+    Structure* structure = globalObject->objectPrototype()->structure();
+    bool found = hasIndexedProperties(structure->indexingType());
+    structure->forEachProperty(globalObject->vm(), [&](const PropertyTableEntry& entry) {
+        found |= !(entry.attributes() & PropertyAttribute::DontEnum);
+        return !found;
+    });
+    return found;
+}
+
 extern "C" EncodedJSValue JSC__JSObject__copyEnumerableProperties(JSObject* object, JSGlobalObject* globalObject, bool includesInherited)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (object->structure()->canPerformFastPropertyEnumerationCommon()
+        && object->getPrototypeDirect() == globalObject->objectPrototype()
+        && !(includesInherited && objectPrototypeMayHaveEnumerableProperties(globalObject))) {
+        if (JSObject* clone = tryCreateObjectViaCloning(vm, globalObject, object))
+            return JSValue::encode(clone);
+    }
     PropertyNameArrayBuilder names(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
     if (includesInherited)
         object->getPropertyNames(globalObject, names, DontEnumPropertiesMode::Exclude);

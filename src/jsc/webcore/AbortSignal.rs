@@ -302,6 +302,15 @@ impl AbortSignal {
         }
     }
 
+    /// Its JS object, if the stores of a timeout would go with it.
+    pub fn object_with_stores(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        let heap = JsHeap::from_global(global);
+        let object = self.object(heap)?;
+        let has_stores = js::async_context(object, heap).is_some()
+            || js::sources_with_context(object, heap).is_some();
+        has_stores.then(|| object.to_js())
+    }
+
     // ── the reason ──
 
     /// Any thread.

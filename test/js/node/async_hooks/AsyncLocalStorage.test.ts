@@ -1912,6 +1912,23 @@ describe.concurrent.each([
     `);
     expect(result).toEqual({ stdout: "store\nTimeoutError\nTimeoutError\n", stderr: "", exitCode: 0 });
   });
+
+  test("after a collection, calls a new listener of a Request's signal with the store", async () => {
+    const result = await run(`
+      const { jest } = require("bun:test");
+      const { setImmediate } = globalThis;
+      jest.useFakeTimers();
+      globalThis.setImmediate = setImmediate;
+      const createRequest = () => new Request(server.url, { signal: createSignal(1e6) });
+      const requests = als.run("store", () => [createRequest(), createRequest().clone(), createRequest()]);
+      globalThis.response = await fetch(requests[2]);
+      await collect();
+      await collect();
+      for (const { signal } of requests) signal.onabort = () => console.log(als.getStore());
+      jest.advanceTimersByTime(1e6);
+    `);
+    expect(result).toEqual({ stdout: "store\n".repeat(3), stderr: "", exitCode: 0 });
+  });
 });
 
 // With a store active, awaiting and .then() must not allocate side objects to

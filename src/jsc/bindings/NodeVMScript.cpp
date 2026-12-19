@@ -97,6 +97,22 @@ bool ScriptOptions::fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::
     return any;
 }
 
+// The CodeCache takes the bytecode, and decodes it instead of parsing, unless it has the source already.
+class ScriptSourceProvider final : public JSC::StringSourceProvider {
+public:
+    static Ref<ScriptSourceProvider> create(const String& source, const SourceOrigin& origin, String url, const TextPosition& position)
+    {
+        return adoptRef(*new ScriptSourceProvider(source, origin, JSC::SourceTaintedOrigin::Untainted, WTF::move(url), position, SourceProviderSourceType::Program));
+    }
+
+    RefPtr<JSC::CachedBytecode> cachedBytecode() const final { return std::exchange(offeredBytecode, nullptr); }
+
+    mutable RefPtr<JSC::CachedBytecode> offeredBytecode;
+
+private:
+    using StringSourceProvider::StringSourceProvider;
+};
+
 static EncodedJSValue
 constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newTarget = {})
 {
@@ -145,7 +161,12 @@ constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newT
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, importer, jsUndefined()));
 
     setDefaultLoaderReferrer(globalObject, *fetcher, options.filename);
-    SourceCode source = makeSource(sourceString, JSC::SourceOrigin(sourceOriginURL(vm, options.filename), *fetcher), JSC::SourceTaintedOrigin::Untainted, options.filename, providerStartPosition(options.lineOffset, options.columnOffset));
+    Ref provider = ScriptSourceProvider::create(sourceString, JSC::SourceOrigin(sourceOriginURL(vm, options.filename), *fetcher), options.filename, providerStartPosition(options.lineOffset, options.columnOffset));
+    SourceCode source(provider.copyRef());
+
+    RefPtr<JSC::CachedBytecode> cachedBytecode = unwrapCachedData(source, options.cachedData.span());
+    options.cachedData = {};
+    provider->offeredBytecode = cachedBytecode;
 
     NodeVMScript* script = NodeVMScript::create(vm, globalObject, structure, WTF::move(source), WTF::move(options));
     RETURN_IF_EXCEPTION(scope, {});
@@ -177,19 +198,19 @@ constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newT
     }
     RETURN_IF_EXCEPTION(scope, {});
 
-    WTF::Vector<uint8_t>& cachedData = script->cachedData();
-
     // Like Node, reject an empty cachedData.
     if (script->options().cachedDataProvided) {
-        // Only record whether the bytecode decodes. Each run links the block compiled from source (unlinkedCodeBlockFor).
         bool accepted = false;
-        if (RefPtr<JSC::CachedBytecode> cachedBytecode = unwrapCachedData(cachedData.span())) {
+        if (cachedBytecode) {
             JSC::LexicallyScopedFeatures lexicallyScopedFeatures = globalObject->globalScopeExtension() ? JSC::TaintedByWithScopeLexicallyScopedFeature : JSC::NoLexicallyScopedFeatures;
             JSC::SourceCodeKey key(script->source(), {}, JSC::SourceCodeType::ProgramType, lexicallyScopedFeatures, JSC::JSParserScriptMode::Classic, JSC::DerivedContextType::None, JSC::EvalContextType::None, false, {}, std::nullopt);
-            accepted = !!JSC::decodeCodeBlock<UnlinkedProgramCodeBlock>(vm, key, cachedBytecode.releaseNonNull());
+            accepted = !!JSC::decodeCodeBlock<UnlinkedProgramCodeBlock>(vm, key, *cachedBytecode);
+            // Code that was decoded from the bytecode holds it anyway.
+            bool wasTaken = !std::exchange(provider->offeredBytecode, nullptr);
+            if (accepted && wasTaken)
+                script->acceptedBytecode(cachedBytecode.releaseNonNull());
         }
         script->cachedDataRejected(accepted ? TriState::False : TriState::True);
-        cachedData = {};
     } else if (script->options().produceCachedData)
         script->cacheBytecode();
 
@@ -300,7 +321,7 @@ JSC::JSUint8Array* NodeVMScript::getBytecodeBuffer()
         if (!m_cachedBytecode)
             return nullptr;
 
-        m_cachedBytecodeBuffer.set(vm(), this, createCachedDataBuffer(globalObject(), m_cachedBytecode->span()));
+        m_cachedBytecodeBuffer.set(vm(), this, createCachedDataBuffer(globalObject(), m_source, m_cachedBytecode->span()));
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (!m_cachedBytecodeBuffer) {
             return nullptr;
@@ -540,6 +561,8 @@ JSC_DEFINE_HOST_FUNCTION(scriptCreateCachedData, (JSGlobalObject * globalObject,
     }
 
     const JSC::SourceCode& source = script->source();
+    if (auto* bytecode = script->acceptedBytecode())
+        RELEASE_AND_RETURN(scope, JSValue::encode(createCachedDataBuffer(globalObject, source, bytecode->span())));
     RELEASE_AND_RETURN(scope, createCachedData(globalObject, source));
 }
 

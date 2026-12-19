@@ -129,7 +129,7 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
 
     // Decoding checks the format and the source key. Linking would need
     // the module's JSModuleEnvironment, which does not exist yet.
-    if (RefPtr<CachedBytecode> cachedBytecode = unwrapCachedData(cachedData.span())) {
+    if (RefPtr<CachedBytecode> cachedBytecode = unwrapCachedData(ptr->sourceCode(), cachedData.span())) {
         LexicallyScopedFeatures lexicallyScopedFeatures = StrictModeLexicallyScopedFeature;
         SourceCodeKey key(ptr->sourceCode(), {}, SourceCodeType::ModuleType, lexicallyScopedFeatures, JSParserScriptMode::Module, DerivedContextType::None, EvalContextType::None, false, {}, std::nullopt);
         if (decodeCodeBlock<UnlinkedModuleProgramCodeBlock>(vm, key, cachedBytecode.releaseNonNull()))
@@ -580,7 +580,7 @@ JSUint8Array* NodeVMSourceTextModule::cachedData(JSGlobalObject* globalObject)
             throwVMError(globalObject, scope, "createCachedData failed"_s);
             return nullptr;
         }
-        JSUint8Array* buffer = createCachedDataBuffer(globalObject, cachedBytecode->span());
+        JSUint8Array* buffer = createCachedDataBuffer(globalObject, m_sourceCode, cachedBytecode->span());
         RETURN_IF_EXCEPTION(scope, nullptr);
         m_cachedBytecodeBuffer.set(vm, this, buffer);
     }

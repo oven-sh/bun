@@ -74,7 +74,8 @@ public:
 
     const JSC::SourceCode& source() const { return m_source; }
     const ScriptOptions& options() const { return m_options; }
-    WTF::Vector<uint8_t>& cachedData() { return m_options.cachedData; }
+    JSC::CachedBytecode* acceptedBytecode() const { return m_acceptedBytecode.get(); }
+    void acceptedBytecode(Ref<JSC::CachedBytecode>&& value) { m_acceptedBytecode = WTF::move(value); }
     bool cachedDataProduced() const { return m_cachedDataProduced; }
     void cachedDataProduced(bool value) { m_cachedDataProduced = value; }
     TriState cachedDataRejected() const { return m_cachedDataRejected; }
@@ -85,6 +86,7 @@ public:
 private:
     JSC::SourceCode m_source;
     RefPtr<JSC::CachedBytecode> m_cachedBytecode;
+    RefPtr<JSC::CachedBytecode> m_acceptedBytecode;
     JSC::WriteBarrier<JSC::JSUint8Array> m_cachedBytecodeBuffer;
     // The compile every run links. Only recompiled (and replaced) when a global object with a different
     // CodeGenerationMode, i.e. a debugger attached, runs the Script.

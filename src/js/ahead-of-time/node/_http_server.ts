@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bf22e1b3988e01c8e089e11402b1d05d5fe439f3a0e69b946d93fdb4aa0b2c3c.
+// Written against that file with the SHA-256 3c84b04fedee67ad11ac46dcac999779a1e80ce8c13468bd8d0eb45c20903644.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -4136,7 +4136,13 @@ function nativeSocketOnClose(this: $Node.HttpServerSocket) {
   const message = socket._httpMessage ?? (pending?.destroyed ? pending : undefined);
   // One that finished at the close emits 'close' behind its 'finish'.
   if (message != null && socket[kFinishedAtClose] !== message) {
-    abortRequest(message.req);
+    const req = message.req;
+    // Node's resOnFinish takes the request off the list to abort. Over TLS, destroy() can cancel the write that leads there.
+    const isAnswered = message[kWritableFinished] && !socket.errored && !socket.encrypted;
+    const isReceived = isAnswered && req?.complete && req._readableState.ended;
+    // read(0) ends an empty request. A buffered body that nothing waits for would keep it open forever.
+    if (isReceived && (req.readableLength === 0 || req.listenerCount("readable") > 0)) req.read(0);
+    else abortRequest(req);
     emitCloseNT(message);
   }
   abortWaitingResponses(socket);

@@ -3272,7 +3272,13 @@ function nativeSocketOnClose(this: any) {
   const message = socket._httpMessage ?? (pending?.destroyed ? pending : undefined);
   // One that finished at the close emits 'close' behind its 'finish'.
   if (message != null && socket[kFinishedAtClose] !== message) {
-    abortRequest(message.req);
+    const req = message.req;
+    // Node's resOnFinish takes the request off the list to abort. Over TLS, destroy() can cancel the write that leads there.
+    const isAnswered = message[kWritableFinished] && !socket.errored && !socket.encrypted;
+    const isReceived = isAnswered && req?.complete && req._readableState.ended;
+    // read(0) ends an empty request. A buffered body that nothing waits for would keep it open forever.
+    if (isReceived && (req.readableLength === 0 || req.listenerCount("readable") > 0)) req.read(0);
+    else abortRequest(req);
     emitCloseNT(message);
   }
   abortWaitingResponses(socket);

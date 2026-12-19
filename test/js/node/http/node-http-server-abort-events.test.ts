@@ -12,7 +12,7 @@ import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 import { connect, createServer as createNetServer } from "node:net";
 import path from "node:path";
-import { duplexPair } from "node:stream";
+import { duplexPair, PassThrough } from "node:stream";
 import { connect as tlsConnect } from "node:tls";
 import { promisify } from "node:util";
 
@@ -1792,4 +1792,116 @@ describe.each(["res", "req", "socket"] as const)("%s.destroy() in a request list
       }
     },
   );
+});
+
+describe.each([
+  ["in the listener", (fn: () => void) => fn()],
+  ["from a microtask", queueMicrotask],
+])("a request that is still being read when its response is destroyed %s", (_, schedule) => {
+  async function read(framing: string, destroy: (res: ServerResponse) => void) {
+    const { promise, resolve } = Promise.withResolvers<{ result: string; aborted: boolean }>();
+    await using server = createServer((req, res) => {
+      const closed = new Promise(resolve => req.socket.on("close", resolve));
+      async function collect() {
+        let body = "";
+        for await (const chunk of req) {
+          body += chunk;
+          await closed;
+        }
+        return body;
+      }
+      collect()
+        .catch(error => error.code)
+        .then(result => resolve({ result, aborted: req.aborted }));
+      schedule(() => destroy(res));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", () => {});
+    try {
+      client.resume().write(`POST / HTTP/1.1\r\nHost: a\r\n${framing}`);
+      return await promise;
+    } finally {
+      client.destroy();
+    }
+  }
+  const chunks = "Transfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n2\r\ndy\r\n";
+  const whole = chunks + "0\r\n\r\n";
+  const reset = { result: "ECONNRESET", aborted: true };
+
+  test.each([whole, "Content-Length: 4\r\n\r\nbody"])("ends if it is complete and answered: %j", async framing => {
+    expect(await read(framing, res => res.end().destroy())).toEqual({ result: "body", aborted: false });
+  });
+
+  test("fails if it is not answered", async () => {
+    expect(await read(whole, res => res.destroy())).toEqual(reset);
+  });
+
+  test("fails if destroy() is given an error", async () => {
+    expect(await read(whole, res => res.end().destroy(new Error("boom")))).toEqual(reset);
+  });
+
+  // Node.js leaves this request pending forever.
+  test.skipIf(!process.versions.bun)("fails if it is truncated", async () => {
+    expect(await read(chunks, res => res.end().destroy())).toEqual(reset);
+  });
+});
+
+describe("a request that nothing reads when its response is ended and destroyed", () => {
+  async function eventsUntilClose(rest: string, prepare: (req: IncomingMessage, res: ServerResponse) => unknown) {
+    const { promise, resolve } = Promise.withResolvers<string[]>();
+    await using server = createServer(function handle(req, res) {
+      if (req.headers["content-length"] && !req.complete) return void setImmediate(handle, req, res);
+      const events: string[] = [];
+      for (const name of ["aborted", "error", "end", "close"]) req.on(name, () => events.push(name));
+      req.on("close", () => resolve(events));
+      prepare(req, res);
+      res.end().destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", () => {});
+    try {
+      client.resume().write(`POST / HTTP/1.1\r\nHost: a\r\n${rest}`);
+      return await promise;
+    } finally {
+      client.destroy();
+    }
+  }
+
+  test.each<[string, Parameters<typeof eventsUntilClose>[1]]>([
+    ["on('readable')", req => req.on("readable", () => {})],
+    ["once('readable')", req => req.once("readable", () => {})],
+    ["pipe(res)", (req, res) => req.pipe(res)],
+    ["unpipe()", req => req.unpipe(req.pipe(new PassThrough()))],
+    ["a pipe to a destroyed stream", req => req.pipe(new PassThrough()).destroy()],
+    ["pause()", req => req.on("data", () => {}).pause()],
+  ])("ends without a body after %s", async (_, prepare) => {
+    expect(await eventsUntilClose("\r\n", prepare)).toEqual(["end", "close"]);
+  });
+
+  test("closes with a buffered body", async () => {
+    const events = await eventsUntilClose("Content-Length: 4\r\n\r\nbody", req => req.once("readable", () => {}));
+    expect(events.at(-1)).toBe("close");
+  });
+});
+
+test("destroy() of an HTTPS response with a write behind another aborts a request that is being read", async () => {
+  const keys = path.join(import.meta.dirname, "../test/fixtures/keys");
+  const key = readFileSync(path.join(keys, "agent1-key.pem"));
+  const cert = readFileSync(path.join(keys, "agent1-cert.pem"));
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  await using server = createHttpsServer({ key, cert }, (req, res) => {
+    req.on("readable", () => {});
+    req.socket.on("close", () => resolve(req.aborted));
+    res.flushHeaders();
+    res.end("a").destroy();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+  const client = tlsConnect({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {});
+  try {
+    client.resume().write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody");
+    expect(await promise).toBe(true);
+  } finally {
+    client.destroy();
+  }
 });

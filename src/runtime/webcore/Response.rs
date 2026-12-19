@@ -373,6 +373,7 @@ impl Response {
             response: unsafe { bun_ptr::ParentRef::from_raw_mut(this.as_ptr()) },
             context,
         });
+        listener.abort_handle.set_passive();
         // SAFETY: on the heap until it drops.
         unsafe { bun_jsc::AbortHandle::follow_owner(listener.as_ptr(), signal.ref_()) };
         let _ = this.abort_listener.set(listener);

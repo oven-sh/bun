@@ -5,11 +5,13 @@ use bun_collections::VecExt;
 use bun_core::LosslessFrom;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::strong::Optional as StrongOptional;
-use bun_jsc::{self as jsc, CommonAbortReasonExt as _, JSGlobalObject, JSValue, JsCell};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell};
 use bun_ptr::OptionCellExt as _;
 use bun_sys::Error as SysError;
 
 use crate::generated_bindgen::readable_stream::js_BytesInternalReadableStreamSource;
+use crate::webcore::blob::write_file::WriteFileWaitFromLockedValueTask;
+use crate::webcore::body::WriteFileThen;
 use crate::webcore::readable_stream::NativeRef;
 use crate::webcore::streams::{self, BufferAction, IntoArray};
 use crate::webcore::{DrainResult, SinkHandle, blob, readable_stream};
@@ -426,8 +428,7 @@ impl readable_stream::SourceContext for ByteStream {
             return blob.to_promise(cx, action);
         }
 
-        let action = BufferAction::new(action, cx);
-        let promise = action.value();
+        let (action, promise) = BufferAction::new(action, cx);
         self.buffer_action.set(Some(action));
         // Signal after the action is installed so a backpressure-gated
         // producer observes it; a synchronous producer may fulfil it inline.
@@ -553,6 +554,25 @@ impl ByteStream {
         self.producer.take().close(None);
     }
 
+    /// `then` gets the whole content or the error of `stream`, which has not ended and has been locked for this.
+    pub(crate) fn collect_for(
+        self: &Source,
+        task: Box<WriteFileWaitFromLockedValueTask>,
+        then: WriteFileThen,
+        stream: JSValue,
+        cx: &bun_jsc::JsThread<'_>,
+    ) {
+        debug_assert!(!self.has_received_last_chunk.get());
+        self.buffer_action.set(Some(BufferAction::for_write(
+            task,
+            then,
+            bun_ptr::BackRef::new(self),
+            stream,
+            cx,
+        )));
+        self.signal_drained();
+    }
+
     #[inline]
     pub(crate) fn signal_drained(self: &Source) {
         self.producer.get().ready(None, None);
@@ -639,12 +659,12 @@ impl ByteStream {
 
         // R-2: the action leaves the cell first; `signal_drained` and `reject` can re-enter and consume the slot.
         if let streams::Result::Err(err) = &stream
-            && let Some(mut action) = self.buffer_action.replace(None)
+            && let Some(action) = self.buffer_action.replace(None)
         {
             bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
 
             self.signal_drained();
-            action.reject_with(|global| err.to_js(global));
+            action.reject(err);
 
             self.buffered.clear();
             self.pending_error.set(None);
@@ -660,7 +680,7 @@ impl ByteStream {
 
             if self.has_received_last_chunk.get() {
                 // `defer { this.buffer_action = null; }` — handled by `replace(None)` below.
-                let Some(mut action) = self.buffer_action.replace(None) else {
+                let Some(action) = self.buffer_action.replace(None) else {
                     // Consumed re-entrantly during `signal_drained`.
                     return Ok(());
                 };
@@ -805,9 +825,11 @@ impl ByteStream {
         self.append(stream, 0)
     }
 
-    fn reject_out_of_memory(self: &Source, mut action: BufferAction) {
+    fn reject_out_of_memory(self: &Source, action: BufferAction) {
         self.cancel_from_sink(None);
-        action.reject_with(JSGlobalObject::create_out_of_memory_error);
+        let global = action.global();
+        let error = StrongOptional::create(global.create_out_of_memory_error(), global);
+        action.reject(&streams::StreamError::JSValue(error));
     }
 
     /// Buffer `stream`, whose first `offset` bytes a pending pull already took.
@@ -887,8 +909,10 @@ impl ByteStream {
             self.pending.run(streams::Result::Done);
         }
 
-        if let Some(mut action) = self.buffer_action.replace(None) {
-            action.reject_with(|global| jsc::CommonAbortReason::UserAbort.to_js(global));
+        if let Some(action) = self.buffer_action.replace(None) {
+            action.reject(&streams::StreamError::AbortReason(
+                jsc::CommonAbortReason::UserAbort,
+            ));
             self.buffer_action.set(None);
         }
     }
@@ -907,6 +931,14 @@ impl ByteStream {
     /// The producer failed before anything attached and [`Self::append`] stored its error.
     pub(crate) fn has_pending_error(&self) -> bool {
         self.pending_error.is_some()
+    }
+
+    /// The stream keeps it for whoever reads it.
+    pub(crate) fn pending_error_to_js(&self, global: &jsc::JSGlobalObject) -> Option<JSValue> {
+        let error = self.pending_error.take()?;
+        let value = error.to_js(global);
+        self.pending_error.set(Some(error));
+        Some(value)
     }
 
     /// Take the error stored by [`Self::append`].

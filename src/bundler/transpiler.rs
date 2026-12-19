@@ -2162,8 +2162,11 @@ impl<'a> Transpiler<'a> {
         writer: &mut js_printer::BufferPrinter,
         format: js_printer::Format,
     ) -> crate::Result<usize> {
-        // A REPL runs what this prints where the files are.
-        if ts_config.rewrite_relative_import_extensions == Some(true) && !self.options.repl_mode {
+        // Without dead code elimination, as in a REPL, `import()` has no import record, and only
+        // the other imports would change.
+        if ts_config.rewrite_relative_import_extensions == Some(true)
+            && self.options.dead_code_elimination
+        {
             no_bundle::rewrite_relative_import_extensions(
                 print_arena,
                 &mut result.ast.import_records,

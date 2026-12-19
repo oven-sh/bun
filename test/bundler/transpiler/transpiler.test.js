@@ -5257,6 +5257,13 @@ console.log(foo, array);
       const output = transpiler.transformSync(`import a from "./a.ts"; export * from "../b.tsx"; a;`);
       expect(specifiers(output)).toEqual(["./a.ts", "../b.tsx"]);
     });
+
+    // There `import()` has no import record, and a file that imports both `./a.js` and `./c.ts` loads nowhere.
+    it("deadCodeElimination: false keeps every import as written", async () => {
+      const transpiler = new Bun.Transpiler({ loader: "ts", tsconfig: on, deadCodeElimination: false });
+      const outputs = [transpiler.transformSync(code), await transpiler.transform(code)];
+      expect(outputs.map(specifiers)).toEqual([written, written]);
+    });
   });
 
   describe("transform", () => {

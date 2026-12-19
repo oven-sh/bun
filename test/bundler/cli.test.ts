@@ -1579,6 +1579,7 @@ describe.concurrent("--no-bundle with rewriteRelativeImportExtensions in tsconfi
       export const r = import(name + ".ts");
       import s = require("./s.ts");
       export import t = require("./t.ts");
+      export const u = import("./u.ts", { with: f() });
       console.log(a, b, i, j, k, l, m, n, o, p, s);
     `;
     using dir = tempDir("no-bundle-rewrite-forms", { "tsconfig.json": on, "src/index.ts": source });
@@ -1586,7 +1587,7 @@ describe.concurrent("--no-bundle with rewriteRelativeImportExtensions in tsconfi
     expect(stdout.match(/"[^"]+"/g)).toEqual(
       ["./a.js", "../b.js", "./c.js", "./d.js", "./e.d/e.js", "./f.test.js", "./g.js", "./h.js"]
         .concat(["./i.d.ts", "./j.d.css.ts", "./k.mts", "./l.cts", "./m.ts?raw", "./n.js", "o/o.ts", "/p.ts"])
-        .concat(["./q.ts", ".ts", "./s.ts", "./t.ts"])
+        .concat(["./q.ts", ".ts", "./s.ts", "./t.ts", "./u.ts"])
         .map(specifier => JSON.stringify(specifier)),
     );
   });

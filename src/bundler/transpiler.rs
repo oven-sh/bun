@@ -379,6 +379,13 @@ impl<'a> Transpiler<'a> {
     }
 
     pub fn set_node_env(&mut self, requested: RequestedNodeEnv) {
+        if requested != RequestedNodeEnv::Unspecified {
+            let env = self.env_mut();
+            env.load_process();
+            let is_defined =
+                (self.defined_node_env()).is_some_and(|it| it.eql_comptime(b"production"));
+            self.options.env.is_node_env_production = env.is_production() || is_defined;
+        }
         self.options.env.node_env = match requested {
             RequestedNodeEnv::Unspecified => options::ForceNodeEnv::Unspecified,
             RequestedNodeEnv::Development => options::ForceNodeEnv::Development,
@@ -423,9 +430,11 @@ impl<'a> Transpiler<'a> {
         self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
     }
 
-    /// Whether `"production"` matches in `"exports"` and `"imports"`. Not where `NODE_ENV` is left to be read at run time.
+    /// Whether `"production"` matches in `"exports"` and `"imports"` of a production build that wasn't asked for with
+    /// `--production`. Not where `NODE_ENV` asks for it, or is left to be read at run time.
     pub fn implies_production_condition(&self) -> bool {
         self.options.production
+            && !self.options.env.is_node_env_production
             && (self.options.define.get(defines::NODE_ENV))
                 .is_some_and(|it| matches!(it.expr, Some(defines::DefineExpr::Constant(_))))
             && !(self.options.custom_conditions.iter()).any(|it| **it == *b"development")

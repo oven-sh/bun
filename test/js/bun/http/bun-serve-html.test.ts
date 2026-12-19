@@ -2372,7 +2372,7 @@ describe("production headers and import.meta.env", () => {
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout.trim().split(/\r?\n/)).toEqual([
       expected,
-      expected.startsWith("production") ? "production jsx" : "development jsxDEV",
+      expected.startsWith("production") ? "default jsx" : "development jsxDEV",
       String(option === inline),
     ]);
     expect(exitCode).toBe(0);

@@ -1108,12 +1108,13 @@ impl JSBundleCompletionTask {
 
         // A program that is compiled ahead of time runs the files that `bun run` runs.
         let is_aot = config.compile.as_ref().is_some_and(|it| it.aot.is_some());
+        let is_page = config.force_node_env != options::ForceNodeEnv::Unspecified;
         if !transpiler.options.production {
             transpiler
                 .options
                 .conditions
                 .append_slice(&[b"development"]);
-        } else if !is_aot && transpiler.implies_production_condition() {
+        } else if !is_aot && !is_page && transpiler.implies_production_condition() {
             transpiler.options.conditions.append_slice(&[b"production"]);
         }
         // `transpiler.env` is the dotenv loader installed by

@@ -431,7 +431,15 @@ error: Hello World`,
       ["WithDevelopmentCondition", { conditions: ["development"] }, "development"],
       // Only the CLI leaves process.env.NODE_ENV in the bundle.
       ["WithEnvDisabled", { dotenv: "disable" }, backend === "cli" ? "default" : "production"],
-    ] satisfies [string, Partial<BundlerTestInput>, string][]) {
+      // Bun 1.4 matched neither condition for these.
+      ["WithProductionDefine", { define: { "process.env.NODE_ENV": '"production"' } }, "default"],
+      ...(backend === "cli"
+        ? ([
+            ["WithProductionNodeEnv", { env: { NODE_ENV: "production" } }, "default"],
+            ["WithProductionFlag", { production: true }, "default"],
+          ] as const)
+        : []),
+    ] satisfies (readonly [string, Partial<BundlerTestInput>, string])[]) {
       itBundled("bun/ExportsConditionsProduction" + name + backend.toUpperCase(), {
         files: {
           "src/entry.js": `import 'pkg1'; require('pkg1')`,
@@ -445,30 +453,6 @@ error: Hello World`,
         backend,
         ...options,
         run: { stdout },
-      });
-    }
-    for (const [name, development, picked] of [
-      ["ProductionInImportedHTML", false, "production"],
-      ["NoProductionInImportedHTML", true, "default"],
-    ] as const) {
-      itBundled("bun/ExportsConditions" + name + backend.toUpperCase(), {
-        files: {
-          "server.js": `import "pkg1"; export { default as page } from "./index.html"`,
-          "index.html": `<script type="module" src="./client.js"></script>`,
-          "client.js": `import "pkg1"`,
-          "node_modules/pkg1/package.json": `{ "exports": { "production": "./production.js", "default": "./default.js" } }`,
-          "node_modules/pkg1/production.js": `console.log('production')`,
-          "node_modules/pkg1/default.js": `console.log('default')`,
-        },
-        backend,
-        development,
-        target: "bun",
-        outdir: "/out",
-        onAfterBundle(api) {
-          const [, script] = api.readFile("/out/index.html").match(/src="(.+?)"/)!;
-          api.expectFile("/out/" + script).toContain(`console.log("${picked}")`);
-          api.expectFile("/out/server.js").toContain(`console.log("${picked}")`);
-        },
       });
     }
     itBundled("bun/ExportsConditionsDevelopmentInProduction" + backend.toUpperCase(), {

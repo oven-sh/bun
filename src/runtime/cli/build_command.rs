@@ -655,7 +655,9 @@ impl BuildCommand {
                 .options
                 .conditions
                 .append_slice(&[b"development" as &[u8]]);
-        } else if this_transpiler.implies_production_condition() {
+        } else if ctx.bundler_options.node_env == options::RequestedNodeEnv::ProductionByDefault
+            && this_transpiler.implies_production_condition()
+        {
             this_transpiler
                 .options
                 .conditions

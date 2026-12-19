@@ -23,6 +23,7 @@ import {
   onEvent,
   onServerSideReload,
   replaceModules,
+  retireModules,
   setRefreshRuntime,
   waitForSourcesOf,
 } from "./hmr-module";
@@ -87,7 +88,7 @@ const scriptTags: Map<string, PendingHmrQueue> =
   new Map<string, PendingHmrQueue>();
 (globalThis as any)[pendingScriptSymbol] = scriptTags;
 
-globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) => {
+globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string, retired?: string[]) => {
   const queue = scriptTags.get(id);
   let entry = queue?.shift() ?? null;
   if (queue && queue.length === 0) {
@@ -112,6 +113,7 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) =
   addMapping(url, map);
   if (map.refs === 0) derefMapping(map);
   script.remove();
+  if (retired) retireModules(retired);
   replaceModules(modules, map).catch(e => {
     console.error(e);
     fullReload();

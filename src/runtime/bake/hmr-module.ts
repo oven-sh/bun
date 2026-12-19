@@ -1328,6 +1328,24 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   emitEvent("bun:afterUpdate", null);
 }
 
+/** Client. The dev server took these modules out of its graph: no import names them any more. */
+export function retireModules(ids: Id[]) {
+  for (const id of ids) {
+    delete unloadedModuleRegistry[id];
+    const sourceMapId = registrySourceMapIds.get(id);
+    if (sourceMapId) {
+      registrySourceMapIds.delete(id);
+      derefMapping(sourceMapId);
+    }
+    const mod = registry.get(id);
+    if (!mod) continue;
+    registry.delete(id);
+    linkOnly.delete(mod);
+    // An update of a module that it imported must not walk up to it: it has no importer, so the page would reload.
+    for (const other of registry.values()) other.importers.delete(mod);
+  }
+}
+
 function patchImporters(mod: HMRModule) {
   const { importers } = mod;
   const exports = getEsmExports(mod);

@@ -4,7 +4,6 @@ use core::cell::{Ref, RefCell};
 
 use bun_alloc::AllocError;
 use bun_core::fmt::{ItoaBuf, itoa};
-use bun_core::strings::{ByteSet, CodeUnits, narrow_ascii_u16};
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
 use bun_url::whatwg::{Parsed, URL, is_tab_or_newline, split_host, without_tabs_and_newlines};
 
@@ -60,23 +59,6 @@ fn is_ascii_and(test: fn(&u8) -> bool) -> impl Fn(u16) -> bool {
 fn parse_alone(input: &WTFStringImplStruct) -> Option<Parsed> {
     let url = Parsed::from_wtf(input, None);
     url.is_valid().then_some(url)
-}
-
-/// An HTTP URL with a plain ASCII host, up to its path, query or fragment. Those are never invalid, but slow to encode.
-#[inline]
-fn plain_http_origin(url: &[u16]) -> Option<WTFString> {
-    /// Far below the length at which the encoded URL does not fit in a string.
-    const MAX_LENGTH: usize = 1 << 20;
-    static HOST_AND_PORT: ByteSet = ByteSet::new(&[b'-'..=b'.', b'0'..=b':', b'a'..=b'z']);
-    let authority = (url.strip_prefix(&b"https://".map(u16::from)))
-        .or_else(|| url.strip_prefix(&b"http://".map(u16::from)))?;
-    let is_plain = |unit| u8::try_from(unit).is_ok_and(|it| HOST_AND_PORT.contains(it));
-    let length = authority.iter().position(|&unit| !is_plain(unit))?;
-    if length == 0 || !is_one_of(b"/?#")(authority[length]) || url.len() >= MAX_LENGTH {
-        return None;
-    }
-    let origin = &url[..=url.len() - authority.len() + length];
-    WTFString::try_from_latin1(narrow_ascii_u16(origin, &mut [0; 128])?).ok()
 }
 
 /// It is not valid if `base` is not.
@@ -399,16 +381,7 @@ impl DOMURL {
         url: Text<'a>,
         base: Option<Text<'a>>,
     ) -> JsResult<bool> {
-        if base.is_some() {
-            return Ok(parse(heap, url, base, drop)?.is_some());
-        }
-        let url = url.resolve(heap)?;
-        if let CodeUnits::U16(utf16) = url.to_encoded_slice().code_units()
-            && let Some(origin) = plain_http_origin(utf16)
-        {
-            return Ok(Parsed::from_wtf(&origin, None).is_valid());
-        }
-        Ok(Parsed::from_wtf(&url, None).is_valid())
+        Ok(parse(heap, url, base, drop)?.is_some())
     }
 
     /// `new URL(href)`

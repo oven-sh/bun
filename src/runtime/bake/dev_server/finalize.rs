@@ -19,8 +19,10 @@ pub(crate) struct HotUpdateContext<'a> {
     /// Used to reduce calls to the IncrementalGraph hash table.
     /// First half is for client graph, second half for server.
     pub resolved_index_cache: &'a mut [CachedFileIndex],
-    /// Used to tell if the server should replace or append import records.
+    /// The server files whose first copy of this bundle has its edges: see `ServerCopy`.
     pub server_seen_bit_set: DynamicBitSet,
+    /// The edges of those files that their first copy did not import.
+    pub server_edges_unseen_by_first_copy: Vec<incremental_graph::EdgeIndex>,
     /// Client files that this bundle put into the hot update. Covers the files that existed before it.
     pub client_files_updated: DynamicBitSet,
     pub gts: &'a mut GraphTraceState,
@@ -295,6 +297,7 @@ pub(super) fn finalize_bundle(
         server_to_client_bitset: scb_bitset,
         resolved_index_cache: &mut resolved_index_cache,
         server_seen_bit_set: DynamicBitSet::default(), // assigned below
+        server_edges_unseen_by_first_copy: Vec::new(),
         client_files_updated: DynamicBitSet::init_empty(dev.graphs.client.bundled_files.len())?,
         gts: &mut gts_storage,
     };
@@ -1038,6 +1041,13 @@ pub(super) fn finalize_bundle(
 
         dev.publish(HmrTopic::HotUpdate, &hot_update_payload, Opcode::Binary);
         *had_sent_hmr_event = true;
+        // Only a JavaScript chunk names the retired modules. Without one they wait for the next hot update.
+        if dev.graphs.client.current_chunk_len > 0 {
+            dev.graphs.client.retired_module_ids.clear();
+        }
+    } else {
+        // No page is open: one that connects again loads from scratch.
+        dev.graphs.client.retired_module_ids.clear();
     }
 
     if !dev.graphs.incremental_result.failures_added.is_empty() {

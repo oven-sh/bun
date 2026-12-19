@@ -20,8 +20,9 @@ use super::bundle::entry_point_list;
 use super::module_table::{Entry, ModuleTable};
 use super::{
     Assets, CLIENT_PREFIX, ChunkKind, DevServer, EntryPointList, FileKind, GraphTraceState,
-    IncrementalResult, RouteIndexAndRecurseFlag, SerializedFailure, TraceImportGoal, packed_map,
-    relative_path, route_bundle, serialized_failure, source_map_store,
+    IncrementalResult, RouteIndexAndRecurseFlag, SerializedFailure, TraceImportGoal,
+    from_opaque_file_id, packed_map, relative_path, route_bundle, serialized_failure,
+    source_map_store,
 };
 use crate::bake::dev_server::{CachedFileIndex, HotUpdateContext};
 use crate::bake::{self, Side};
@@ -310,6 +311,16 @@ struct TempLookup {
     seen: bool,
 }
 
+/// Which copy of a server file `process_chunk_dependencies` has: see there.
+#[derive(Copy, Clone)]
+enum ServerCopy {
+    /// The file is in one server graph, or no module has a key loader.
+    Only,
+    /// The first of this bundle, which can be the only one that the bundle built.
+    First,
+    Second,
+}
+
 /// Parameterized via `adt_const_params` on `bake::Side`; `File` itself is
 /// still the folded union (see TODO above) until a trait dispatch picks the
 /// per-side layout.
@@ -323,7 +334,7 @@ pub(crate) struct IncrementalGraph<const SIDE: bake::Side> {
     pub(crate) edges: Vec<Edge<SIDE>>,
     /// Freed edge slots for reuse by `new_edge`.
     pub(crate) edges_free_list: Vec<EdgeIndex>,
-    /// The keyed modules that lost an importer since `retire_orphans` ran; a deleted file adds to it before its bundle starts.
+    /// The modules that lost an importer since `retire_orphans` ran, listed only while a module has a key loader; a deleted file adds to it before its bundle starts.
     pub(crate) lost_importer: Vec<FileIndex<SIDE>>,
     // ── per-bundle scratch (`current_chunk_*`) ─────────────────────────
     /// Total byte length of the current JS chunk being assembled.
@@ -341,7 +352,7 @@ pub(crate) struct IncrementalGraph<const SIDE: bake::Side> {
     pub(crate) current_chunk_source_maps: Vec<CurrentChunkSourceMapData>,
     /// Client side: CSS asset content-hashes referenced by the current chunk.
     pub(crate) current_css_files: Vec<u64>,
-    /// Client side: the ids of the modules that `retire_orphans` took out of the graph in this bundle.
+    /// Client side: the ids of the modules that `retire_orphans` took out of the graph, kept until a hot update with a JavaScript chunk tells the open pages.
     pub(crate) retired_module_ids: Vec<Box<[u8]>>,
 }
 
@@ -526,7 +537,6 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         match SIDE {
             Side::Client => {
                 self.current_css_files.clear();
-                self.retired_module_ids.clear();
             }
             Side::Server => {
                 // `Box<[u8]>` drops on clear; ditto `Shared` in source_maps.
@@ -622,15 +632,9 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     /// `next_dependency` (and vice versa). Does NOT touch the import list.
     fn disconnect_edge_from_dependency_list(&mut self, edge_index: EdgeIndex) {
         let edge = self.edges[edge_index.get() as usize];
+        // Without a keyed row no path has two modules, and `retire_orphans` takes none.
         if self.bundled_files.has_keyed_rows() {
-            let imported = edge.imported.get() as usize;
-            let importer = &self.bundled_files.values()[edge.dependency.get() as usize];
-            // One row holds a file of both server graphs and keeps the imports of the graph processed last, so the other graph can still import what loses its edge here.
-            if self.bundled_files.key_loader_at(imported).is_some()
-                && !(importer.is_rsc && importer.is_ssr)
-            {
-                self.lost_importer.push(edge.imported);
-            }
+            self.lost_importer.push(edge.imported);
         }
         if let Some(prev) = edge.prev_dependency {
             self.edges[prev.get() as usize].next_dependency = edge.next_dependency;
@@ -678,10 +682,14 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             .is_some()
     }
 
-    /// Whether `file_index` is a module with a key loader that no module imports.
-    fn is_keyed_orphan(&self, file_index: FileIndex<SIDE>) -> bool {
-        let key_loader = self.bundled_files.key_loader_at(file_index.get() as usize);
-        key_loader.is_some() && !self.is_imported(file_index)
+    /// Whether no module imports `file_index` and it has a key loader or shares its path with another module: only then can the import that named it name another module now.
+    fn is_retire_candidate(&self, file_index: FileIndex<SIDE>) -> bool {
+        let i = file_index.get() as usize;
+        let files = &self.bundled_files;
+        // A tombstone has no path.
+        !files.keys()[i].is_empty()
+            && !self.is_imported(file_index)
+            && (files.key_loader_at(i).is_some() || files.path_has_other_module(i))
     }
 
     /// Takes what this bundle made for a file out of the chunk.
@@ -749,7 +757,37 @@ impl DevServer {
         }
     }
 
-    /// A keyed module that lost its last importer leaves its graph, the failures and the browser. Runs when every importer of the bundle has its edges.
+    /// Whether the dev server bundles a browser module also when no module imports it.
+    fn is_client_root(&self, index: ClientFileIndex) -> bool {
+        let Graphs { client, server, .. } = &self.graphs;
+        let i = index.get() as usize;
+        let file = &client.bundled_files.values()[i];
+        if file.html_route_bundle_index.is_some()
+            || file.is_hmr_root
+            || file.is_special_framework_file
+        {
+            return true;
+        }
+        // A router type holds its client entry by index. No flag of the row says so.
+        if (self.router.types.iter()).any(|router_type| {
+            (router_type.client_file)
+                .is_some_and(|id| from_opaque_file_id::<{ Side::Client }>(id) == index)
+        }) {
+            return true;
+        }
+        let path = &client.bundled_files.keys()[i];
+        let refresh = self.framework.react_fast_refresh.as_ref();
+        if refresh.is_some_and(|refresh| *refresh.import_source == **path) {
+            return true;
+        }
+        // The server graph reaches the browser's row of a page, a stylesheet or an asset by its key.
+        let twin = server.get_file_index(path, client.bundled_files.key_loader_at(i));
+        twin.is_some_and(|twin| {
+            server.get_file_by_index(twin).route == RouteKind::Route || server.is_imported(twin)
+        })
+    }
+
+    /// A module that lost its last importer leaves its graph, the failures and the browser if it has a key loader or its path has another module. Runs when every importer of the bundle has its edges.
     pub(crate) fn retire_orphans(&mut self) {
         self.graph_safety_lock.assert_locked();
 
@@ -758,7 +796,8 @@ impl DevServer {
         while let Some(index) = self.graphs.server.lost_importer.pop() {
             let (i, graphs) = (index.get() as usize, &mut self.graphs);
             let file = &graphs.server.bundled_files.values()[i];
-            if !graphs.server.is_keyed_orphan(index)
+            // The router holds its entry, pages and layouts by index.
+            if !graphs.server.is_retire_candidate(index)
                 || file.route == RouteKind::Route
                 || file.is_client_component_boundary
             {
@@ -782,29 +821,19 @@ impl DevServer {
         self.graphs.server.lost_importer = named_by_this_bundle;
 
         while let Some(index) = self.graphs.client.lost_importer.pop() {
+            if !self.graphs.client.is_retire_candidate(index) || self.is_client_root(index) {
+                continue;
+            }
             let (i, graphs) = (index.get() as usize, &mut self.graphs);
-            let file = &graphs.client.bundled_files.values()[i];
-            if !graphs.client.is_keyed_orphan(index)
-                || file.html_route_bundle_index.is_some()
-                || file.is_hmr_root
-                || file.is_special_framework_file
-            {
-                continue;
-            }
-            let is_css = file.file_kind() == FileKind::Css;
-            let path = &graphs.client.bundled_files.keys()[i];
-            let key_loader = graphs.client.bundled_files.key_loader_at(i);
-            // The server graph reaches the browser's row of a page, a stylesheet or an asset by its key.
-            if let Some(twin) = graphs.server.get_file_index(path, key_loader)
-                && (graphs.server.get_file_by_index(twin).route == RouteKind::Route
-                    || graphs.server.is_imported(twin))
-            {
-                continue;
-            }
-            if is_css {
+            let files = &graphs.client.bundled_files;
+            let is_stylesheet = |row: usize| files.values()[row].file_kind() == FileKind::Css;
+            let path = &files.keys()[i];
+            let key_loader = files.key_loader_at(i);
+            if is_stylesheet(i) {
                 // The list names stylesheets by path.
-                if !graphs.client.bundled_files.path_has_other_module(i)
-                    && let Some(stylesheets) = &mut self.has_tailwind_plugin_hack
+                if let Some(stylesheets) = &mut self.has_tailwind_plugin_hack
+                    && !(files.modules_of_path(path).into_iter())
+                        .any(|row| row != i && is_stylesheet(row))
                 {
                     let _ = stylesheets.swap_remove(path);
                 }
@@ -1168,13 +1197,21 @@ impl Graphs {
         // A new import linked list is constructed from scratch.
         let mut new_imports: Option<EdgeIndex> = None;
 
+        // The two copies of a file that both server graphs bundle share one row and each comes here, so while a module has a key loader (`retire_orphans` reads the edges then) an edge of that row is freed only when both copies came and neither has the import.
+        let mut copy = ServerCopy::Only;
         if mode == ProcessMode::Normal && matches!(SIDE, Side::Server) {
-            if ctx.server_seen_bit_set.is_set(file_index.get() as usize) {
-                graph.edge_lists[file_index.get() as usize].first_import = new_imports;
-                return Ok(());
+            let i = file_index.get() as usize;
+            let file = &graph.bundled_files.values()[i];
+            if file.is_rsc && file.is_ssr && graph.bundled_files.has_keyed_rows() {
+                copy = if ctx.server_seen_bit_set.is_set_allow_out_of_bound(i, false) {
+                    ServerCopy::Second
+                } else {
+                    ServerCopy::First
+                };
+                if i < ctx.server_seen_bit_set.bit_length() {
+                    ctx.server_seen_bit_set.set(i);
+                }
             }
-            // RSC+SSR dual-index dispatch (`ctx.scbs.getSSRIndex`) is
-            // intentionally not implemented.
         }
 
         match mode {
@@ -1201,13 +1238,32 @@ impl Graphs {
         // '.seen = false' means an import was removed and should be freed.
         let mut imports_changed = quick_lookup.count() != quick_lookup_values_to_care_len;
         for val in &quick_lookup.values()[0..quick_lookup_values_to_care_len] {
-            if !val.seen {
-                imports_changed = true;
-                self.incremental_result.had_adjusted_edges = true;
-                let graph = self.as_mut();
-                graph.disconnect_edge_from_dependency_list(val.edge_index);
-                graph.free_edge(val.edge_index);
+            if val.seen {
+                continue;
             }
+            let unseen_by_first_copy = &mut ctx.server_edges_unseen_by_first_copy;
+            let other_copy_may_import = match copy {
+                ServerCopy::Only => false,
+                ServerCopy::First => {
+                    unseen_by_first_copy.push(val.edge_index);
+                    true
+                }
+                ServerCopy::Second => {
+                    let at = (unseen_by_first_copy.iter()).position(|edge| *edge == val.edge_index);
+                    at.map(|at| unseen_by_first_copy.swap_remove(at)).is_none()
+                }
+            };
+            if other_copy_may_import {
+                let graph = self.as_mut();
+                graph.edges[val.edge_index.get() as usize].next_import = new_imports;
+                new_imports = Some(val.edge_index);
+                continue;
+            }
+            imports_changed = true;
+            self.incremental_result.had_adjusted_edges = true;
+            let graph = self.as_mut();
+            graph.disconnect_edge_from_dependency_list(val.edge_index);
+            graph.free_edge(val.edge_index);
         }
 
         self.as_mut().edge_lists[file_index.get() as usize].first_import = new_imports;

@@ -17,6 +17,7 @@ use bun_sema::hir::{
     self, BinOp, Branches, Chain, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey,
     PropKind, StmtKind, UnOp, VarDeclId, VarKind,
 };
+use bun_sema::import_sites::reads_what_wrapper_hands_in;
 use bun_sema::program::Sym;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
@@ -255,6 +256,7 @@ impl FileBinder<'_, '_> {
             || !is_empty_literal
             || !bound.is_stable_binding(target)
             || bound.is_visible_to_eval(target)
+            || self.shows_wrapper_argument(target)
         {
             return None;
         }
@@ -1021,8 +1023,15 @@ impl FileBinder<'_, '_> {
         let holder = bound.static_initialized_symbol(pattern)?;
         let is_holder = bound.is_stable_binding(holder)
             && !self.is_exported(holder)
-            && !bound.is_visible_to_eval(holder);
+            && !bound.is_visible_to_eval(holder)
+            && !self.shows_wrapper_argument(holder);
         is_holder.then_some(holder)
+    }
+
+    /// A read of a bound member takes a variable that is not `undefined` to be initialized.
+    fn shows_wrapper_argument(&self, variable: SymbolId) -> bool {
+        reads_what_wrapper_hands_in(self.hir, self.bound, variable)
+            && self.is_commonjs(ModuleRef::File(self.file))
     }
 
     fn bind_pattern(&mut self, pattern: PatId, answer: StandsFor) -> bool {

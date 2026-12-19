@@ -183,6 +183,15 @@ pub fn is_legacy_decorated_member(hir: &File<'_>, member: MemberId) -> bool {
         && (has_decorators(hir, hir[member].modifiers) || has_parameter_decorator(hir, member))
 }
 
+/// The decorators of a constructor's parameters are applied with those of its class.
+pub fn has_class_decorators(hir: &File<'_>, class: ClassId) -> bool {
+    has_decorators(hir, hir[class].modifiers)
+        || hir[class].members.iter().any(|member| {
+            hir.runtime_member_kind(member) == MemberKind::Constructor
+                && is_legacy_decorated_member(hir, member)
+        })
+}
+
 pub fn is_field_moved_by_legacy_decorators(hir: &File<'_>, member: MemberId) -> bool {
     let node = hir[member];
     node.kind == MemberKind::Property

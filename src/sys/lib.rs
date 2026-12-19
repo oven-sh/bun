@@ -4691,7 +4691,7 @@ pub mod linux {
         }
     }
 
-    pub use super::linux_syscall::CopyOffsets;
+    pub use super::linux_syscall::{CopyOffsets, copy_file_range_from};
 
     /// `copy_file_range` raw syscall.
     #[inline]

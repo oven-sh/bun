@@ -4,6 +4,7 @@ import * as esbuild from "esbuild";
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { dirname, join, posix } from "path";
+import { isHardened } from "../../aot/hardened";
 import { slot, unsupported } from "../../aot/harness/commands";
 import { withoutDebugInformation } from "../../aot/harness/without-debug-information";
 
@@ -700,7 +701,7 @@ export { default as again } from "./inner/one.json" with { type: "text" };`,
   "namespace-of-commonjs.ts": [`export * as all from "./exports.js";`, "ns.all.a"],
   "default-of-commonjs.ts": [`export { default as one } from "./module-function.js";`, "ns.one()"],
   "bundled.ts": [`export { a, type A } from "bundled";`, "ns.a", "1 as ns.A"],
-  "untyped.ts": [`// @ts-expect-error\nexport { a as untyped } from "untyped";\nexport const a = 1;`, "ns.a"],
+  "untyped.ts": [`/** @ts-ignore */\nexport { a as untyped } from "untyped";\nexport const a = 1;`, "ns.a"],
   "globals.ts": [`export const a: Size = 1;\nexport const b: Sizes.Inner = 1;`, "ns.a", "ns.b"],
   "global-value.ts": [`Object.assign(globalThis, { count: 1 });\nexport default count;`, "DEFAULT"],
   "stems.ts": [`export { a } from "./inner/stem.js";\nexport { b } from "./inner/stem.mjs";`, "ns.a", "ns.b"],
@@ -963,7 +964,8 @@ describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
       },
     );
 
-    test.skipIf(!!unsupported)("bun run --aot runs it", async () => {
+    // A Bun built with --hardened=on only runs compiled code that is part of an executable.
+    test.skipIf(!!unsupported || isHardened)("bun run --aot runs it", async () => {
       const { app } = await installed();
       for (const entry of ["app.ts", "app.mjs", "app.cjs"])
         expect(await bun(app, "run", "--aot", entry)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });

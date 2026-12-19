@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
-import { copyFileSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bothWays, bothWaysIn, run } from "./harness/embedded-files";
 import { describe, test } from "./supported";
@@ -1268,6 +1268,61 @@ console.log(read("..", "one", "config.json"), read("..", "two", "config.json"), 
     const flags = ["--asset", "../one/config.json", "--asset", "../two/config.json"];
     const { plain, compiled } = await bothWaysIn(String(dir), "app/server", "./main.mjs", ...flags);
     expect(plain).toEqual({ stdout: "1 2 false\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  }, 120_000);
+
+  test.each([
+    ["has other bytes", "imported", "given"],
+    ["has bytes and the imported file has none", "", "given"],
+    ["has no bytes and the imported file has some", "imported", ""],
+  ])(
+    "an asset at the path of another file, which a module imports, is refused: it %s",
+    async (_, imported, given) => {
+      using dir = tempDir("aot-asset-collides-with-import", {
+        "main.mjs": `import path from "./folder/note.txt" with { type: "file" };\nconsole.log(path);\n`,
+        "folder/note.txt": imported,
+        "note.txt": given,
+      });
+      const build = async (...flags: string[]) => {
+        const command = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--asset-naming=[name].[ext]"];
+        const refused = await run(String(dir), [...command, "--asset", "./note.txt", "--outfile", "built.exe"]);
+        const errors = refused.stderr.split("\n").filter(line => line.startsWith("error"));
+        return { errors, exitCode: refused.exitCode };
+      };
+      const refused = {
+        errors: [`error: asset "./note.txt" collides with another embedded file at "note.txt"`],
+        exitCode: 1,
+      };
+      expect({ plain: await build(), aot: await build("--aot") }).toEqual({ plain: refused, aot: refused });
+    },
+    120_000,
+  );
+
+  test("an asset may be a file that a module imports, or have the same bytes", async () => {
+    using dir = tempDir("aot-asset-is-import", {
+      "app/main.mjs": `import { readFileSync } from "node:fs";
+import note from "./note.txt" with { type: "file" };
+import empty from "./empty.txt" with { type: "file" };
+import linked from "./folder/linked.txt" with { type: "file" };
+import copied from "./folder/copied.txt" with { type: "file" };
+console.log([note, empty, linked, copied].map(path => readFileSync(path, "utf8")).join());
+`,
+      "app/note.txt": "a note",
+      "app/empty.txt": "",
+      "app/linked.txt": "behind a link",
+      "app/folder/linked.txt": "behind a link",
+      "app/copied.txt": "twice",
+      "app/folder/copied.txt": "twice",
+    });
+    const app = join(String(dir), "app");
+    if (!isWindows) {
+      rmSync(join(app, "folder/linked.txt"));
+      symlinkSync("../linked.txt", join(app, "folder/linked.txt"));
+    }
+    const assets = ["note.txt", "empty.txt", "linked.txt", "copied.txt"];
+    const flags = ["--asset-naming=[name].[ext]", ...assets.flatMap(path => ["--asset", path])];
+    const { plain, compiled } = await bothWays(String(dir), "./main.mjs", ...flags);
+    expect(plain).toEqual({ stdout: "a note,,behind a link,twice\n", stderr: "", exitCode: 0 });
     expect(compiled).toEqual(plain);
   }, 120_000);
 

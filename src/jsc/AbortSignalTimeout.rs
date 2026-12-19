@@ -3,7 +3,7 @@ use bun_event_loop::EventLoopTimer::{Clock, State, Tag};
 use bun_ptr::AliasableBox;
 
 use crate::webcore::WeakAbortSignal;
-use crate::{CommonAbortReason, ScriptTimer, VirtualMachineRef as VirtualMachine};
+use crate::{ScriptTimer, VirtualMachineRef as VirtualMachine};
 
 /// The timer of `AbortSignal.timeout()`.
 pub struct AbortSignalTimeout {
@@ -82,6 +82,6 @@ impl AbortSignalTimeout {
             return signal.cancel_timeout();
         }
         let _guard = vm.enter_event_loop_scope();
-        signal.signal(vm.global(), CommonAbortReason::Timeout);
+        signal.time_out(vm.global());
     }
 }

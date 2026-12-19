@@ -249,12 +249,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let arguments = self.lower_arguments(hir.written_args(id));
         let known = self.file.list_known_functions(id);
-        let values = match &arguments {
-            Arguments::Values(values) if !known.is_empty() => values.clone(),
+        let (values, first) = match (&arguments, known.first()) {
+            (Arguments::Values(values), Some(first)) => (values.clone(), first),
             _ => return self.emit_ordinary(call, invocation, callee, arguments, tail),
         };
         // An eval takes its first argument, and `Function` the body behind the parameters.
-        let is_script = known[0].kind == EvaluatingKind::IndirectEval;
+        let is_script = first.kind == EvaluatingKind::IndirectEval;
         let split = match is_script {
             true => values.first().map(|text| (text, &[][..])),
             false => values.split_last(),

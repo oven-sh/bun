@@ -33,6 +33,59 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       test();`,
     output: "1\n2",
   },
+  "the text of a function in a block that is not hoisted": {
+    code: `
+      function test(f) { { function f() {} console.log(String(f)); } console.log(f); }
+      test(1);`,
+    output: "function f() {}\n1",
+    runs: ["run"],
+  },
+  "module.require beside another require": {
+    code: `
+      const log = [];
+      const isPath = it => log.push(it?.posix?.sep === "/");
+      (function () { { function require() {} } isPath(module.require("node:path")); })();
+      (function (require) { isPath(module.require("node:path")); })();
+      (function () { var require = () => {}; isPath(module.require("node:" + "path")); })();
+      (function () { let require = () => {}; isPath((() => module.require("node:path"))()); })();
+      try { throw () => {}; } catch (require) { isPath(module.require("node:path")); }
+      console.log(log.join());`,
+    output: "true,true,true,true,true",
+  },
+  "module.require beside another require of the whole file": {
+    code: `var require = () => "local"; console.log(module.require("node:path").posix.sep, require("node:path"));`,
+    output: "/ local",
+  },
+  "a require() in dead code that stays": {
+    code: `
+      if (false) {
+        function load(fs = require("fs"), { [require("fs")]: a = require("fs") } = {}) {}
+        function* generator(fs = require("fs")) {}
+        async function wait(fs = require(load ? "fs" : "path")) {}
+        switch (require("fs")) { case require("path"): var b; }
+      }
+      console.log(typeof load, b);`,
+    output: "undefined undefined",
+  },
+  "a require() in a with statement in dead code": {
+    code: `if (false) with (require("fs")) { var a; } console.log(a);`,
+    output: "undefined",
+    runs: ["run"],
+  },
+  "module.require in a with statement": {
+    code: `with ({ require: () => ({}) }) console.log(module.require("node:path").posix?.sep);`,
+    output: "/",
+    runs: ["run"],
+  },
+  "module.require of the file's own module": {
+    code: `var module = { require: it => "own " + it }; console.log(module.require("node:path"));`,
+    output: "own node:path",
+  },
+  "module.require as the only sign of CommonJS": {
+    file: "entry.js",
+    code: `function f() { return module.require("node:path"); } console.log(f().posix.sep);`,
+    output: "/",
+  },
   "a function in a block of strict code": {
     code: `
       "use strict";
@@ -88,6 +141,28 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(g());`,
     output: "1",
   },
+  "a switch on a variable named like the one that holds its value": {
+    file: "entry.cts",
+    code: `
+      let __switchValue = 1, switchValue = 2;
+      switch (__switchValue) { case 1: function f() { return __switchValue + switchValue; } console.log(f()); }
+      switch (switchValue) { case 2: function g() { return switchValue; } switch (g()) { case 2: function h() { return 4; } console.log(h()); } }
+      export = 1;`,
+    output: "3\n4",
+  },
+  "a function named arguments in a block below another arguments": {
+    file: "entry.cjs",
+    code: `
+      function* a(arguments) { { function arguments() {} } yield arguments; }
+      function* b() { let arguments = 1; { function arguments() {} } yield arguments; }
+      async function c() { const arguments = 2; { function arguments() {} } return arguments; }
+      function* d() { { let arguments = 3; { function arguments() {} } yield arguments; } yield arguments.length; }
+      function* e({ arguments }) { { function arguments() {} } yield arguments; }
+      function* f() { for (const arguments of [4]) { { function arguments() {} } yield arguments; } yield arguments.length; }
+      c().then(c => console.log(a(0).next().value, b().next().value, c, ...d(1, 2), e({ arguments: 5 }).next().value, ...f(1)));`,
+    output: "0 1 2 3 2 5 4 1",
+    runs: ["run"],
+  },
   "a function named arguments in a block": {
     file: "entry.cjs",
     code: `
@@ -101,6 +176,14 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       })();`,
     output: "2 function 2function 2 function function 2 function object 2 3 3 2function",
     runs: ["run"],
+  },
+  "a const enum of an earlier case": {
+    file: "entry.ts",
+    code: `
+      const level = Number("7");
+      switch (true) { case level === 0: const enum E { A = 7 } break; case level === E.A: console.log("seven"); }
+      switch (1) { case 1: enum F { A } break; case 2: require("missing"); }`,
+    output: "seven",
   },
   "a function that gets no name": {
     code: `
@@ -127,6 +210,21 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log((0, o.f)\`\`, (true ? o.f : 0)\`\`, (null ?? o.f)\`\`, (false || o.f)\`\`, (true && o.f)\`\`, o.f\`\`);`,
     output: "false false false false false true",
   },
+  "an indirect call of charCodeAt": {
+    code: `try { console.log((0, "abc".charCodeAt)(1)); } catch (e) { console.log(e.name); }`,
+    output: "TypeError",
+  },
+  "a template tag that is the last of a list, in the default of a parameter": {
+    code: `
+      "use strict";
+      const o = { f() { return this === o; } };
+      const tag = value => (a = (0, value.f)\`\`, { b = (0, value.f)\`\` } = {}, c = value.f\`\`) => [a, b, c].join();
+      class Class {
+        static property = (0, o.f)\`\`;
+      }
+      console.log(tag(o)(), Class.property);`,
+    output: "false,false,true false",
+  },
   "the length of a constant string": {
     code: `
       "use strict";
@@ -135,6 +233,43 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       });
       console.log("abc".length, errors.join());`,
     output: "3 TypeError,TypeError,TypeError,TypeError",
+  },
+  "require.main in a variable of an ES module": {
+    file: "entry.mjs",
+    code: `export function f() { const main = require.main; if (main === module) console.log("main"); } f();`,
+    output: "main",
+    runs: ["run", "--minify"],
+  },
+  "a variable that holds a directive": {
+    file: "entry.cjs",
+    code: `function f(fail) { let a = "use strict"; a || fail(); return typeof this; } console.log(f());`,
+    output: "object",
+    runs: ["run"],
+  },
+  "module.require through a variable": {
+    file: "entry.js",
+    code: `function f(name) { const m = module; return m.require(name).posix.sep || 0; } console.log(f("node:path"));`,
+    output: "/",
+    runs: ["run", "--minify"],
+  },
+  "module.require through a variable beside a local require": {
+    file: "entry.cjs",
+    code: `function f(require) { const m = module; return m.require("node:path").posix.sep || 0; } console.log(f());`,
+    output: "/",
+    runs: ["run"],
+  },
+  "a variable that is read before the getter of a spread assigns it": {
+    file: "entry.cjs",
+    code: `
+      console.log([
+        a => { var o = { get x() { a++; } }; { var a; const v = a; return { ...o, v }; } },
+        b => { var o = { get x() { set(); } }; { const v = b; return { ...o, v }; } function set() { b++; } },
+        (c, o, r) => { do { const v = c; r = { ...o, v }; } while (!o && (o = { get x() { c++; } })); return r; },
+        function (d) { var o = { all: arguments, get x() { this.all[0]++; } }; const v = d; return { ...o, v }; },
+        function (e, o) { for (;;) { if (o) { const v = e; return { ...o, v }; } o = { all: arguments, get x() { this.all[0]++; } }; } },
+      ].map(f => f(1).v).join());`,
+    output: "1,1,1,1,1",
+    runs: ["run"],
   },
   "return undefined in an async generator": {
     code: `
@@ -147,6 +282,20 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       generators.forEach((g, i) => g().next().then(() => log.push(i)));
       Promise.resolve().then(() => log.push("first")).then(() => log.push("second")).then(() => {}).then(() => console.log(log.join()));`,
     output: "2,first,0,1,second",
+  },
+  "a loop with a pattern after a return": {
+    code: `
+      function f(o) { console.log(a, b); return o; for (var [a, b] of o); }
+      function g(o) { return [a, b]; for (var { a, b } in o); }
+      f(), console.log(...g());`,
+    output: "undefined undefined\nundefined undefined",
+  },
+  "a let after a call and a return": {
+    code: `
+      function f() { console.log(read()); return 1; let x; function read() { try { return typeof x; } catch (e) { return e.name; } } }
+      f();`,
+    output: "ReferenceError",
+    runs: ["--minify"],
   },
   "this before super()": {
     code: `
@@ -161,6 +310,11 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       const key = { toString() { throw new Error("thrown"); } };
       try { Symbol.for(key); console.log("none"); } catch (e) { console.log(e.message); }`,
     output: "thrown",
+  },
+  "assigning to a using declaration that is null": {
+    code: `try { using a = null; a = {}; } catch (e) { console.log(e.name); }`,
+    output: "TypeError",
+    runs: ["run"],
   },
   "eval and arguments as variables": {
     code: `
@@ -209,9 +363,47 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "1",
     runs: ["run"],
   },
+  "sloppy code behind a return in a block with a function": {
+    file: "entry.js",
+    code: `function block(a) { if (true) return 1; { function f() {} delete a; } } function catches(a) { if (true) return 2; try { function f() {} } catch (e) { delete a; } } console.log(block(), catches());`,
+    output: "1 2",
+    runs: ["run"],
+  },
+  "a function named arguments in a block below a catch parameter or a with statement": {
+    file: "entry.cjs",
+    code: `
+      function* a() { try { throw 1; } catch (arguments) { { function arguments() {} } yield typeof arguments; } }
+      async function b() { try { throw 1; } catch (arguments) { { function arguments() {} } return typeof arguments; } }
+      async function* c() { try { throw 1; } catch (arguments) { if (1) { function arguments() {} } yield typeof arguments; } }
+      function* d(object) { with (object) { { function arguments() {} } } yield typeof object.arguments; }
+      (async () => console.log(...a(), await b(), (await c().next()).value, ...d({ arguments: 1 })))();`,
+    output: "number number number number",
+    runs: ["run"],
+  },
+  "functions in many nested blocks behind a return": {
+    code: `
+      function blocks() { return 1; ${Buffer.alloc(200, "{").toString()} function f() {} ${Buffer.alloc(200, "}").toString()} }
+      function tries() { return 2; ${Array(200).fill("try {").join(" ")} function f() {} ${Array(200).fill("} catch {}").join(" ")} }
+      console.log(blocks(), tries());`,
+    output: "1 2",
+  },
+  "a labeled function beside a variable of its name": {
+    file: "entry.js",
+    code: `early(); var early; label: function early() { console.log("early", typeof early); } label: function late() {} { var late; } var value = 1; label: function value() {} console.log(typeof late, typeof value);`,
+    output: "early function\nfunction number",
+  },
+  "a labeled function beside a variable of its name, in CommonJS": {
+    file: "entry.cjs",
+    code: `early(); var early; label: function early() { console.log("early", typeof early); } label: function late() {} { var late; } var value = 1; label: function value() {} console.log(typeof late, typeof value);`,
+    output: "early function\nfunction number",
+  },
   "a labeled function that is declared again": {
     code: `{ function f() { return 1; } label: function f() { return 2; } console.log(f()); } console.log(f());`,
     output: "2\n2",
+  },
+  "a labeled function that is declared again behind a variable": {
+    code: `console.log(f(), g(), h()); label: function f() { return 1; } var f; function f() { return 2; } label: function g() { return 1; } var g = () => 3; label: function g() { return 2; } label: function h() { return 1; } var h; function h() { return 2; } label: function h() { return 3; } console.log(f(), g(), h());`,
+    output: "2 2 3\n2 3 3",
   },
   "the name of a function or class in a constant condition": {
     code: `
@@ -226,6 +418,10 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(JSON.stringify((true ? () => {} : null).name));`,
     output: 'Conditional And Or Nullish Default Comma\n""',
     runs: ["run", "--minify-syntax"],
+  },
+  "a function with several labels": {
+    code: `console.log(f()); a: b: c: function f() { return 1; } { d: e: function g() { return 2; } } console.log(g());`,
+    output: "1\n2",
   },
   "a backslash before a letter that is not ASCII": {
     code: `console.log(JSON.stringify((x => [x[0], x.raw[0]])\`\\é\\\\é\\\u2028\`));`,
@@ -242,6 +438,12 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
   "for await (async of x)": {
     code: `let async; (async () => { for await (async of [7]); console.log(async); })();`,
     output: "7",
+  },
+  "an assignment to import.meta.hot": {
+    file: "entry.mjs",
+    code: `import.meta.hot = console.log(1); [import.meta.hot] = [];`,
+    output: "1",
+    runs: ["run", "--format=cjs"],
   },
   "keys that are BigInts": {
     code: `class A { 1n = "a"; static 2n = "b"; 3n() { return "c"; } } console.log(new A()[1], A[2], new A()[3]());`,

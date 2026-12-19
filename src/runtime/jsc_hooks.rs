@@ -754,6 +754,14 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    auto_tick_within(vm, None);
+}
+
+/// The longest wait for a caller that checks a flag set by a signal handler. A signal does not end the poll, which retries on `EINTR`.
+pub(crate) const MS_BETWEEN_SIGNAL_CHECKS: i64 = 1000;
+
+/// [`auto_tick`] that waits for I/O no longer than `longest_wait_ms`.
+pub(crate) fn auto_tick_within(vm: &VirtualMachine, longest_wait_ms: Option<i64>) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
@@ -771,15 +779,11 @@ fn auto_tick(vm: &VirtualMachine) {
         loop_.unref_count(pending_unref);
     }
 
-    // ── DateHeaderTimer / imminent-GC ───────────────────────────────────
-    let state = try_runtime_state();
-    if let Some(state) = state {
-        state.timer.update_date_header_timer_if_necessary(loop_, vm);
-    }
+    // ── imminent-GC ─────────────────────────────────────────────────────
     el.run_imminent_gc_timer();
 
     // ── poll the I/O loop with the next-timer deadline ──────────────────
-    let Some(state) = state else {
+    let Some(state) = try_runtime_state() else {
         // No high-tier state (unit test) — fall back to a non-blocking I/O
         // poll. The uws loop must always be polled
         // (`tick_with_timeout`/`tick_without_idle`); `EventLoop::tick()` would only
@@ -792,51 +796,68 @@ fn auto_tick(vm: &VirtualMachine) {
         return;
     };
 
+    // An immediate that just ran may have satisfied the condition the caller waits on.
+    let has_work = has_yielded_tasks || did_run_immediates;
+    poll_and_drain_timers(vm, state, has_work, longest_wait_ms);
+
+    vm.on_after_event_loop();
+    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
+    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+}
+
+/// Hands the soonest timer to the poll, where `us_internal_next_wakeup_ns` decides how long to wait.
+fn poll_and_drain_timers(
+    vm: &VirtualMachine,
+    state: &RuntimeState,
+    has_work: bool,
+    longest_wait_ms: Option<i64>,
+) {
+    let el = vm.event_loop();
+    let loop_ = el.uws_loop();
+
     // ── addons' uv_idle_t / uv_prepare_t ────────────────────────────────
     // Run them before reading `has_pending_immediate` because their callbacks can queue work.
     let uv_idle_started = state.uv_loop.before_poll(vm);
 
-    // Call `ctx.timer.getTimeout(..)` ONLY inside
-    // `if (loop.isActive())` — `get_timeout` has side effects (pops + fires
-    // due `WTFTimer` heap entries), so it must stay guarded by `is_active()`
-    // rather than running unconditionally.
-    {
+    // `get_timeout` has side effects (pops + fires due `WTFTimer` heap
+    // entries), so it must stay guarded by `is_active()`.
+    if loop_.is_active() {
         // Read `immediate_tasks` AFTER
         // `tickImmediateTasks` swaps `next_immediate_tasks` in, so this
-        // reflects next-tick immediates (queued during the drain above).
+        // reflects next-tick immediates (queued during the caller's drain).
         // A started idle handle keeps the poll from blocking, like in libuv.
-        // An immediate that just ran may have satisfied the condition the caller waits on.
-        let has_pending_immediate = has_yielded_tasks
-            || did_run_immediates
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
+        let has_pending_immediate = has_work || uv_idle_started || el.immediate_task_count() > 0 || el.has_pending_tasks()
+            // `tick()` ends with the 'unhandledRejection' listeners, which can queue microtasks and buffer writes.
+            || (vm.script_allowed()
+                && (el.deferred_tasks.may_have_unrun_tasks()
+                    || bun_jsc::cpp::Bun__hasJobsForCheckpoint(vm.global())));
+        // Before `get_timeout`: the first call arms the idle GC timer, and a
+        // timer armed after the poll deadline is computed is not in that deadline.
+        el.process_gc_timer();
+        trim_pipe_read_scratch(vm, loop_);
+        // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
+        // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
+        // and so is the hook: NOW_NS_UNKNOWN means it took none.
+        let mut now: Option<bun_core::Timespec> = None;
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout`: the first call arms the idle GC timer, and a
-            // timer armed after the poll deadline is computed is not in that deadline.
-            el.process_gc_timer();
-            trim_pipe_read_scratch(vm, loop_);
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+        let have_timeout =
+            (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
+        let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
+        // The GC timers that `get_timeout` fired can have run a finalizer that queued a task.
+        let longest_wait = if el.has_pending_tasks() {
+            Some(bun_core::Timespec::EPOCH)
         } else {
-            loop_.tick_without_idle();
-        }
+            longest_wait_ms.map(|ms| bun_core::Timespec::EPOCH.add_ms(ms))
+        };
+        let timeout = timer::All::soonest(have_timeout.then_some(timespec), longest_wait);
+        loop_.tick_with_timeout(timeout.as_ref(), now_ns);
+    } else {
+        loop_.tick_without_idle();
     }
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
     state.timer.drain_timers(vm);
-
-    vm.on_after_event_loop();
-    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
 }
 
 #[inline]
@@ -867,6 +888,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
 
+    let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
 
@@ -880,35 +902,9 @@ fn auto_tick_active(vm: &VirtualMachine) {
         vm.on_after_event_loop();
         return;
     };
-    state.timer.update_date_header_timer_if_necessary(loop_, vm);
 
-    let uv_idle_started = state.uv_loop.before_poll(vm);
-
-    {
-        let has_pending_immediate = has_yielded_tasks
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
-        let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout` — see the matching call in `auto_tick`.
-            el.process_gc_timer();
-            trim_pipe_read_scratch(vm, loop_);
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
-        } else {
-            loop_.tick_without_idle();
-        }
-    }
-
-    state.uv_loop.after_poll(vm);
-    state.timer.drain_timers(vm);
+    // An immediate that just ran may have settled the entry point's promise, which the caller checks.
+    poll_and_drain_timers(vm, state, has_yielded_tasks || did_run_immediates, None);
 
     vm.on_after_event_loop();
 }
@@ -2348,6 +2344,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
                     jsc_vm.source_mappings.put_mappings(
@@ -2355,6 +2356,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2368,11 +2370,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                     } else {
                         None
-                    };
-                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
-                        ModuleSystem::CommonJs
-                    } else {
-                        ModuleSystem::Esm
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
@@ -2472,7 +2469,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -3664,8 +3661,13 @@ fn loader_refusal_error<const DATA_ONLY: bool>(
     lr: &LoaderResult<'_>,
     log: &mut bun_ast::Log,
 ) -> Option<JSValue> {
-    let refusal =
-        refusal_of_what_loading_gives::<DATA_ONLY>(global, specifier, is_commonjs_require, loader)?;
+    let refusal = refusal_of_what_loading_gives::<DATA_ONLY>(
+        global,
+        specifier,
+        is_commonjs_require,
+        loader,
+        lr.is_main,
+    )?;
     let is_read_from_disk = loader.is_java_script_like()
         && lr.virtual_source.is_none()
         && !lr.path.text.starts_with(b"data:")
@@ -3684,6 +3686,7 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     specifier: &bun_core::String,
     is_commonjs_require: bool,
     loader: Loader,
+    is_main: bool,
 ) -> Option<JSValue> {
     if !DATA_ONLY && bun_jsc::compiled_program::compiled_program().is_none() {
         return None;
@@ -3703,10 +3706,24 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     if loaded == Loaded::Data {
         return None;
     }
+    // A test run bundles no pages: what serves one reads it from disk, as in plain `bun test`.
+    if !DATA_ONLY
+        && loader == Loader::Html
+        && bun_jsc::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
     // Whether an executable holds a native addon is a matter of how it is packaged, which a test run cannot know.
     if loader == Loader::Napi
         && (bun_jsc::compiled_program::lets_test_run_load_addon(global, specifier)
             || bun_jsc::compiled_program::is_file_in_executable(specifier))
+    {
+        return None;
+    }
+    // As an entry point it loads as wasi-runner.js, which is code.
+    if loader == Loader::Wasm
+        && !is_main
+        && bun_jsc::compiled_program::has_web_assembly_file(specifier)
     {
         return None;
     }
@@ -3889,6 +3906,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = module_type_of(&lr.path, lr.package_json);
     let pkg_name: Option<&[u8]> = lr
         .package_json
@@ -3989,7 +4015,13 @@ fn transpile_file<const DATA_ONLY: bool>(
             break 'loader l;
         }
         let (has_loaded, is_in_preload) = (jsc_vm.has_loaded.get(), jsc_vm.is_in_preload.get());
-        if has_loaded || is_in_preload {
+        // The main module of an executable does not set `has_loaded`.
+        let is_copied_into_executable = || {
+            bun_standalone_graph::Graph::get_ref()
+                .and_then(|graph| graph.find_asset_under_root(lr.path.text))
+                .is_some_and(|file| file.loader == Loader::Copy)
+        };
+        if has_loaded || is_in_preload || is_copied_into_executable() {
             // Extensionless files in this context are treated as the JS loader.
             if lr.path.name().ext.is_empty() || lr.path.text.starts_with(b"data:") {
                 break 'loader Loader::Tsx;
@@ -4140,7 +4172,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4413,80 +4450,79 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
     }
 }
 
-/// Materialise an embedded shared library (`.node`/`.so`/`.dylib`/`.dll` from
+/// Materialise an embedded file (`.node`/`.so`/`.dylib`/`.dll` from
 /// `bun build --compile`) to an on-disk path `dlopen(2)` can open. Called
 /// from `resolve_embedded_node_file_hook` (`process.dlopen()`) and
 /// `ffi_body::FFI::dlopen` (`bun:ffi`).
 ///
-/// A library's dependencies resolve relative to its on-disk path (`$ORIGIN`,
-/// `@loader_path`, the DLL directory), so the whole embedded set
-/// (`NativeLibrarySet`, recorded at build time) is written once into
-/// `{tmpdir}/.bun-{euid}-{set_hash}/` with the embedded layout, and the
-/// requested file's path inside it is returned. The set hash dedupes across
-/// calls, Worker VMs, and restarts (#29585). The bundler's hoisted
-/// `[name]-[hash].node` resolves to its `--asset` copy (`alias_index`). A file
-/// the record does not list, or a set that cannot be written in full, is
-/// mirrored on its own. On Linux, when nothing can be written to the temp
-/// directory, the library alone is loaded from a copy in memory.
-pub(crate) fn resolve_embedded_file_to_buf(input_path: &[u8], out_buf: &mut [u8]) -> Option<usize> {
+/// The filename is a hash of the contents, so every `dlopen()` of the same
+/// embedded library — across calls, Worker VMs, and restarts — shares one
+/// file instead of leaking a copy per call (#29585). Returns `None` when the
+/// input is empty or absent from the graph.
+pub(crate) fn resolve_embedded_file(
+    input_path: &[u8],
+    extname: &[u8],
+) -> bun_sys::Result<Option<bun_paths::Path>> {
     if input_path.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if let Some(path) = bun_standalone_graph::find_written_code(input_path) {
-        out_buf.get_mut(..path.len())?.copy_from_slice(&path);
-        return Some(path.len());
+        return Ok(Some(bun_paths::Path::from(&path)));
     }
-    let graph = bun_standalone_graph::Graph::get_ref()?;
-    let file_index = graph.find_index(graph.find_library(input_path)?.name)?;
-    let files = graph.files.values();
-    let set = &graph.native_library_set;
-    let member = set.member(file_index);
-    let target = match member {
-        Some(m) if m.alias_index != NativeLibrarySet::NO_ALIAS => &files[m.alias_index as usize],
-        _ => &files[file_index],
+    let graph = bun_standalone_graph::Graph::get_ref();
+    let Some(file) = graph.and_then(|graph| graph.find_library(input_path)) else {
+        return Ok(None);
     };
-    let mirrored = mirror_embedded_library(set, files, member.is_some(), target, out_buf);
+    let contents = file.contents();
+    // 0600: the file persists, only the owning euid ever dlopens it, and the
+    // embedded bytes may come from a binary that is not world-readable.
+    let written = write_embedded_file(contents, extname, 0o600);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let mirrored = mirrored.or_else(|| {
-        // A copy in memory has no folder around it: the library alone, as when the set is not recorded.
-        let path = copy_embedded_library_to_memory(target.contents())?;
-        let len = path.as_bytes().len();
-        (len + 1 < out_buf.len()).then(|| {
-            out_buf[..len].copy_from_slice(path.as_bytes());
-            len
-        })
-    });
-    mirrored
+    let written = written.or_else(|err| copy_embedded_library_to_memory(contents).ok_or(err));
+    written.map(Some)
 }
 
-/// The set `target` is a member of (`is_member`), or `target` on its own, written under the temp directory.
-fn mirror_embedded_library(
-    set: &NativeLibrarySet,
-    files: &[bun_standalone_graph::File],
-    is_member: bool,
-    target: &bun_standalone_graph::File,
-    out_buf: &mut [u8],
-) -> Option<usize> {
-    let tmpdir = Fs::FileSystem::get().tmpdir().ok()?;
-    let uid = extract_owner_uid();
+/// The message of `ERR_DLOPEN_FAILED` where `resolve_embedded_file` fails.
+pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
+    let (code, label) = err.uv_code_label().unwrap_or(("EUNKNOWN", "unknown error"));
+    format!(
+        "{code}: {label}, {} '{}'. Bun writes the libraries of an executable to {} before it loads them. Set BUN_TMPDIR or TMPDIR to another folder",
+        <&'static str>::from(err.syscall),
+        bstr::BStr::new(&err.path),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    )
+}
 
-    if is_member {
-        let recorded = MirrorSet {
-            hash: set.set_hash,
-            uid,
-            members: MirrorMembers::Recorded { set, files },
-        };
-        if let Some(len) = recorded.materialise(&tmpdir, target, out_buf) {
-            return Some(len);
-        }
-    }
-    let single = MirrorSet {
-        hash: native_libs::hash_set([(target.display_name(), bun_wyhash::hash(target.contents()))]),
-        uid,
-        members: MirrorMembers::Single(target),
+/// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
+/// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
+pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
+    let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
+        return Ok(None);
     };
-    single.materialise(&tmpdir, target, out_buf)
+    let extension = bun_paths::extension(path);
+    let extname = match cfg!(windows) {
+        true => extension.strip_prefix(b".").unwrap_or(extension),
+        false => b"exe",
+    };
+    write_embedded_file(file.contents(), extname, 0o700)
+        .map(Some)
+        .map_err(|err| err.with_path_dest(path, &err.path))
+}
+
+/// What a spawn throws where `write_embedded_program` fails.
+pub(crate) fn describe_unwritten_program(err: &bun_sys::Error) -> bun_jsc::SystemError {
+    let mut described = bun_jsc::SystemError::from(err.to_system_error());
+    let message = format!(
+        "{}. Bun writes the programs of an executable to {} before it starts them. Set BUN_TMPDIR or TMPDIR to another folder",
+        described.message,
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    );
+    described.message = bun_core::String::clone_utf8(message.as_bytes());
+    described
 }
 
 /// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
@@ -4536,403 +4572,198 @@ fn is_tmpdir_mounted_noexec() -> bool {
     false
 }
 
-/// [`resolve_embedded_file_to_buf`] for callers that want a path object. The
-/// library keeps its embedded name inside the mirror directory, so `_extname`
-/// (the extension a lone content-hashed copy would need) is unused.
-pub(crate) fn resolve_embedded_file(
-    input_path: &[u8],
-    _extname: &[u8],
-) -> Option<bun_paths::Path> {
-    let mut buf = bun_paths::path_buffer_pool::get();
-    let len = resolve_embedded_file_to_buf(input_path, &mut buf[..])?;
-    Some(bun_paths::Path::from(&buf[..len]))
+/// A random number that stays the same for this process and all its threads.
+fn number_of_process() -> u64 {
+    static NUMBER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NUMBER.get_or_init(bun_core::fast_random)
 }
 
-enum MirrorMembers<'a> {
-    Recorded {
-        set: &'a NativeLibrarySet,
-        files: &'a [bun_standalone_graph::File],
-    },
-    Single(&'a bun_standalone_graph::File),
-}
+/// Writes a file that other threads and processes may be writing too: under a name of its own, made by `name_own`, and `rename`
+/// puts it in its place. `None`: the whole file is in its place. Otherwise that can't be taken, and the file is where it was written.
+fn write_beside_others(
+    folder: bun_sys::Fd,
+    contents: &[u8],
+    mode: bun_sys::Mode,
+    name_own: &dyn Fn(&str) -> bun_core::ZBox,
+    rename: &dyn Fn(&bun_core::ZStr) -> bun_sys::Result<()>,
+    is_in_place: &dyn Fn() -> bool,
+) -> bun_sys::Result<Option<bun_sys::UnlinkOnDrop<bun_core::ZBox>>> {
+    #[cfg(unix)]
+    use bun_sys::close_on_fork::File;
+    use bun_sys::{E, O, UnlinkOnDrop};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    #[cfg(windows)]
+    type File = bun_sys::File;
+    static FILES: AtomicU32 = AtomicU32::new(0);
 
-impl MirrorMembers<'_> {
-    /// `f` over every file to write (an alias shares its target's bytes); stops at the first `false`.
-    fn all(&self, f: &mut dyn FnMut(&bun_standalone_graph::File) -> bool) -> bool {
-        match *self {
-            MirrorMembers::Recorded { set, files } => set
-                .members
-                .iter()
-                .filter(|m| m.alias_index == NativeLibrarySet::NO_ALIAS)
-                .all(|m| f(&files[m.file_index as usize])),
-            MirrorMembers::Single(file) => f(file),
-        }
-    }
-}
-
-struct MirrorSet<'a> {
-    hash: u64,
-    /// The euid the mirror is for: part of its name, and the owner of everything in it.
-    uid: u32,
-    members: MirrorMembers<'a>,
-}
-
-/// A copy of a set that this process wrote under a name of its own, because it
-/// could not have the canonical name or no later run could trust it there.
-struct OwnCopy {
-    hash: u64,
-    /// The euid the process had when it made the copy.
-    euid: u32,
-    name: bun_core::ZBox,
-    /// The owner the filesystem showed for it when this process made it.
-    owner: u32,
-    /// Where each member is in it: what the process removes when it exits.
-    members: Vec<bun_core::ZBox>,
-}
-
-impl OwnCopy {
-    /// One pass, and no second try for what stays. A library that is still
-    /// loaded can stay until the process is gone (NFS and SMB keep it under
-    /// another name, Windows does not remove it), and then the directories
-    /// above it stay too.
-    fn remove(&self, tmpdir: &bun_sys::Dir) {
-        {
-            let Ok(dir) = tmpdir.open_at_with(
-                self.name.as_bytes(),
-                bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
-            ) else {
-                return;
-            };
-            #[cfg(unix)]
-            if !bun_sys::fstat(dir.fd).is_ok_and(|st| st.st_uid == self.owner) {
-                return;
-            }
-            for member in &self.members {
-                let _ = bun_sys::unlinkat(&dir, member.as_zstr());
-            }
-            for member in &self.members {
-                let mut parent = bun_paths::dirname(member.as_bytes());
-                while let Some(path) = parent {
-                    if bun_sys::rmdirat(&dir, &bun_paths::Path::from(path)).is_err() {
-                        break;
-                    }
-                    parent = bun_paths::dirname(path);
-                }
-            }
-        }
-        let _ = bun_sys::rmdirat(tmpdir, self.name.as_zstr());
-    }
-}
-
-struct OwnCopies {
-    copies: Vec<OwnCopy>,
-    /// The process removed its copies on its way out: it makes no more.
-    exited: bool,
-}
-
-/// Later calls and Workers load from the same copy instead of writing one
-/// each, and the process removes its copies when it exits. The lock is held
-/// for every write of a mirror, so Workers that start together write it once
-/// between them.
-static OWN_COPIES: bun_threading::Guarded<OwnCopies> = bun_threading::Guarded::new(OwnCopies {
-    copies: Vec::new(),
-    exited: false,
-});
-
-/// One directory under the temp directory that holds, or is to hold, a mirror.
-struct MirrorDir<'a> {
-    set: &'a MirrorSet<'a>,
-    tmpdir: &'a bun_sys::Dir,
-    name: &'a bun_core::ZStr,
-    /// The uid that owns it and everything in it when it is ours.
-    owner: u32,
-}
-
-impl MirrorDir<'_> {
-    /// The owner the filesystem shows for it, when it is a directory and not
-    /// a symlink.
-    fn shown_owner(&self) -> Option<u32> {
-        let st = bun_sys::lstatat(self.tmpdir, self.name).ok()?;
-        #[cfg(unix)]
-        {
-            bun_sys::S::ISDIR(st.st_mode as u32).then_some(st.st_uid)
-        }
-        // The temp directory is per user: there is no owner to compare.
-        #[cfg(windows)]
-        {
-            let _ = st;
-            Some(self.owner)
-        }
-    }
-
-    /// A directory, not a symlink, of the right owner: nobody else can swap an
-    /// entry under us before `dlopen`. Mode bits are not part of the rule, some
-    /// filesystems make them up.
-    fn is_ours(&self) -> bool {
-        self.shown_owner() == Some(self.owner)
-    }
-
-    /// `file` is in it: a regular file of the right owner with the right size.
-    fn has(&self, file: &bun_standalone_graph::File) -> bool {
-        let mut rel_buf = bun_paths::path_buffer_pool::get();
-        let Some(rel) = native_libs::mirror_relative_path(file.name, &mut rel_buf[..]) else {
-            return false;
+    let mut further_tries = 0..16;
+    loop {
+        // The threads of a process draw the same random numbers, and two containers that share the folder have processes of one id.
+        let own = name_own(&format!(
+            "{:x}-{:x}-{:016x}",
+            std::process::id(),
+            FILES.fetch_add(1, Ordering::Relaxed),
+            bun_core::fast_random()
+        ));
+        let flags = O::CREAT | O::EXCL | O::CLOEXEC | O::WRONLY;
+        let file = match File::openat(folder, &own, flags, mode) {
+            Err(err) if err.get_errno() == E::EEXIST && further_tries.next().is_some() => continue,
+            created => created?,
         };
-        let path = bun_paths::Path::join(&[self.name.as_bytes(), rel]);
-        bun_sys::lstatat(self.tmpdir, &path).is_ok_and(|st| {
-            let size_ok = st.st_size as usize == file.contents().len();
-            #[cfg(unix)]
-            let ours = st.st_uid == self.owner && bun_sys::S::ISREG(st.st_mode as u32);
-            #[cfg(windows)]
-            let ours = true;
-            size_ok && ours
-        })
-    }
-
-    fn is_complete(&self) -> bool {
-        self.is_ours() && self.set.members.all(&mut |file| self.has(file))
-    }
-
-    /// Our directory with a member missing or wrong (a temp sweeper took it):
-    /// put the member back in place. The directory itself is never removed,
-    /// so a process that is loading from it keeps what it sees.
-    fn repair(&self) -> bool {
-        let Ok(dir) = self.tmpdir.open_at_with(
-            self.name.as_bytes(),
-            bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
-        ) else {
-            return false;
+        let written = UnlinkOnDrop::new(folder, own);
+        let is_complete = file.write_all(contents);
+        // Closed before others find it, in the children of other threads too: no process starts from a file that is open for writing.
+        drop(file);
+        is_complete?;
+        let Err(err) = rename(&written) else {
+            written.keep();
+            return Ok(None);
         };
-        self.set
-            .members
-            .all(&mut |file| self.has(file) || self.set.write_member(&dir, file))
-            && self.is_complete()
-    }
-
-    /// `{tmpdir}/{name}/{rel}` into `out_buf`, leaving room for the NUL that
-    /// `FFI::open` writes at `out_buf[len]`.
-    fn path_of(&self, rel: &[u8], out_buf: &mut [u8]) -> Option<usize> {
-        let path = bun_paths::Path::resolve(&[
-            bun_core::top_level_dir(),
-            Fs::RealFS::tmpdir_path(),
-            self.name.as_bytes(),
-            rel,
-        ]);
-        let len = path.as_bytes().len();
-        (len + 1 < out_buf.len()).then(|| {
-            out_buf[..len].copy_from_slice(path.as_bytes());
-            len
-        })
+        // Windows replaces no program that runs. Another process has put it there then.
+        if is_in_place() {
+            return Ok(None);
+        }
+        if err.get_errno() != E::ENOENT {
+            return Ok(Some(written));
+        }
+        // Something has removed it.
+        if further_tries.next().is_none() {
+            return Err(err);
+        }
     }
 }
 
-impl<'a> MirrorSet<'a> {
-    fn dir(
-        &'a self,
-        tmpdir: &'a bun_sys::Dir,
-        name: &'a bun_core::ZStr,
-        owner: u32,
-    ) -> MirrorDir<'a> {
-        MirrorDir {
-            set: self,
-            tmpdir,
-            name,
-            owner,
-        }
-    }
+#[cfg(unix)]
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_paths::Path> {
+    // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
+    // users on a shared `/tmp` from colliding.
+    let content_hash = bun_wyhash::hash(file_contents);
+    let uid = extract_owner_uid();
+    let extname = bstr::BStr::new(extname);
+    let canonical_name =
+        bun_core::ZBox::from_vec(format!(".bun-{uid}-{content_hash:x}.{extname}").into_bytes());
+    let name_of_process = format!(
+        ".bun-{uid}-{content_hash:x}-{:x}.{extname}",
+        number_of_process()
+    );
+    let name_of_process = bun_core::ZBox::from_vec(name_of_process.into_bytes());
 
-    /// Seed for this process's scratch names. `self.hash` is the same in every
-    /// process of one executable, so on its own two processes that read the
-    /// same clock value would pick the same name, and the second one's
-    /// exclusive create (or `mkdirat`) would fail. Mixing in a per-process
-    /// random value keeps the names apart.
-    fn scratch_seed(&self) -> u64 {
-        self.hash ^ bun_core::fast_random()
-    }
-
-    /// `file` written into `dir` at its relative path through a temp name and
-    /// a rename in the same directory, so a reader never sees a partial file.
-    fn write_member(&self, dir: &bun_sys::Dir, file: &bun_standalone_graph::File) -> bool {
-        let mut rel_buf = bun_paths::path_buffer_pool::get();
-        let Some(rel) = native_libs::mirror_relative_path(file.name, &mut rel_buf[..]) else {
-            return false;
-        };
-        let parent_dir = match bun_paths::dirname(rel) {
-            Some(parent) => match dir.make_open_path(parent, bun_sys::OpenDirOptions::default()) {
-                Ok(parent) => Some(parent),
-                Err(_) => return false,
-            },
-            None => None,
-        };
-        let parent = parent_dir.as_ref().map_or(dir.fd, |d| d.fd);
-        let mut tmp_buf = bun_paths::path_buffer_pool::get();
-        let Ok(tmp_name) = Fs::FileSystem::tmpname(b"tmp", &mut tmp_buf[..], self.scratch_seed())
-        else {
-            return false;
-        };
-        let name = bun_paths::Path::from(bun_paths::basename(rel));
-        let flags = bun_sys::O::WRONLY
-            | bun_sys::O::CREAT
-            | bun_sys::O::EXCL
-            | bun_sys::O::NOFOLLOW
-            | bun_sys::O::CLOEXEC;
-        let written = bun_sys::File::openat(parent, tmp_name.as_bytes(), flags, 0o600)
-            .and_then(|f| f.write_all(file.contents()))
-            .is_ok();
-        if written && bun_sys::renameat(parent, tmp_name, parent, &name).is_ok() {
-            return true;
-        }
-        let _ = bun_sys::unlinkat(parent, tmp_name);
-        false
-    }
-
-    /// Writes `{tmpdir}/.bun-{uid}-{hash}/{target's relative path}` into `out_buf`
-    /// and returns the length once every member of the set is on disk there.
-    /// When that directory cannot be had, cannot be completed, or would not
-    /// show the euid as its owner, the path is inside a copy under a name of
-    /// this process's own.
-    fn materialise(
-        &'a self,
-        tmpdir: &'a bun_sys::Dir,
-        target: &bun_standalone_graph::File,
-        out_buf: &mut [u8],
-    ) -> Option<usize> {
-        let mut canonical_buf = [0u8; 64];
-        let canonical_name = bun_core::fmt::buf_print_z(
-            &mut canonical_buf,
-            format_args!(".bun-{}-{:x}", self.uid, self.hash),
-        )
-        .ok()?;
-        let mut rel_buf = bun_paths::path_buffer_pool::get();
-        let rel = native_libs::mirror_relative_path(target.name, &mut rel_buf[..])?;
-
-        let canonical = self.dir(tmpdir, canonical_name, self.uid);
-        // Nothing is written for a path the caller has no room for.
-        canonical.path_of(rel, out_buf)?;
-        if canonical.is_complete() {
-            return canonical.path_of(rel, out_buf);
-        }
-
-        let mut own_copies = OWN_COPIES.lock();
-        let own = own_copies
-            .copies
-            .iter()
-            .rfind(|copy| copy.hash == self.hash && copy.euid == self.uid)
-            .map(|copy| self.dir(tmpdir, copy.name.as_zstr(), copy.owner));
-        if let Some(own) = &own
-            && own.is_complete()
-        {
-            return own.path_of(rel, out_buf);
-        }
-        let canonical_was_ours = canonical.is_ours();
-        if canonical_was_ours && (canonical.is_complete() || canonical.repair()) {
-            return canonical.path_of(rel, out_buf);
-        }
-        if let Some(own) = &own
-            && own.is_ours()
-            && own.repair()
-        {
-            return own.path_of(rel, out_buf);
-        }
-
-        if own_copies.exited {
-            return None;
-        }
-
-        // Write the whole set into a scratch directory, then rename it into
-        // place. A directory rename never replaces a non-empty directory, so
-        // the first process to finish owns the name.
-        let mut scratch_buf = bun_paths::path_buffer_pool::get();
-        let scratch_name =
-            Fs::FileSystem::tmpname(b"tmp", &mut scratch_buf[..], self.scratch_seed()).ok()?;
-        bun_sys::mkdirat(tmpdir, scratch_name, 0o700).ok()?;
-        let discard_scratch = || {
-            let _ = tmpdir.delete_tree(scratch_name.as_bytes());
-        };
-        // Scoped: Windows refuses to move a directory that is open.
-        let (made_as, written) = {
-            let Ok(handle) = tmpdir.open_at_with(
-                scratch_name.as_bytes(),
-                bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
-            ) else {
-                discard_scratch();
-                return None;
-            };
-            // The owner the filesystem shows for what this process makes. It
-            // is not the euid on a mount that gives every file to one user
-            // (drvfs, CIFS `uid=`) or maps this user to another (NFS
-            // `root_squash`).
-            #[cfg(unix)]
-            let Ok(made_as) = bun_sys::fstat(handle.fd).map(|st| st.st_uid) else {
-                discard_scratch();
-                return None;
-            };
-            #[cfg(windows)]
-            let made_as = self.uid;
-            let written = self
-                .members
-                .all(&mut |file| self.write_member(&handle, file));
-            (made_as, written)
-        };
-        if !written {
-            discard_scratch();
-            return None;
-        }
-        let scratch = self.dir(tmpdir, scratch_name, made_as);
-        // Under the canonical name a later run takes a directory for this
-        // user's only by the euid. One that shows another owner there looks
-        // like everyone else's, so it does not go there.
-        if made_as == self.uid {
-            if bun_sys::renameat(tmpdir, scratch_name, tmpdir, canonical_name).is_ok() {
-                return canonical.path_of(rel, out_buf);
-            }
-            if !canonical_was_ours
-                && canonical.is_ours()
-                && (canonical.is_complete() || canonical.repair())
-            {
-                // Another process won the name.
-                discard_scratch();
-                return canonical.path_of(rel, out_buf);
-            }
-        }
-        // The name belongs to someone else on a sticky `/tmp`, the directory
-        // under it is ours and cannot be completed, or the filesystem does not
-        // show the euid: load from our own copy, this call and the later ones.
-        let Some(len) = scratch.path_of(rel, out_buf) else {
-            discard_scratch();
-            return None;
-        };
-        let mut members = Vec::new();
-        self.members.all(&mut |file| {
-            let mut rel_buf = bun_paths::path_buffer_pool::get();
-            if let Some(rel) = native_libs::mirror_relative_path(file.name, &mut rel_buf[..]) {
-                members.push(bun_core::ZBox::from_bytes(rel));
-            }
-            true
-        });
-        bun_core::add_exit_callback(remove_own_copies);
-        own_copies.copies.push(OwnCopy {
-            hash: self.hash,
-            euid: self.uid,
-            name: bun_core::ZBox::from_bytes(scratch_name.as_bytes()),
-            owner: made_as,
-            members,
-        });
-        Some(len)
-    }
-}
-
-/// No later run looks for this process's own copies: it would not know their
-/// names.
-extern "C" fn remove_own_copies() {
-    let mut own_copies = OWN_COPIES.lock();
-    own_copies.exited = true;
-    let Ok(tmpdir) = bun_sys::Dir::open(Fs::RealFS::tmpdir_path()) else {
-        return;
+    let tmpdir = Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(Fs::RealFS::tmpdir_path()))?;
+    let tmpdir_fd: bun_sys::Fd = tmpdir.fd;
+    let in_tmpdir = |name: &[u8]| {
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), Fs::RealFS::tmpdir_path(), name])
     };
-    for copy in own_copies.copies.drain(..) {
-        copy.remove(&tmpdir);
+    // `lstatat` so a planted symlink fails the ISREG check instead of being
+    // followed.
+    let is_whole_and_ours = |name: &bun_core::ZStr| {
+        let Ok(st) = bun_sys::lstatat(tmpdir_fd, name) else {
+            return false;
+        };
+        let size_ok = st.st_size as usize == file_contents.len();
+        let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
+        size_ok && ours
+    };
+    // Reuse the canonical file from a previous run if it is still there.
+    // A relative one is in the working directory, where a file of ours can have any author.
+    let is_in_place =
+        || bun_paths::is_absolute(Fs::RealFS::tmpdir_path()) && is_whole_and_ours(&canonical_name);
+    if is_in_place() {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
     }
+    if is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(name_of_process.as_bytes()));
+    }
+
+    let elsewhere = write_beside_others(
+        tmpdir_fd,
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_vec(format!(".bun-{own}.{extname}").into_bytes()),
+        &|written| bun_sys::renameat(tmpdir_fd, written, tmpdir_fd, &canonical_name),
+        &is_in_place,
+    )
+    .or_else(|err| match is_in_place() {
+        true => Ok(None),
+        false => Err(err.with_path(in_tmpdir(canonical_name.as_bytes()).as_bytes())),
+    })?;
+    let Some(written) = elsewhere else {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
+    };
+    // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
+    // the destination. This process keeps one file then, under a name that it finds again.
+    if bun_sys::renameat(tmpdir_fd, &written, tmpdir_fd, &name_of_process).is_ok() {
+        written.keep();
+    } else if !is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(written.keep().as_bytes()));
+    }
+    Ok(in_tmpdir(name_of_process.as_bytes()))
+}
+
+/// The files lie in a folder of the user's own, and so do the libraries that a program looks for beside itself.
+#[cfg(windows)]
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_paths::Path> {
+    let folder = make_or_find_folder_for_embedded_files()?;
+    let extname = bstr::BStr::new(extname);
+    let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
+    let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
+    let is_whole = || {
+        bun_sys::lstat(&path).is_ok_and(|it| {
+            bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
+        })
+    };
+    if is_whole() {
+        return Ok(path);
+    }
+    let elsewhere = write_beside_others(
+        bun_sys::Fd::cwd(),
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_bytes(in_folder(format!("{own}.{extname}")).as_bytes()),
+        &|written| bun_sys::rename(written, &path),
+        &is_whole,
+    );
+    match elsewhere {
+        Ok(None) => Ok(path),
+        Ok(Some(written)) => Ok(bun_paths::Path::from(written.keep().as_bytes())),
+        Err(_) if is_whole() => Ok(path),
+        Err(err) => Err(err.with_path(path.as_bytes())),
+    }
+}
+
+/// In the folder for temporary files, one that only this user can access. Where the usual name is taken, the process has its own.
+#[cfg(windows)]
+fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> {
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(tmpdir))?;
+    let uid = extract_owner_uid();
+    let in_tmpdir = |name: String| {
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()])
+    };
+    let folder = in_tmpdir(format!(".bun-{uid}"));
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    if bun_paths::is_absolute(tmpdir) && make_or_find_private_folder(folder.as_bytes(), uid) {
+        return Ok(folder);
+    }
+    let folder_of_process = in_tmpdir(format!(".bun-{uid}-{:x}", number_of_process()));
+    if make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
+        return Ok(folder_of_process);
+    }
+    Err(
+        bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
+            .with_path(folder_of_process.as_bytes()),
+    )
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4960,47 +4791,31 @@ fn make_or_find_private_folder(path: &[u8], uid: u32) -> bool {
 
 #[cfg(windows)]
 fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
-    bun_sys::windows::private_folder::make_or_find(path)
+    // Where others can make folders too, only a new one is taken.
+    bun_sys::windows::private_folder::make_or_find(path, !Fs::RealFS::is_tmpdir_closed())
 }
 
-/// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
-fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
-    use bun_sys::O;
-
-    let graph = bun_standalone_graph::Graph::get_ref()?;
-    let addon = graph.find_library(addon_path)?;
-    let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
-    if files.is_empty() {
-        return None;
-    }
-    let mut hash = bun_wyhash::hash(addon.contents());
-    for (path, contents) in &files {
-        hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
-    }
-    files.push((addon.name, addon.contents()));
-
+/// Writes `files` (`(path, contents)`) under a private folder of the temporary folder, named by `hash`, and returns the folder.
+/// A file that is already there whole is left alone. A path is written under the folder as it is, without a drive letter.
+fn write_files_in_private_folder(hash: u64, files: &[(&[u8], &[u8])]) -> Option<Vec<u8>> {
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
+    let tmpdir = Fs::RealFS::tmpdir_path();
     let persistent_folder =
-        bun_paths::Path::from_parts(&[Fs::RealFS::tmpdir_path(), name.as_bytes()]).to_vec();
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
     let per_process_folder = [
         &persistent_folder[..],
-        format!("-{:x}", bun_core::fast_random()).as_bytes(),
+        format!("-{:x}", number_of_process()).as_bytes(),
     ]
     .concat();
-    let folder = [persistent_folder, per_process_folder]
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    let persistent_folder = bun_paths::is_absolute(tmpdir).then_some(persistent_folder);
+    let folder = persistent_folder
         .into_iter()
+        .chain([per_process_folder])
         .find(|folder| make_or_find_private_folder(folder, uid))?;
-    let written_path = |path: &[u8]| {
-        let mut written = bun_paths::Path::from(&folder);
-        match cfg!(windows) {
-            true => written.push(&bun_core::strings::replace_owned(path, b":", b"")),
-            false => written.push(path),
-        }
-        written
-    };
     for (path, contents) in files {
-        let to = written_path(path);
+        let to = path_in_folder(&folder, path);
         let is_written = || {
             bun_sys::lstat(&to).is_ok_and(|it| {
                 bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == contents.len()
@@ -5015,27 +4830,83 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
             0o700,
         )
         .ok()?;
-        let scratch = bun_core::ZBox::from_vec(
-            [
-                to.as_bytes(),
-                format!(".{:x}", bun_core::fast_random()).as_bytes(),
-            ]
-            .concat(),
+        let elsewhere = write_beside_others(
+            bun_sys::Fd::cwd(),
+            contents,
+            0o600,
+            &|own| bun_core::ZBox::from_vec([to.as_bytes(), b".", own.as_bytes()].concat()),
+            &|written| bun_sys::rename(written, &to),
+            &is_written,
         );
-        let flags = O::WRONLY | O::CREAT | O::EXCL;
-        let scratch = bun_sys::Tmpfile::open(bun_sys::Fd::cwd(), scratch, flags, 0o600).ok()?;
-        let is_complete = scratch.file.write_all(contents).is_ok();
-        let scratch = scratch.close();
-        if is_complete && bun_sys::rename(&scratch, &to).is_ok() {
-            scratch.keep();
-        } else if !is_written() {
+        if !matches!(elsewhere, Ok(None)) && !is_written() {
             return None;
         }
     }
-    Some(written_path(addon.name).to_vec())
+    Some(folder)
 }
 
-/// Support embedded .node files. `Dead` when `path` is not an embedded file.
+fn path_in_folder(folder: &[u8], path: &[u8]) -> bun_paths::Path {
+    let mut written = bun_paths::Path::from(folder);
+    match cfg!(windows) {
+        true => written.push(&bun_core::strings::replace_owned(path, b":", b"")),
+        false => written.push(path),
+    }
+    written
+}
+
+/// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
+fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    let addon = graph.find_library(addon_path)?;
+    let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
+    if files.is_empty() {
+        return None;
+    }
+    let mut hash = bun_wyhash::hash(addon.contents());
+    for (path, contents) in &files {
+        hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
+    }
+    files.push((addon.name, addon.contents()));
+    let folder = write_files_in_private_folder(hash, &files)?;
+    Some(path_in_folder(&folder, addon.name).to_vec())
+}
+
+/// An executable that does not keep the paths of its sources has its shared libraries flattened or hoisted, so an addon would
+/// not find a library beside it. The build records them (`NativeLibrarySet`): all of them are written once to one folder in the
+/// layout they were found in, and the path of `addon_path` in it is returned. `None` when `addon_path` is not one of them.
+fn write_native_library_set(addon_path: &[u8]) -> Option<Vec<u8>> {
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    let set = &graph.native_library_set;
+    let files = graph.files.values();
+    let target = set.member(graph.find_index(graph.find_library(addon_path)?.name)?)?;
+    // The bundler hoists a required `.node` to `[name]-[hash].node`: the copy in the layout is the one to load.
+    let target = &files[match target.alias_index {
+        NativeLibrarySet::NO_ALIAS => target.file_index,
+        alias => alias,
+    } as usize];
+
+    let relative = |file: &bun_standalone_graph::File, buf: &mut [u8]| {
+        native_libs::mirror_relative_path(file.name, buf).map(<[u8]>::to_vec)
+    };
+    let mut buf = bun_paths::path_buffer_pool::get();
+    let paths: Vec<Vec<u8>> = set
+        .members
+        .iter()
+        .filter(|member| member.alias_index == NativeLibrarySet::NO_ALIAS)
+        .map(|member| relative(&files[member.file_index as usize], &mut buf[..]))
+        .collect::<Option<_>>()?;
+    let in_set: Vec<(&[u8], &[u8])> = set
+        .members
+        .iter()
+        .filter(|member| member.alias_index == NativeLibrarySet::NO_ALIAS)
+        .zip(&paths)
+        .map(|(member, path)| (&path[..], files[member.file_index as usize].contents()))
+        .collect();
+    let folder = write_files_in_private_folder(set.set_hash, &in_set)?;
+    Some(path_in_folder(&folder, &relative(target, &mut buf[..])?).to_vec())
+}
+
+/// Support embedded .node files. `Dead` when `path` is not an embedded file, or when this throws.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -> bun_core::String {
     bun_jsc::mark_binding();
@@ -5043,12 +4914,60 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         return bun_core::String::DEAD;
     }
     let input_path = path.to_utf8();
-    if let Some(path) = write_next_to_libraries(input_path.slice()) {
+    if let Some(path) = write_next_to_libraries(input_path.slice())
+        .or_else(|| write_native_library_set(input_path.slice()))
+    {
         return bun_core::String::clone_utf8(&path);
     }
     match resolve_embedded_file(input_path.slice(), b"node") {
-        Some(path) => bun_core::String::clone_utf8(&path),
-        None => bun_core::String::DEAD,
+        Ok(Some(path)) => bun_core::String::clone_utf8(&path),
+        Ok(None) => bun_core::String::DEAD,
+        Err(err) => {
+            let message = describe_unwritten_library(&err);
+            let code = bun_jsc::ErrCode::ERR_DLOPEN_FAILED;
+            let global = VirtualMachine::get().global();
+            let _ = global.err(code, format_args!("{message}")).throw();
+            bun_core::String::DEAD
+        }
+    }
+}
+
+/// Loads the libraries that `write_next_to_libraries` wrote beside an addon, which then finds them by name. It may look for
+/// one through a symbolic link, as in pnpm's `node_modules`, and an executable has no links. Returns whether there are any.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__loadLibrariesBesideAddon(
+    name: &bun_core::String,
+    written_path: &bun_core::String,
+) -> bool {
+    use bun_sys::{DynLib, RTLD};
+
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return false;
+    };
+    let Some(addon) = graph.find_library(name.to_utf8().slice()) else {
+        return false;
+    };
+    let written_path = written_path.to_utf8();
+    let Some(folder) = written_path.slice().strip_suffix(addon.name) else {
+        return false;
+    };
+    let mut waiting: Vec<bun_core::ZBox> = graph
+        .preserved_shared_libraries()
+        .map(|(path, _)| bun_core::ZBox::from_vec([folder, path].concat()))
+        .collect();
+    let has_libraries = !waiting.is_empty();
+    // One may need another, so as long as some load, the rest are tried again.
+    loop {
+        let count = waiting.len();
+        waiting.retain(|library| {
+            // SAFETY: the program brings its libraries, as it brings the addon that needs them.
+            let loaded = unsafe { DynLib::open_with_flags(library, RTLD::LAZY) };
+            loaded.map(DynLib::leak).is_none()
+        });
+        if waiting.is_empty() || waiting.len() == count {
+            return has_libraries;
+        }
     }
 }
 

@@ -60,11 +60,12 @@ function initRepo(cwd: string) {
 async function runTestChanged(
   cwd: string,
   extra: string[] = [],
+  env: Record<string, string> = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", "--changed", ...extra],
     cwd,
-    env: gitEnv,
+    env: { ...gitEnv, ...env },
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
@@ -199,6 +200,39 @@ describe.concurrent("bun test --changed", () => {
 
     const { stderr, exitCode } = await runTestChanged(String(dir));
     expect(ranFiles(stderr, ["one.test.ts", "two.test.ts", "three.test.ts"])).toEqual(["one.test.ts", "two.test.ts"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a require() behind NODE_ENV selects the test", async () => {
+    const body = (load: string) => `
+      process.env.NODE_ENV = "production";
+      ${load} require("./prod.js") }
+      test("loads", () => expect(globalThis.loaded).toBe(true));`;
+    using dir = tempDir("test-changed-node-env", {
+      "prod.js": `globalThis.loaded = true;\n`,
+      "if.test.js": body(`if (process.env.NODE_ENV === "production") {`),
+      "switch.test.js": body(`switch (process.env.NODE_ENV) { case "production":`),
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "prod.js"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, ["if.test.js", "switch.test.js"])).toEqual(["if.test.js", "switch.test.js"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["production", "development"])("loads no other .env files with NODE_ENV=%s", async NODE_ENV => {
+    using dir = tempDir("test-changed-dotenv", {
+      ".env.test": "FROM_TEST=1",
+      ".env.local": "FROM_LOCAL=1",
+      [`.env.${NODE_ENV}`]: "FROM_MODE=1",
+      "a.test.js": `test("a", () => console.log(Object.keys(process.env).filter(key => key.startsWith("FROM_"))));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "a.test.js"), "// touched\n");
+
+    const { stdout, exitCode } = await runTestChanged(String(dir), [], { NODE_ENV });
+    expect(stdout).toContain(`[ "FROM_TEST" ]`);
     expect(exitCode).toBe(0);
   });
 

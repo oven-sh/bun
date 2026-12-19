@@ -81,6 +81,9 @@ pub struct ParseTask<'a> {
     pub(crate) loader: Option<Loader>,
     /// Of the import that the file is loaded for.
     pub(crate) import_attributes: Option<bun_ast::ImportAttributes<'a>>,
+    pub(crate) plugin_data: Option<bun_resolver::PluginData>,
+    /// The `resolveDir` that an onLoad callback returned.
+    pub(crate) resolve_dir: Option<Box<[u8]>>,
     pub(crate) jsx: options::jsx::Pragma,
     pub(crate) source_index: Index,
     pub task: ThreadPoolLib::Task,
@@ -276,6 +279,8 @@ impl<'a> ParseTask<'a> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: resolve_result.plugin_data,
+            resolve_dir: None,
         }
     }
 
@@ -319,6 +324,8 @@ impl Default for ParseTask<'_> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: None,
+            resolve_dir: None,
         }
     }
 }
@@ -338,7 +345,7 @@ unsafe fn io_task_callback(task: *mut ThreadPoolLib::Task) {
     };
     // Teardown waits for this callback (`wait_for_io_tasks`), so the bundle is live.
     let ctx = parse_task.ctx.expect("ParseTask.ctx unset");
-    let pool: *const crate::ThreadPool = ctx.graph.pool();
+    let pool: *const crate::ThreadPool<'_> = ctx.graph.pool();
     parse_worker::run_from_thread_pool(parse_task);
     // SAFETY: `pool` scheduled this task, and this is the last access to the bundle.
     unsafe { crate::ThreadPool::finish_io_task(pool) };
@@ -488,7 +495,7 @@ export var __using = (stack, value, async) => {
     if (async) dispose = value[__asyncDispose]
     if (dispose == null) dispose = inner = value[__dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
-    if (async && inner) dispose = async () => { inner.call(value) }
+    if (async && inner) dispose = function() { try { inner.call(this) } catch (e) { return Promise.reject(e) } }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])
@@ -571,10 +578,18 @@ pub mod parse_worker {
                     RUNTIME_PRELOAD_BROWSER,
                 ),
             };
-            [include_str!("../runtime.js"), require, using, preload]
-                .concat()
-                .into_bytes()
-                .into_boxed_slice()
+            // A server bundle shares its runtime with its pages.
+            let import_source = crate::source_phase_imports::runtime_helper();
+            [
+                include_str!("../runtime.js"),
+                require,
+                using,
+                preload,
+                &import_source,
+            ]
+            .concat()
+            .into_bytes()
+            .into_boxed_slice()
         });
 
         let parse_task = ParseTask {
@@ -608,6 +623,8 @@ pub mod parse_worker {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: None,
+            resolve_dir: None,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -1161,6 +1178,11 @@ pub mod parse_worker {
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
                     parseropts.filename = source.path.pretty;
+                    // A scan for imports writes no CSS.
+                    if topts.ignore_module_resolution_errors {
+                        parseropts.error_recovery =
+                            bun_css::css_parser::ErrorRecovery::IneffectiveRules;
+                    }
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);
                     parseropts.keep_comments_for(topts.legal_comments());
@@ -1195,7 +1217,7 @@ pub mod parse_worker {
                 if let Err(e) = css_ast.minify(
                     bump,
                     &bun_css::MinifyOptions {
-                        targets: bun_css::Targets::for_bundler_target(topts.target),
+                        targets: topts.css_targets(topts.target),
                         unused_symbols: Default::default(),
                     },
                     &extra,
@@ -1314,10 +1336,6 @@ pub mod parse_worker {
                     Some(unique_key),
                     topts.compile_mode.is_standalone_html(),
                 );
-                // Standalone HTML also puts this URL into JavaScript strings, unescaped.
-                if topts.minify_syntax && !topts.compile_mode.is_standalone_html() {
-                    ast.shorten_url_for_css(bump, source);
-                }
                 return Ok(ast);
             }
         }
@@ -1393,7 +1411,15 @@ pub mod parse_worker {
                     bump,
                     crate::encoded_file::byte_order_mark(loader),
                 ) {
-                    Ok(entry) => Ok(entry),
+                    Ok(mut entry) => {
+                        if loader == Loader::SqliteEmbedded
+                            && let Some(contents) =
+                                crate::aot::read_database_with_log(file_path.text, entry.contents)
+                        {
+                            entry.contents = bump.alloc_slice_copy(&contents);
+                        }
+                        Ok(entry)
+                    }
                     Err(e) => {
                         let source = Source::init_empty_file(
                             // `file_path.text`
@@ -2008,9 +2034,9 @@ pub mod parse_worker {
         contents: &'static [u8],
         import_meta_glob: js_parser::ImportMetaGlobMode<'_>,
     ) -> core::result::Result<Success<'static>, AnyError> {
-        let worker_ctx = this.ctx;
+        let ctx = task.ctx.expect("ParseTask.ctx unset");
 
-        let topts = &this.transpiler_for_target(task.known_target).options;
+        let topts = &this.transpiler_for_target(&ctx, task.known_target).options;
         let file_path = &mut task.path;
         let loader = task
             .loader
@@ -2036,7 +2062,7 @@ pub mod parse_worker {
 
         let transpiler_target = if (use_directive == UseDirective::Client
         && task.known_target != options::Target::ServerComponentsSsr
-        && worker_ctx.framework.as_ref().is_some_and(|framework| {
+        && ctx.framework.as_ref().is_some_and(|framework| {
             framework.server_components.as_ref().unwrap().separate_ssr_graph
         }))
         ||
@@ -2050,7 +2076,8 @@ pub mod parse_worker {
         } else {
             task.known_target
         };
-        let (transpiler, main_resolver) = this.transpiler_and_main_resolver(transpiler_target);
+        let (transpiler, main_resolver) =
+            this.transpiler_and_main_resolver(&ctx, transpiler_target);
         // Globs use the resolver of `task.known_target`.
         let glob_resolver = main_resolver.filter(|_| task.known_target != transpiler_target);
         let mut host = ParserHost::new(transpiler, glob_resolver, transpiler.log(), None);
@@ -2112,6 +2139,7 @@ pub mod parse_worker {
         opts.macro_remap = Some(macro_remap);
         opts.package_version = task.package_version.slice();
         opts.import_meta_glob = import_meta_glob;
+        opts.resolve_dir = (task.resolve_dir.as_deref()).map(|dir| &*bump.alloc_slice_copy(dir));
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
         opts.features.unwrap_commonjs_to_esm =
@@ -2152,6 +2180,7 @@ pub mod parse_worker {
         // JavaScriptCore implements `using` / `await using` natively, so when
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
+        opts.features.lower_import_source = target == options::Target::Browser;
         opts.features.ascii_only = target.is_bun();
         opts.features.inline_script = topts.compile_mode.is_standalone_html();
         opts.features.hot_module_reloading =
@@ -2311,7 +2340,6 @@ pub mod parse_worker {
             content_hash: 0,
         };
         let mut stylesheet = None;
-        let task_ctx = task.ctx.expect("ParseTask.ctx unset");
         let module_type = opts.module_type;
         let ast_result: core::result::Result<JSAst, AnyError> =
             if let Some(message) = unsupported_directive {
@@ -2326,9 +2354,9 @@ pub mod parse_worker {
                     &mut host,
                     source,
                     loader,
-                    task_ctx.unique_key,
+                    ctx.unique_key,
                     &mut unique_key_for_additional_file,
-                    &task_ctx.has_any_css_locals,
+                    &ctx.has_any_css_locals,
                     &mut stylesheet,
                 )
             } else if loader.is_css() {

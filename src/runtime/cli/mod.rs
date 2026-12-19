@@ -378,7 +378,9 @@ pub(crate) mod cli {
     }
 
     fn dispatch(log: &'static bun_ast::Log) -> ! {
-        let slot = &mut core::mem::MaybeUninit::uninit();
+        // Not on the stack, where the GC takes a freed pointer left in its padding for a reference.
+        let slot = Box::leak(Box::<Command::ContextData>::new_zeroed());
+        bun_core::asan::ignore_object(slot.as_ptr().cast());
         if let Err(err) = Command::start(Command::UninitContext { slot, log }) {
             // Print accumulated diagnostics BEFORE the
             // generic `handle_root_error` "An internal error occurred (..)"
@@ -610,7 +612,7 @@ pub(crate) mod command {
     pub(crate) use bun_options_types::command_tag::{LOADS_CONFIG, USES_GLOBAL_OPTIONS};
     pub(crate) use bun_options_types::context::{Context, ContextData, HotReload};
 
-    /// `slot` is in the stack frame of `Cli::dispatch`, which never returns.
+    /// `slot` is leaked by `Cli::dispatch`.
     pub(crate) struct UninitContext<'a> {
         pub(crate) slot: &'a mut core::mem::MaybeUninit<ContextData>,
         pub(crate) log: &'static bun_ast::Log,
@@ -660,7 +662,7 @@ pub(crate) mod command {
     /// ambiguous (bare name like `run`/`x`, a leading `-flag`, a `node`/`bunx`
     /// shim, no args at all) falls through to `which()` unchanged.
     #[inline]
-    fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
+    pub(crate) fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
         // Empty or option-like: let `which()`'s leading-flag skip loop handle it.
         let Some(&first) = arg.first() else {
             return false;
@@ -736,24 +738,39 @@ pub(crate) mod command {
             }
         }
 
-        // `bun --cwd <dir> lint`: `<dir>` is the value of a flag.
         let starts_with_flag = argv.get(1).is_some_and(|it| it.starts_with(b"-"));
-        if starts_with_flag && let Some(it) = super::script_or_command::command_after_flags() {
-            first_arg_name = it;
+        if starts_with_flag {
+            use super::script_or_command::{NAME_AFTER_FLAGS, command_after_flags};
+            match command_after_flags(first_arg_name) {
+                Some(it) => first_arg_name = NAME_AFTER_FLAGS.get_or_init(|| it),
+                None => return Tag::AutoCommand,
+            }
         }
 
+        match command_named(first_arg_name) {
+            Tag::BuildCommand if starts_with_flag => {
+                super::script_or_command::command_that_reads_like_build()
+            }
+            tag if FormerScript::of(tag)
+                .is_some_and(super::script_or_command::is_of_the_project) =>
+            {
+                Tag::AutoCommand
+            }
+            tag => tag,
+        }
+    }
+
+    /// The command that `name` spells, or `AutoCommand`.
+    pub(crate) fn command_named(name: &[u8]) -> Tag {
         type RootCommandMatcher = strings::ExactSizeMatcher<12>;
-        let x = RootCommandMatcher::r#match(first_arg_name);
+        let x = RootCommandMatcher::r#match(name);
         // PERF: `if x == const` is a chain of compares rather than a jump
         // table on the packed u96 — profile if it shows up on a hot path.
         if x == RootCommandMatcher::case(b"init") {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
-            return match starts_with_flag {
-                true => super::script_or_command::command_that_reads_like_build(),
-                false => Tag::BuildCommand,
-            };
+            return Tag::BuildCommand;
         }
         if x == RootCommandMatcher::case(b"discord") {
             return Tag::DiscordCommand;
@@ -780,7 +797,7 @@ pub(crate) mod command {
             return Tag::ReplCommand;
         }
         if x == RootCommandMatcher::case(b"i") || x == RootCommandMatcher::case(b"install") {
-            for arg in argv.iter() {
+            for arg in bun::argv().iter() {
                 if arg == b"-g" || arg == b"--global" {
                     return Tag::AddCommand;
                 }
@@ -837,28 +854,16 @@ pub(crate) mod command {
             return Tag::AuditCommand;
         }
         if x == RootCommandMatcher::case(b"compile") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Compile) {
-                true => Tag::AutoCommand,
-                false => Tag::CompileCommand,
-            };
+            return Tag::CompileCommand;
         }
         if x == RootCommandMatcher::case(b"check") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Check) {
-                true => Tag::AutoCommand,
-                false => Tag::CheckCommand,
-            };
+            return Tag::CheckCommand;
         }
         if x == RootCommandMatcher::case(b"lint") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Lint) {
-                true => Tag::AutoCommand,
-                false => Tag::LintCommand,
-            };
+            return Tag::LintCommand;
         }
         if x == RootCommandMatcher::case(b"fmt") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Fmt) {
-                true => Tag::AutoCommand,
-                false => Tag::FormatCommand,
-            };
+            return Tag::FormatCommand;
         }
         if x == RootCommandMatcher::case(b"info") {
             return Tag::InfoCommand;
@@ -1530,6 +1535,20 @@ pub(crate) mod command {
         Err(crate::Error::UnrecognizedCommand)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn exec_test(uninit: UninitContext<'_>) -> CmdResult {
+        unsafe extern "C" {
+            safe fn Bun__zeroStackForTestCommand();
+        }
+
+        let ctx = init(Tag::TestCommand, uninit)?;
+        // `init` leaves freed pointers in slots that `exec` never writes and every GC scans.
+        Bun__zeroStackForTestCommand();
+        // A tail call would put its frame above what was zeroed.
+        core::hint::black_box(super::test_command::TestCommand::exec(ctx))
+    }
+
     /// Stamps out `#[cold] #[inline(never)] fn $name(log) { init($tag)?; $exec(ctx) }`
     /// for the trivial `init + exec` arms.
     macro_rules! cold_exec {
@@ -1560,7 +1579,6 @@ pub(crate) mod command {
         exec_remove             => (RemoveCommand,         super::remove_command::RemoveCommand::exec),
         exec_link               => (LinkCommand,           super::link_command::LinkCommand::exec),
         exec_unlink             => (UnlinkCommand,         super::unlink_command::UnlinkCommand::exec),
-        exec_test               => (TestCommand,           super::test_command::TestCommand::exec),
         exec_upgrade            => (UpgradeCommand,        super::upgrade_command::UpgradeCommand::exec),
     }
 

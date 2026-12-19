@@ -368,6 +368,153 @@ fn function_called_off_a_namespace_that_may_see_it_keeps_every_export() {
     }
 }
 
+/// What is left out of `a.mjs`, which the function `load` of `load.mjs` loads, beside `b.mjs`.
+fn describe_module_given_out(load: &str, files: &[(&str, &str)]) -> String {
+    let library = "export function used() { return 1; }\nclass Unused {}\nexport { Unused };";
+    let all = [
+        files,
+        &[("load.mjs", load), ("a.mjs", library), ("b.mjs", library)],
+    ]
+    .concat();
+    let lines = describe(&all);
+    let found = lines.iter().find(|line| line.starts_with("a.mjs: "));
+    found.expect("a.mjs is a file of the program").clone()
+}
+
+#[test]
+fn module_that_a_function_gives_to_other_files_keeps_the_names_that_they_read() {
+    let load = "export const load = () => import('./a.mjs');";
+    let required = "export const load = () => require('./a.mjs');";
+    let all = "export const load = () => Promise.all([import('./b.mjs'), import('./a.mjs')]);";
+    let kept = "let started; const all = () => Promise.all([import('./b.mjs'), import('./a.mjs')]);\n\
+        export function load() { return (started ??= all()); }";
+    let mut kept_whole = Vec::new();
+    for (load, main) in [
+        (load, "const a = await load(); console.log(a.used());"),
+        (load, "load().then(({ used }) => console.log(used()));"),
+        (load, "await load();"),
+        (required, "console.log(load().used());"),
+        (required, "const { used } = load(); console.log(used());"),
+        (
+            all,
+            "const [b, a] = await load(); console.log(a.used(), b.used());",
+        ),
+        (all, "await load();"),
+        (
+            kept,
+            "const started = load(); const [, { used }] = await started; console.log(used());",
+        ),
+    ] {
+        let main = format!("import {{ load }} from './load.mjs'; {main}");
+        let described = describe_module_given_out(load, &[("main.mjs", &main)]);
+        if described != "a.mjs: ES [class Unused {}]" {
+            kept_whole.push(format!("{load} {main}"));
+        }
+    }
+    let barrel = "export { load } from './load.mjs';";
+    let off_namespace = "import * as ns from './load.mjs'; console.log((await ns.load()).used());";
+    let under_another_name =
+        "import { load as again } from './barrel.mjs'; console.log((await again()).used());";
+    let both = "import * as ns from './load.mjs'; import './c.mjs'; console.log((await ns.load()).used());";
+    for files in [
+        vec![("main.mjs", off_namespace)],
+        vec![("main.mjs", under_another_name), ("barrel.mjs", barrel)],
+        vec![
+            ("main.mjs", both),
+            ("c.mjs", under_another_name),
+            ("barrel.mjs", barrel),
+        ],
+    ] {
+        if describe_module_given_out(load, &files) != "a.mjs: ES [class Unused {}]" {
+            kept_whole.push(format!("{files:?}"));
+        }
+    }
+    assert_eq!(kept_whole, Vec::<String>::new());
+}
+
+#[test]
+fn module_that_a_function_gives_to_other_files_stays_whole_where_the_object_goes_out_of_sight() {
+    let load = "export const load = () => import('./a.mjs');";
+    let import = "import { load } from './load.mjs'; console.log((await load()).used());";
+    let mut left_out = Vec::new();
+    for (load, main) in [
+        (load, "globalThis.object = await load();"),
+        (load, "console.log(Object.keys(await load()));"),
+        (
+            load,
+            "const a = await load(); console.log(a[process.argv[2]]);",
+        ),
+        (
+            load,
+            "const { used, ...rest } = await load(); console.log(used(), rest);",
+        ),
+        (load, "globalThis.load = load;"),
+        (load, "console.log([load].map(it => it()));"),
+        (load, "const again = load; console.log(await again());"),
+        (load, "console.log(await import('./load.mjs'));"),
+        (load, "import * as ns from './load.mjs'; console.log(ns);"),
+        (
+            load,
+            "import * as ns from './load.mjs'; globalThis.object = ns.load();",
+        ),
+        (
+            load,
+            "import * as ns from './load.mjs'; globalThis.load = ns.load;",
+        ),
+        (
+            load,
+            "const { load: again } = await import('./load.mjs'); console.log(await again());",
+        ),
+        (
+            load,
+            "import('./load.mjs').then(({ load: again }) => again()).then(console.log);",
+        ),
+        (load, "console.log(await require('./load.mjs').load());"),
+        (
+            load,
+            "const { load: again } = require('./load.mjs'); console.log(await again());",
+        ),
+        (load, "console.log(await eval('load()'));"),
+        (
+            "export const load = () => import('./a.mjs'); globalThis.load = load;",
+            "",
+        ),
+        (
+            "export let load = () => import('./a.mjs'); globalThis.change = it => { load = it; };",
+            "",
+        ),
+        (
+            "export function* load() { yield import('./a.mjs'); }",
+            "console.log(load().next());",
+        ),
+        (
+            "const load = () => import('./a.mjs'); export default { load };",
+            "",
+        ),
+    ] {
+        let main = match load.contains("export default") {
+            true => {
+                "import it from './load.mjs'; console.log((await it.load()).used());".to_owned()
+            }
+            false => format!("{import} {main}"),
+        };
+        let described = describe_module_given_out(load, &[("main.mjs", &main)]);
+        if described != "a.mjs: ES []" {
+            left_out.push(format!("{described} {load} {main}"));
+        }
+    }
+    assert_eq!(left_out, Vec::<String>::new());
+    let main = format!("{import} import './c.mjs';");
+    for other in [
+        "import { load } from './load.mjs'; globalThis.object = load();",
+        "import { load } from './load.mjs'; export const again = () => load(); globalThis.again = again;",
+    ] {
+        let files = [("main.mjs", main.as_str()), ("c.mjs", other)];
+        let described = describe_module_given_out(load, &files);
+        assert_eq!(described, "a.mjs: ES []", "{other}");
+    }
+}
+
 #[test]
 fn file_that_only_a_function_requires_that_nothing_calls_is_left_out() {
     let files = [

@@ -19,8 +19,8 @@ use super::{FileScan, Interest, is_only_read, module_with_code};
 use crate::builtins::table::BuiltinId;
 use crate::ir::generated::ImportPhase;
 use crate::modules::{
-    ExportBinding, ExportLookup, ImportBinding, ModuleRef, Shape, Site, find_function_of_promise,
-    find_method_of_promise,
+    ExportBinding, ExportLookup, ExportOrigin, ImportBinding, ModuleRef, Shape, Site,
+    find_function_of_promise, find_method_of_promise,
 };
 
 const MOST_STEPS_TO_PROMISE: usize = 16;
@@ -140,9 +140,65 @@ struct Search<'f, 'a, 's> {
     variables: SmallVec<[(SymbolId, Holds); 4]>,
     functions: SmallVec<[(FnId, Holds); 4]>,
     names: Vec<NameRead>,
+    /// Exported functions that give the value to their callers. `None`: such a value is out of sight.
+    given_out_by: Option<Vec<(SymbolId, Holds)>>,
+}
+
+/// What is read off the object of a module in the file that loads it, and the exported functions that give the object to other files.
+pub(super) struct NamesAndCallers {
+    pub names: Vec<NameRead>,
+    pub given_out_by: Vec<(SymbolId, Holds)>,
 }
 
 impl FileScan<'_, '_> {
+    /// `find_names_read_off`, which also follows the object through the functions that the file exports.
+    pub(super) fn find_names_and_callers(
+        &self,
+        value: ExprId,
+        holds: Holds,
+    ) -> Option<NamesAndCallers> {
+        if !self.input.makes_executable {
+            return None;
+        }
+        let mut search = Search::new(self);
+        search.given_out_by = Some(Vec::new());
+        search.pending.push((value, holds));
+        while let Some((value, holds)) = search.pending.pop() {
+            search.follow(value, holds)?;
+        }
+        Some(NamesAndCallers {
+            names: search.names,
+            given_out_by: search.given_out_by.unwrap_or_default(),
+        })
+    }
+
+    /// The names that the file reads off what it gets by calling `function`, unless it does anything else with the function.
+    pub(super) fn find_names_read_by_callers(
+        &self,
+        references: &[ExprId],
+        holds: Holds,
+    ) -> Option<Vec<NameRead>> {
+        let mut search = Search::new(self);
+        for &reference in references {
+            let (call, _) = search.find_call_of(reference)?;
+            search.pending.push((call, holds));
+        }
+        search.find_names()
+    }
+
+    /// Interests that other files can follow too.
+    pub(super) fn list_interests_in_names(
+        module: ModuleRef,
+        names: &[NameRead],
+    ) -> Option<Vec<Interest>> {
+        let interests = names.iter().map(|read| match (read.is_called, read.of) {
+            (false, ReadOf::Member) => Some(Interest::Export(module, read.name)),
+            (true, ReadOf::Member) => Some(Interest::CalledExport(module, read.name)),
+            _ => None,
+        });
+        interests.collect()
+    }
+
     /// The names read off the object of a module that `value` holds or promises, unless the object goes out of sight.
     pub(super) fn find_names_read_off(&self, value: ExprId, holds: Holds) -> Option<Vec<NameRead>> {
         if !self.input.makes_executable {
@@ -161,7 +217,12 @@ impl FileScan<'_, '_> {
                 let interest = match (read.is_called, read.of) {
                     (false, ReadOf::Member) => Interest::Export(module, read.name),
                     (true, ReadOf::Member) => Interest::CalledExport(module, read.name),
-                    (_, ReadOf::Variable) => Interest::BoundExport(module, read.name),
+                    (_, ReadOf::Variable) => match read.reader {
+                        Some(Reader::Expression(_)) => Interest::BoundExport(module, read.name),
+                        Some(Reader::Pattern(_)) | None => {
+                            Interest::DestructuredExport(module, read.name)
+                        }
+                    },
                     (_, ReadOf::CalledVariable(variable)) => {
                         Interest::CalledBoundExport(module, read.name, variable)
                     }
@@ -310,7 +371,7 @@ impl FileScan<'_, '_> {
         }
     }
 
-    fn references_to(&self, symbol: SymbolId) -> &[ExprId] {
+    pub(super) fn references_to(&self, symbol: SymbolId) -> &[ExprId] {
         let found = &self.references.by_symbol;
         found
             .get_or_init(|| ReferencesBySymbol::collect(self))
@@ -344,7 +405,7 @@ impl FileScan<'_, '_> {
     }
 
     /// The code that TypeScript writes for an export of a namespace or a parameter property reads the variable.
-    fn is_read_by_typescript(&self, symbol: SymbolId) -> bool {
+    pub(super) fn is_read_by_typescript(&self, symbol: SymbolId) -> bool {
         let (hir, bound) = (self.hir, self.bound);
         let mut declarations = bound.symbol(symbol).decls.iter();
         bound.exported_value(symbol) != symbol
@@ -358,6 +419,28 @@ impl FileScan<'_, '_> {
     }
 
     fn is_followed_variable(&self, symbol: SymbolId) -> bool {
+        self.is_variable_in_sight(symbol) && !self.is_read_elsewhere(symbol)
+    }
+
+    /// Whether other files get at the variable by importing it alone.
+    fn is_followed_variable_of_export(&self, symbol: SymbolId) -> bool {
+        let exports = self.input.graph.exports(self.file).iter();
+        let mut exports = exports.filter(|it| it.origin == ExportOrigin::Own);
+        let exported = ExportBinding::Variable(Sym {
+            file: self.file,
+            id: symbol,
+        });
+        let analysis = self.input.files.analysis(self.file);
+        let mut without_expression =
+            analysis.bindings_read_without_expression(self.hir, self.bound);
+        self.is_variable_in_sight(symbol)
+            && self.bound.is_stable_binding(symbol)
+            && exports.any(|it| it.binding == exported)
+            && !without_expression.any(|it| it == Binding::Symbol(symbol))
+            && !(self.input.graph.commonjs()).is_exported_binding(self.file, symbol)
+    }
+
+    fn is_variable_in_sight(&self, symbol: SymbolId) -> bool {
         let bound = self.bound;
         let is_variable = matches!(
             bound.binding_kind(symbol),
@@ -383,7 +466,6 @@ impl FileScan<'_, '_> {
             && !functions_of_blocks.any(|it| it.block_symbol == symbol)
             && !copied_parameters.any(|it| it.parameter == symbol)
             && !bound.is_visible_to_eval(symbol)
-            && !self.is_read_elsewhere(symbol)
             && !self.is_read_by_typescript(symbol)
     }
 
@@ -407,6 +489,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             variables: SmallVec::new(),
             functions: SmallVec::new(),
             names: Vec::new(),
+            given_out_by: None,
         }
     }
 
@@ -1082,11 +1165,17 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         if !matches!(
             hir[function].kind,
             FnKind::Decl | FnKind::Expr | FnKind::Arrow
-        ) || !self.scan.is_followed_variable(name)
-        {
+        ) {
             return None;
         }
         let scan = self.scan;
+        if !scan.is_followed_variable(name) {
+            let given_out_by = self.given_out_by.as_mut()?;
+            if !scan.is_followed_variable_of_export(name) {
+                return None;
+            }
+            given_out_by.push((name, result));
+        }
         for &reference in scan.references_to(name) {
             bound.static_binding(reference)?;
             self.follow_into_caller(reference, result)?;

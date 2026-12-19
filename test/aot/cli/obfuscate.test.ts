@@ -389,7 +389,11 @@ added += "/added";
           "folder/joined.ts": module("joined"),
           "folder/added.ts": module("added"),
           "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsx", strict: true } }),
-          "node_modules/react/package.json": JSON.stringify({ name: "react", type: "module", exports: { "./*": "./*.js" } }),
+          "node_modules/react/package.json": JSON.stringify({
+            name: "react",
+            type: "module",
+            exports: { "./*": "./*.js" },
+          }),
           ...Object.fromEntries(
             ["compiler-runtime.js", "jsx-runtime.js", "jsx-runtime.d.ts"].map(name => [
               `node_modules/react/${name}`,

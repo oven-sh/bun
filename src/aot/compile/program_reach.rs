@@ -119,6 +119,8 @@ enum Interest {
     CalledExport(ModuleRef, Atom),
     BoundExport(ModuleRef, Atom),
     CalledBoundExport(ModuleRef, Atom, Sym),
+    /// A pattern reads the name, so it isn't known what the file does with the variable.
+    DestructuredExport(ModuleRef, Atom),
     /// The names that are read off the namespace are interests of their own.
     NamespaceExport(ModuleRef, Atom),
     EveryExport(ModuleRef),
@@ -239,6 +241,22 @@ struct FileUnits {
     has_object_made_by_require: AtomicBool,
     this_positions: OnceLock<ThisPositions>,
     fills_of_namespaces: FxHashMap<SymbolId, u32>,
+    loads_given_out: Vec<LoadGivenOut>,
+}
+
+/// A load whose result exported functions of the file give to their callers: `export const load = () => import("./a.js")`.
+struct LoadGivenOut {
+    region: u32,
+    module: ModuleRef,
+    functions: Vec<(SymbolId, Holds)>,
+}
+
+/// What the loads of `LoadGivenOut` keep.
+#[derive(Default)]
+struct ModulesGivenOut {
+    by_function: FxHashMap<Sym, Vec<ModuleRef>>,
+    /// The files that only call the function, and read names that are in sight off what they get.
+    files_that_only_call: FxHashSet<(FileId, Sym)>,
 }
 
 impl FileUnits {
@@ -1928,6 +1946,10 @@ impl<'a, 's> FileScan<'a, 's> {
             } else if let Some(names) = self.find_names_read_off_required(call, target) {
                 self.add_names_that_require_looks_for(target, region);
                 self.add_names_read(call, target, &names);
+            } else if graph.shape(target) == Shape::EsModule
+                && self.follow_load_given_out(call, target, Holds::Object)
+            {
+                self.add_names_that_require_looks_for(target, region);
             } else {
                 self.units.interests[region as usize].push(Interest::EveryExport(target));
             }
@@ -1936,6 +1958,94 @@ impl<'a, 's> FileScan<'a, 's> {
                 interests.push(Interest::AnswerOfLoader(target));
             }
         }
+    }
+
+    fn list_interests_in_loads(
+        input: &'a ProgramReachInput<'a, 's>,
+        file: FileId,
+        loads: &LoadsByFunction,
+    ) -> InterestsInLoads {
+        let graph = input.graph;
+        let imports = graph.import_bindings(file);
+        let gives_out = |function: Sym| function.file != file && loads.contains_key(&function);
+        let imported = imports.iter().filter_map(|&(name, binding)| match binding {
+            ImportBinding::Variable(function) if gives_out(function) => Some((function, name)),
+            _ => None,
+        });
+        let imported: Vec<(Sym, SymbolId)> = imported.collect();
+        let is_object = |binding: &ImportBinding| {
+            matches!(
+                binding,
+                ImportBinding::Namespace { .. } | ImportBinding::Exports { .. }
+            )
+        };
+        let has_objects = imports.iter().any(|(_, binding)| is_object(binding))
+            || !graph.members_of_import_calls(file).is_empty();
+        if imported.is_empty() && !has_objects {
+            return Vec::new();
+        }
+        let scan = FileScan::new(input, file);
+        let mut references: FxHashMap<Sym, Vec<ExprId>> = FxHashMap::default();
+        for &(function, name) in &imported {
+            let of_function = references.entry(function).or_default();
+            of_function.extend_from_slice(scan.references_to(name));
+        }
+        for member in scan.expressions() {
+            let (ExprKind::Dot { .. } | ExprKind::Index { .. }) = scan.hir[member].kind else {
+                continue;
+            };
+            let function = match (
+                graph.member_binding(file, member),
+                graph.member(file, member),
+            ) {
+                (Some(ImportBinding::Variable(function)), _)
+                | (_, Some(Member::Binding(function))) => function,
+                _ => continue,
+            };
+            if gives_out(function) {
+                references.entry(function).or_default().push(member);
+            }
+        }
+        let analysis = input.files.analysis(file);
+        let without_expression = analysis.bindings_read_without_expression(scan.hir, scan.bound);
+        let without_expression: Vec<Binding> = without_expression.collect();
+        let is_seen = |function: Sym| {
+            let mut names = imported.iter().filter(|it| it.0 == function);
+            names.all(|&(_, name)| {
+                !without_expression.contains(&Binding::Symbol(name))
+                    && !scan.bound.is_visible_to_eval(name)
+                    && !scan.is_read_by_typescript(name)
+            })
+        };
+        let interests = references.into_iter().map(|(function, references)| {
+            let mut found = Vec::new();
+            for &(load, module, holds) in &loads[&function] {
+                let names = scan.find_names_read_by_callers(&references, holds);
+                let names = names.filter(|_| is_seen(function));
+                let Some(interests) =
+                    names.and_then(|it| Self::list_interests_in_names(module, &it))
+                else {
+                    return (function, None);
+                };
+                found.extend(interests.into_iter().map(|it| (load, it)));
+            }
+            (function, Some(found))
+        });
+        interests.collect()
+    }
+
+    /// Whether every file that can get the object of the module gets it by calling an exported function of this one.
+    fn follow_load_given_out(&mut self, call: ExprId, module: ModuleRef, holds: Holds) -> bool {
+        let Some(found) = self.find_names_and_callers(call, holds) else {
+            return false;
+        };
+        self.add_names_read(call, module, &found.names);
+        self.units.loads_given_out.push(LoadGivenOut {
+            region: self.region_of(call),
+            module,
+            functions: found.given_out_by,
+        });
+        true
     }
 
     fn add_destructured_holders(&mut self) {
@@ -2124,6 +2234,11 @@ impl<'a, 's> FileScan<'a, 's> {
                             self.add_names_read(call, target, &names);
                             continue;
                         }
+                        if self.follow_load_given_out(call, target, Holds::Promise) {
+                            let resolves = Interest::CalledExport(target, known::then);
+                            self.units.interests[region].push(resolves);
+                            continue;
+                        }
                         if !self.input.makes_executable {
                             let mut interests = take(&mut self.units.interests[region]);
                             let is_read_by_names = self.add_names_read_from_awaited_import(
@@ -2142,6 +2257,11 @@ impl<'a, 's> FileScan<'a, 's> {
                             self.units.interests[region].push(Interest::AnswerOfLoader(target));
                             if let Some(names) = self.find_names_read_off_required(call, target) {
                                 self.add_names_read(call, target, &names);
+                                continue;
+                            }
+                            if graph.shape(target) == Shape::EsModule
+                                && self.follow_load_given_out(call, target, Holds::Object)
+                            {
                                 continue;
                             }
                             self.interest_in_module_object(target, call)
@@ -2508,6 +2628,59 @@ impl<'a, 's> FileScan<'a, 's> {
     }
 }
 
+type LoadsByFunction = FxHashMap<Sym, Vec<(u32, ModuleRef, Holds)>>;
+
+/// The interests of each file in the loads of `LoadsByFunction`, by the position of the load. `None`: the file does more with the
+/// function than to call it and to read names that are in sight.
+type InterestsInLoads = Vec<(Sym, Option<Vec<(u32, Interest)>>)>;
+
+/// Asks the files that import a function of `FileUnits::loads_given_out` which names they read off what they get by calling it.
+fn find_modules_given_out(
+    input: &ProgramReachInput<'_, '_>,
+    files: &mut [Option<FileUnits>],
+    scanned: &[FileId],
+    in_parallel: InParallel<'_>,
+) -> ModulesGivenOut {
+    let mut found = ModulesGivenOut::default();
+    let mut loads: Vec<(FileId, u32)> = Vec::new();
+    let mut by_function = LoadsByFunction::default();
+    for &file in scanned {
+        for load in files[file.idx()].iter().flat_map(|it| &it.loads_given_out) {
+            for &(id, holds) in &load.functions {
+                let function = Sym { file, id };
+                let of_function = by_function.entry(function).or_default();
+                of_function.push((loads.len() as u32, load.module, holds));
+                let modules = found.by_function.entry(function).or_default();
+                modules.push(load.module);
+            }
+            loads.push((file, load.region));
+        }
+    }
+    if loads.is_empty() {
+        return found;
+    }
+    let files_to_ask = scanned.iter().map(|&file| (file, InterestsInLoads::new()));
+    let mut files_to_ask: Vec<(FileId, InterestsInLoads)> = files_to_ask.collect();
+    for_each_mut(&mut files_to_ask, in_parallel, &|(file, interests)| {
+        *interests = FileScan::list_interests_in_loads(input, *file, &by_function);
+    });
+    for (file, interests) in files_to_ask {
+        for (function, interests) in interests {
+            let Some(interests) = interests else {
+                continue;
+            };
+            found.files_that_only_call.insert((file, function));
+            for (load, interest) in interests {
+                let (file, region) = loads[load as usize];
+                if let Some(units) = &mut files[file.idx()] {
+                    units.interests[region as usize].push(interest);
+                }
+            }
+        }
+    }
+    found
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 enum ExportedItem {
     Variable(Sym),
@@ -2675,6 +2848,8 @@ struct Walk<'a, 's> {
     is_run_by_call: Vec<bool>,
     waits_for_call: Vec<bool>,
     takers: FxHashMap<ModuleRef, SmallVec<[ModuleRef; 2]>>,
+    given_out: ModulesGivenOut,
+    modules_out_of_sight: SharedSet<Sym>,
     may_be_main: MayBeMain,
     every_file_has_module_object: bool,
     run_by_statements: SharedSet<(FileId, FileId)>,
@@ -2739,6 +2914,8 @@ impl<'a, 's> Walk<'a, 's> {
         for (file, units) in scans {
             files[file.idx()] = units;
         }
+        let given_out = find_modules_given_out(input, &mut files, &scanned_files, in_parallel);
+        steps.end("reach: loads that functions give out");
         let ((is_barrel, is_run_by_call), (exporters, takers)) = run_steps_beside(
             input.beside,
             &mut steps,
@@ -2778,6 +2955,8 @@ impl<'a, 's> Walk<'a, 's> {
             is_run_by_call,
             waits_for_call,
             takers,
+            given_out,
+            modules_out_of_sight: SharedSet::default(),
             may_be_main,
             every_file_has_module_object,
             run_by_statements: SharedSet::default(),
@@ -3473,7 +3652,28 @@ impl Reacher<'_, '_, '_> {
         self.run_region(file, unit.map_or(TOP_LEVEL, |unit| unit + 1));
     }
 
+    /// `file` names the variable. A function of `ModulesGivenOut` gives its modules to nobody else there.
+    fn reach_binding_from(&mut self, file: FileId, defined: Sym) -> bool {
+        let only_calls = &self.walk.given_out.files_that_only_call;
+        match only_calls.contains(&(file, defined)) {
+            true => self.reach_binding_in_sight(defined),
+            false => self.reach_binding(defined),
+        }
+    }
+
     fn reach_binding(&mut self, defined: Sym) -> bool {
+        let walk = self.walk;
+        if let Some(modules) = walk.given_out.by_function.get(&defined)
+            && walk.modules_out_of_sight.insert(defined)
+        {
+            for &module in modules {
+                self.reach_every_export(module);
+            }
+        }
+        self.reach_binding_in_sight(defined)
+    }
+
+    fn reach_binding_in_sight(&mut self, defined: Sym) -> bool {
         if let Some(&can_read_this) = self.walk.reached_bindings.get_ref(&defined) {
             return can_read_this;
         }
@@ -3695,10 +3895,16 @@ impl Reacher<'_, '_, '_> {
         if let ModuleRef::File(file) = module_with_code(module) {
             self.read_name_from_object(file, name);
         }
-        self.reach_bound_export(module, name)
+        self.reach_bound_export(module, name, None)
     }
 
-    fn reach_bound_export(&mut self, module: ModuleRef, name: Atom) -> bool {
+    /// `reader`: the file that reads the name off the namespace object, if its use of the variable is known.
+    fn reach_bound_export(
+        &mut self,
+        module: ModuleRef,
+        name: Atom,
+        reader: Option<FileId>,
+    ) -> bool {
         let walk = self.walk;
         let module = module_with_code(module);
         if walk.has_stored_names(module) {
@@ -3719,7 +3925,12 @@ impl Reacher<'_, '_, '_> {
                     }
                 }
                 self.reach_exporter(module, binding);
-                self.reach_export_binding(binding)
+                match (binding, reader) {
+                    (ExportBinding::Variable(defined), Some(reader)) => {
+                        self.reach_binding_from(reader, defined)
+                    }
+                    _ => self.reach_export_binding(binding),
+                }
             }
             ExportLookup::Unknown => {
                 self.reach_every_export(module);
@@ -3993,17 +4204,17 @@ impl Reacher<'_, '_, '_> {
             Interest::HandedOnObject(enumeration) => self.hand_on_object(enumeration),
             Interest::Binding(defined) => {
                 self.reach_files_between(file, ExportedItem::Variable(defined));
-                self.reach_binding(defined);
+                self.reach_binding_from(file, defined);
             }
             Interest::CalledBinding(defined, accessed) => {
                 self.reach_files_between(file, ExportedItem::Variable(defined));
-                if self.reach_binding(defined) {
+                if self.reach_binding_from(file, defined) {
                     self.reach_every_export(accessed);
                 }
             }
             Interest::CalledOffNamespace(defined, accessed) => {
                 self.reach_files_between(file, ExportedItem::Variable(defined));
-                let can_read_this = self.reach_binding(defined);
+                let can_read_this = self.reach_binding_from(file, defined);
                 self.call_off_namespace(defined, accessed, can_read_this);
             }
             Interest::Evaluation(module) => self.evaluate(module),
@@ -4053,11 +4264,14 @@ impl Reacher<'_, '_, '_> {
                 }
             }
             Interest::BoundExport(module, name) => {
-                self.reach_bound_export(module, name);
+                self.reach_bound_export(module, name, Some(file));
+            }
+            Interest::DestructuredExport(module, name) => {
+                self.reach_bound_export(module, name, None);
             }
             Interest::CalledBoundExport(module, name, defined) => {
-                self.reach_bound_export(module, name);
-                let can_read_this = self.reach_binding(defined);
+                self.reach_bound_export(module, name, Some(file));
+                let can_read_this = self.reach_binding_from(file, defined);
                 self.call_off_namespace(defined, module, can_read_this);
             }
             Interest::NamespaceExport(module, name) => {

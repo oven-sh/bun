@@ -137,14 +137,16 @@ pub(crate) fn can_resolve_at_run_time(
 pub(crate) fn warn_left_to_run_time(log: &Log, source: &Source, record: &ImportRecord) {
     let note =
         "require.resolve() will look for it at run time. If that is intended, mark it as external";
-    log.add_range_warning_fmt_with_notes(
+    log.add_resolve_warning_with_notes(
         Some(source),
         record.range,
-        Box::new([bun_ast::range_data(None, bun_ast::Range::NONE, note)]),
         format_args!(
-            "Could not resolve: {}. Maybe you need to \"bun install\"?",
-            bun_core::fmt::quote(record.path.text)
+            "Could not resolve: \"{}\". Maybe you need to \"bun install\"?",
+            bstr::BStr::new(record.path.text)
         ),
+        record.path.text,
+        record.kind,
+        Box::new([bun_ast::range_data(None, bun_ast::Range::NONE, note)]),
     );
 }
 

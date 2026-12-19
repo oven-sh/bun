@@ -1555,6 +1555,31 @@ impl Log {
     }
 
     #[cold]
+    pub fn add_resolve_warning_with_notes(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        args: fmt::Arguments<'_>,
+        specifier: &[u8],
+        import_kind: ImportKind,
+        notes: Box<[Data]>,
+    ) {
+        let text = alloc_print(args);
+        self.warnings.update(|n| n + 1);
+        self.add_msg(Msg {
+            kind: Kind::Warn,
+            metadata: Metadata::Resolve(MetadataResolve {
+                specifier: BabyString::r#in(&text, specifier),
+                import_kind,
+                err: crate::Error::ModuleNotFound,
+            }),
+            data: self.tracked_range_data(source, r, text),
+            notes,
+            ..Default::default()
+        })
+    }
+
+    #[cold]
     pub fn add_resolve_error_with_text_dupe(
         &self,
         source: Option<&Source>,

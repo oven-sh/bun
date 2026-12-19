@@ -2618,18 +2618,40 @@ impl<'a> Resolver<'a> {
     /// For a `specifier` that was not found: whether a whole package is missing, not a file of one or of a tsconfig alias.
     pub fn names_missing_package(&mut self, source_dir: &[u8], specifier: &[u8]) -> bool {
         let name = Package::parse_name(specifier).unwrap_or_default();
-        if !strings::is_npm_package_name(name) {
+        if !strings::is_npm_package_name(name) || name.starts_with(b"@/") || name == b"bun" {
             return false;
         }
+        let cwd = bun_core::top_level_dir();
         // A module of a plugin resolves from the project.
         let source_dir = match bun_paths::is_absolute(source_dir) {
             true => bun_paths::without_trailing_sep(source_dir),
-            false => bun_core::top_level_dir(),
+            false => cwd,
+        };
+        let is_folder_in = |base: &[u8], folder: &[u8]| {
+            let path = bun_paths::Path::resolve(&[base, folder, name]);
+            bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false)
         };
         let is_alias = (self.read_dir_info_ignore_error(source_dir))
             .and_then(|dir| self.enclosing_tsconfig_json(dir))
-            .is_some_and(|tsconfig| tsconfig.has_paths_key_for(specifier));
-        !is_alias && self.find_folder_with_package(source_dir, name).is_none()
+            .is_some_and(|tsconfig| {
+                tsconfig.has_paths_key_for(specifier)
+                    || (tsconfig.has_base_url() && is_folder_in(cwd, &tsconfig.base_url))
+                    || tsconfig
+                        .match_paths_wildcard(specifier)
+                        .is_some_and(|catch_all| {
+                            (catch_all.original_paths.iter())
+                                .filter_map(|it| it.strip_suffix(b"*"))
+                                .any(|it| is_folder_in(tsconfig.abs_base_url_for_paths(), it))
+                        })
+            });
+        let node_path = self.env_loader().and_then(|env| env.get(b"NODE_PATH"));
+        let is_in_node_path =
+            strings::split(node_path.unwrap_or_default(), &[bun_paths::DELIMITER])
+                .filter(|it| !it.is_empty())
+                .any(|it| {
+                    is_folder_in(cwd, &bun_sys::typed_spelling(cwd, it, from_portable_rooted))
+                });
+        !is_alias && !is_in_node_path && self.find_folder_with_package(source_dir, name).is_none()
     }
 
     /// The nearest folder around `source_dir` where the disk has the package in `node_modules`.

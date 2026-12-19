@@ -398,6 +398,24 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("require.resolve() of a missing package is a build error", async () => {
+    using dir = tempDir("bake-production-require-resolve", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify(minimalFramework)} } };`,
+      "routes/index.ts": `export default () => new Response(require.resolve("missing"));`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts", "--outdir", "./dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain('error: Could not resolve: "missing"');
+    expect(exitCode).toBe(1);
+  });
+
   test.concurrent("a style sheet links to no source map, because none is written", async () => {
     const router = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
     const app = { framework: { fileSystemRouterTypes: [router] }, bundlerOptions: { server: { sourcemap: "linked" } } };

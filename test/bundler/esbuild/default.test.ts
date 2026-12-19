@@ -4352,8 +4352,38 @@ describe.concurrent("bundler", () => {
       expect(build.logs.map(log => `${log.level}: ${log.message}`)).toEqual([
         `warn: Could not resolve: "missing". Maybe you need to "bun install"?`,
       ]);
+      const { name, specifier, importKind } = build.logs[0] as ResolveMessage;
+      expect([name, specifier, importKind]).toEqual(["ResolveMessage", "missing", "require-resolve"]);
     },
   });
+  itBundled("default/RequireResolveStillErrorsBunForNode", {
+    files: { "/entry.js": `console.log(() => require.resolve("bun"));` },
+    target: "node",
+    bundleErrors: {
+      "/entry.js": [
+        `Browser build cannot require.resolve() Bun builtin: "bun". When bundling for Bun, set target to 'bun'`,
+      ],
+    },
+  });
+  for (const [name, compilerOptions, env] of [
+    ["NodePath", {}, { NODE_PATH: "{{root}}/lib" }],
+    ["BaseUrl", { baseUrl: "./lib" }, {}],
+    ["CatchAllAlias", { paths: { "*": ["./lib/*"] } }, {}],
+  ] as const) {
+    const files = { "/lib/utils/helper.js": "", "/tsconfig.json": JSON.stringify({ compilerOptions }) };
+    itBundled(`default/RequireResolveStillErrorsUnder${name}`, {
+      files: { "/entry.js": `console.log(require.resolve("utils/helper"), require.resolve("utils/typo"));`, ...files },
+      target: "node",
+      env,
+      bundleErrors: { "/entry.js": [`Could not resolve: "utils/typo"`] },
+    });
+    itBundled(`default/RequireResolveOfMissingPackageWith${name}`, {
+      files: { "/entry.js": `console.log(require.resolve("missing/file"));`, ...files },
+      target: "node",
+      env,
+      bundleWarnings: { "/entry.js": [`Could not resolve: "missing/file"`] },
+    });
+  }
   for (const [name, specifier, options] of [
     ["RelativePath", "./missing", {}],
     ["SubpathImport", "#missing", {}],
@@ -4361,6 +4391,7 @@ describe.concurrent("bundler", () => {
     ["NotExportedBySelf", "app/hidden", {}],
     ["FileOfInstalledPackage", "plain/typo", {}],
     ["TsconfigAlias", "@app/typo", {}],
+    ["EmptyScope", "@/lib/typo", {}],
     ["Browser", "missing", { target: "browser" }],
     ["DevServerFormat", "missing", { format: "internal_bake_dev" }],
     ["RejectUnresolved", "missing", { allowUnresolved: [] as string[] }],

@@ -34,12 +34,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && match self.source.path.name().ext {
                 b".cts" => true,
                 b".mts" => false,
-                _ => !stmts.iter().any(|it| self.exports_own_value(it)),
+                _ => !stmts.iter().any(|it| self.exports_own_value(it, stmts)),
             }
     }
 
     /// Before the visit pass. What comes from another file can be a type, and an enum can be "const".
-    fn exports_own_value(&self, stmt: &Stmt) -> bool {
+    fn exports_own_value(&self, stmt: &Stmt, stmts: &[Stmt]) -> bool {
+        let is_import_equals = |ref_| {
+            let declares =
+                |it: &Decl| matches!(it.binding.data, BData::BIdentifier(id) if id.r#ref == ref_);
+            (stmts.iter()).any(|it| matches!(it.data, StmtData::SLocal(s) if s.origin.is_ts_import_equals() && s.decls.iter().any(declares)))
+        };
         let is_value = |name| {
             (self
                 .module_scope()
@@ -49,7 +54,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 !matches!(
                     self.symbols[it.ref_.inner_index() as usize].kind,
                     Kind::Import | Kind::Unbound | Kind::TsEnum
-                )
+                ) && !is_import_equals(it.ref_)
             })
         };
         match stmt.data {

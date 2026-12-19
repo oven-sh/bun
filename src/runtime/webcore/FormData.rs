@@ -195,8 +195,10 @@ fn to_js_from_url_encoded_data(global: &JSGlobalObject, input: &[u8]) -> JsResul
         decoded.to_encoded_slice()
     };
     let form = DOMFormData::default();
-    form_urlencoded::parse(query, |name, value| form.push((name, Value::String(value))))
-        .map_err(|_| global.throw_out_of_memory())?;
+    form_urlencoded::parse(query, |name, value| {
+        form.push((name.try_into_wtf()?, Value::String(value.try_into_wtf()?)))
+    })
+    .map_err(|_| global.throw_out_of_memory())?;
     Ok(form.finish_parsing(global))
 }
 

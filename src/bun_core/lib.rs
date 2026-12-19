@@ -66,8 +66,9 @@ pub mod string;
 pub use ::bstr::{BStr, BString, ByteSlice};
 pub use string::string_joiner::StringJoiner;
 pub use string::{
-    EncodedSlice, MutableString, SharedString, String, StringBuilder, StringOrView, StringView,
-    Utf8Bytes, Utf8WithString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct,
+    CompactRef, CompactString, EncodedSlice, InlineString, MutableString, SharedString, String,
+    StringBuilder, StringOrView, StringView, Utf8Bytes, Utf8WithString, WTFStringImpl,
+    WTFStringImplExt, WTFStringImplStruct,
 };
 pub use string::{
     STRING_ALLOCATION_LIMIT, escape_reg_exp, identifier, lexer, lexer_tables, parse_double,

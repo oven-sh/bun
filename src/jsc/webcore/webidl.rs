@@ -334,10 +334,11 @@ pub fn for_each<'a>(
 }
 
 /// One property for each name: the value, or an array if there are several.
-pub fn group_by_name<'a, V: Clone>(
+pub fn group_by_name<'a, N, V: Clone>(
     heap: &JsHeap<'a>,
     to_string_tag: &'static str,
-    entries: Ref<'_, [(WTFString, V)]>,
+    entries: Ref<'_, [(N, V)]>,
+    to_identifier: impl Fn(&N) -> Identifier,
     value_to_js: impl Fn(V) -> JsLocal<'a>,
 ) -> Result<'a, JsLocal<'a, JSObject>> {
     struct Group {
@@ -353,7 +354,7 @@ pub fn group_by_name<'a, V: Clone>(
     let mut groups_by_name = HashMap::<usize, usize>::default();
     for (index, (name, value)) in entries.iter().enumerate() {
         values.push((Some(value.clone()), 0));
-        let name = Identifier::from_wtf(heap, name);
+        let name = to_identifier(name);
         let group = if values.spilled() {
             *groups_by_name
                 .entry(name.address())

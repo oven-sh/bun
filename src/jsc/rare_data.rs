@@ -220,6 +220,7 @@ pub struct RareData {
     spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
 
     pub(crate) last_ropes: LastRopes,
+    pub(crate) recent_strings: OnceCell<Box<crate::bindgen::RecentStrings>>,
     pub(crate) last_base_url: crate::webcore::dom_url::LastBaseURL,
     /// What the last `node:http` request had for the headers that a client sends again with each one.
     pub node_http_header_values: [Cell<Option<bun_core::WTFString>>; 12],
@@ -258,6 +259,7 @@ impl RareData {
             tls_default_ca: JsCell::new(None),
             spawn_sync_event_loop_: OnceCell::new(),
             last_ropes: LastRopes::default(),
+            recent_strings: OnceCell::new(),
             last_base_url: Default::default(),
             node_http_header_values: Default::default(),
         }

@@ -1,0 +1,158 @@
+//! Hands out the same JS string again, without keeping it alive.
+
+use core::cell::Cell;
+
+use bun_core::{CompactRef, CompactString, WTFStringImplExt as _, WTFStringImplStruct};
+
+use super::{JsHeap, JsLocal};
+use crate::{JSString, JSValue};
+
+unsafe extern "C" {
+    safe fn JSC__JSGlobalObject__addressVersion(heap: &JsHeap<'_>) -> u32;
+}
+
+const CAPACITY: usize = 512;
+const MAX_NAME_LENGTH: usize = 32;
+
+/// No key is zero. An odd one is an `InlineString`. An even one is a hint, so the string is compared.
+type Entry = (usize, JSValue);
+const NO_ENTRY: Entry = (0, JSValue::ZERO);
+
+pub(crate) struct RecentStrings {
+    /// Only the end of a marking makes a cell dead, and it changes the version of the heap.
+    /// While that is this one, each entry is alive.
+    version: Cell<u32>,
+    entries: [Cell<Entry>; CAPACITY],
+}
+
+impl RecentStrings {
+    #[cold]
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            version: Cell::new(0),
+            entries: [const { Cell::new(NO_ENTRY) }; CAPACITY],
+        })
+    }
+
+    #[cold]
+    fn reset(&self, version: u32) {
+        self.entries.iter().for_each(|it| it.set(NO_ENTRY));
+        self.version.set(version);
+    }
+
+    #[inline]
+    fn entry(&self, key: usize) -> &Cell<Entry> {
+        &self.entries[mix(key) >> (usize::BITS - CAPACITY.ilog2())]
+    }
+}
+
+#[inline]
+fn mix(word: usize) -> usize {
+    word.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline]
+fn hash_of_name(name: &WTFStringImplStruct) -> Option<usize> {
+    let latin1 =
+        (name.is_8bit().then(|| name.latin1_slice())).filter(|it| it.len() <= MAX_NAME_LENGTH)?;
+    let [first, last] = [*latin1.first_chunk()?, *latin1.last_chunk()?].map(usize::from_be_bytes);
+    Some((mix(first).rotate_left(32) ^ last) << 2 | 2)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StringRole {
+    /// Other lists have it too, so an allocated one is found by its characters.
+    Name,
+    /// It can be a secret, so an allocated one is only found by its address.
+    Value,
+}
+
+pub(crate) enum RecentString<'a> {
+    Found(JsLocal<'a, JSString>),
+    ToCreate(usize, CompactString),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StringReuse<'h, 'a> {
+    heap: &'h JsHeap<'a>,
+    recent: &'h RecentStrings,
+}
+
+impl<'a> JsHeap<'a> {
+    #[inline]
+    pub(crate) fn recent_strings(&self) -> StringReuse<'_, 'a> {
+        let recent = &self.global_object().bun_vm().rare_data().recent_strings;
+        let recent = recent.get_or_init(RecentStrings::new);
+        StringReuse { heap: self, recent }
+    }
+}
+
+impl<'a> StringReuse<'_, 'a> {
+    #[inline(always)]
+    fn get(self, key: usize) -> Option<JsLocal<'a, JSString>> {
+        let version = JSC__JSGlobalObject__addressVersion(self.heap);
+        if self.recent.version.get() != version {
+            self.recent.reset(version);
+        }
+        let (found, string) = self.recent.entry(key).get();
+        (found == key).then(|| JsLocal::from_raw(string))
+    }
+
+    /// The error is the key.
+    #[inline(always)]
+    fn find(
+        self,
+        string: &CompactString,
+        role: StringRole,
+    ) -> Result<JsLocal<'a, JSString>, usize> {
+        let string: &WTFStringImplStruct = match string.get() {
+            CompactRef::Inline(inline) => {
+                return self.get(inline.bits()).ok_or_else(|| inline.bits());
+            }
+            CompactRef::Allocated(string) => string,
+        };
+        if string.length() <= 1 && string.is_8bit() {
+            return Ok(self.heap.create_latin1_string(string.latin1_slice()));
+        }
+        let hash = (role == StringRole::Name)
+            .then(|| hash_of_name(string))
+            .flatten();
+        let key = hash.unwrap_or_else(|| core::ptr::from_ref(string).addr());
+        let found = self.get(key).ok_or(key)?;
+        let theirs = found.resolved(self.heap).ok_or(key)?;
+        // A substring from another list would keep what it is a part of.
+        let is_same = core::ptr::eq(&raw const *theirs, string)
+            || (hash.is_some() && found.owns_its_characters() && theirs.eq_code_units(string));
+        if is_same { Ok(found) } else { Err(key) }
+    }
+
+    fn create(self, key: usize, string: CompactString) -> JsLocal<'a, JSString> {
+        let created = match string.into_allocated() {
+            Ok(string) => self.heap.adopt_string(string),
+            Err(inline) => self.heap.create_latin1_string(inline.latin1()),
+        };
+        self.recent.entry(key).set((key, created.0));
+        created
+    }
+
+    /// It allocates no cell, so `string` can be in a list that is borrowed.
+    #[inline(always)]
+    pub(crate) fn prepare(self, string: &CompactString, role: StringRole) -> RecentString<'a> {
+        match self.find(string, role) {
+            Ok(found) => RecentString::Found(found),
+            Err(key) => RecentString::ToCreate(key, string.clone()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish(self, string: RecentString<'a>) -> JsLocal<'a, JSString> {
+        match string {
+            RecentString::Found(found) => found,
+            RecentString::ToCreate(key, string) => self.create(key, string),
+        }
+    }
+
+    pub(crate) fn adopt(self, string: CompactString) -> JsLocal<'a, JSString> {
+        (self.find(&string, StringRole::Value)).unwrap_or_else(|key| self.create(key, string))
+    }
+}

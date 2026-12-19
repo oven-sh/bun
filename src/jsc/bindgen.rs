@@ -33,6 +33,9 @@ pub mod extern_types;
 #[doc(hidden)]
 #[path = "bindgen/native.rs"]
 pub mod native;
+#[path = "bindgen/recent_strings.rs"]
+mod recent_strings;
+pub(crate) use recent_strings::{RecentStrings, StringRole};
 #[path = "bindgen/reg_exp.rs"]
 mod reg_exp;
 pub use reg_exp::{Captures, JsRegExp, RegExpObject};

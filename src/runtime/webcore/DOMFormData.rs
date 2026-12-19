@@ -341,7 +341,10 @@ impl DOMFormData {
         if self.get_length() == 0 {
             return Ok(heap.create_empty_object());
         }
-        webidl::group_by_name(heap, "FormData", self.entry_list(), |it| it.into_js(heap))
+        let to_identifier = |it: &WTFString| bun_jsc::js_object::Identifier::from_wtf(heap, it);
+        webidl::group_by_name(heap, "FormData", self.entry_list(), to_identifier, |it| {
+            it.into_js(heap)
+        })
     }
 
     pub(crate) fn get_length(&self) -> u32 {

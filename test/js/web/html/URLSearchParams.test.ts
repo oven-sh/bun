@@ -1,4 +1,5 @@
 import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
+import { edenGC, fullGC, heapStats } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { inspect } from "node:util";
@@ -585,6 +586,76 @@ it("encodes at any distance between escapes", () => {
     }
   }
   expect(actual).toEqual(expected);
+});
+
+describe("parsed names and values", () => {
+  const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const as8Bit = (text: string) => Buffer.from(text, "latin1").toString("latin1");
+  const as16Bit = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
+
+  it.each([
+    ["", ""],
+    ["+", " "],
+    ["%26", "&"],
+    ["%", "%"],
+    ["%C3%A9", "é"],
+    ["\0", "\0"],
+    ["\xa6", "\xa6"],
+  ])("of any length can end in %j", (written, meant) => {
+    for (let length = 1; length <= letters.length; length++) {
+      const [part, text] = [written, meant].map(end => letters.slice(0, length) + end);
+      const params = new URLSearchParams(as8Bit(`${part}&&${part}=${part}=&=${part}`));
+      expect([...params].flat()).toEqual([text, "", text, text + "=", "", text]);
+    }
+  });
+
+  it("match and sort like those that were passed, of either width", () => {
+    const names = ["", "\0", "a", "a\0", "ab", "abcd", "abcdefg", "b", "\xff"];
+    for (const sorted of [names, [...names, "abcdefgh"].sort()]) {
+      const params = new URLSearchParams(as8Bit(sorted.reduce((rest, name) => `${name}=${name}&${rest}`, "")));
+      params.sort();
+      expect([...params.keys()]).toEqual(sorted);
+      expect(params.has("\u0161")).toBe(false);
+      for (const passed of [sorted.map(as8Bit), sorted.map(as16Bit)]) {
+        expect(params).toEqual(new URLSearchParams(passed.map(name => [name, name])));
+        const copy = new URLSearchParams(params);
+        for (const name of passed) copy.append(name, "last");
+        expect(passed.map(name => copy.getAll(name))).toEqual(sorted.map(name => [name, "last"]));
+        for (const name of passed) copy.delete(name, name);
+        expect([...copy]).toEqual(sorted.map(name => [name, "last"]));
+      }
+    }
+  });
+
+  it.each(["", "a=%C3%A9&", `a=${letters}&`, "a=%E6%9D%B1&"])("serialize after any number of pairs: %p", middle => {
+    for (let count = 0; count < 100; count++) {
+      const query = Buffer.alloc(count * 4, "a=+&") + middle + "z=" + Buffer.alloc(60, "%C3%BF");
+      expect(new URLSearchParams(query).toString()).toBe(query);
+    }
+  });
+
+  it("are not taken for a name with the same ends", () => {
+    const names = ["filter[a][0][operator]", "filter[a][1][operator]", "filter[a][10][operator]"];
+    expect([...new URLSearchParams(names.join("&")).keys()]).toEqual(names);
+  });
+
+  it.each([edenGC, fullGC])("can be read again after a collection: %p", collect => {
+    const query = Array.from({ length: 100 }, (_, i) => `k${i}=v${i}&long_name_${i}=long_value_${i}`).join("&");
+    const params = new URLSearchParams(query);
+    for (let round = 0; round < 4; round++) {
+      expect(Array.from(params, pair => pair.join("=")).join("&")).toBe(query);
+      collect();
+      // These take the cells of the dead strings.
+      for (let i = 0; i < 1000; i++) letters.toUpperCase();
+    }
+  });
+
+  it("that queries have in common are not a new string each time", () => {
+    const countStrings = () => (fullGC(), heapStats().objectTypeCounts.string);
+    const before = countStrings();
+    const kept = Array.from({ length: 1000 }, () => [...new URLSearchParams("sort=name&utm_source=mail")]);
+    expect(countStrings() - before).toBeLessThan(kept.length);
+  });
 });
 
 describe("new URLSearchParams(searchParams)", () => {

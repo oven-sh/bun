@@ -2843,6 +2843,91 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  describe("a sign after whitespace in a value, with an oxfmt config", () => {
+    const oxfmt = { ".oxfmtrc.json": `{ "printWidth": 80 }\n` };
+    const call = "linear-gradient(90deg, var(--darker-color) 4px, var(--lighter-color) 4px)";
+    const broken =
+      "linear-gradient(\n      90deg,\n      var(--darker-color) 4px,\n      var(--lighter-color) 4px\n    )";
+    const expression = broken.replaceAll("\n", "\n  ");
+    const list = `background:\n    linear-gradient(red 4px, transparent 4px) 0 -2px,\n    ${call}\n      -2px 0;`;
+
+    // https://github.com/oven-sh/bun/issues/51193
+    test("a list that oxfmt 0.72.0 leaves alone stays as it is", async () => {
+      const sheet = `a {\n  ${list}\n}\n`;
+      const files = { "a.css": sheet, "b.scss": sheet, "c.less": sheet };
+      const result = await format({ ...oxfmt, ...files }, [], { reads: Object.keys(files) });
+      expect(result.files).toEqual(files);
+      expect(result.exitCode).toBe(0);
+      // Prettier 3.9.9 keeps the sign on the line of the `)`.
+      const byPrettier = `a {\n  ${list.replace(`${call}\n      -2px 0`, `${broken.replaceAll("\n", "\n  ")} -2px\n      0`)}\n}\n`;
+      expect((await format(files, [], { reads: Object.keys(files) })).files).toEqual({
+        "a.css": byPrettier,
+        "b.scss": byPrettier,
+        "c.less": byPrettier,
+      });
+    });
+
+    // Each row is the languages, the value, and what oxfmt 0.72.0 prints for it.
+    test.each([
+      // The sign is part of the value after it, and the line breaks before it.
+      [["css", "scss", "less"], `${call} -2px 0`, `${broken}\n    -2px 0`],
+      [["css", "scss", "less"], `${call} -.5em 0`, `${broken}\n    -0.5em 0`],
+      [["css", "scss", "less"], `${call} -a 0`, `${broken}\n    -a 0`],
+      [["css", "scss", "less"], `${call} -f(1) 0`, `${broken}\n    -f(1) 0`],
+      [["css", "less"], `${call} +2px 0`, `${broken}\n    +2px 0`],
+      [["css", "less"], "a +2px", "a +2px"],
+      [["less"], `${call} -@b 0`, `${broken}\n    -@b 0`],
+      [["less"], `${call} -(1) 0`, `${broken}\n    -(1) 0`],
+      [["scss"], `${call} -#{$b} 0`, `${broken}\n    -#{$b} 0`],
+      [["css", "scss", "less"], `${call} -_a 0`, `${broken}\n    -_a 0`],
+      [["css", "scss", "less"], `${call} -\\61 0`, `${broken}\n    -\\61 0`],
+      [["css", "scss", "less"], `${call} -é 0`, `${broken}\n    -é 0`],
+      [["css", "scss", "less"], `${call} -_f(1) 0`, `${broken}\n    -_f(1) 0`],
+      [["css", "scss", "less"], "f( -2px, +2px )", "f(-2px, +2px)"],
+      [["less"], `${call} -$b 0`, `${broken}\n    -$b 0`],
+      [["less"], `${call} -@@b 0`, `${broken}\n    -@@b 0`],
+      // Less does arithmetic in a math function, so this is a subtraction.
+      [["less"], `max(${call} -@b 0)`, `max(\n    ${expression} -@b\n      0\n  )`],
+      // In SCSS these are an addition and a subtraction, which is one item of the list.
+      [["scss"], `${call} +2px 0`, `${expression} +2px\n    0`],
+      [["scss"], `${call} -$b 0`, `${expression} -$b\n    0`],
+      [["scss"], `${call} *2 0`, `${expression} *\n      2\n    0`],
+      [["scss"], "a +2px", "a +2px"],
+      [["scss"], "$a +$b", "$a +$b"],
+      [["scss"], "a +(1) b", "a +(1) b"],
+      // But not in a math function.
+      [["scss"], `min(${call} -$b 0)`, `min(\n    ${expression} -$b\n      0\n  )`],
+      // A sign, whether whitespace that isn't printed comes before it or not.
+      [["scss"], "h( +c ) ( +c ) [ +c ] f( +$b, c)", "h(+c) (+c) [+c] f(+$b, c)"],
+      [["scss"], "h(+c) (+c) [+c] f(+$b, c) (k: +b)", "h(+c) (+c) [+c] f(+$b, c) (k: +b)"],
+    ])("in %j: %j", async (languages, before, after) => {
+      const written = `a {\n  margin: ${after};\n}\n`;
+      const files = Object.fromEntries(
+        languages.flatMap(language => [
+          [`a.${language}`, `a {\n  margin: ${before};\n}\n`],
+          [`b.${language}`, written],
+        ]),
+      );
+      const result = await format({ ...oxfmt, ...files }, [], { reads: Object.keys(files) });
+      expect(result.files).toEqual(Object.fromEntries(Object.keys(files).map(name => [name, written])));
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("in a template literal and in a Markdown code block", async () => {
+      const block = (language: string, value: string) => "```" + language + `\na {\n  margin: ${value};\n}\n` + "```\n";
+      const files = {
+        "a.js": "const a = css`\n  margin: " + call + " -2px 0;\n  margin: ${a} -2px ${b} +2px;\n`;\n",
+        "b.md": `# a\n\n${block("scss", `${call} -2px 0`)}\n${block("less", `${call} -@b 0`)}`,
+      };
+      const result = await format({ ...oxfmt, ...files }, [], { reads: Object.keys(files) });
+      expect(result.files).toEqual({
+        "a.js": "const a = css`\n  margin: " + broken + "\n    -2px 0;\n  margin: ${a} -2px ${b} +2px;\n`;\n",
+        "b.md": `# a\n\n${block("scss", `${broken}\n    -2px 0`)}\n${block("less", `${broken}\n    -@b 0`)}`,
+      });
+      expect(result.exitCode).toBe(0);
+    });
+  });
+
   describe("YAML whose values Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output, which has a key with an extra line break, a
     // scalar that became a marker, a byte order mark that was the start of a key, or a key that can't be parsed.

@@ -3,8 +3,8 @@
 use super::doc::{self, Doc, Line};
 use super::sink::Sink;
 use crate::ir::element::{Condition, Group, GroupMode, LineMode, PrintMode, TextWidth};
-use crate::options::HtmlRoot;
 use crate::js::print::template::write_embedded_template_expression;
+use crate::options::HtmlRoot;
 use crate::prelude::*;
 use crate::text;
 

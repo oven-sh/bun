@@ -911,9 +911,9 @@ impl<'a> Printer<'a, '_> {
         if count == 0 || !item.group(count + 1).is_some_and(is_colon) {
             return false;
         }
-        if (self.enclosing_at_rule(statement))
-            .is_some_and(|at_rule| !self.is_map_in_arguments(statement, at_rule, item.group(count + 2)))
-        {
+        if (self.enclosing_at_rule(statement)).is_some_and(|at_rule| {
+            !self.is_map_in_arguments(statement, at_rule, item.group(count + 2))
+        }) {
             return false;
         }
         self.sink.start_group(false);

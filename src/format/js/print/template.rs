@@ -84,9 +84,9 @@ pub(crate) fn write_embedded_template_expression<'a>(
 }
 
 /// oxc's `embed_hug`, where it is `Some(false)` because of the tag: oxfmt doesn't keep a template with the tag of a
-/// language after a `=>` or a `(` if the source has a line break between the tag and the backtick. oxfmt then prints
-/// one there only if it has to, for a comment or for type arguments that break, and keeps the template the next time
-/// if it didn't. So what is printed here is what oxfmt ends up with: only a line break that has to be there counts.
+/// language after a `=>` or a `(` if the source has a line break between the tag and the backtick. It prints a line
+/// break there only for a comment and for type arguments that break. After any other line break, like the one in
+/// ``css⏎`a` ``, it keeps the template the next time, so only those two count here.
 pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
     if !f.options().flavor.is_oxfmt()
         || !matches!(
@@ -114,7 +114,10 @@ pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatte
     {
         return false;
     }
-    !f.comments().of_node(quasi.as_ast_nodes()).leading.is_empty()
+    !f.comments()
+        .of_node(quasi.as_ast_nodes())
+        .leading
+        .is_empty()
         || (call.type_args().angle_brackets_span()).is_some_and(|span| {
             f.speculate_will_break(&WithSpan(
                 type_arguments(call.type_args(), Node::Expr(e)),

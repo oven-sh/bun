@@ -239,7 +239,10 @@ pub(crate) enum FillOfOne {
 }
 
 /// [`text_to_doc`], with a say in what `cleanDoc` makes of a `fill` with one item.
-pub(crate) fn text_to_doc_with(doc: Doc<'_>, fill_of_one: FillOfOne) -> Result<Doc<'_>, FormatError> {
+pub(crate) fn text_to_doc_with(
+    doc: Doc<'_>,
+    fill_of_one: FillOfOne,
+) -> Result<Doc<'_>, FormatError> {
     let stack = Stack::new();
     let doc = strip_trailing_hardline(clean(doc, fill_of_one, &stack), &stack);
     match stack.ran_out() {

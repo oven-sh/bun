@@ -166,8 +166,7 @@ fn write_arrow<'a>(
             is_sequence(body)
                 || (!(should_print_as_chain && template_after_chain_is_on_its_own_line(body, f))
                     && may_break_after_short_prefix(body, f))
-        })
-            || (!should_break_chain && add_parens_if_not_break)))
+        }) || (!should_break_chain && add_parens_if_not_break)))
         || (add_parens_if_not_break
             && expand_last_arg
             && counts_space_before_commented_conditional(f));

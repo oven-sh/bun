@@ -1,0 +1,35 @@
+it.each`
+  state | read
+  ${"a"} | ${() => {
+  throw new Error("boom");
+}}
+`("works when $state", ({ read }) => {
+  read();
+});
+
+test.each`
+  read | state
+  ${() => {
+    first();
+  }} | ${() => {
+    second();
+  }}
+  ${1} | ${"short"}
+`("a cell in each column", () => {});
+
+describe("nested", () => {
+  it.each`
+    state    | read
+    ${"a"}   | ${() => {
+      throw new Error("boom");
+    }}
+    ${"long"} | ${function () {
+      switch (state) {
+        case 1:
+          return 2;
+      }
+    }}
+  `("works when $state", ({ read }) => {
+    read();
+  });
+});

@@ -84,6 +84,7 @@ pub fn format_with_cursor<'a>(
                 bun_core::strings::wtf8_len_utf16(slice.get(..cursor).unwrap_or(slice))
             }),
             line_ending: LineEnding::Lf,
+            header_end: None,
             ..options.clone()
         };
         let mut result = Err(FormatError::SyntaxError);

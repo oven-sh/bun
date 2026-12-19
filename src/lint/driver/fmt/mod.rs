@@ -26,6 +26,7 @@ use bun_core::strings;
 use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
 use bun_format::settled::Verdict;
+use bun_format::sort_imports::Sorted;
 use bun_format::syntax_error::SyntaxError;
 use bun_format::tailwind::Tailwind;
 use bun_format::verify::Program;
@@ -513,6 +514,7 @@ fn format_block_in(
     let resolved = Resolved {
         options: FormatOptions {
             sort_imports: sort_imports.filter(|it| it.applies_to_embedded_code()),
+            header_end: None,
             ..options.clone()
         },
         ..Resolved::default()
@@ -1017,16 +1019,39 @@ fn format_as(how: &How, text: &[u8], scratch: &mut Scratches) -> Result<Formatte
         // If sorting moves imports, the file is parsed again.
         let how_to_sort = how.resolved.options.sort_imports.as_deref();
         match how_to_sort.and_then(|how| bun_format::sort_imports::sorted_text(file, how)) {
-            Some(sorted) => with_file(how, &sorted, |after, program, parse_errors| {
-                if how.verifies && !how_to_sort.is_some_and(|it| it.keeps_imports(file, after)) {
-                    return Err(Failure::Changed(
-                        "sorting imports would change what the code does",
-                    ));
-                }
-                print((after, program), parse_errors, how, scratch)
-            }),
+            Some(sorted) => format_sorted(how, file, sorted, scratch),
             None => print((file, program), parse_errors, how, scratch),
         }
+    })
+}
+
+/// Formats the text that sorting the imports of `before` has given.
+#[cold]
+fn format_sorted<'a>(
+    how: &How,
+    before: &'a File<'a>,
+    sorted: Sorted,
+    scratch: &mut Scratches,
+) -> Result<Formatted, Failure> {
+    let with_header_end = sorted.header_end.map(|end| Resolved {
+        options: FormatOptions {
+            header_end: Some(end),
+            ..how.resolved.options.clone()
+        },
+        ..*how.resolved
+    });
+    let how = &How {
+        resolved: with_header_end.as_ref().unwrap_or(how.resolved),
+        ..*how
+    };
+    let how_to_sort = how.resolved.options.sort_imports.as_deref();
+    with_file(how, &sorted.text, |after, program, parse_errors| {
+        if how.verifies && !how_to_sort.is_some_and(|it| it.keeps_imports(before, after)) {
+            return Err(Failure::Changed(
+                "sorting imports would change what the code does",
+            ));
+        }
+        print((after, program), parse_errors, how, scratch)
     })
 }
 

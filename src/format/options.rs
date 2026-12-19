@@ -99,6 +99,10 @@ pub struct FormatOptions {
     pub debug_comments: DebugComments,
     /// The text is from [`crate::settled::Scratch::reduced`].
     pub is_reduced: bool,
+    /// Where the comments that stay above the sorted imports end, if [`crate::sort_imports::sorted_text`] has removed
+    /// the first import of the text it was given. It's an offset in the text that it returned, so options for any
+    /// other text (embedded code, a range of the text) have `None`.
+    pub header_end: Option<u32>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

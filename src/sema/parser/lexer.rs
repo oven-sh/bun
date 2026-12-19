@@ -99,6 +99,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) family: ParserFamily,
     /// `Options::compiles`
     pub(crate) records_literals: bool,
+    /// The expression that is parsed is part of a type, and `bun run` reads a type there. Only literals are recorded.
+    pub(crate) is_in_type: bool,
     /// Records `<!--` positions in `html_opens`. The caller may reparse a text that has one as a script.
     pub(crate) records_html_opens: bool,
     /// While scanning the comments between two tokens: true if a line break was seen since the last comment, or since
@@ -308,6 +310,7 @@ impl<'a> Lexer<'a> {
             decodes_ill_formed_text: false,
             family: ParserFamily::Tsc,
             records_literals: false,
+            is_in_type: false,
             records_html_opens: false,
             html_opens: HtmlOpens::default(),
             private_names: Vec::new(),
@@ -510,21 +513,21 @@ impl<'a> Lexer<'a> {
     /// Records that type arguments of an expression begin at the `<` at `less_than`. What stands between them is recorded
     /// already.
     pub(crate) fn note_type_arguments(&mut self, less_than: u32) {
-        if self.records_literals {
+        if self.records_literals && !self.is_in_type {
             self.insert_literal(less_than, less_than + 1);
         }
     }
 
     /// Records that the type behind an `as` or `satisfies` ends in front of the current token.
     pub(crate) fn note_end_of_type(&mut self) {
-        if self.records_literals {
+        if self.records_literals && !self.is_in_type {
             self.insert_literal(self.start, self.start);
         }
     }
 
     /// Records that the `await` or `yield` at `start` is an operator and not a name.
     pub(crate) fn note_operator(&mut self, start: u32) {
-        if self.records_literals {
+        if self.records_literals && !self.is_in_type {
             self.insert_literal(start, start + b"await".len() as u32);
         }
     }

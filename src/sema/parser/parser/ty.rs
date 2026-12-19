@@ -1416,13 +1416,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.finish_type(TypeNodeKind::Heritage { expr, args }, start)
     }
 
+    /// Parses an expression where `bun run` reads a type. See `Lexer::is_in_type`.
+    #[inline(never)]
+    fn expression_in_type<R>(&mut self, parse: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.lx.is_in_type, true);
+        let expression = parse(self);
+        self.lx.is_in_type = saved;
+        expression
+    }
+
     /// `parseExpressionWithTypeArguments`, for an expression that isn't an entity name. The checker reports it.
     #[cold]
     #[inline(never)]
     fn heritage_expression(&mut self, is_checked: bool) -> TypeNodeId {
         let start = self.pos();
         let saved = self.enter_context(0, ctx::TYPE);
-        let mut expr = self.left_hand_side_expression();
+        let mut expr = self.expression_in_type(Self::left_hand_side_expression);
         self.context = saved;
         let mut args = IdList::EMPTY;
         if expr.idx() + 1 == self.f.exprs.len()
@@ -2420,7 +2429,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             // `parsePropertyOrMethodSignature`
             let name_token = self.token();
-            let (key, name_kind, name_pos) = self.property_name();
+            let (key, name_kind, name_pos) = match name_token {
+                T::OpenBracket => self.expression_in_type(Self::property_name),
+                _ => self.property_name(),
+            };
             let is_default = member.flags.contains(Flags::DEFAULT);
             let mut key = declared_key(key, name_token, is_default);
             // `getDeclarationName`: a private name outside a class declares nothing.

@@ -85,7 +85,7 @@ function noopRestore() {}
 // Points the global http and
 // https agents at the proxy servers configured through the given environment
 // variables, returning a function that restores the previous agents.
-// (The fetch() global dispatcher half is not applicable here.)
+// (Unlike in Node.js, it leaves the global dispatcher of fetch() alone.)
 function setGlobalProxyFromEnv(env = process.env) {
   validateObject(env, "proxyEnv");
   const { parseProxyUrl, redactInvalidProxyUrl } = require("internal/http");

@@ -765,6 +765,8 @@ describe("@types/bun integration test", () => {
         "getHeapSnapshot getHeapStatistics startCpuProfileInternal stopCpuProfileInternal cpuUsageInternal",
       ),
       `Worker.bind.ts: new Worker()${takesEvent}`,
+      // For the `undici` module and the ones that stand for a user of node:http.
+      ...notPublished("fetch.bind.ts: ", "fetchWithoutDispatcher routeOrDispatcher whenUnfollowed"),
       // As `takesEvent`, for the `signal` of a Request.
       "filesystem_router.bind.ts: new FileSystemRouter().match(input: string | Request | Response): MatchedRoute | null: input takes string | Request | Response, not string | Request | Response",
       // globals.d.ts does not declare these.

@@ -1112,6 +1112,15 @@ export const fetchH3Internals = {
   liveCounts: $bindgen("headers_jsc.bind.ts", "h3LiveCounts"),
 };
 
+/** What internal/undici/bun gives to internal/fetch_dispatcher. */
+export const fetchDispatcherInternals = {
+  withRoute: (dispatcher: any, route: () => unknown) => ((dispatcher.$fetchRoute = route), dispatcher),
+  routeOf: (dispatcher: any) => dispatcher.$fetchRoute(),
+  asNativeError: (error: any) => ((error.$nativeFetchError = true), error),
+  fetchWithoutDispatcher: $bindgen("fetch.bind.ts", "fetchWithoutDispatcher"),
+  routeOrDispatcher: $bindgen("fetch.bind.ts", "routeOrDispatcher"),
+};
+
 const proxyFor = $bindgen("proxy_testing.bind.ts", "proxyFor");
 
 export const proxyInternals = {

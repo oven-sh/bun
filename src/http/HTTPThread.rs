@@ -211,6 +211,15 @@ pub struct CompressorState {
     pub(crate) shared_buffer: Vec<u8>,
 }
 
+impl CompressorState {
+    pub(crate) fn new() -> Self {
+        Self {
+            compressor: Default::default(),
+            shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
+        }
+    }
+}
+
 pub(crate) type Queue = UnboundedQueue<Box<AsyncHttp<'static>>>;
 
 #[derive(Clone)]
@@ -274,10 +283,8 @@ impl HttpThread {
     }
 
     pub(crate) fn deflater(&mut self) -> &mut CompressorState {
-        self.lazy_compressor.get_or_insert_with(|| CompressorState {
-            compressor: Default::default(),
-            shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
-        })
+        self.lazy_compressor
+            .get_or_insert_with(CompressorState::new)
     }
 
     /// One-shot lazy init of the default HTTPS context. See

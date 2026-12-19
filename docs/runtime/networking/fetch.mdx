@@ -109,6 +109,41 @@ try {
 }
 ```
 
+### Undici dispatchers
+
+An [undici dispatcher](https://undici.nodejs.org/#/docs/api/Dispatcher) decides how `fetch` sends a request. Pass one as the `dispatcher` option, as in Node.js. Bun still adds the default headers, follows redirects, and decompresses the response.
+
+```ts
+import { Agent, interceptors } from "undici";
+
+const dispatcher = new Agent().compose(interceptors.retry());
+
+const response = await fetch("https://example.com", { dispatcher });
+```
+
+To use a dispatcher for every request, call `setGlobalDispatcher()`. This example mocks a server:
+
+```ts
+import { MockAgent, setGlobalDispatcher } from "undici";
+
+const mock = new MockAgent();
+mock.get("https://example.com").intercept({ path: "/" }).reply(200, "mocked");
+setGlobalDispatcher(mock);
+
+const response = await fetch("https://example.com");
+console.log(await response.text()); // "mocked"
+```
+
+Dispatchers differ from Node.js in these ways:
+
+| Topic             | What Bun does                                                                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Bun's own options | A request with `proxy`, `unix`, `tls`, `protocol`, or `session` skips the dispatcher, unless it is an active `MockAgent`. `session.fetch()` always skips it. |
+| `HTTP_PROXY`      | `fetch` with an `Agent` follows it. An `Agent` that controls its sockets, for example with `connect.lookup`, connects directly.                              |
+| HTTP/2            | An `Agent` needs `allowH2: true`.                                                                                                                            |
+| Connect timeout   | A timeout of 10 seconds or more might cover only the TLS handshake.                                                                                          |
+| `bun test`        | The global dispatcher stays for the next test file, even after `close()`. Restore it in `afterAll()`, or run with `--isolate`.                               |
+
 ### Custom headers
 
 To set custom headers, pass an object with the `headers` property set to an object.

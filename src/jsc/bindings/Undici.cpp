@@ -1,65 +1,36 @@
-#include "Algo/Tuple.h"
 #include "root.h"
 
-#include "GeneratedDOMURL.h"
-#include "GeneratedEvent.h"
-#include "GeneratedEventTarget.h"
-#include "JSDOMGlobalObjectInlines.h"
 #include "ZigGlobalObject.h"
-
-#include "GeneratedResponse.h"
-#include "GeneratedFetchHeaders.h"
-#include "GeneratedFormData.h"
-#include "JavaScriptCore/ObjectConstructor.h"
-
-#include "helpers.h"
-#include "BunClientData.h"
-
-#include "JavaScriptCore/AggregateError.h"
-#include "JavaScriptCore/JSFunction.h"
-#include "JSDOMFile.h"
-#include "GeneratedWebSocket.h"
-#include "GeneratedMessagePort.h"
-#include <tuple>
+#include "Undici.h"
+#include "WebCoreJSBuiltins.h"
+#include <JavaScriptCore/AOTBuiltinModules.h>
 
 namespace Bun {
 
 using namespace JSC;
-using namespace WebCore;
 
-// Ensure overriding globals doesn't impact usages.
-JSC::JSValue createUndiciInternalBinding(Zig::GlobalObject* globalObject)
+// Every copy of undici takes its default dispatcher from these two symbols, and stores one of its own where it finds none.
+bool getOwnSymbolSlot(Zig::GlobalObject* globalObject, JSGlobalObject* lexicalGlobalObject, PropertyName propertyName, PropertySlot& slot)
 {
-    auto& vm = JSC::getVM(globalObject);
+    if (GlobalScope::getOwnPropertySlot(globalObject, lexicalGlobalObject, propertyName, slot))
+        return true;
+    auto* symbol = static_cast<WTF::SymbolImpl*>(propertyName.uid());
+    if (!symbol->symbolRegistry() || !(WTF::equal(symbol, "undici.globalDispatcher.1"_s) || WTF::equal(symbol, "undici.globalDispatcher.2"_s)))
+        return false;
+    // Not for defineProperty() or an assignment, which bring their own.
+    if (slot.internalMethodType() != PropertySlot::InternalMethodType::Get && slot.internalMethodType() != PropertySlot::InternalMethodType::HasProperty)
+        return false;
+    if (!globalObject->isStructureExtensible())
+        return false;
+
+    auto& vm = getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-
-    auto fields = std::make_tuple(
-        Bun::Bindgen::constructorForClass<Bun::Bindgen::Generated::JSResponse>(globalObject),
-        Bun::Bindgen::constructorForClass<Bun::Bindgen::Generated::JSRequest>(globalObject),
-        Bun::Bindgen::Generated::JSHeaders::getConstructor(vm, globalObject),
-        Bun::Bindgen::Generated::JSFormData::getConstructor(vm, globalObject),
-        globalObject->JSDOMFileConstructor(),
-        Bun::Bindgen::Generated::JSURL::getConstructor(vm, globalObject),
-        Bindgen::Generated::JSAbortSignal::getConstructor(vm, globalObject),
-        Bun::Bindgen::Generated::JSURLSearchParams::getConstructor(vm, globalObject),
-        Bindgen::Generated::JSWebSocket::getConstructor(vm, globalObject),
-        Bindgen::Generated::JSCloseEvent::getConstructor(vm, globalObject),
-        Bindgen::Generated::JSErrorEvent::getConstructor(vm, globalObject),
-        Bindgen::Generated::JSMessageEvent::getConstructor(vm, globalObject));
-
-    auto* obj = constructEmptyObject(globalObject, globalObject->objectPrototype(),
-        std::tuple_size_v<decltype(fields)>);
-
-    bool hasException = false;
-    Bun::Algo::Tuple::forEachIndexed(std::move(fields), [&](std::size_t index, auto&& field) {
-        if (hasException)
-            return;
-        obj->putDirectIndex(globalObject, index, field);
-        hasException = !!scope.exception();
-    });
-    RETURN_IF_EXCEPTION(scope, {});
-
-    return obj;
+    auto* getDefault = JSFunction::create(vm, globalObject, WebCore::globalDispatcherGetDefaultCodeGenerator(vm), globalObject);
+    JSValue dispatcher = AOT::isFunctionDisallowed(getDefault) ? jsUndefined() : call(globalObject, getDefault, getCallData(getDefault), jsUndefined(), ArgList());
+    RETURN_IF_EXCEPTION(scope, false);
+    if (globalObject->isStructureExtensible() && !globalObject->getDirect(vm, propertyName))
+        globalObject->putDirect(vm, propertyName, dispatcher, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    RELEASE_AND_RETURN(scope, GlobalScope::getOwnPropertySlot(globalObject, lexicalGlobalObject, propertyName, slot));
 }
 
 }

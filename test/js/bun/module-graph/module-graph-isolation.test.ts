@@ -1331,6 +1331,7 @@ const dir = String(
       import { promisify } from "node:util";
       import { Worker as ThreadWorker } from "node:worker_threads";
       import { pipeline } from "node:stream/promises";
+      import * as undici from "undici";
       export const open = {
         interval(state) {
           const interval = setInterval(() => state.ticks++, 1);
@@ -1535,6 +1536,16 @@ const dir = String(
           const request = http.get({ host: "127.0.0.1", port: hostPort, path: "/hang?tag=" + state.tag, agent: new http.Agent() });
           request.on("error", () => {});
           state.close = () => request.destroy();
+        },
+        undiciAgent(state, hostPort) {
+          const agent = new undici.Agent();
+          agent.request({ origin: "http://127.0.0.1:" + hostPort, path: "/hang?tag=" + state.tag, method: "GET" }).catch(() => {});
+          state.close = () => agent.destroy();
+        },
+        undiciPool(state, hostPort) {
+          const pool = new undici.Pool("http://127.0.0.1:" + hostPort);
+          pool.request({ path: "/hang?tag=" + state.tag, method: "GET" }).catch(() => {});
+          state.close = () => pool.destroy();
         },
         watchFile(state) {
           fs.watchFile(state.file, { interval: 1 }, () => state.ticks++);
@@ -2379,6 +2390,8 @@ const kinds: Record<string, Kind> = {
   http2Server: { alive: servesTagOverHttp2 },
   dgram: { alive: countsDatagrams },
   httpRequest: { args: () => [hostHttp.port], alive: async state => connected.has("http:" + state.tag) },
+  undiciAgent: { args: () => [hostHttp.port], alive: async state => connected.has("http:" + state.tag) },
+  undiciPool: { args: () => [hostHttp.port], alive: async state => connected.has("http:" + state.tag) },
   watchFile: { alive: state => ticks(state, () => writeFileSync(state.file, String(Math.random()))) },
 };
 
@@ -4184,7 +4197,7 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
     // Watchers are owned; everything else of fs is a job.
     fs: owned("watch", "watchFile"),
     "fs/promises": job("fs.promises."),
-    undici: owned("fetchInFlight"),
+    undici: owned("fetchInFlight", "undiciAgent", "undiciPool"),
     ws: owned("webSocket"),
     // dns.lookup is a job; a Resolver's queries have a test of their own.
     dns: job("dns.lookup"),

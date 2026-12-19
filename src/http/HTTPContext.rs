@@ -430,6 +430,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         match body(&mut request) {
             Continue(()) => {
                 debug_assert!(!socket.is_closed());
+                request.follow_phase(&socket);
                 request.trace_request_stage();
                 Self::put_request(slot, request);
             }
@@ -1472,6 +1473,10 @@ impl<const SSL: bool> Handler<SSL> {
 
     fn on_writable(socket: HTTPSocket<SSL>) {
         let tagged = HTTPContext::<SSL>::enter_client(socket, |client| {
+            // A tunnel has more to send than the stage of the request says.
+            if let Some((crate::Phase::Head, _)) = client.armed.get() {
+                client.set_timeout(&socket);
+            }
             client.on_writable::<false, SSL>(socket, None)
         });
         let Some(tagged) = tagged else { return };

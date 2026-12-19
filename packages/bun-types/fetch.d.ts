@@ -61,7 +61,13 @@ declare module "bun" {
     type LibOrFallbackResponse = LibDomIsLoaded extends true ? {} : FallbackResponse;
     type LibOrFallbackResponseInit = LibDomIsLoaded extends true ? {} : import("undici-types").ResponseInit;
     type LibOrFallbackRequestInit = LibDomIsLoaded extends true
-      ? {}
+      ? {
+          /**
+           * An undici dispatcher, which decides how to send the request. It has no effect with `proxy`, `unix`,
+           * `tls`, `protocol` or `session`, unless it is an active `MockAgent`.
+           */
+          dispatcher?: { dispatch(options: any, handler: any): unknown } | undefined;
+        }
       : Omit<import("undici-types").RequestInit, "body" | "headers"> & {
           body?: Bun.BodyInit | null | undefined;
           headers?: Bun.HeadersInit | undefined;

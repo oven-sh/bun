@@ -1468,6 +1468,7 @@ interface $BunModules {
   "internal/dgram": $ModuleValue<typeof import("./internal/dgram")>;
   "internal/dns": $ModuleValue<typeof import("./internal/dns")>;
   "internal/errors": $ModuleValue<typeof import("./internal/errors")>;
+  "internal/fetch_dispatcher": $ModuleValue<typeof import("./internal/fetch_dispatcher")>;
   "internal/fifo": $ModuleValue<typeof import("./internal/fifo")>;
   "internal/fixed_queue": $ModuleValue<typeof import("./internal/fixed_queue")>;
   "internal/freelist": $ModuleValue<typeof import("./internal/freelist")>;
@@ -1568,6 +1569,9 @@ interface $BunModules {
   "internal/trace_event_recorder": $ModuleValue<typeof import("./internal/trace_event_recorder")>;
   "internal/trace_events": $ModuleValue<typeof import("./internal/trace_events")>;
   "internal/tty": $ModuleValue<typeof import("./internal/tty")>;
+  "internal/undici/body_readable": $ModuleValue<typeof import("./internal/undici/body_readable")>;
+  "internal/undici/bun": $ModuleValue<typeof import("./internal/undici/bun")>;
+  "internal/undici/upstream": $ModuleValue<typeof import("./internal/undici/upstream")>;
   "internal/undici_channels": $ModuleValue<typeof import("./internal/undici_channels")>;
   "internal/url": $ModuleValue<typeof import("./internal/url")>;
   "internal/util/colors": $ModuleValue<typeof import("./internal/util/colors")>;
@@ -2080,6 +2084,21 @@ interface AddEventListenerOptions {
   once?: boolean;
   passive?: boolean;
   signal?: AbortSignal;
+}
+
+// src/runtime/webcore/fetch/FetchTasklet.bind.ts
+declare namespace $Bindgen {
+  interface FetchDispatch {
+    head(status: number, statusText: string, fields: any[]): void;
+    /** Whether there is room for more. `undefined`: nobody wants the rest. */
+    data(chunk: unknown): boolean | undefined;
+    end(): void;
+    fail(message: string | undefined, cause: unknown, code: unknown): void;
+    toFields(headers: unknown): any[];
+    toBytes(chunk: unknown): Uint8Array;
+    toStream(file: Blob): ReadableStream;
+    toText(chunk: Uint8Array): string;
+  }
 }
 
 // src/runtime/node/node_fs_watcher.bind.ts, node_fs_stat_watcher.bind.ts

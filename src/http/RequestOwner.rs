@@ -2,7 +2,7 @@ use bun_ptr::{Unique, UniqueMut};
 
 use crate::{AsyncHTTP, FinishedRequest, HTTPClient, HTTPClientResult};
 
-/// Receives the results of a request, on the HTTP thread.
+/// Receives the results of a request, on the thread that carries it.
 pub trait RequestOwner: Send + 'static {
     fn on_progress(self: UniqueMut<'_, Self>, result: HTTPClientResult<'_>);
     fn on_finish(self: Unique<Self>, request: FinishedRequest, result: HTTPClientResult<'_>);

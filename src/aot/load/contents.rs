@@ -131,6 +131,7 @@ pub(crate) struct ProgramContents {
     pub loads_by_unknown_path: bool,
     pub loads_code_on_disk_by_unknown_path: bool,
     pub embeds_addon_as_file: bool,
+    pub names_global_dispatcher: bool,
     pub worker_constructor: WorkerConstructorUse,
     pub starts_worker_out_of_sight: bool,
     pub run: RunContents,
@@ -575,6 +576,19 @@ fn list_replaced_builtins(
     places.finish(given)
 }
 
+fn names_global_dispatcher(files: &Files<'_>) -> bool {
+    let texts = [b"undici.globalDispatcher.1", b"undici.globalDispatcher.2"];
+    texts.iter().any(|&text| {
+        files.atoms.lookup(text).is_some_and(|text| {
+            let mut compiled = files.compiled_files().iter();
+            compiled.any(|&file| {
+                let mut exprs = files.hir(file).exprs.iter();
+                exprs.any(|it| matches!(it.kind, ExprKind::String(written) if written == text))
+            })
+        })
+    })
+}
+
 fn embeds_addon_as_file(files: &Files<'_>) -> bool {
     files.compiled_files().iter().any(|&file| {
         let asked_for = files
@@ -763,6 +777,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
             .loads_by_unknown
             .contains(LoadsByUnknown::PATH_OF_CODE_ON_DISK),
         embeds_addon_as_file: embeds_addon_as_file(files),
+        names_global_dispatcher: names_global_dispatcher(files),
         worker_constructor: all.worker_constructor,
         starts_worker_out_of_sight: all.starts_worker_out_of_sight,
         run,

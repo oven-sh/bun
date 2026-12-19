@@ -519,8 +519,8 @@ fn run_on_end(vm: &VirtualMachine, plugin: &Plugin, request: Finish) -> JsResult
     let global = vm.global();
     let Finish { log, mut outcome } = request;
     let result = {
-        let outputs = outputs_of(&mut outcome);
-        build_output_for_cli(global, log, outputs.as_deref())?
+        let mut outputs = outputs_of(&mut outcome);
+        build_output_for_cli(global, log, outputs.as_deref_mut())?
     };
     let built = matches!(outcome, BuildOutcome::Built { .. });
     let logs = result.get(global, "logs")?.unwrap_or(JSValue::UNDEFINED);

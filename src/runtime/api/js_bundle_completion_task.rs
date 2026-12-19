@@ -389,7 +389,7 @@ impl JSBundleCompletionTask {
     ) -> jsc::JsResult<()> {
         let throw_on_error = self.config.throw_on_error;
 
-        let build_result = match build_output_for_cli(global_this, &self.log, None) {
+        let build_result = match build_output_to_js(global_this, &self.log, None) {
             Ok(v) => v,
             Err(e) => return promise.reject(global_this, Err(e)),
         };
@@ -890,16 +890,16 @@ fn build_output_to_js(
     Ok(build_output)
 }
 
-/// The BuildOutput of a build that keeps its output files, as `bun build` and `bun compile` do. `None`: it failed.
+/// The BuildOutput of `bun build` and `bun compile`, whose files are at their `dest_path`. `None`: the build failed.
 pub(crate) fn build_output_for_cli(
     global: &JSGlobalObject,
     log: &bun_ast::Log,
-    output_files: Option<&[OutputFile]>,
+    output_files: Option<&mut [OutputFile]>,
 ) -> jsc::JsResult<JSValue> {
     let outputs = output_files.map(|output_files| {
         outputs_to_js(global, OutputsOrder::of(output_files, false), |i| {
-            let output_file = &output_files[i];
-            output_file.to_js_copy(Some(&output_file.dest_path), global)
+            let path = core::mem::take(&mut output_files[i].dest_path);
+            output_files[i].to_js(Some(&path), global)
         })
     });
     build_output_to_js(global, log, outputs.transpose()?)

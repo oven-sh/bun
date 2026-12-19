@@ -262,3 +262,11 @@ if (!isASAN)
     ["--without", "closed"],
     "Z_MEM_ERROR 67108864\n",
   );
+if (!isASAN)
+  check(
+    "a pattern fills a buffer of more than 1 GB",
+    `import { readFileSync } from "node:fs";
+    const bytes = Buffer.alloc(2 ** 30 + 3 + readFileSync("/dev/null").length, "ab");
+    console.log(bytes.toString("latin1", 2 ** 30 - 2));`,
+    [],
+  );

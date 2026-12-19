@@ -237,7 +237,7 @@ function repeatInto(bytes, value, a, b, c) {
       : "";
   const [start, count] = [numberOnly(from) | 0, (numberOnly(to) - numberOnly(from)) | 0];
   if (part && count > 0) $c_bytes_write(bytes, start, part.slice(0, count));
-  for (let done = part.length; part && done < count; done = (2 * done) | 0)
+  for (let done = part.length; part && done < count; done = (2 * done) >>> 0)
     $c_bytes_move(bytes, (start + done) | 0, bytes, start, (start + $min(done, count - done)) | 0);
   return !!part;
 }

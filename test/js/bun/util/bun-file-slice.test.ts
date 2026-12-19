@@ -102,6 +102,38 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
   });
 });
 
+describe("a kept slice from the end of a file that was shorter than it gets what is written later", () => {
+  const reads: Record<string, (tail: Blob, target: string) => Promise<string>> = {
+    "text()": tail => tail.text(),
+    "stream()": tail => Bun.readableStreamToText(tail.stream()),
+    "Bun.write()": async (tail, target) => {
+      await Bun.write(target, tail);
+      return readFileSync(target, "utf8");
+    },
+    "the stdin of a child": async tail => {
+      const cmd = [bunExe(), "-e", "process.stdin.pipe(process.stdout)"];
+      await using proc = Bun.spawn({ cmd, env: bunEnv, stdin: tail, stdout: "pipe", stderr: "inherit" });
+      return await proc.stdout.text();
+    },
+  };
+  describe.each([
+    ["empty", ""],
+    ["9 bytes long", "starting\n"],
+  ])("a file that was %s", (_, start) => {
+    it.each(Object.entries(reads))("%s", async (_, read) => {
+      using dir = tempDir("bun-file-tail", { log: start });
+      const path = join(String(dir), "log");
+      const tail = Bun.file(path).slice(-20);
+      let log = start;
+      for (const line of ["line 1 of the log\n", "line 2 of the log\n", "line 3 of the log\n"]) {
+        appendFileSync(path, line);
+        log += line;
+        expect(await read(tail, path + ".copy")).toBe(log);
+      }
+    });
+  });
+});
+
 describe("a whole Bun.file() is read as it is now, whatever its size was before", () => {
   const whole: Record<string, (file: Blob) => Promise<string>> = {
     "text()": file => file.text(),

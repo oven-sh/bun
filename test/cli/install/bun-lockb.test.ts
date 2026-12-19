@@ -713,7 +713,7 @@ it.each([
     "package.json": JSON.stringify({ name: "p", dependencies: { library: "file:./library" }, ...fields(string) }),
     "library/package.json": JSON.stringify({ name: "library", version: "1.0.0" }),
     "repeated.patch": "unused",
-    "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+    "bunfig.toml": "[install]\nsaveTextLockfile = false\nallowUnusedPatches = true\n",
   });
   expect(await run(String(dir), "install")).toMatchObject({ exitCode: 0 });
   const lockb = readFileSync(join(String(dir), "bun.lockb"), "latin1");

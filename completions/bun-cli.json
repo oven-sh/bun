@@ -368,6 +368,13 @@
           "multiple": false
         },
         {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "force",
           "shortName": "f",
           "description": "Always request the latest versions from the registry & reinstall all dependencies",
@@ -737,6 +744,13 @@
         {
           "name": "frozen-lockfile",
           "description": "Disallow changes to lockfile",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -1126,6 +1140,13 @@
           "multiple": false
         },
         {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "force",
           "shortName": "f",
           "description": "Always request the latest versions from the registry & reinstall all dependencies",
@@ -1438,6 +1459,13 @@
         {
           "name": "frozen-lockfile",
           "description": "Disallow changes to lockfile",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -1930,6 +1958,13 @@
           "multiple": false
         },
         {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "force",
           "shortName": "f",
           "description": "Always request the latest versions from the registry & reinstall all dependencies",
@@ -2334,6 +2369,13 @@
           "multiple": false
         },
         {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "force",
           "shortName": "f",
           "description": "Always request the latest versions from the registry & reinstall all dependencies",
@@ -2663,6 +2705,13 @@
           "multiple": false
         },
         {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "force",
           "shortName": "f",
           "description": "Always request the latest versions from the registry & reinstall all dependencies",
@@ -2968,6 +3017,13 @@
           "multiple": false
         },
         {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "force",
           "shortName": "f",
           "description": "Always request the latest versions from the registry & reinstall all dependencies",
@@ -3261,6 +3317,13 @@
         {
           "name": "frozen-lockfile",
           "description": "Disallow changes to lockfile",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -3636,6 +3699,13 @@
         {
           "name": "frozen-lockfile",
           "description": "Disallow changes to lockfile",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4137,6 +4207,13 @@
         {
           "name": "frozen-lockfile",
           "description": "Disallow changes to lockfile",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-unused-patches",
+          "description": "Warn instead of failing when a patchedDependencies entry matches no package",
           "hasValue": false,
           "required": false,
           "multiple": false

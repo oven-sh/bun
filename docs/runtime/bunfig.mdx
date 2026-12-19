@@ -974,6 +974,17 @@ The maximum number of concurrent lifecycle scripts to run at once. Defaults to t
 concurrentScripts = 5
 ```
 
+### `install.allowUnusedPatches`
+
+Whether a `"patchedDependencies"` entry that matches no package in the lockfile is a warning instead of an error. Default `false`. Equivalent to the `--allow-unused-patches` flag.
+
+Use it in a pruned workspace checkout that keeps patches for packages it does not install. A missing patch file, or a patch that does not apply, still fails the install. See [Unused patches](/pm/cli/patch#unused-patches).
+
+```toml title="bunfig.toml" icon="settings"
+[install]
+allowUnusedPatches = false
+```
+
 ### `install.saveTextLockfile`
 
 If `false`, `bun install` generates a binary `bun.lockb` instead of a text-based `bun.lock` file when no lockfile is present.

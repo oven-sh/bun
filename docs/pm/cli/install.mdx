@@ -185,6 +185,8 @@ Bun doesn't turn on `--frozen-lockfile` in CI by itself. Pass the flag or use `b
 | A workspace in `bun.lock` has no `package.json` on disk, as after `turbo prune` | Skips that workspace with a `note:`, and fails if another workspace depends on it                                                                      |
 | A `file:` folder's dependencies changed                                         | Prints a warning and installs what's locked                                                                                                            |
 
+An entry in `"patchedDependencies"` that matches no package in the lockfile fails the install, frozen or not. See [Unused patches](/pm/cli/patch#unused-patches).
+
 ### Offline installs
 
 With a warm cache, `bun install` can run without the network:

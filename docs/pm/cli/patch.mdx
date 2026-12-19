@@ -82,6 +82,18 @@ When the package has no changes left, Bun removes it from `"patchedDependencies"
 
 You can also delete the entry from `"patchedDependencies"` and the patch file yourself, then run `bun install`.
 
+#### Unused patches
+
+`bun install` fails when an entry in `"patchedDependencies"` matches no package in the lockfile, such as a patch for a version you have since updated past or for a dependency you removed. The error names the entry and the version installed now. Delete the entry, or patch the installed version with `bun patch <pkg>`.
+
+A pruned workspace checkout can keep patches for packages it does not install. To print a warning instead of failing, pass `--allow-unused-patches` or set [`install.allowUnusedPatches`](/runtime/bunfig#install-allowunusedpatches):
+
+```bash terminal icon="terminal"
+bun install --allow-unused-patches
+```
+
+A missing patch file, or a patch that does not apply, still fails the install.
+
 #### A missing patch file
 
 `bun install` and `bun patch <pkg>` fail when a file in `"patchedDependencies"` does not exist, and leave `node_modules` alone. While the patched package is still in `node_modules`, `bun patch --commit <pkg>` writes the file again. To start over, delete the entry from `"patchedDependencies"` and run `bun install`.

@@ -227,6 +227,7 @@ snapshots:
         }),
         "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
         "dep.patch": "diff --git a/index.js b/index.js\n",
+        "bunfig.toml": "[install]\nallowUnusedPatches = true\n",
         [name]: foreign,
       });
       await using proc = spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env: bunEnv, stderr: "pipe" });

@@ -1022,7 +1022,8 @@ impl<'a> JsLatin1<'a> {
         self.string
     }
 
-    /// The characters `start..end`, shared with this string and not copied. All of them are this string.
+    /// The characters `start..end`. All of them are this string. Fewer are shared with this string and not copied, or are
+    /// a copy where a view would keep a long string alive for a few characters (`JSC::JSRopeString::shouldMakeSubstringRope`).
     #[inline(always)]
     pub fn substring(&self, heap: &JsHeap<'a>, start: usize, end: usize) -> JsLocal<'a, JSString> {
         assert!(start <= end && end <= self.text.characters.len());

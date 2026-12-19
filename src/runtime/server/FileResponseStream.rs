@@ -428,6 +428,12 @@ impl FileResponseStream {
                     self.start_reader(FileType::File, Some(sf.offset), Some(sf.remain));
                     return true;
                 }
+                // The client left. Closing the socket runs `on_aborted`.
+                sys::E::EPIPE | sys::E::ECONNRESET | sys::E::ETIMEDOUT => {
+                    self.resp.get().force_close();
+                    self.fail();
+                    return false;
+                }
                 _ => {
                     self.fail();
                     return false;

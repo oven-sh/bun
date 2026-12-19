@@ -182,6 +182,7 @@ function setupWorkerStdio(stdio) {
   // writes the fd directly, so rebind it to the port-backed streams.
   const { Console } = require("node:console");
   const namespace: any = new Console(stdoutStream, stderrStream);
+  namespace.Console = Console;
   if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
     // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.
     for (const key of Object.getOwnPropertySymbols(Console.prototype)) {

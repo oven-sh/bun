@@ -47,6 +47,7 @@
 #include <atomic>
 #include "wtf/LazyRef.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include "BunStaticTierLikeness.h"
 #include "BunString.h"
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
@@ -1029,6 +1030,10 @@ private:
             JSC::JSValue value;
             if (name.isNull()) {
                 value = target->getDirectIndex(globalObject, index);
+                RETURN_IF_EXCEPTION(scope, {});
+                // An object of the static tier has to be asked whether it has the index.
+                if (value.isUndefined() && target->type() == ProxyObjectType && Bun__StaticTier__isWrapper(JSValue::encode(target)) && !target->hasOwnProperty(globalObject, index))
+                    value = {};
             } else {
                 PropertySlot slot(target, PropertySlot::InternalMethodType::GetOwnProperty);
                 if (target->methodTable()->getOwnPropertySlot(target, globalObject, name, slot) && !scope.exception()) {

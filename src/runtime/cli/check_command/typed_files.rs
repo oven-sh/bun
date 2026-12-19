@@ -217,6 +217,29 @@ pub(crate) fn warn_unless_package_states(
     );
 }
 
+// Every program that loads a typed file has Bun's types, its own or the compiler's. The compiler's decide here, so that what
+// the builder has installed does not.
+fn view_of_installing_program(options: &mut CompilerOptions, carried_root: Option<&[u8]>) {
+    let text = |value: &[u8]| Json::String(value.to_vec());
+    let mut view = vec![(b"types".to_vec(), Json::Array(vec![text(b"bun")]))];
+    if !options.iter().any(|option| option.0 == b"lib") {
+        view.push((b"lib".to_vec(), Json::Array(vec![text(b"esnext")])));
+    }
+    if let Some(root) = carried_root {
+        let module = Json::Array(vec![text(&[root, b"/bun/index.d.ts"].concat())]);
+        view.push((b"typeRoots".to_vec(), Json::Array(vec![text(root)])));
+        view.push((
+            b"paths".to_vec(),
+            Json::Object(vec![(b"bun".to_vec(), module)]),
+        ));
+    }
+    config::merge_compiler_options(options, view, &[]);
+}
+
+fn bun_types_of_compiler() -> Option<(&'static [u8], Texts)> {
+    Some(bun_aot::load::carried_bun_types())
+}
+
 pub(crate) fn typed_files_for_build(
     asked: &TypedFilesRequest<'_>,
     log: &bun_ast::Log,
@@ -257,8 +280,8 @@ pub(crate) fn typed_files_for_build(
         .concat(),
         b"/// <reference lib=\"esnext\" />\n".to_vec(),
     )];
-    // The typed files are judged as a project that installs the package judges them: without the sources, under what the
-    // package.json says of them. What the application's own tsconfig.json asks for does not count.
+    // The typed files are judged as a project that installs the package judges them: without the sources, with Bun's types,
+    // under what the package.json says of them. The `types` that the sources' own tsconfig.json asks for do not count.
     let outdir_without_slash = outdir.strip_suffix(b"/").unwrap_or(outdir);
     let typed_names = paths.iter().filter_map(|(path, _)| {
         let typed = typed_path_beside(path)?;
@@ -268,6 +291,15 @@ pub(crate) fn typed_files_for_build(
     let compiler_options = options_of_sources(cwd, tsconfig);
     let mut all_options = default_options_of_aot_package();
     config::merge_compiler_options(&mut all_options, compiler_options.clone(), &[]);
+    // With `Throw` the trim table doesn't keep the compiler for `Bun.build({ dts: true })`.
+    let carried = bun_removable_features::call_removable_or!(
+        AotCompiler,
+        Throw,
+        { None },
+        bun_types_of_compiler
+    );
+    view_of_installing_program(&mut all_options, carried.as_ref().map(|found| found.0));
+    let carried = carried.map_or(Vec::new(), |found| found.1);
     let mut config_text = Vec::new();
     Json::Object(vec![
         (b"compilerOptions".to_vec(), Json::Object(all_options)),
@@ -295,8 +327,10 @@ pub(crate) fn typed_files_for_build(
             let texts = typed.iter().chain(declarations).chain(libs);
             let texts = texts.chain(&without_sources);
             let mut texts = texts.map(|file| (to_native(&file.0), &file.1[..]));
+            let mut already_read = already_read(cwd, &mut texts);
+            already_read.extend(carried.iter().cloned());
             let provided = Provided {
-                already_read: already_read(cwd, &mut texts),
+                already_read,
                 ..Default::default()
             };
             let provided = with_pages(cwd, provided);
@@ -377,6 +411,9 @@ pub(crate) fn typed_files_for_build(
         &found.declarations_while_checked,
         &newest_lib,
     );
+    if !report.has_bun_types_installed {
+        return warn(format_args!("they could not be type checked"));
+    }
     if let Some(first) = first_error(&report) {
         let path = bundler_path(&first.path);
         let separator = std::path::MAIN_SEPARATOR_STR.as_bytes();

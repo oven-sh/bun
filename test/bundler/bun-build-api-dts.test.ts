@@ -103,6 +103,42 @@ export { join };
     expect(await declarations.text()).toContain(`    export { a };\n    var _a: number;\n    export { _a as b };\n`);
   });
 
+  test.each(["out", undefined])(
+    "outdir %p: the bundle with its types kept is type checked with Bun's types",
+    async outdir => {
+      using dir = tempDir("build-api-dts-bun-types", {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: ["node"] } }),
+        "node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+        "node_modules/@types/node/index.d.ts": `declare namespace NodeJS {
+  interface Timeout {
+    unref(): this;
+  }
+}
+declare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;
+`,
+        "src/index.ts": `export function startTimer() {
+  const timer = setTimeout(() => {}, 1000);
+  timer.unref();
+}
+`,
+      });
+      const root = String(dir);
+      const built = await Bun.build({
+        entrypoints: [join(root, "src/index.ts")],
+        outdir: outdir && join(root, outdir),
+        tsconfig: join(root, "tsconfig.json"),
+        target: "node",
+        dts: true,
+      });
+      expect(built.logs).toEqual([]);
+      expect(built.outputs.map(output => [basename(output.path), output.kind]).sort()).toEqual([
+        ["index.aot.ts", "aot-source"],
+        ["index.d.ts", "declaration"],
+        ["index.js", "entry-point"],
+      ]);
+    },
+  );
+
   test("a source map that was asked for is kept", async () => {
     using dir = tempDir("build-api-dts-sourcemap", project);
     const root = String(dir);

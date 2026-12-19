@@ -150,6 +150,70 @@ describe.concurrent("bun build --dts", () => {
     expect(readdirSync(join(String(dir), "out"))).toContain("index.aot.ts");
   });
 
+  // What a package has installed whose sources are written for Node.js, in small.
+  const typesOfNode = {
+    "node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+    "node_modules/@types/node/index.d.ts": `declare namespace NodeJS {
+  interface Timeout {
+    unref(): this;
+  }
+}
+declare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;
+`,
+  };
+  const startTimer = `export function startTimer() {
+  const timer = setTimeout(() => {}, 1000);
+  timer.unref();
+}
+`;
+
+  test.each<[string, Record<string, string>, object, object | undefined]>([
+    [
+      "a timer of Node.js under the default lib",
+      { ...typesOfNode, "src/index.ts": startTimer },
+      { module: "NodeNext", strict: true, target: "ES2022", types: ["node"] },
+      undefined,
+    ],
+    [
+      "a timer of Node.js under a lib with the DOM",
+      { ...typesOfNode, "src/index.ts": startTimer },
+      { strict: true, lib: ["ES2022", "DOM"], types: ["node"] },
+      { strict: true, lib: ["es2022", "dom"] },
+    ],
+    [
+      "import.meta.dir under a lib without the DOM",
+      {
+        "src/bun.d.ts": `interface ImportMeta {\n  readonly dir: string;\n}\n`,
+        "src/index.ts": `export const here: string = import.meta.dir;\n`,
+      },
+      { strict: true, lib: ["ESNext"], types: [] },
+      { strict: true, lib: ["esnext"] },
+    ],
+  ])("the .aot.ts files are type checked with Bun's types: %s", async (_, files, compilerOptions, stated) => {
+    using dir = tempDir("build-dts-bun-types", {
+      ...files,
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "package.json": JSON.stringify({ name: "timers", version: "1.0.0", compilerOptions: stated }),
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--target=node");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["index.aot.ts", "index.d.ts", "index.js"]);
+  });
+
+  test("a timer that is used as the DOM types it is left out of the .aot.ts files", async () => {
+    using dir = tempDir("build-dts-timer-of-dom", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: [] } }),
+      "package.json": JSON.stringify({ name: "timers", version: "1.0.0" }),
+      "src/index.ts": `export const id: number = setTimeout(() => {}, 1000);\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect(built.stderr).toMatch(
+      /^warn: the \.aot\.ts files that --aot compiles a package from are left out: they have type errors, the first at index\.aot\.ts:\d+:\d+: TS2322: Type 'Timeout' is not assignable to type 'number'\.\n$/,
+    );
+    expect(built.exitCode).toBe(0);
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["index.d.ts", "index.js"]);
+  });
+
   test("--no-bundle: an entry point that is data gets no declaration file", async () => {
     using dir = tempDir("build-dts-no-bundle-data", { "a.json": `{ "a": 1 }`, "b.yaml": `a: 1` });
     const built = await bun(String(dir), "build", "a.json", "b.yaml", "--outdir", "out", "--dts", "--no-bundle");

@@ -146,6 +146,48 @@ export function area(shape: Shape): Sizes.Size {
     expect(await compile(String(dir))).toEqual(USED);
   });
 
+  test("the build and a program that installs the package agree on what a timer is", async () => {
+    using dir = tempDir("aot-library-typed-file-timer", {
+      ...library,
+      "library/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "esnext",
+          moduleResolution: "bundler",
+          target: "esnext",
+          types: ["node"],
+        },
+      }),
+      "library/node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+      "library/node_modules/@types/node/index.d.ts": `declare namespace NodeJS {
+  interface Timeout {
+    unref(): this;
+  }
+}
+declare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;
+`,
+      "library/src/version.ts": `const timer = setTimeout(() => {}, 1000);
+timer.unref();
+export const version: string = "1.2.3";
+`,
+    });
+    const app = join(String(dir), "app");
+    await install(String(dir));
+    expect(await compile(String(dir))).toEqual(USED);
+    const check = () => spawned([bunExe(), "check", "--aot", "--all", "./app.ts"], app, env);
+    expect(await check()).toMatchObject({ exitCode: 0 });
+    // The build leaves out a file with this text: test/bundler/bun-build-dts.test.ts.
+    writeFileSync(
+      join(app, "node_modules/shapes/version.aot.ts"),
+      `const id: number = setTimeout(() => {}, 1000);\nexport const version: string = String(id);\n`,
+    );
+    const reported = await check();
+    expect(reported.stdout).toContain(
+      "version.aot.ts(1,7): error TS2322: Type 'Timeout' is not assignable to type 'number'.",
+    );
+    expect(reported.exitCode).toBe(1);
+  });
+
   test("does not read index.js, so a change to it reaches plain Bun alone", async () => {
     using dir = tempDir("aot-library-typed-file-patched", library);
     await install(String(dir));

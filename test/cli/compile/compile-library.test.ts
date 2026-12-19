@@ -2788,6 +2788,34 @@ describe.concurrent("the .aot.ts file that bun build --library writes", () => {
     expect(filesIn(join(String(dir), "packages/links/dist"))).toContain("index.aot.ts");
   });
 
+  test("a timer of Node.js is type checked with Bun's types, which the package.json does not name", async () => {
+    using dir = tempDir("library-typed-file-timer", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { module: "NodeNext", strict: true, target: "ES2022", types: ["node"] },
+      }),
+      "package.json": JSON.stringify({ name: "timers", version: "1.0.0" }),
+      "node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+      "node_modules/@types/node/index.d.ts": `declare namespace NodeJS {
+  interface Timeout {
+    unref(): this;
+  }
+}
+declare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;
+`,
+      "src/index.ts": `export function startTimer() {
+  const timer = setTimeout(() => {}, 1000);
+  timer.unref();
+}
+`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--target=node");
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    const manifest = json(join(String(dir), "dist/package.json"));
+    expect(manifest.compilerOptions).toEqual({ strict: true });
+    expect(manifest.exports["."].aot).toBe("./index.aot.ts");
+    expect(filesIn(join(String(dir), "dist"))).toContain("index.aot.ts");
+  });
+
   test("keeps the source maps that the build asks for", async () => {
     using dir = tempDir("library-typed-file-maps", library(sources));
     const built = await bun(String(dir), "build", "--library", "src/index.ts", "--sourcemap=external");

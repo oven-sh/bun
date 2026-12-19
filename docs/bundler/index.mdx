@@ -1569,6 +1569,8 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet
 ```
 
+- **`index.aot.ts` is type checked with Bun's types,** because every program that loads it has them. The `types` in your `tsconfig.json` don't count, and without a `lib` there, the DOM doesn't either. If the check finds an error, like `const id: number = setTimeout(tick, 1000)`, Bun leaves out the file and warns with the first error.
+
 - **The bundle isn't byte for byte what you get without `dts`.** A `const` stays a `const`, dead code is removed, and `--minify-syntax` skips a few rewrites, so that `index.aot.ts` type checks like your sources.
 
 ### features

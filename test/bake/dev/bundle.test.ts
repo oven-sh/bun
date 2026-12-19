@@ -164,6 +164,74 @@ devTest("importing a file before it is created", {
     await c.expectMessage("value: 456");
   },
 });
+for (const [name, load] of Object.entries({
+  "a built-in module": `try { require("worker_threads"); } catch {}`,
+  "a package that Bun replaces": `import("ws").catch(() => {});`,
+  "a package for the server": `try { require("for-node"); } catch {}`,
+  "a package for import": `try { require("for-import"); } catch {}`,
+})) {
+  devTest(`a file with an optional import of ${name} is not part of the update of another file`, {
+    files: {
+      "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+      "index.ts": `import "optional"; import "./accepts";`,
+      "accepts.ts": `console.log("one"); import.meta.hot.accept();`,
+      "node_modules/optional/index.js": `${load} console.log("optional");`,
+      "node_modules/for-node/package.json": `{ "name": "for-node", "exports": { "node": "./index.js" } }`,
+      "node_modules/for-node/index.js": "",
+      "node_modules/for-import/package.json": `{ "name": "for-import", "exports": { "import": "./index.js" } }`,
+      "node_modules/for-import/index.js": "",
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { storeHotChunks: true });
+      await c.expectMessage("optional", "one");
+      await dev.patch("accepts.ts", { find: "one", replace: "two" });
+      expect(await c.getMostRecentHmrChunk()).not.toContain("node_modules/optional");
+      await c.expectMessage("two");
+    },
+  });
+}
+devTest("a package for the browser is found once it is installed", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "index.ts": `import "for-browser";`,
+    "node_modules/.keep": "",
+    "staged/package.json": `{ "name": "for-browser", "exports": { "browser": "./index.js" } }`,
+    "staged/index.js": `console.log("installed");`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {
+      errors: [`index.ts:1:8: error: Could not resolve: "for-browser". Maybe you need to "bun install"?`],
+    });
+    await c.expectReload(async () => {
+      await using _batch = await dev.batchChanges();
+      fs.renameSync(dev.join("staged"), dev.join("node_modules/for-browser"));
+    });
+    await c.expectMessage("installed");
+  },
+});
+devTest("a linked package gets its first dependency", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "index.ts": `import "@app/utils";`,
+    // In a scope, which the server has not listed yet when the link is made.
+    "node_modules/@app/.keep": "",
+    "packages/utils/package.json": `{ "name": "@app/utils", "exports": "./src/lib/index.ts" }`,
+    "packages/utils/src/lib/index.ts": `export {};`,
+  },
+  async test(dev) {
+    fs.symlinkSync(dev.join("packages/utils"), dev.join("node_modules/@app/utils"), "junction");
+    expect((await dev.fetch("/")).status).toBe(200);
+
+    dev.mkdir("packages/utils/node_modules/dep");
+    fs.writeFileSync(dev.join("packages/utils/node_modules/dep/index.js"), `console.log("from dep");`);
+    await dev.write("packages/utils/src/lib/index.ts", `import "dep";`);
+
+    const page = await dev.fetch("/");
+    expect(page.status).toBe(200);
+    const script = (await page.text()).match(/src="([^"]+\.js)"/)![1];
+    await dev.fetch(script).expect.toInclude("from dep");
+  },
+});
 // After a failed resolution, the dev server evicts the specifier's path and its parent from the
 // resolver's directory cache. Here one of those two paths ends in a slash.
 devTest("recovers from an unresolved import of a path that ends in a slash", {

@@ -993,7 +993,40 @@ impl DeclaredSymbol {
 #[derive(Copy, Clone)]
 pub struct Dependency {
     pub source_index: Index,
-    pub part_index: u32, // Index.Int
+    pub target: DependencyTarget,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub enum DependencyTarget {
+    Part(u32),
+    /// By inner index: each part that declares it. M uses of N declarations are M dependencies, not M * N.
+    Symbol(u32),
+}
+
+impl Dependency {
+    pub fn on_part(source_index: Index, part_index: u32) -> Dependency {
+        Dependency {
+            source_index,
+            target: DependencyTarget::Part(part_index),
+        }
+    }
+
+    pub fn on_symbol(
+        source_index: u32,
+        symbol: Ref,
+        declaring_parts: &[u32],
+    ) -> Option<Dependency> {
+        let target = match *declaring_parts {
+            [] => return None,
+            [part_index] => DependencyTarget::Part(part_index),
+            _ => DependencyTarget::Symbol(symbol.inner_index()),
+        };
+        debug_assert!(symbol.is_symbol() && symbol.source_index() == source_index);
+        Some(Dependency {
+            source_index: Index(source_index),
+            target,
+        })
+    }
 }
 
 pub type DependencyList = bun_alloc::AstVec<Dependency>;
@@ -1091,6 +1124,35 @@ pub struct PropertyUse {
     pub count_estimate: u32,
     /// Some read is called, as `X.name()` or a template tag, with `X` as `this`.
     pub is_call_target: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<PropertyUse>() == 8);
+
+/// The type `X.a.b` in decorator metadata is a property use of `X` with a key of its own, since it may name no value.
+/// Not in esbuild, which has no `emitDecoratorMetadata` and so never reads a type at run time.
+pub mod dotted_type {
+    use crate::{Expr, ExprData};
+
+    /// In front of each name. An ordinary read whose name starts with it (a define need not be UTF-8) is not recorded.
+    const DOT: &[u8] = b"\xFF";
+
+    pub fn key(mut value: Expr) -> Vec<u8> {
+        let mut key = Vec::new();
+        while let ExprData::EDot(dot) = value.data {
+            key = [DOT, dot.name.slice(), &key].concat();
+            value = dot.target;
+        }
+        key
+    }
+
+    /// `a` and `b`, or `None` for the key of an ordinary read.
+    pub fn names(key: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+        Some(bun_core::strings::split(key.strip_prefix(DOT)?, DOT))
+    }
+
+    pub fn first_name(key: &[u8]) -> Option<&[u8]> {
+        names(key)?.next()
+    }
 }
 
 impl Default for Part {

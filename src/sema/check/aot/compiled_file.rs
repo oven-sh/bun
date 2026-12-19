@@ -202,7 +202,7 @@ impl<'s> Checker<'_, 's> {
             }
             FoldedValue::Unknown => {
                 let constant = decisions.constant_read(key);
-                constant.or_else(|| decisions.constant_of_let(key))
+                constant.or_else(|| decisions.constant_outside_dead_zone(key))
             }
         };
         match constant {

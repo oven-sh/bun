@@ -725,17 +725,17 @@ fn write_agent_problem<'r>(
             BStr::new(&suggestion.message)
         );
     }
-    if group.len() > 1 {
+    if let Some(also @ [_, ..]) = group.get(1..) {
         const MAX_LOCATIONS: usize = 10;
         out.extend_from_slice(b"<also>");
-        for (i, other) in group[1..].iter().take(MAX_LOCATIONS).enumerate() {
+        for (i, other) in also.iter().take(MAX_LOCATIONS).enumerate() {
             let path = display_path(&other.result.path, meta.cwd);
             let space = if i > 0 { " " } else { "" };
             let (line, column) = display_position(other.message, meta.flavor.tool());
             let _ = write!(out, "{space}{}:{line}:{column}", BStr::new(&path));
         }
-        if group.len() - 1 > MAX_LOCATIONS {
-            let _ = write!(out, " and {} more", group.len() - 1 - MAX_LOCATIONS);
+        if also.len() > MAX_LOCATIONS {
+            let _ = write!(out, " and {} more", also.len() - MAX_LOCATIONS);
         }
         out.extend_from_slice(b"</also>\n");
     }

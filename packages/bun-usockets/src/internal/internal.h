@@ -173,6 +173,10 @@ extern "C" {
 #endif
 extern struct us_socket_t *us_dispatch_open(us_socket_r s, int is_client, char *ip, int ip_length);
 extern struct us_socket_t *us_dispatch_data(us_socket_r s, char *data, int length);
+/* Where the owner wants the next read, with its size in *capacity, or NULL. Runs no script, and is valid until any runs. */
+extern char *us_dispatch_read_buffer(us_socket_r s, int *capacity);
+/* Takes the place of us_dispatch_data for `length` bytes that were read there. */
+extern struct us_socket_t *us_dispatch_read_buffer_filled(us_socket_r s, unsigned int length);
 extern struct us_socket_t *us_dispatch_fd(us_socket_r s, int fd);
 extern struct us_socket_t *us_dispatch_writable(us_socket_r s);
 extern struct us_socket_t *us_dispatch_close(us_socket_r s, int code, void *reason);

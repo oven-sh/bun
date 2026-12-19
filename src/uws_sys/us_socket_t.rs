@@ -433,6 +433,23 @@ impl us_socket_t {
         }
     }
 
+    /// How many chunks of a vectored write one system call takes.
+    pub fn max_chunks_per_send() -> u32 {
+        c::us_max_chunks_per_send.unsigned_abs()
+    }
+
+    /// [`Self::write_check_error`] for several chunks, without TLS. `None`, with nothing sent, above `i32::MAX` bytes.
+    pub fn raw_writev_check_error(&self, iov: &[UsIoVec<'_>]) -> Option<(usize, i32)> {
+        let count = i32::try_from(iov.len()).ok()?;
+        let length = i32::try_from(iov.iter().map(|chunk| chunk.len).sum::<usize>()).ok()?;
+        let mut fatal: i32 = 0;
+        // SAFETY: the C side only reads the entries, and their bytes, during the call.
+        let written = unsafe {
+            c::us_socket_raw_writev_check_error(self, iov.as_ptr(), count, length, &mut fatal)
+        };
+        Some((usize::try_from(written).expect("int cast"), fatal))
+    }
+
     /// Bypass TLS — raw bytes to the fd even if `is_tls()`.
     pub(crate) fn raw_write(&self, data: &[u8]) -> i32 {
         bun_core::scoped_log!(uws, "us_socket_raw_write({:p}, {})", self, data.len());
@@ -591,6 +608,14 @@ pub(crate) mod c {
             s: &us_socket_t,
             iov: *const super::UsIoVec<'_>,
             count: i32,
+        ) -> i32;
+        pub(super) safe static us_max_chunks_per_send: i32;
+        pub(super) fn us_socket_raw_writev_check_error(
+            s: &us_socket_t,
+            iov: *const super::UsIoVec<'_>,
+            count: i32,
+            length: i32,
+            fatal_write_error: &mut i32,
         ) -> i32;
         pub(super) fn us_socket_raw_write(s: &us_socket_t, data: *const u8, length: i32) -> i32;
         pub(super) safe fn us_socket_flush(s: &us_socket_t);

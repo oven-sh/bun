@@ -673,18 +673,9 @@ static int us_internal_classify_failed_send(struct us_socket_t *s) {
 #endif
 }
 
-int us_socket_write_check_error(struct us_socket_t *s, const char *data, int length, int *fatal_write_error) {
-    if (fatal_write_error) *fatal_write_error = 0;
-    if (us_socket_is_closed(s) || us_socket_is_shut_down(s)) {
-        return 0;
-    }
-    if (s->ssl) {
-        int written = us_internal_ssl_write(s, data, length);
-        if (fatal_write_error) *fatal_write_error = us_internal_ssl_fatal_write_error(s);
-        return written;
-    }
-
-    int written = us_internal_reject_excess_send(s, bsd_send(us_poll_fd(&s->p), data, length), length);
+/* `result` is what a send of `length` bytes just returned. */
+static int us_internal_check_send(struct us_socket_t *s, ssize_t result, int length, int *fatal_write_error) {
+    int written = us_internal_reject_excess_send(s, result, length);
     if (written < 0) {
         int fatal_send_error = us_internal_classify_failed_send(s);
         if (!fatal_send_error) {
@@ -702,6 +693,28 @@ int us_socket_write_check_error(struct us_socket_t *s, const char *data, int len
         us_internal_rearm_writable(s);
     }
     return written;
+}
+
+int us_socket_write_check_error(struct us_socket_t *s, const char *data, int length, int *fatal_write_error) {
+    if (fatal_write_error) *fatal_write_error = 0;
+    if (us_socket_is_closed(s) || us_socket_is_shut_down(s)) {
+        return 0;
+    }
+    if (s->ssl) {
+        int written = us_internal_ssl_write(s, data, length);
+        if (fatal_write_error) *fatal_write_error = us_internal_ssl_fatal_write_error(s);
+        return written;
+    }
+
+    return us_internal_check_send(s, bsd_send(us_poll_fd(&s->p), data, length), length, fatal_write_error);
+}
+
+int us_socket_raw_writev_check_error(struct us_socket_t *s, const struct us_iovec_t *iov, int count, int length, int *fatal_write_error) {
+    *fatal_write_error = 0;
+    if (!us_internal_socket_can_raw_write(s)) {
+        return 0;
+    }
+    return us_internal_check_send(s, bsd_writev(us_poll_fd(&s->p), iov, count), length, fatal_write_error);
 }
 
 int us_socket_writev(struct us_socket_t *s, const struct us_iovec_t *iov, int count) {

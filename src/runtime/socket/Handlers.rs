@@ -46,6 +46,8 @@ pub(crate) struct Handlers {
     cell: JSSocketHandlers,
 
     pub(crate) binary_type: Cell<BinaryType>,
+    /// After `reload()`, the callbacks of a node:net handle are no longer node:net's.
+    pub(crate) was_reloaded: Cell<bool>,
 
     pub(crate) vm: &'static VirtualMachine,
     pub(crate) global_object: GlobalRef,
@@ -362,6 +364,7 @@ impl Handlers {
         Ok(Rc::new(Handlers {
             cell: JSSocketHandlers::create(global_object, &wrapped),
             binary_type: Cell::new(binary_type_from_generated(generated.binary_type)),
+            was_reloaded: Cell::new(false),
             // SAFETY: `bun_vm()` never returns null for a Bun-owned global; the
             // VM outlives every `Handlers` (process-lifetime singleton).
             vm: global_object.bun_vm(),
@@ -457,6 +460,7 @@ impl Handlers {
     /// Writes the validated callbacks into the existing cell, so the listener
     /// and every live socket sharing it pick them up in place. Runs no user JS.
     pub(crate) fn apply_reload(&self, global_object: &JSGlobalObject, reloaded: &ReloadedHandlers) {
+        self.was_reloaded.set(true);
         let wrapped = Self::wrap_with_context(global_object, &reloaded.callbacks);
         self.cell.set_callbacks(global_object, &wrapped);
         self.binary_type.set(reloaded.binary_type);

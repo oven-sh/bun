@@ -116,6 +116,46 @@ describe.skipIf(skip)("node:net under injected syscall faults", () => {
     expect(received.equals(payload)).toBe(true);
   });
 
+  function writeCorked(socket: net.Socket, payload: Buffer) {
+    const { promise, resolve } = Promise.withResolvers<Error | null | undefined>();
+    socket.cork();
+    socket.write(payload.subarray(0, 2048));
+    socket.write(payload.subarray(2048, 4096));
+    socket.write(payload.subarray(4096), resolve);
+    socket.uncork();
+    return promise;
+  }
+
+  test.each([
+    { action: "errno", errno: "EAGAIN" },
+    { action: "errno", errno: "ENOBUFS" },
+    { action: "short", bytes: 1 },
+    { action: "short", bytes: 2048 },
+    { action: "short", bytes: 2049 },
+    { action: "short", bytes: 6143 },
+  ] as const)("writev → %j queues the rest of corked chunks", async rule => {
+    const chunks: Buffer[] = [];
+    using p = await connectedPair(s => s.on("data", (c: Buffer) => chunks.push(c)));
+    const payload = patterned(6144);
+    fault.set({ syscall: "writev", ...rule, repeat: 1 });
+    const written = writeCorked(p.client, payload);
+    expect(p.client.writableLength).toBe(payload.length);
+    p.client.end();
+    await once(p.serverSock, "end");
+    expect(await written).toBeNull();
+    expect(Buffer.concat(chunks).equals(payload)).toBe(true);
+    expect(p.client.bytesWritten).toBe(payload.length);
+  });
+
+  test("writev → EPIPE fails the write of corked chunks", async () => {
+    using p = await connectedPair();
+    const failed = once(p.client, "error");
+    fault.set({ syscall: "writev", action: "errno", errno: "EPIPE", repeat: 1 });
+    const error = await writeCorked(p.client, patterned(6144));
+    expect(error).toMatchObject({ code: "EPIPE", syscall: "write" });
+    expect(await failed).toEqual([error]);
+  });
+
   // A short send leaves the remainder in the native buffered_data_for_node_net;
   // the next writable event drives internal_flush(), and if that retry's send()
   // fails with a transient errno (ENOBUFS/ENOMEM on a healthy connection) the

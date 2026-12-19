@@ -1004,6 +1004,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 }
 
                 size_t repeat_recv_count = 0;
+                size_t owner_buf_total = 0;
                 char *recv_buf = loop->data.recv_buf;
 
                 do {
@@ -1013,7 +1014,13 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                       const int recv_flags = MSG_DONTWAIT;
                     #endif
 
+                    int owner_buf_capacity = 0;
+                    char *owner_buf = s->ssl || s->lingering ? NULL : us_dispatch_read_buffer(s, &owner_buf_capacity);
+
                     int length;
+                    if (owner_buf) {
+                        length = bsd_recv(us_poll_fd(&s->p), owner_buf, owner_buf_capacity, recv_flags);
+                    } else
                     #if !defined(_WIN32)
                     if(s->flags.is_ipc) {
                         struct msghdr msg = {0};
@@ -1083,7 +1090,16 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     }
                     #endif
 
-                    if (length > 0) {
+                    if (length > 0 && owner_buf) {
+                        s = us_internal_socket_follow_adopted(us_dispatch_read_buffer_filled(s, length));
+                        owner_buf_total += length;
+                        /* One event reads up to one recv_buf's worth. A hangup or an error drains the socket, as below. */
+                        const int read_more = (length == owner_buf_capacity && owner_buf_total < LIBUS_RECV_BUFFER_LENGTH) ||
+                                              eof || (events & LIBUS_SOCKET_READ_TO_END);
+                        if (!us_socket_is_closed(s) && (error || (read_more && !s->flags.is_paused))) {
+                            continue;
+                        }
+                    } else if (length > 0) {
                         if (length > LIBUS_SCRATCH_KEPT_LENGTH) {
                             us_internal_loop_scratch_did_grow(loop);
                         }

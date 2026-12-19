@@ -38,7 +38,9 @@ use bun_resolver::Resolver;
 use crate::Graph::{CssAsts, Graph};
 use crate::bun_renamer::ChunkRenamer;
 use crate::chunk::ChunkOutput;
-use crate::linker_graph::{is_external_dynamic_import, top_level_symbol_to_parts};
+use crate::linker_graph::{
+    import_star_was_require_call, is_external_dynamic_import, top_level_symbol_to_parts,
+};
 use crate::options::{BundleOptions, CompileMode, Format, Loader, SourceMapOption, Target};
 use crate::source_map::{CompileResultsForSourceMap, DataForSourceMap, SourceMapOptions};
 use crate::{
@@ -3160,8 +3162,9 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         let ast_flags = self.ast.items_flags();
         let is_import_stmt = first_hop.is_none();
 
-        let (other_source_index, alias, alias_is_star, is_exported) = match first_hop {
-            Some((source, alias)) => (source, Some(alias), false, false),
+        let (other_source_index, alias, alias_is_star, is_exported, namespace_ref) = match first_hop
+        {
+            Some((source, alias)) => (source, Some(alias), false, false, Ref::NONE),
             None => {
                 let named_import: &NamedImport =
                     match self.ast.items_named_imports()[id as usize].get(&tracker.import_ref) {
@@ -3200,6 +3203,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     named_import.alias,
                     named_import.alias_is_star,
                     named_import.is_exported,
+                    named_import.namespace_ref,
                 )
             }
         };
@@ -3245,9 +3249,10 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
 
         // The default import of a lifted CommonJS module is `module.exports`,
-        // which is its namespace: bind it like `import * as X`. `ns.default` on
-        // `import * as ns` (a generated item) reads the namespace object's own
-        // `default` key when the module exports one.
+        // which is its namespace: bind it like `import * as X`. So is `ns.default`
+        // on `import * as ns` (a generated item), as in Node. The two that read
+        // the `default` export: `R.default` of a converted `require()`, and a
+        // `default` that comes only from `module.exports = require(...)`.
         if is_import_stmt
             && !alias_is_star
             && flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
@@ -3262,7 +3267,15 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 .is_some_and(|s| s.import_item_status == ImportItemStatus::Generated)
                 && self.resolved_exports[other_id as usize]
                     .get(b"default")
-                    .is_some())
+                    .is_some()
+                && (!self.ast.items_named_exports()[other_id as usize].contains(b"default")
+                    || import_star_was_require_call(
+                        self.top_level_symbol_to_parts_overlay,
+                        self.ast.items_top_level_symbols_to_parts(),
+                        self.ast.items_parts(),
+                        id,
+                        namespace_ref,
+                    )))
         {
             let matching_export = &self.resolved_export_star[other_id as usize];
             return ImportTrackerIterator {
@@ -4184,6 +4197,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         importer_module_type != crate::options::ModuleType::Esm
             && exports.contains(b"__esModule")
             && exports.contains(b"default")
+    }
+
+    /// Whether a real `import * as ns` of a lifted module with these exports has
+    /// a `default` that is not the `default` export: it is `module.exports`.
+    pub(crate) fn lifted_star_default_is_module_exports(
+        importer_module_type: crate::options::ModuleType,
+        exports: &crate::bundled_ast::NamedExports,
+    ) -> bool {
+        exports.contains(b"default")
+            && !Self::lifted_default_import_needs_wrapper(importer_module_type, exports)
     }
 
     /// `const { a } = ns` where `ns` is an import namespace. The parser

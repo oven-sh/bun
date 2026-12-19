@@ -215,6 +215,7 @@ impl<'a> TemplateLike<'a> {
         f: &Formatter<'a>,
     ) -> impl Iterator<Item = FormatTemplateExpression<'a>> + use<'a> {
         let tab_width = f.options().indent_width.value();
+        let is_cell_without_indentation = is_in_jest_each && each_cell_has_no_indentation(f);
         let mut indention = TemplateElementIndention::default();
         (0..self.quasi_count()).map_while(move |i| {
             let quasi_text = self.raw(i);
@@ -230,12 +231,21 @@ impl<'a> TemplateLike<'a> {
                 line_position: match indention.0 == 0
                     && matches!(quasi_text.last(), Some(b'\n' | b'\r'))
                 {
+                    _ if is_cell_without_indentation => {
+                        LinePosition::After(TemplateElementIndention::default())
+                    }
                     true => LinePosition::StartOfLine,
                     false => LinePosition::After(indention),
                 },
             })
         })
     }
+}
+
+/// oxfmt prints each cell of a `test.each` table as if it were a file of its own, so the second line of a cell is
+/// where it would be in that file, wherever the table is.
+fn each_cell_has_no_indentation(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
 }
 
 impl<'a> Format<'a> for TemplateLike<'a> {

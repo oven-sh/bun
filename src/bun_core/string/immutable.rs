@@ -303,7 +303,7 @@ pub fn without_utf8_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
-pub use crate::string::code_units::{cmp_short, copy_replacing_until, index_of_any_in_word};
+pub use crate::string::code_units::{cmp_short, copy_replacing_until};
 
 // Transcoding suite re-exported from bun_core (T0).
 /// Compile-time UTF-8→UTF-16 literal. This **must** be a

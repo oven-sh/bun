@@ -183,13 +183,7 @@ pub fn copy_replacing_until<const OLD: u8, const NEW: u8>(
 
 #[inline]
 fn index_in_word(word: [u8; 8], character: u8) -> Option<usize> {
-    index_of_any_in_word(word, [character])
-}
-
-#[inline]
-pub fn index_of_any_in_word<const N: usize>(word: [u8; 8], characters: [u8; N]) -> Option<usize> {
-    let word = u64::from_le_bytes(word);
-    let found = (characters.iter()).fold(0, |all, &it| all | find_in_chunk(word, it));
+    let found = find_in_chunk(u64::from_le_bytes(word), character);
     (found != 0).then(|| found.trailing_zeros() as usize / 8)
 }
 

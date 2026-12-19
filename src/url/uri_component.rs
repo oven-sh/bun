@@ -108,25 +108,6 @@ impl PercentEncoding {
         to.append(&staged[..length]);
     }
 
-    pub(crate) const fn room_for_latin1(length: usize) -> usize {
-        length * 2 * 3 + MAX_ESCAPED_LENGTH
-    }
-
-    /// `to` has [`room_for_latin1`](Self::room_for_latin1). Returns how much is written.
-    #[inline]
-    pub(crate) fn encode_short_latin1(&self, latin1: &[u8], to: &mut [u8]) -> usize {
-        let mut length = 0;
-        for &unit in latin1 {
-            let byte = self.as_one_byte(unit.into());
-            to[length] = byte;
-            length += match byte {
-                0 => escape(unit.into(), &mut to[length..]),
-                _ => 1,
-            };
-        }
-        length
-    }
-
     #[inline]
     pub fn encode(&self, text: EncodedSlice<'_>, mut to: BorrowedCursor<'_, u8>) {
         let mut rest = match text.code_units() {

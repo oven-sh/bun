@@ -150,12 +150,6 @@ extern "C" JSString* JSC__JSString__createFromCodeUnit(JSGlobalObject* globalObj
     return jsSingleCharacterString(globalObject->vm(), unit);
 }
 
-// MarkedSpace::endMarking() changes it, while the world is stopped and before anything is swept.
-extern "C" uint32_t JSC__JSGlobalObject__addressVersion(JSGlobalObject* globalObject)
-{
-    return globalObject->vm().heap.objectSpace().newlyAllocatedVersion();
-}
-
 // This and the next are the cache of jsStringWithCache().
 extern "C" EncodedJSValue JSC__JSString__cachedFor(JSGlobalObject* globalObject, StringImpl& string)
 {

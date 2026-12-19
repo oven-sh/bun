@@ -320,12 +320,7 @@ extern "C" void JSC__JSObject__putHiddenGetter(JSObject* object, JSGlobalObject*
 
 extern "C" JSObject* JSC__createIteratorResultObject(JSGlobalObject* globalObject, EncodedJSValue value, bool isDone)
 {
-    static_assert(iteratorResultObjectValuePropertyOffset == 0 && iteratorResultObjectDonePropertyOffset == 1);
-    const EncodedJSValue slots[] = { value, JSValue::encode(jsBoolean(isDone)) };
-    Structure* structure = globalObject->iteratorResultObjectStructure();
-    // This also makes the size a constant, which it is not in createIteratorResultObject().
-    RELEASE_ASSERT(structure->inlineCapacity() == std::size(slots));
-    [[clang::always_inline]] return JSFinalObject::createWithButterflyCopyingInlineStorage(globalObject->vm(), structure, nullptr, reinterpret_cast<const WriteBarrierBase<Unknown>*>(slots));
+    return createIteratorResultObject(globalObject, JSValue::decode(value), isDone);
 }
 
 static EncodedJSValue getOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName name)

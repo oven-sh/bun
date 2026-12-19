@@ -19,9 +19,6 @@ pub mod string_joiner;
 pub mod mutable_string;
 pub mod wtf;
 
-mod compact;
-pub use compact::{CompactRef, CompactString, InlineString};
-
 // Canonical byte-oriented `Write` trait — re-exported by `bun_io::write`.
 pub mod write;
 pub use write::Write;

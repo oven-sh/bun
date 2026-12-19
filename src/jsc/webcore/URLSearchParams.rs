@@ -6,25 +6,15 @@ use bun_alloc::{AllocError, BabyVec};
 use bun_collections::HashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings::CodeUnits;
-use bun_core::{
-    CompactRef, CompactString, EncodedSlice, InlineString, String, WTFString,
-    WTFStringImplExt as _, WTFStringImplStruct,
-};
-use bun_sort::SortByNumber as _;
+use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
 use bun_url::form_urlencoded;
 
-use super::webidl::{self, IterationKind, StringType, try_push};
+use super::webidl::{self, IterationKind, Pair, StringType, size_of_text, try_push};
 use super::{ReportedSize, inspect};
-use crate::bindgen::{
-    CopyAllowance, JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, RecentStrings,
-    Result, StringRole,
-};
+use crate::bindgen::{JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result};
 use crate::generated_bindgen::domurl::{js_URLSearchParams, js_URLSearchParamsIterator};
 use crate::js_object::Identifier;
 use crate::{ErrorCode, JSArray, JSObject, JSString, JsResult};
-
-/// Only what is parsed is inline. A string that script passed is shared with it.
-type Pair = (CompactString, CompactString);
 
 /// To release a string can run the finalizer of an addon, so none is while `pairs` is borrowed.
 #[derive(Default)]
@@ -32,7 +22,6 @@ pub struct URLSearchParams {
     pairs: RefCell<BabyVec<Pair>>,
     /// The URL whose parameters these are serializes them when it is next read.
     pub(super) has_changed: Cell<bool>,
-    allowance: CopyAllowance,
     pub(super) reported_size: ReportedSize,
 }
 
@@ -41,24 +30,6 @@ const MAX_CACHED_LENGTH: u32 = 256;
 
 fn size_of_list(pairs: &BabyVec<Pair>) -> usize {
     pairs.capacity() * size_of::<Pair>()
-}
-
-fn is_long(pairs: &[Pair]) -> bool {
-    pairs.len() > RecentStrings::MAX_USEFUL_PAIRS
-}
-
-/// Enough to read it once. None for a long one, whose second reading would allocate everything again.
-fn allowance_of_parsed(pairs: &[Pair]) -> usize {
-    if is_long(pairs) { 0 } else { pairs.len() * 2 }
-}
-
-fn size_of_pair((name, value): &Pair) -> usize {
-    name.byte_length() + value.byte_length()
-}
-
-#[inline]
-fn size_of_removed((first, others): &webidl::Removed<Pair>) -> usize {
-    first.iter().chain(others).map(size_of_pair).sum()
 }
 
 fn parse(search: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocError> {
@@ -70,47 +41,9 @@ fn parse(search: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocE
     Ok(pairs)
 }
 
-/// A name or a value to look for.
-#[derive(Clone, Copy)]
-struct Wanted<'s> {
-    inline: Option<InlineString>,
-    string: &'s WTFStringImplStruct,
-}
-
-impl<'s> Wanted<'s> {
-    #[inline(always)]
-    fn new(string: &'s WTFStringImplStruct) -> Self {
-        let inline = InlineString::equal_to(string.to_encoded_slice());
-        Self { inline, string }
-    }
-
-    #[inline(always)]
-    fn is(self, other: &CompactString) -> bool {
-        match other.get() {
-            CompactRef::Inline(other) => self.inline == Some(*other),
-            CompactRef::Allocated(other) => other.eq_code_units(self.string),
-        }
-    }
-}
-
-#[inline(always)]
-fn matches(pair: &Pair, name: Wanted<'_>, value: Option<Wanted<'_>>) -> bool {
-    name.is(&pair.0) && value.is_none_or(|value| value.is(&pair.1))
-}
-
 #[inline]
-fn value_to_js<'a>(heap: &JsHeap<'a>, value: CompactString, is_list_long: bool) -> JsLocal<'a> {
-    if is_list_long {
-        return heap.adopt_compact_string(value).as_value();
-    }
-    heap.recent_strings().adopt(value).as_value()
-}
-
-fn to_identifier(heap: &JsHeap<'_>, name: &CompactString) -> Identifier {
-    match name.get() {
-        CompactRef::Inline(_) => Identifier::new(heap, name.to_encoded_slice()),
-        CompactRef::Allocated(name) => Identifier::from_wtf(heap, name),
-    }
+fn matches(pair: &Pair, name: &WTFStringImplStruct, value: Option<&WTFStringImplStruct>) -> bool {
+    pair.0.eq_code_units(name) && value.is_none_or(|value| pair.1.eq_code_units(value))
 }
 
 /// They have the same length. `None` if they are long, and much is in another order.
@@ -120,10 +53,11 @@ fn match_in_few_steps(ours: &[Pair], theirs: &[Pair]) -> Option<bool> {
     let (mut start, mut steps) = (0, 32 * 32 / 2 + 2 * theirs.len());
     for (name, value) in ours {
         let mut rest = theirs[start..].iter().zip(&is_matched[start..]);
-        let Some(index) = rest.position(|(it, is_matched)| !is_matched && it.0 == *name) else {
+        let Some(index) = rest.position(|(it, is_matched)| !is_matched && matches(it, name, None))
+        else {
             return Some(false);
         };
-        if *value != theirs[start + index].1 {
+        if !value.eq_code_units(&theirs[start + index].1) {
             return Some(false);
         }
         is_matched[start + index] = true;
@@ -163,16 +97,16 @@ impl Init {
         if let Some(other) = init.as_wrapper::<URLSearchParams>()
             && js_URLSearchParams::has_original_iterator(other)
         {
-            let (other, mut pairs) = (other.payload_guard(), Vec::new());
+            let (other, mut pairs) = (other.payload_guard(), Converted::new());
             let theirs = other.pairs.borrow();
             if pairs.try_reserve_exact(theirs.len()).is_err() {
                 return Ok(Self::Pairs(Err(AllocError)));
             }
-            pairs.extend_from_slice(&theirs);
+            pairs.extend(theirs.iter().cloned());
             // The two have the same strings, which must not be counted twice.
             let share = other.reported_size.content() / 2;
             other.reported_size.remove_content(share);
-            return Ok(Self::Copy(pairs.into_boxed_slice().into(), share));
+            return Ok(Self::Copy(take(&mut pairs), share));
         }
         let Some(method) = object.iterator_property(cx)? else {
             return Ok(Self::Pairs(Ok(Self::convert_record(cx, object)?)));
@@ -187,8 +121,8 @@ impl Init {
         webidl::convert_sequence_of_pairs(cx, object, method, StringType::Usv, |pair| {
             match pair {
                 _ if refusal.is_some() => {}
-                Some((name, value)) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
-                    pairs.push((name.into(), value.into()));
+                Some(pair) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
+                    pairs.push(pair);
                 }
                 _ => {
                     pairs = Converted::new();
@@ -207,10 +141,10 @@ impl Init {
         record: JsLocal<'a, JSObject>,
     ) -> JsResult<BabyVec<Pair>> {
         let (mut pairs, mut may_repeat_names) = (Converted::new(), false);
-        webidl::convert_record(cx, record, StringType::Usv, |(name, value)| {
-            may_repeat_names |= has_replacement_character(&name);
+        webidl::convert_record(cx, record, StringType::Usv, |pair| {
+            may_repeat_names |= has_replacement_character(&pair.0);
             pairs.try_reserve(1).map_err(|_| AllocError)?;
-            pairs.push((name.into(), value.into()));
+            pairs.push(pair);
             Ok(())
         })?;
         if may_repeat_names {
@@ -232,7 +166,7 @@ fn keep_last_values(heap: &JsHeap<'_>, pairs: &mut Converted) {
     let mut places = HashMap::<usize, (Identifier, usize)>::default();
     let mut unique = Converted::with_capacity(pairs.len());
     for pair in pairs.drain(..) {
-        let name = to_identifier(heap, &pair.0);
+        let name = Identifier::from_wtf(heap, &pair.0);
         match places.get(&name.address()) {
             Some(&(_, place)) => unique[place].1 = pair.1,
             None => {
@@ -250,7 +184,6 @@ impl URLSearchParams {
             reported_size: ReportedSize::new(size_of_list(&pairs), text_size),
             pairs: RefCell::new(pairs),
             has_changed: Cell::new(false),
-            allowance: CopyAllowance::default(),
         }
     }
 
@@ -265,14 +198,10 @@ impl URLSearchParams {
 
     pub(super) fn from_search(search: EncodedSlice<'_>) -> core::result::Result<Self, AllocError> {
         let pairs = parse(search)?;
-        let claim = |it: &CompactString| match it.get() {
-            CompactRef::Inline(_) => it.byte_length(),
-            CompactRef::Allocated(string) => ReportedSize::claim(string),
-        };
-        let text_size = pairs.iter().map(|it| claim(&it.0) + claim(&it.1)).sum();
-        let (allowance, params) = (allowance_of_parsed(&pairs), Self::new(pairs, text_size));
-        params.allowance.set(allowance);
-        Ok(params)
+        let sizes =
+            (pairs.iter()).map(|it| ReportedSize::claim(&it.0) + ReportedSize::claim(&it.1));
+        let text_size = sizes.sum();
+        Ok(Self::new(pairs, text_size))
     }
 
     /// There are none if it fails.
@@ -287,8 +216,7 @@ impl URLSearchParams {
             Ok(pairs) => (pairs, Ok(())),
             Err(error) => (BabyVec::new(), Err(error)),
         };
-        (self.reported_size).set(size_of_list(&pairs), pairs.iter().map(size_of_pair).sum());
-        self.allowance.set(allowance_of_parsed(&pairs));
+        (self.reported_size).set(size_of_list(&pairs), size_of_text(pairs.iter()));
         (self.pairs.replace(pairs), result)
     }
 
@@ -304,50 +232,10 @@ impl URLSearchParams {
         self.pairs.borrow().get(index).map(f)
     }
 
-    #[inline(always)]
     fn name_and_value_at<'a>(&self, heap: &JsHeap<'a>, index: usize) -> Option<[JsLocal<'a>; 2]> {
-        let mut pairs = self.pairs.borrow_mut();
-        let (is_long, (name, value)) = (is_long(&pairs), pairs.get_mut(index)?);
-        let (name, value) = if is_long {
-            let name = self.allowance.spend(name).clone_for_js();
-            let value = self.allowance.spend(value).clone_for_js();
-            drop(pairs);
-            (
-                heap.adopt_compact_string(name),
-                heap.adopt_compact_string(value),
-            )
-        } else {
-            let strings = heap.recent_strings();
-            let name = strings.prepare(name, StringRole::Name, &self.allowance);
-            let value = strings.prepare(value, StringRole::Value, &self.allowance);
-            drop(pairs);
-            (strings.finish(name), strings.finish(value))
-        };
-        Some([name.as_value(), value.as_value()])
-    }
-
-    fn string_at<'a>(
-        &self,
-        heap: &JsHeap<'a>,
-        index: usize,
-        role: StringRole,
-    ) -> Option<JsLocal<'a>> {
-        let mut pairs = self.pairs.borrow_mut();
-        let (is_long, (name, value)) = (is_long(&pairs), pairs.get_mut(index)?);
-        let string = if role == StringRole::Name {
-            name
-        } else {
-            value
-        };
-        if is_long && let CompactRef::Allocated(string) = string.get() {
-            let string = heap.prepare_string_with_cache(string);
-            drop(pairs);
-            return Some(string.finish(heap).as_value());
-        }
-        let strings = heap.recent_strings();
-        let string = strings.prepare(string, role, &self.allowance);
-        drop(pairs);
-        Some(strings.finish(string).as_value())
+        let prepare = |it: &Pair| (heap.prepare_string(&it.0), heap.prepare_string(&it.1));
+        let (name, value) = self.pair_at(index, prepare)?;
+        Some([name.finish(heap).as_value(), value.finish(heap).as_value()])
     }
 
     pub(crate) fn constructor<'a>(
@@ -359,12 +247,7 @@ impl URLSearchParams {
         let structure = new_target.structure(cx)?;
         let params = match init {
             Init::Pairs(pairs) => Self::new(pairs?, 0),
-            Init::Copy(pairs, share) => {
-                let params = Self::new(pairs, share);
-                // Also for a long one, which would grow by being read once.
-                params.allowance.set(params.pairs.borrow().len() * 2);
-                params
-            }
+            Init::Copy(pairs, share) => Self::new(pairs, share),
             Init::Search(search) => {
                 let params = Self::from_search(search.to_encoded_slice())?;
                 cx.heap.release(search)?;
@@ -382,7 +265,7 @@ impl URLSearchParams {
         value: WTFString,
     ) -> core::result::Result<(), AllocError> {
         let mut pairs = self.pairs.borrow_mut();
-        let result = try_push(&mut pairs, (name.into(), value.into()));
+        let result = try_push(&mut pairs, (name, value));
         self.reported_size.set_list(size_of_list(&pairs));
         drop(pairs);
         result.map_err(|_| AllocError)?;
@@ -400,11 +283,10 @@ impl URLSearchParams {
     ) -> JsResult<()> {
         let name = name.resolve(heap)?;
         let value = value.map(|it| it.resolve(heap)).transpose()?;
-        let (name, value) = (Wanted::new(&name), value.as_deref().map(Wanted::new));
-        let is_removed = |pair: &Pair| matches(pair, name, value);
+        let is_removed = |pair: &Pair| matches(pair, &name, value.as_deref());
         let removed = webidl::remove_all(&mut self.pairs.borrow_mut(), 0, is_removed);
         self.did_change(this);
-        (self.reported_size).remove_content(size_of_removed(&removed));
+        (self.reported_size).remove_content(size_of_text(removed.0.iter().chain(&removed.1)));
         heap.release(removed)
     }
 
@@ -414,15 +296,10 @@ impl URLSearchParams {
         name: JsLocal<'a, JSString>,
     ) -> JsResult<Option<JsLocal<'a, JSString>>> {
         let name = name.resolve(heap)?;
-        let name = Wanted::new(&name);
-        let mut pairs = self.pairs.borrow_mut();
-        let Some((_, value)) = pairs.iter_mut().find(|pair| name.is(&pair.0)) else {
-            return Ok(None);
-        };
-        let strings = heap.recent_strings();
-        let value = strings.prepare(value, StringRole::Value, &self.allowance);
-        drop(pairs);
-        Ok(Some(strings.finish(value)))
+        let value = (self.pairs.borrow().iter())
+            .find(|pair| matches(pair, &name, None))
+            .map(|pair| heap.prepare_string_with_cache(&pair.1));
+        Ok(value.map(|it| it.finish(heap)))
     }
 
     pub(crate) fn get_all<'a>(
@@ -432,18 +309,14 @@ impl URLSearchParams {
         name: JsLocal<'a, JSString>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {
         let name = name.resolve(heap)?;
-        let (name, mut values) = (Wanted::new(&name), SmallVec::<[_; 8]>::new());
-        let mut pairs = self.pairs.borrow_mut();
-        let is_long = is_long(&pairs);
-        for (_, value) in pairs.iter_mut().filter(|pair| name.is(&pair.0)) {
-            if value.as_inline().is_some() && (is_long || !heap.recent_strings().has_value(value)) {
-                self.allowance.spend(value);
-            }
-            values.push(value.clone());
-        }
-        drop(pairs);
+        let mut values = SmallVec::<[_; 8]>::new();
+        values.extend(
+            (self.pairs.borrow().iter())
+                .filter(|pair| matches(pair, &name, None))
+                .map(|pair| pair.1.clone()),
+        );
         (this.realm(heap)).create_array(values.drain(..), |heap, it| {
-            Ok(value_to_js(heap, it, is_long))
+            Ok(heap.adopt_string(it).as_value())
         })
     }
 
@@ -455,8 +328,7 @@ impl URLSearchParams {
     ) -> JsResult<bool> {
         let name = name.resolve(heap)?;
         let value = value.map(|it| it.resolve(heap)).transpose()?;
-        let (name, value) = (Wanted::new(&name), value.as_deref().map(Wanted::new));
-        Ok((self.pairs.borrow().iter()).any(|pair| matches(pair, name, value)))
+        Ok((self.pairs.borrow().iter()).any(|pair| matches(pair, &name, value.as_deref())))
     }
 
     pub(crate) fn set<'a>(
@@ -464,32 +336,25 @@ impl URLSearchParams {
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         name: WTFString,
-        value: WTFString,
+        mut value: WTFString,
     ) -> JsResult<()> {
-        let wanted = Wanted::new(&name);
-        let is_named = |pair: &Pair| wanted.is(&pair.0);
+        let is_named = |pair: &Pair| matches(pair, &name, None);
         let mut pairs = self.pairs.borrow_mut();
         let Some(first) = pairs.iter().position(is_named) else {
             drop(pairs);
             return Ok(self.append(this, heap, name, value)?);
         };
-        let value = core::mem::replace(&mut pairs[first].1, value.into());
+        core::mem::swap(&mut pairs[first].1, &mut value);
         let removed = webidl::remove_all(&mut pairs, first + 1, is_named);
         drop(pairs);
         self.did_change(this);
-        let size = value.byte_length() + size_of_removed(&removed);
+        let size = value.byte_length() + size_of_text(removed.0.iter().chain(&removed.1));
         self.reported_size.remove_content(size);
         heap.release((name, value, removed))
     }
 
     pub(crate) fn sort(&self, this: JsWrapper<'_, Self>) {
-        let mut pairs = self.pairs.borrow_mut();
-        let key = |it: &Pair| it.0.as_inline().map(InlineString::sort_key);
-        if pairs.iter().all(|it| key(it).is_some()) {
-            pairs.sort_by_u64(|it| key(it).unwrap_or(0));
-        } else {
-            webidl::sort_by_name(&mut pairs, |it| it.0.to_encoded_slice());
-        }
+        webidl::sort_by_name(&mut self.pairs.borrow_mut(), |it| it.0.to_encoded_slice());
         self.did_change(this);
     }
 
@@ -548,15 +413,9 @@ impl URLSearchParams {
     }
 
     pub(crate) fn to_json<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSObject>> {
-        let is_long = is_long(&self.pairs.borrow());
-        for (name, value) in self.pairs.borrow_mut().iter_mut() {
-            self.allowance.spend(name);
-            self.allowance.spend(value);
-        }
         let pairs = Ref::map(self.pairs.borrow(), BabyVec::as_slice);
-        let name = |it: &_| to_identifier(heap, it);
-        webidl::group_by_name(heap, "URLSearchParams", pairs, name, |value| {
-            value_to_js(heap, value, is_long)
+        webidl::group_by_name(heap, "URLSearchParams", pairs, |value| {
+            heap.adopt_string(value).as_value()
         })
     }
 
@@ -573,7 +432,8 @@ impl URLSearchParams {
         if ours.len() != theirs.len() {
             return false;
         }
-        let in_step = (ours.iter().zip(theirs.iter())).take_while(|(a, b)| a == b);
+        let is_same = |a: &Pair, (name, value): &Pair| matches(a, name, Some(value));
+        let in_step = (ours.iter().zip(theirs.iter())).take_while(|(a, b)| is_same(a, b));
         let in_step = in_step.count();
         let (ours, theirs) = (&ours[in_step..], &theirs[in_step..]);
         if let Some(is_same) = match_in_few_steps(ours, theirs) {
@@ -584,11 +444,13 @@ impl URLSearchParams {
         for list in [&mut *ours, &mut *theirs] {
             webidl::sort_by_name(list, |it| it.0.to_encoded_slice());
         }
-        ours == theirs
+        ours.iter().zip(theirs).all(|(a, b)| is_same(a, b))
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        self.pairs.borrow().iter().map(size_of_pair).sum()
+        let pairs = self.pairs.borrow();
+        let strings = pairs.iter().flat_map(|(name, value)| [name, value]);
+        strings.map(|it| it.byte_length()).sum()
     }
 
     /// As in Node's lib/internal/url.js.
@@ -625,7 +487,7 @@ impl URLSearchParams {
         let (params, mut lines, mut length) = (wrapper.payload_guard(), Vec::new(), 0);
         while let Some((name, value)) = params.pair_at(lines.len(), Pair::clone) {
             let mut inspected = |it| {
-                let arguments = [cx.heap.adopt_compact_string(it).as_value(), inner_options];
+                let arguments = [cx.heap.adopt_string(it).as_value(), inner_options];
                 let text = inspect.call_in_loop(cx, JsLocal::UNDEFINED, arguments)?;
                 Result::Ok(text.to_wtf_string(cx)?)
             };
@@ -701,7 +563,7 @@ impl URLSearchParamsIterator {
         this
     }
 
-    #[inline(always)]
+    #[inline]
     fn value_at<'a>(
         &self,
         this: JsWrapper<'a, Self>,
@@ -712,9 +574,13 @@ impl URLSearchParamsIterator {
             return Ok(None);
         };
         let params = target.payload_guard();
+        let one = |part: fn(&Pair) -> &WTFString| {
+            let string = params.pair_at(index, |pair| heap.prepare_string_with_cache(part(pair)));
+            string.map(|it| it.finish(heap).as_value())
+        };
         Ok(match self.kind {
-            IterationKind::Keys => params.string_at(heap, index, StringRole::Name),
-            IterationKind::Values => params.string_at(heap, index, StringRole::Value),
+            IterationKind::Keys => one(|pair| &pair.0),
+            IterationKind::Values => one(|pair| &pair.1),
             IterationKind::Entries => (params.name_and_value_at(heap, index))
                 .map(|pair| this.realm(heap).create_pair(pair))
                 .transpose()?,

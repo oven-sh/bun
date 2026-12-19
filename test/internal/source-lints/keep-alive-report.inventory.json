@@ -1,5 +1,4 @@
 {
-  "src/js/internal/sql/postgres.ts": 1,
   "src/js/internal/test/environment.ts": 4,
   "src/js_parser_jsc/Macro.rs": 4,
   "src/jsc/Task.rs": 1,

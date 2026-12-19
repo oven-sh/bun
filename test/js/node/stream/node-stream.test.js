@@ -662,6 +662,68 @@ it.each(["before the first read", "after a chunk"])(
   },
 );
 
+// Like Node's modules, the adapter never calls a reportError that the program has put on globalThis.
+it("Readable.fromWeb: what a _destroy() callback throws is an uncaught exception for a program with a reportError of its own", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { Readable } = require("node:stream");
+        const log = [];
+        globalThis.reportError = error => void log.push("reportError of the program: " + error.message);
+        process.on("uncaughtException", error => void log.push("uncaughtException: " + error.message));
+        const readable = Readable.fromWeb(new ReadableStream({ pull(controller) { controller.enqueue("a"); } }));
+        readable._destroy(null, () => {});
+        setImmediate(() => {
+          // Nothing is left to cancel: the callback runs inside _destroy().
+          readable._destroy(null, () => {
+            throw new Error("from the callback");
+          });
+          // Here something is, and the callback runs once cancel() has settled.
+          Readable.fromWeb(new ReadableStream())._destroy(null, () => {
+            throw new Error("from the callback after cancel()");
+          });
+          setImmediate(() => console.log(JSON.stringify(log)));
+        });
+      `,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ log: JSON.parse(stdout.trim() || "null"), stderr }).toEqual({
+    log: ["uncaughtException: from the callback", "uncaughtException: from the callback after cancel()"],
+    stderr: "",
+  });
+  expect(exitCode).toBe(0);
+});
+
+it("Readable.fromWeb: destroy() returns before what its callback throws ends the process", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { Readable } = require("node:stream");
+        const readable = Readable.fromWeb(new ReadableStream({ start(controller) { controller.close(); } }));
+        readable.resume().on("end", () => {
+          readable.destroy(null, () => {
+            throw new Error("from the callback");
+          });
+          console.log("returned");
+        });
+      `,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("returned\n");
+  expect(stderr).toContain("error: from the callback");
+  expect(exitCode).toBe(1);
+});
+
 describe("Readable.fromWeb() of a native stream that something has started", () => {
   // Each block has its own fill byte, so a chunk that is missing, repeated or out of order shows.
   const payload = Buffer.concat(Array.from({ length: 16 }, (_, i) => Buffer.alloc(64 * 1024, i)));

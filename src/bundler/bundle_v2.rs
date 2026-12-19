@@ -2644,7 +2644,7 @@ pub mod bv2_impl {
             }
         }
 
-        pub(crate) fn pretty_path_ending(key_loader: Loader, ignored_suffix: &[u8]) -> Vec<u8> {
+        pub fn pretty_path_ending(key_loader: Loader, ignored_suffix: &[u8]) -> Vec<u8> {
             let name = key_loader.type_attribute().as_bytes();
             [b" with { type: '", name, b"' }", ignored_suffix].concat()
         }
@@ -2702,19 +2702,21 @@ pub mod bv2_impl {
             }
         }
 
-        /// `loader`: see `requested_file_loader`.
+        /// `loader`: see `requested_file_loader`. `key_loader`: the module's key in the incremental graph, which is its loader too.
         pub fn enqueue_file_from_dev_server_incremental_graph_invalidation(
             &mut self,
             path_slice: &[u8],
             target: options::Target,
             loader: Option<Loader>,
+            key_loader: Option<Loader>,
         ) -> Result<(), Error> {
             // TODO: plugins with non-file namespaces
+            let key = Fs::Path::init(path_slice);
             // borrowck: get-then-put (instead of a single get-or-put) so the map
             // borrow doesn't span the resolver / `&mut self` calls below.
             if self
                 .path_to_source_index_map(target)
-                .get(path_slice)
+                .get_keyed(&key, key_loader)
                 .is_some()
             {
                 return Ok(());
@@ -2729,12 +2731,14 @@ pub mod bv2_impl {
             };
             self.increment_scan_counter();
             let source_index = Index::source(self.graph.input_files.len() as u32);
-            let loader = self.requested_file_loader(&result.path_pair.primary, loader);
+            let loader =
+                self.requested_file_loader(&result.path_pair.primary, loader.or(key_loader));
 
-            let path = self.path_with_pretty_initialized(&result.path_pair.primary, target)?;
+            let path =
+                self.dev_server_module_path(&result.path_pair.primary, target, key_loader)?;
             path.assert_pretty_is_valid();
             self.path_to_source_index_map(target)
-                .put(path_slice, source_index.get());
+                .put_keyed(&key, key_loader, source_index.get());
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
 
             self.graph.input_files.append(crate::Graph::InputFile {
@@ -2746,8 +2750,10 @@ pub mod bv2_impl {
                 },
                 loader,
                 side_effects: result.primary_side_effects_data,
+                key_loader,
                 ..Default::default()
             })?;
+            self.graph.has_any_key_loaders |= key_loader.is_some();
             let mut task = Box::new(ParseTask::init(&result, path, source_index, self));
             task.loader = Some(loader);
             task.known_target = target;
@@ -2757,7 +2763,7 @@ pub mod bv2_impl {
                 .forced_jsx_development();
 
             // Handle onLoad plugins as entry points
-            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task, None) {
+            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task, key_loader) {
                 if loader.should_copy_for_bundling() {
                     let additional_files: &mut bun_alloc::AstVec<crate::AdditionalFile> =
                         &mut self.graph.input_files.items_additional_files_mut()
@@ -2804,9 +2810,11 @@ pub mod bv2_impl {
                 target,
                 loader,
                 EntryPathSource::Resolver,
+                None,
             )
         }
 
+        /// `key_loader`: the key of a dev server module that has one (see `ModuleMap`).
         fn enqueue_entry_item_impl(
             &mut self,
             result: &_resolver::Result<'_>,
@@ -2814,6 +2822,7 @@ pub mod bv2_impl {
             target: options::Target,
             loader: Option<Loader>,
             path_source: EntryPathSource,
+            key_loader: Option<Loader>,
         ) -> Result<Option<IndexInt>, Error> {
             let path = result.path_const().expect(
                 "resolve_entry_point rejects disabled results and FileMap results have a path",
@@ -2828,7 +2837,7 @@ pub mod bv2_impl {
             // borrowck: get-then-put instead of a single get-or-put.
             if self
                 .path_to_source_index_map(target)
-                .get_path(path)
+                .get_keyed(path, key_loader)
                 .is_some()
             {
                 return Ok(None);
@@ -2838,10 +2847,10 @@ pub mod bv2_impl {
 
             let loader = self.requested_file_loader(path, loader);
 
-            let path = self.path_with_pretty_initialized(path, target)?;
+            let path = self.dev_server_module_path(path, target, key_loader)?;
             path.assert_pretty_is_valid();
             self.path_to_source_index_map(target)
-                .put_path(&path, source_index.get());
+                .put_keyed(&path, key_loader, source_index.get());
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
 
             let side_effects = result.primary_side_effects_data;
@@ -2854,8 +2863,10 @@ pub mod bv2_impl {
                 },
                 loader,
                 side_effects,
+                key_loader,
                 ..Default::default()
             })?;
+            self.graph.has_any_key_loaders |= key_loader.is_some();
             let mut task = Box::new(ParseTask::init(result, path, source_index, self));
             task.loader = Some(loader);
             task.is_entry_point = is_entry_point;
@@ -2866,7 +2877,7 @@ pub mod bv2_impl {
                 .forced_jsx_development();
 
             // Handle onLoad plugins as entry points
-            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task, None) {
+            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task, key_loader) {
                 if loader.should_copy_for_bundling() {
                     let additional_files: &mut bun_alloc::AstVec<crate::AdditionalFile> =
                         &mut self.graph.input_files.items_additional_files_mut()
@@ -3297,6 +3308,7 @@ pub mod bv2_impl {
                 target,
                 loader,
                 EntryPathSource::OnResolvePlugin,
+                None,
             ) {
                 Ok(Some(source_index)) => {
                     // It takes the place held for it, not the end of the list.
@@ -5821,12 +5833,22 @@ pub mod bv2_impl {
             if let Some(loader) = key_loader
                 && self.dev_server.is_some()
             {
-                let suffix = path.ignored_suffix();
-                let mut pretty: Vec<u8> = path.pretty[..path.pretty.len() - suffix.len()].to_vec();
-                pretty.extend_from_slice(&Self::pretty_path_ending(loader, suffix));
+                let pretty =
+                    Self::pretty_with_key_loader(path.pretty, path.ignored_suffix(), loader);
                 path.pretty = self.graph.heap.alloc_slice_copy(&pretty);
             }
             Ok(path)
+        }
+
+        /// The dev server's id of a module with a key loader. `pretty` ends in `ignored_suffix`.
+        pub fn pretty_with_key_loader(
+            pretty: &[u8],
+            ignored_suffix: &[u8],
+            key_loader: Loader,
+        ) -> Vec<u8> {
+            let mut id = pretty[..pretty.len() - ignored_suffix.len()].to_vec();
+            id.extend_from_slice(&Self::pretty_path_ending(key_loader, ignored_suffix));
+            id
         }
 
         fn reserve_source_indexes_for_bake(&mut self) -> Result<(), Error> {
@@ -6740,7 +6762,11 @@ pub mod bv2_impl {
                                 import_record.path.text = path.text;
                                 import_record.path.pretty = self.arena().alloc_slice_copy(&rel);
                                 import_record.path = self
-                                    .path_with_pretty_initialized(path, target)
+                                    .dev_server_module_path(
+                                        path,
+                                        target,
+                                        import_record.key_loader(),
+                                    )
                                     .expect("oom");
                                 if loader == Loader::Html
                                     || entry.kind == bake_types::CacheKind::Css
@@ -6836,7 +6862,7 @@ pub mod bv2_impl {
                     .options
                     .forced_jsx_development();
                 import_record.path = self
-                    .path_with_pretty_initialized(path, target)
+                    .dev_server_module_path(path, target, key_loader)
                     .expect("oom");
                 bun_core::scoped_log!(Bundle, "created ParseTask: {}", bstr::BStr::new(&path.text));
                 let mut resolve_task = Box::new(ParseTask::init(

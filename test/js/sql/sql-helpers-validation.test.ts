@@ -8,7 +8,7 @@
 // never actually dialed. The sqlite row uses an in-memory database.
 // https://github.com/oven-sh/bun/issues/32155
 import { SQL } from "bun";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
 const adapters: [string, () => SQL][] = [
@@ -342,4 +342,115 @@ test("line and column of a PostgresError are PostgreSQL's fields or absent, neve
   const full = new SQL.PostgresError("message", { code: "CODE", column: "email", line: "2023" });
   expect({ ...full }).toEqual({ name: "PostgresError", code: "CODE", column: "email", line: "2023" });
   expect(Bun.inspect(full)).toContain('column: "email"');
+});
+
+// sql.array() writes the literal when it is called, before any connection.
+describe("the text of a postgres sql.array()", () => {
+  const raw = String.raw;
+  const makeSql = () => new SQL("postgres://bun_sql_test@127.0.0.1:1/bun_sql_test", { max: 1 });
+  const long = (text: string) => Buffer.alloc(200 * Buffer.byteLength(text), text).toString();
+
+  test("every kind of element", async () => {
+    await using sql = makeSql();
+    const literal = (values: any, type?: any): string => sql.array(values, type).serializedValues;
+    expect({
+      numbers: literal([0, -0, 1.5, 1e21, NaN, -Infinity, 2 ** 31, -(2 ** 31), 2n ** 64n, true, false]),
+      typedArrays: [literal(new Int32Array([1, -2])), literal(new Float64Array([3, -0, 0.5]))],
+      text: literal(["", "NULL", " sp ", "com,ma", "{brace}", "$&", "é中\u{1f600}"]),
+      escapes: literal(['"', "\\", raw`a"b\c`, raw`\"`, raw`""\\`, raw`中"中\中`, '\ud800"']),
+      longText: literal([long("u") + "\\", long(raw`"\a`), long("中") + '"']),
+      symbol: literal([Symbol('a"b')]),
+      // its own toString(): the text of a function depends on how the source is printed
+      function: literal([Object.assign(() => 1, { toString: () => raw`a"b\c` })]),
+      dates: literal([new Date(0), new Date("2024-01-02T03:04:05.678Z")]),
+      bytes: literal([Buffer.from("a\\"), new Uint8Array([0, 1, 255]).subarray(1), new Uint16Array([1]).buffer]),
+      views: literal([new Uint16Array([1, 2, 3]).subarray(1), new DataView(new Uint8Array([9, 8, 7]).buffer, 1)]),
+      noBytes: literal([new Uint8Array(0), new ArrayBuffer(0)]),
+      objects: literal([{ a: raw`x"y\z` }, { toJSON: () => 'j"s' }, { toJSON: () => undefined }]),
+      nested: literal([
+        [1, "a"],
+        [['q"'], [null]],
+        [, 2n],
+      ]),
+      json: literal([1, NaN, null, undefined, 'q"', "\\", { a: "\\" }, 5n], "JSONB"),
+      box: literal(["(1,1),(0,0)", 'q"', 1], "BOX"),
+    }).toEqual({
+      numbers:
+        '{"0","0","1.5","1e+21","NaN","-Infinity","2147483648","-2147483648","18446744073709551616","true","false"}',
+      typedArrays: ['{"1","-2"}', '{"3","0","0.5"}'],
+      text: '{"","NULL"," sp ","com,ma","{brace}","$&","é中\u{1f600}"}',
+      escapes: raw`{"\"","\\","a\"b\\c","\\\"","\"\"\\\\","中\"中\\中",` + '"\ud800\\""}',
+      longText: `{"${long("u")}\\\\","${long(raw`\"\\a`)}","${long("中")}\\""}`,
+      symbol: raw`{"Symbol(a\"b)"}`,
+      function: raw`{"a\"b\\c"}`,
+      dates: '{"1970-01-01T00:00:00.000Z","2024-01-02T03:04:05.678Z"}',
+      bytes: raw`{"\\x615c","\\x01ff","\\x0100"}`,
+      views: raw`{"\\x02000300","\\x0807"}`,
+      noBytes: raw`{"\\x","\\x"}`,
+      objects: raw`{"{\"a\":\"x\\\"y\\\\z\"}","\"j\\\"s\"",NULL}`,
+      nested: raw`{{"1","a"},{{"q\""},{NULL}},{NULL,"2"}}`,
+      json: raw`{"1","null","null",NULL,"\"q\\\"\"","\"\\\\\"","{\"a\":\"\\\\\"}","5"}`,
+      box: raw`{"(1,1),(0,0)";"q\"";"1"}`,
+    });
+  });
+
+  test("a number, a bigint, a boolean and bytes skip the escape", async () => {
+    await using sql = makeSql();
+    const values = [1, -0, 1.5, NaN, 2 ** 31, 2n, true, false];
+    const views = [new Int32Array([1, -2]), new Float64Array([0.5]), new BigInt64Array([3n])];
+    const bytes = [Buffer.from("a"), new Uint8Array(2), new ArrayBuffer(1)];
+    const replace = spyOn(String.prototype, "replace");
+    try {
+      sql.array(values);
+      sql.array([values, [null]], "INT8");
+      for (const view of views) sql.array(view);
+      sql.array(bytes, "BYTEA");
+      expect(replace).not.toHaveBeenCalled();
+    } finally {
+      replace.mockRestore();
+    }
+  });
+
+  test("the bytes of a view are written without Buffer.from() and Buffer.prototype.toString", async () => {
+    await using sql = makeSql();
+    const bytes = Buffer.from("a");
+    const toString = spyOn(Buffer.prototype, "toString").mockReturnValue('61","62');
+    const from = spyOn(Buffer, "from");
+    try {
+      expect(sql.array([bytes]).serializedValues).toBe(raw`{"\\x61"}`);
+      expect(toString).not.toHaveBeenCalled();
+      expect(from).not.toHaveBeenCalled();
+    } finally {
+      toString.mockRestore();
+      from.mockRestore();
+    }
+  });
+
+  test("detached bytes are an error", async () => {
+    await using sql = makeSql();
+    const detached = <T extends ArrayBufferView | ArrayBuffer>(bytes: T) => {
+      const buffer = bytes instanceof ArrayBuffer ? bytes : (bytes.buffer as ArrayBuffer);
+      structuredClone(buffer, { transfer: [buffer] });
+      return bytes;
+    };
+    const message = (bytes: unknown) => {
+      try {
+        return sql.array([bytes]).serializedValues;
+      } catch (error) {
+        return `${(error as Error).name}: ${(error as Error).message}`;
+      }
+    };
+    expect({
+      typedArray: message(detached(new Uint8Array(4))),
+      buffer: message(detached(Buffer.from(new ArrayBuffer(4)))),
+      // its byteOffset throws before Buffer.from() is called
+      dataView: message(detached(new DataView(new ArrayBuffer(4)))),
+      arrayBuffer: message(detached(new ArrayBuffer(4))),
+    }).toEqual({
+      typedArray: "TypeError: Buffer is detached",
+      buffer: "TypeError: Buffer is detached",
+      dataView: "TypeError: Underlying ArrayBuffer has been detached from the view or out-of-bounds",
+      arrayBuffer: "TypeError: Buffer is detached",
+    });
+  });
 });

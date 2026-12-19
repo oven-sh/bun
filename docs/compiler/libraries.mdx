@@ -112,6 +112,8 @@ cd ../../app && bun add ../greeter/dist/greeter-1.0.0.tgz
 bun compile ./main.ts --explain   # shows where types are missing
 ```
 
+Run `--explain` in the app, not on the entry point of the package. An export that nothing calls isn't compiled, so [the report doesn't count it](/compiler/explain#what-is-counted). What the report says about a function also depends on the values the app passes to it.
+
 ### Publish CommonJS
 
 Pass `--format=cjs` to publish CommonJS, or if your entry point assigns to `module.exports`. The package has no `"aot"` condition. In Node.js, both `require("greeter")` and `import { greet } from "greeter"` work.

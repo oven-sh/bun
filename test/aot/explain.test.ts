@@ -1454,6 +1454,132 @@ const made = () => new Stream();
 hand("a proxy of a stream", () => { const proxy = new Proxy(made(), {}); return proxy.size + " " + proxy.push("a") + " " + proxy.size; });
 `;
 
+// The loop reads two properties of a value of unknown shape. Nothing calls it, so the compiler does not compile it.
+const loopOverRows = `for (const row of rows as Array<{ price: number; qty: number }>) sum += row.price * row.qty;
+  return sum;`;
+const totalOfRows = `export function total(rows: unknown[]): number {
+  let sum = 0;
+  ${loopOverRows}
+}
+`;
+const packageOf = (text: string): Files => ({
+  "node_modules/sums-points/package.json": JSON.stringify({
+    name: "sums-points",
+    version: "1.0.0",
+    type: "module",
+    main: "index.js",
+    types: "index.d.ts",
+  }),
+  "node_modules/sums-points/index.js": text,
+  "node_modules/sums-points/index.d.ts": `export declare const width: number;\n`,
+});
+const besidePackage = (text: string): Files => ({
+  "main.ts": `import { width } from "sums-points";\nexport const start = width;\n${totalOfRows}`,
+  ...packageOf(text),
+});
+
+const nothingCounted =
+  "The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.";
+
+// What the report ends with for code that nothing calls, from the line about the program on.
+const uncalled: Record<string, { files: Files; entry?: string; closing: unknown[] }> = {
+  "an exported function": { files: { "main.ts": totalOfRows }, closing: [nothingCounted] },
+  "a method of an exported class": {
+    files: {
+      "main.ts": `export class Cart {
+  total(rows: unknown[]): number {
+  let sum = 0;
+  ${loopOverRows}
+  }
+}
+`,
+    },
+    closing: [nothingCounted],
+  },
+  "a method of an exported object": {
+    files: {
+      "main.ts": `export const cart = {
+  total(rows: unknown[]): number {
+  let sum = 0;
+  ${loopOverRows}
+  },
+};
+`,
+    },
+    closing: [nothingCounted],
+  },
+  "a function of module.exports": {
+    entry: "main.cjs",
+    files: {
+      "main.cjs": `function total(rows) {
+  let sum = 0;
+  for (const row of rows) sum += row.price * row.qty;
+  return sum;
+}
+module.exports = { total };
+`,
+    },
+    closing: [nothingCounted],
+  },
+  "beside a package whose accesses all run at full speed": {
+    files: besidePackage(`class Point { constructor(x) { this.x = x; this.y = x + 1; } }
+const points = [];
+for (let i = 0; i < 4; i++) points.push(new Point(i));
+let sum = 0;
+for (const point of points) sum += point.x + point.y;
+export const width = sum;
+`),
+    closing: [nothingCounted],
+  },
+  "beside a package whose slower accesses run once": {
+    files: besidePackage(`const saved = JSON.parse('{"price":1,"qty":2}');
+export const width = saved.price * saved.qty;
+`),
+    closing: [
+      nothingCounted,
+      "Not shown: 1 place that needs no fix. --explain=json lists everything.",
+      "Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun.",
+    ],
+  },
+  "beside a package with a slower access in a loop": {
+    files: besidePackage(`const saved = JSON.parse('[{"price":1,"qty":2}]');
+const rows = [{ price: 1, qty: 2 }];
+rows.push(saved[0]);
+let sum = 0;
+for (let i = 0; i < 100; i++) for (const row of rows) sum += row.price * row.qty;
+export const width = sum;
+`),
+    closing: [nothingCounted, "No warnings. Each note says when a fix is worth it."],
+  },
+};
+
+// These count an access of their own when they load, so the report has a percentage for the program. It does not say
+// that the function was left out.
+const uncalledBesideCountedCode: Record<string, { files: Files; entry?: string }> = {
+  "an exported function below code that runs": {
+    files: {
+      "main.ts": `${totalOfRows}class Point { x: number; y: number; constructor(x: number) { this.x = x; this.y = x + 1; } }
+const points: Point[] = [];
+for (let i = 0; i < 4; i++) points.push(new Point(i));
+let sum = 0;
+for (const point of points) sum += point.x + point.y;
+console.log(sum);
+`,
+    },
+  },
+  "a function stored in a property of exports": {
+    entry: "main.cjs",
+    files: {
+      "main.cjs": `exports.total = function (rows) {
+  let sum = 0;
+  for (const row of rows) sum += row.price * row.qty;
+  return sum;
+};
+`,
+    },
+  },
+};
+
 // One entry for each set of reports that the engine can be asked for.
 const reportFlags: Record<string, string[]> = {
   nothing: [],
@@ -1505,7 +1631,7 @@ function speedLine(whose: string, accesses: AccessCounts) {
 
 const speedLines = ({ accesses, dependencyAccesses }: Numbers) => [
   ...speedLine("packages", dependencyAccesses),
-  ...speedLine("your code", accesses),
+  ...(all(accesses) === 0 ? [nothingCounted] : speedLine("your code", accesses)),
 ];
 
 const placeOf = ({ file, line, column }: Place) => `${file}:${line}:${column}`;
@@ -1538,15 +1664,16 @@ function notShown(hidden: Cause[]) {
   return parts.length > 0 ? [`Not shown: ${parts.join(", ")}. --explain=json lists everything.`] : [];
 }
 
-function nextStep(causes: Cause[]) {
+function nextStep(causes: Cause[], numbers: Numbers) {
   const warnings = causes.filter(cause => cause.level === "warn").length;
   if (warnings > 1)
-    return `${warnings} warnings: they slow down loops. Start with ${placeOf(causes[0]!)}, then run this again.`;
-  if (warnings === 1) return "1 warning: it slows down a loop. Fix it, then run this again.";
-  if (!causes.every(needsNoFix)) return "No warnings. Each note says when a fix is worth it.";
+    return [`${warnings} warnings: they slow down loops. Start with ${placeOf(causes[0]!)}, then run this again.`];
+  if (warnings === 1) return ["1 warning: it slows down a loop. Fix it, then run this again."];
+  if (!causes.every(needsNoFix)) return ["No warnings. Each note says when a fix is worth it."];
   if (causes.length > 0)
-    return "Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun.";
-  return "Nothing to fix. The compiler found no slow code.";
+    return ["Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."];
+  // The line in place of the share of the program is the last one.
+  return all(numbers.accesses) === 0 ? [] : ["Nothing to fix. The compiler found no slow code."];
 }
 
 /** The headline, the place, the fix and the link of each entry. An entry ends with its link. */
@@ -1594,7 +1721,7 @@ function expectCountsToAgree({ lines, numbers, causes }: Report) {
   expect(lines.slice(lines.findLastIndex(line => line.startsWith("docs: ")) + 1)).toEqual([
     ...speedLines(numbers),
     ...notShown(causes.filter(cause => !shown.includes(cause))),
-    nextStep(causes),
+    ...nextStep(causes, numbers),
   ]);
 }
 
@@ -1702,6 +1829,38 @@ describe.concurrent("--explain", () => {
           expect.stringMatching(/^100% of property accesses in your code run at full speed \(\d+ of \d+\), /),
           "Nothing to fix. The compiler found no slow code.",
         ]);
+      }),
+    buildTimeout,
+  );
+
+  test.each(Object.entries(uncalled))(
+    "code that nothing calls is not counted, and the report says so: %s",
+    (_, { files, entry = "main.ts", closing }) =>
+      slot(async () => {
+        const report = await run(files, "check", "--aot", "--no-pretty", ...textAndJSON, entry);
+        expectCountsToAgree(report);
+        const { lines, numbers } = report;
+        expect(all(numbers.accesses)).toBe(0);
+        expect(lines.slice(lines.indexOf(nothingCounted))).toEqual(closing);
+      }),
+    buildTimeout,
+  );
+
+  test.each(Object.entries(uncalledBesideCountedCode))(
+    "the line about code that nothing calls is only there when no access of the program is counted: %s",
+    (_, { files, entry = "main.ts" }) =>
+      slot(async () => {
+        const report = await run(files, "check", "--aot", "--no-pretty", ...textAndJSON, entry);
+        expectCountsToAgree(report);
+        const { lines, numbers, causes } = report;
+        expect({ isCounted: all(numbers.accesses) > 0, causes, lines }).toEqual({
+          isCounted: true,
+          causes: [],
+          lines: [
+            expect.stringMatching(/^100% of property accesses in your code run at full speed /),
+            "Nothing to fix. The compiler found no slow code.",
+          ],
+        });
       }),
     buildTimeout,
   );

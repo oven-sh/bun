@@ -112,6 +112,7 @@ impl router::InsertionHandler for Graphs {
     ) -> Result<OpaqueFileId, AllocError> {
         let index = self.insert_stale_extra::<{ Side::Server }>(
             abs_path,
+            None,
             bake::Graph::Server,
             incremental_graph::RouteKind::Route,
         );

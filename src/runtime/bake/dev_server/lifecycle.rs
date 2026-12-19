@@ -287,9 +287,11 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         // `debug_assert!` does not evaluate its argument in release. Hoist
         // the side-effecting `insert_stale`
         // out so the refresh runtime is registered at index 0 in all builds.
-        let idx = dev
-            .graphs
-            .insert_stale::<{ Side::Client }>(&rfr.import_source, bake::Graph::Client);
+        let idx = dev.graphs.insert_stale::<{ Side::Client }>(
+            &rfr.import_source,
+            None,
+            bake::Graph::Client,
+        );
         debug_assert!(idx == incremental_graph::FileIndex::<{ bake::Side::Client }>::init(0));
     }
 
@@ -314,6 +316,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
 
             let server_file = dev.graphs.insert_stale_extra::<{ Side::Server }>(
                 &fsr.entry_server,
+                None,
                 bake::Graph::Server,
                 incremental_graph::RouteKind::Route,
             );
@@ -339,8 +342,11 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 server_file: to_opaque_file_id::<{ bake::Side::Server }>(server_file),
                 client_file: fsr.entry_client.as_ref().map(|client| {
                     to_opaque_file_id::<{ bake::Side::Client }>(
-                        dev.graphs
-                            .insert_stale::<{ Side::Client }>(client, bake::Graph::Client),
+                        dev.graphs.insert_stale::<{ Side::Client }>(
+                            client,
+                            None,
+                            bake::Graph::Client,
+                        ),
                     )
                 }),
                 server_file_string: jsc::StrongOptional::empty(),

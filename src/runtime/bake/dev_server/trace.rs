@@ -62,7 +62,7 @@ impl DevServer {
         // A router whose pages also run in the browser: their client graph copies.
         let client_pages = self.client_page_files(route_index);
         for path in client_pages.iter() {
-            if let Some(index) = self.graphs.client.get_file_index(path) {
+            if let Some(index) = self.graphs.client.get_file_index(path, None) {
                 self.graphs.trace_imports(index, gts, goal);
             }
         }

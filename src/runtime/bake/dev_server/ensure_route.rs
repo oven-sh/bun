@@ -163,7 +163,7 @@ pub(super) fn ensure_route_is_bundled(
                 // If all files were already bundled (possible with layouts),
                 // then no entry points will be queued up here. That does
                 // not mean the route is ready for presentation.
-                if entry_points.set.is_empty() {
+                if entry_points.is_empty() {
                     if !dev.graphs.bundling_failures.is_empty() {
                         dev.route_bundle_ptr(route_bundle_index).server_state =
                             route_bundle::State::PossibleBundlingFailures;
@@ -397,7 +397,7 @@ impl DevServer {
                 .graphs
                 .client
                 .bundled_files
-                .get(&html.bundle.path)
+                .get(&html.bundle.path, None)
                 .and_then(|file| file.html_route_bundle_index)
             {
                 html.dev_server_id.set(Some(existing));
@@ -423,6 +423,7 @@ impl DevServer {
                     let incremental_graph_index =
                         self.graphs.insert_stale_extra::<{ Side::Client }>(
                             &html.bundle.path,
+                            None,
                             bake::Graph::Client,
                             incremental_graph::RouteKind::Route,
                         );

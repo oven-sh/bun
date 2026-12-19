@@ -370,7 +370,8 @@ impl DevServer {
                 input_file_sources[import_index].path.pretty
             } else {
                 // Find the in-graph import.
-                let Some(file) = self.graphs.client.bundled_files.get(import.path.text) else {
+                let files = &self.graphs.client.bundled_files;
+                let Some(file) = files.get(import.path.text, import.key_loader()) else {
                     continue;
                 };
                 if !matches!(file.content, incremental_graph::Content::Js(_)) {
@@ -519,7 +520,8 @@ impl DevServer {
         let mut react_fast_refresh_id: &[u8] = b"";
         if let Some(rfr) = &this.framework.react_fast_refresh {
             'brk: {
-                let Some(rfr_index) = this.graphs.client.get_file_index(&rfr.import_source) else {
+                let client = &this.graphs.client;
+                let Some(rfr_index) = client.get_file_index(&rfr.import_source, None) else {
                     break 'brk;
                 };
                 if !this.graphs.client.get_file_by_index(rfr_index).is_stale() {

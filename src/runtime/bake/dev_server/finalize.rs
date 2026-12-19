@@ -10,6 +10,8 @@ pub(crate) struct HotUpdateContext<'a> {
     pub import_records: &'a [bun_ast::import_record::List<'a>],
     /// bundle_v2.Graph.input_files.items(.loader)
     pub loaders: &'a [Loader],
+    /// bundle_v2.Graph.input_files.items(.key_loader)
+    pub key_loaders: &'a [Option<Loader>],
     /// bundle_v2.Graph.ast.items(.target)
     pub targets: &'a [bun_ast::Target],
     /// Which files have a server-component boundary.
@@ -68,6 +70,15 @@ impl<'a> HotUpdateContext<'a> {
         };
 
         &mut self.resolved_index_cache[start..][..len][i.get() as usize]
+    }
+
+    /// The key loader of the module that `record` imports. A record without a source index has its own.
+    pub(crate) fn import_key_loader(&self, record: &bun_ast::ImportRecord<'_>) -> Option<Loader> {
+        if record.source_index.is_valid() {
+            self.key_loaders[record.source_index.get() as usize]
+        } else {
+            record.key_loader()
+        }
     }
 }
 
@@ -245,6 +256,7 @@ pub(super) fn finalize_bundle(
     let n_css = result.css_file_list.count();
     let input_file_sources = bv2.graph.input_files.items_source();
     let input_file_loaders = bv2.graph.input_files.items_loader();
+    let input_file_key_loaders = bv2.graph.input_files.items_key_loader();
     let import_records = bv2.graph.ast.items_import_records();
     let targets = bv2.graph.ast.items_target();
     let scbs = &bv2.graph.server_component_boundaries;
@@ -278,6 +290,7 @@ pub(super) fn finalize_bundle(
         import_records,
         sources: input_file_sources,
         loaders: input_file_loaders,
+        key_loaders: input_file_key_loaders,
         targets,
         server_to_client_bitset: scb_bitset,
         resolved_index_cache: &mut resolved_index_cache,
@@ -325,6 +338,7 @@ pub(super) fn finalize_bundle(
             let graph = targets[index.get() as usize].bake_graph();
             let key = incremental_graph::InsertFailureKey::AbsPath(
                 source.path.key_for_incremental_graph(),
+                ctx.key_loaders[index.get() as usize],
                 graph,
             );
             match graph {
@@ -408,22 +422,28 @@ pub(super) fn finalize_bundle(
         }
         if log.has_errors() {
             let entry_key = entry_source.path.key_for_incremental_graph();
+            let entry_key_loader = ctx.key_loaders[index.get() as usize];
             dev.graphs.insert_failure::<{ Side::Client }>(
-                incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
+                incremental_graph::InsertFailureKey::AbsPath(
+                    entry_key,
+                    entry_key_loader,
+                    bake::Graph::Client,
+                ),
                 &log,
             );
             let file_index = dev
                 .graphs
                 .client
-                .get_file_index(entry_key)
+                .get_file_index(entry_key, entry_key_loader)
                 .expect("insert_failure registered the entry");
             // Pass 2 needs the index to diff the `@import` edges. Editing an imported
             // file follows those edges to rebundle this chunk.
             *ctx.get_cached_index(bake::Side::Client, index) =
                 CachedFileIndex::from(Some(file_index));
-            dev.graphs
-                .client
-                .restore_failed_css_root(file_index, hash(entry_key));
+            dev.graphs.client.restore_failed_css_root(
+                file_index,
+                assets::css_asset_id(entry_key, entry_key_loader),
+            );
             output.intermediate_output = Default::default();
             continue;
         }
@@ -446,8 +466,9 @@ pub(super) fn finalize_bundle(
         let key = ctx.sources[index.get() as usize]
             .path
             .key_for_incremental_graph();
+        let key_loader = ctx.key_loaders[index.get() as usize];
         // TODO: use a hash mix with the first half being a path hash and the second half content hash
-        let h = hash(key);
+        let h = assets::css_asset_id(key, key_loader);
         // Track css files that look like tailwind files.
         // Note: hoisted before `replace_asset_path` because that consumes
         // `code.buffer`.
@@ -457,6 +478,7 @@ pub(super) fn finalize_bundle(
         };
         dev.replace_asset_path(
             key,
+            key_loader,
             crate::webcore::blob::Any::from_owned_slice(code.buffer.into()),
             &MimeType::CSS,
             h,
@@ -554,8 +576,12 @@ pub(super) fn finalize_bundle(
         let key = input_file_sources[index.get() as usize]
             .path
             .key_for_incremental_graph();
-        if metadata.imported_on_server || dev.graphs.recovered_on_server(&ctx, index, key) {
-            dev.graphs.insert_css_file_on_server(&mut ctx, index, key);
+        let key_loader = ctx.key_loaders[index.get() as usize];
+        if metadata.imported_on_server
+            || dev.graphs.recovered_on_server(&ctx, index, key, key_loader)
+        {
+            dev.graphs
+                .insert_css_file_on_server(&mut ctx, index, key, key_loader);
         }
     }
 
@@ -940,10 +966,9 @@ pub(super) fn finalize_bundle(
             use bun_bundler::Graph::InputFileColumns as _;
             let sources = bv2.graph.input_files.items_source();
             for (chunk, _) in printed_css_chunks {
-                let key = sources[chunk.entry_point.source_index() as usize]
-                    .path
-                    .key_for_incremental_graph();
-                let content_hash = hash(key);
+                let index = chunk.entry_point.source_index() as usize;
+                let key = sources[index].path.key_for_incremental_graph();
+                let content_hash = assets::css_asset_id(key, ctx.key_loaders[index]);
                 let mut hex = [0u8; 16];
                 let n = bun_core::fmt::bytes_to_hex_lower(&content_hash.to_ne_bytes(), &mut hex);
                 w_all!(&hex[..n]);
@@ -1205,14 +1230,14 @@ impl DevServer {
             return Ok(JSValue::NULL);
         }
         let arr = jsc::JSArray::create_empty(global, items.len())?;
-        let names = self.graphs.server.bundled_files.keys();
+        let graphs = &self.graphs;
         for (i, item) in items.iter().enumerate() {
             let mut buf = paths::Path::new();
-            let s = self.relative_path(&mut buf, &names[item.get() as usize]);
+            let id = graphs.server.module_id(&graphs.root, &mut buf, *item);
             arr.put_index(
                 global,
                 u32::try_from(i).expect("int cast"),
-                bun_string_jsc::create_utf8_for_js(global, s)?,
+                bun_string_jsc::create_utf8_for_js(global, &id)?,
             )?;
         }
         Ok(arr)

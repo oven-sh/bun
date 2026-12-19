@@ -52,7 +52,7 @@ impl DevServer {
                 }
                 // A router whose pages also run in the browser: the same files, in the client graph.
                 for path in self.client_page_files(bundle.route_index).iter() {
-                    let file = self.graphs.client.bundled_files.get(path);
+                    let file = self.graphs.client.bundled_files.get(path, None);
                     if file.is_none_or(incremental_graph::File::is_stale) {
                         entry_points.append_js(path, bake::Graph::Client);
                     }
@@ -63,14 +63,16 @@ impl DevServer {
             }
         }
 
+        self.append_tailwind_entry_points(entry_points);
+    }
+
+    /// The set names stylesheets by path: every css module of each path is bundled again.
+    pub(super) fn append_tailwind_entry_points(&self, entry_points: &mut EntryPointList) {
         if let Some(map) = &self.has_tailwind_plugin_hack {
             for abs_path in map.keys() {
-                let Some(file) = self.graphs.client.bundled_files.get(abs_path) else {
-                    continue;
-                };
-                if file.kind == FileKind::Css {
-                    entry_points.append_css(abs_path);
-                }
+                self.graphs
+                    .client
+                    .append_css_modules_of_path(abs_path, entry_points);
             }
         }
     }
@@ -163,9 +165,17 @@ impl RouteIndexAndRecurseFlag {
 #[derive(Default)]
 pub(crate) struct EntryPointList {
     pub(crate) set: bun_collections::StringArrayHashMap<entry_point_list::Flags>,
+    /// The modules with a key loader. `set` has the others, so this has no heap block in a project without one.
+    pub(crate) keyed: Vec<entry_point_list::KeyedEntry>,
 }
 
 pub(crate) mod entry_point_list {
+    pub(crate) struct KeyedEntry {
+        pub(crate) path: Box<[u8]>,
+        pub(crate) loader: bun_ast::Loader,
+        pub(crate) flags: Flags,
+    }
+
     bitflags::bitflags! {
         #[derive(Copy, Clone)]
         #[repr(transparent)]
@@ -215,6 +225,29 @@ impl EntryPointList {
     /// Deduplictes requests to bundle the same file twice.
     pub(crate) fn append(&mut self, abs_path: &[u8], flags: entry_point_list::Flags) {
         *self.set.entry_ref(abs_path).or_insert(flags) |= flags;
+    }
+
+    /// `append` for the module of `abs_path` with the key loader `loader`.
+    pub(crate) fn append_keyed(
+        &mut self,
+        abs_path: &[u8],
+        loader: Loader,
+        flags: entry_point_list::Flags,
+    ) {
+        let existing = (self.keyed.iter_mut())
+            .find(|entry| entry.loader == loader && *entry.path == *abs_path);
+        match existing {
+            Some(entry) => entry.flags |= flags,
+            None => self.keyed.push(entry_point_list::KeyedEntry {
+                path: abs_path.into(),
+                loader,
+                flags,
+            }),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.keyed.is_empty()
     }
 }
 
@@ -274,7 +307,7 @@ impl TestingBatch {
     }
 
     pub(crate) fn append(&mut self, entry_points: &EntryPointList) {
-        debug_assert!(!entry_points.set.is_empty());
+        debug_assert!(!entry_points.is_empty());
         for (k, v) in entry_points
             .set
             .keys()
@@ -282,6 +315,10 @@ impl TestingBatch {
             .zip(entry_points.set.values())
         {
             self.entry_points.append(k, *v);
+        }
+        for entry in &entry_points.keyed {
+            self.entry_points
+                .append_keyed(&entry.path, entry.loader, entry.flags);
         }
     }
 }
@@ -296,14 +333,23 @@ impl DevServer {
     ) -> crate::Result<()> {
         bun_removable_features::removable_definition!(Bundler, Self::start_async_bundle);
         debug_assert!(self.current_bundle.is_none());
-        debug_assert!(!entry_points.set.is_empty());
+        debug_assert!(!entry_points.is_empty());
         self.log.clear_and_free();
 
         // Notify inspector about bundle start
         if let Some(agent) = self.inspector() {
-            let mut trigger_files: Vec<BunString> = Vec::with_capacity(entry_points.set.len());
+            let mut trigger_files: Vec<BunString> =
+                Vec::with_capacity(entry_points.set.len() + entry_points.keyed.len());
             for key in entry_points.set.keys() {
                 trigger_files.push(BunString::clone_utf8(key));
+            }
+            for (i, entry) in entry_points.keyed.iter().enumerate() {
+                // One file can be in the list under more than one key loader.
+                let listed = entry_points.set.contains_key(&*entry.path)
+                    || (entry_points.keyed[..i].iter()).any(|other| other.path == entry.path);
+                if !listed {
+                    trigger_files.push(BunString::clone_utf8(&entry.path));
+                }
             }
             agent.notify_bundle_start(self.inspector_server_id, &mut trigger_files);
         }
@@ -373,6 +419,13 @@ impl DevServer {
                 bt.set
                     .put(k, bundler::bake_types::EntryPointFlags(v.bits()));
             }
+            for entry in &entry_points.keyed {
+                bt.keyed.push(bundler::bake_types::KeyedEntryPoint {
+                    path: entry.path.clone(),
+                    loader: entry.loader,
+                    flags: bundler::bake_types::EntryPointFlags(entry.flags.bits()),
+                });
+            }
             bt
         })?;
         drop(entry_points);
@@ -401,7 +454,7 @@ impl DevServer {
     /// Bundle the files a testing batch collected, or report an empty batch.
     pub(crate) fn release_testing_batch(&mut self, batch: TestingBatch) {
         debug_assert!(self.current_bundle.is_none());
-        if batch.entry_points.set.count() == 0 {
+        if batch.entry_points.is_empty() {
             self.publish(
                 HmrTopic::TestingWatchSynchronization,
                 &[MessageId::TestingWatchSynchronization.char(), 2],
@@ -442,7 +495,7 @@ impl DevServer {
 
             // The bundle that just finished may have already bundled every file in the queued framework
             // routes. Waiting requests are only answered when a bundle finishes, so bundle their pages again.
-            if entry_points.set.is_empty() {
+            if entry_points.is_empty() {
                 for i in 0..self.next_bundle.route_queue.len() {
                     let route_bundle_index = self.next_bundle.route_queue.keys()[i];
                     if let route_bundle::Data::Framework(bundle) =
@@ -462,7 +515,7 @@ impl DevServer {
                 }
             }
 
-            if !entry_points.set.is_empty() {
+            if !entry_points.is_empty() {
                 self.start_async_bundle(entry_points, is_reload, timer)
                     .unwrap_or_oom();
             }

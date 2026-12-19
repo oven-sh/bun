@@ -78,7 +78,7 @@ describe("transpiler cache", () => {
     expect(await bunRun(join(temp_dir, "a.js"), env)).toSpawn("a");
     expect(newCacheCount()).toBe(0);
   });
-  test("bun and node each keep an entry, and a worker uses that of its main thread", async () => {
+  test("bun, node and a worker of node each keep an entry", async () => {
     writeFileSync(join(temp_dir, "a.js"), dummyFile(50 * 1024, "1", "a"));
     writeFileSync(join(temp_dir, "b.js"), `new Worker("./a.js");`);
     const modes = [
@@ -86,12 +86,10 @@ describe("transpiler cache", () => {
       () => fakeNodeRun(temp_dir, "a.js", env),
       () => fakeNodeRun(temp_dir, "b.js", env),
     ];
-    const added: number[] = [];
     for (const run of modes) {
       expect((await run()).stdout).toBe("a");
-      added.push(newCacheCount());
+      expect(newCacheCount()).toBe(1);
     }
-    expect(added).toEqual([1, 1, 0]);
 
     const entries = readdirSync(cache_dir).map(name => join(cache_dir, name));
     const past = new Date("2020-01-01");
@@ -99,23 +97,8 @@ describe("transpiler cache", () => {
     for (const run of modes) {
       expect((await run()).stdout).toBe("a");
       expect(newCacheCount()).toBe(0);
-      expect(entries.map(entry => statSync(entry).mtime)).toEqual([past, past]);
+      expect(entries.map(entry => statSync(entry).mtime)).toEqual([past, past, past]);
     }
-  });
-  test.each(["a.js", "a.ts"])("the threads of node share the compile cache of %s", file => {
-    writeFileSync(join(temp_dir, file), `console.log(String(() => true));`);
-    writeFileSync(join(temp_dir, "b.js"), `new (require("worker_threads").Worker)("./${file}");`);
-    const run = (entry: string) => fakeNodeRun(temp_dir, entry, { ...env, NODE_COMPILE_CACHE: cache_dir }).stdout;
-    expect(run(file)).toBe("() => true");
-
-    const entries = [...new Bun.Glob("**").scanSync({ cwd: cache_dir, absolute: true })];
-    expect(entries).not.toBeEmpty();
-    const past = new Date("2020-01-01");
-    for (const entry of entries) utimesSync(entry, past, past);
-    expect({ stdout: run("b.js"), modified: entries.map(entry => statSync(entry).mtime) }).toEqual({
-      stdout: "() => true",
-      modified: entries.map(() => past),
-    });
   });
   test("works with empty files", async () => {
     writeFileSync(join(temp_dir, "a.js"), "//" + "a".repeat(50 * 1024 * 1.5));

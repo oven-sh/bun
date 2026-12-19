@@ -3,7 +3,8 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { isHardened } from "./hardened";
+import "./hardened";
+import { without } from "./harness/capabilities";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
@@ -41,7 +42,7 @@ const forms = [
   ["--aot", "--aot-allow-code-from-disk", "--sourcemap=external"],
 ];
 
-test.skipIf(isHardened).each([
+test.skipIf(!without("hardened build")).each([
   ["passes everything through", passesThrough],
   ["answers with require.resolve()", answersItself],
 ])("a hook that %s leaves a file from disk its own copy of a package", async (_, hook) => {
@@ -52,7 +53,7 @@ test.skipIf(isHardened).each([
   }
 });
 
-test.skipIf(isHardened)("a file that is only in the executable is still refused", async () => {
+test.skipIf(!without("hardened build"))("a file that is only in the executable is still refused", async () => {
   using directory = tempDir("aot-resolve-hook-only-inside", files(answersItself));
   await build(String(directory), "--aot", "--aot-allow-code-from-disk");
   rmSync(join(String(directory), "node_modules"), { recursive: true });

@@ -342,6 +342,80 @@ export const alsoShown = "shown";
   );
 
   test(
+    "a module that a load may find by its name is kept whole only where a text of the program is its path",
+    () =>
+      slot(async () => {
+        const reactStandIn = join(import.meta.dir, "..", "react-compiler", "react-stand-in");
+        const module = (name: string) => `
+export function used(text: string) { return text + " ${name}"; }
+export function ${name}Unused() { return "${name}Text"; }
+`;
+        using dir = tempDir("aot-obfuscate-loads-by-name", {
+          "app.tsx": `import { load } from "./loads";
+import { Component } from "./Component";
+import { chosen } from "./chosen";
+import { used as handled } from "./handled";
+import { added, appended, joined } from "./folder/texts";
+import "./folder/appended";
+import "./folder/joined";
+import "./folder/added";
+console.log(String(Component({ text: "compiled" })), handled("also"));
+console.log(await chosen(process.argv.length > 90));
+console.log((await load(appended)).used("found"), (await load(joined)).used("found"), (await load(added)).used("found"));
+`,
+          "loads.ts": `export const load = (path: string): Promise<{ used(text: string): string }> => import(path);`,
+          "Component.tsx": `export function Component({ text }: { text: string }) {
+  function onKey() {
+    import("./handled").then(({ used }) => used(text));
+  }
+  return <b onKeyDown={onKey}>{(require("./fromComponent") as typeof import("./fromComponent")).used(text)}</b>;
+}
+`,
+          "chosen.ts": `export const chosen = (isLarge: boolean) =>
+  import(isLarge ? "./large" : "./small").then(({ used }) => used("chosen"));
+`,
+          "large.ts": module("large"),
+          "small.ts": module("small"),
+          "fromComponent.ts": module("fromComponent"),
+          "handled.ts": module("handled"),
+          "folder/texts.ts": `import { join } from "node:path";
+const name = "/appended";
+export const appended = import.meta.dir + name;
+export const joined = join(import.meta.dir, "/joined");
+export let added = import.meta.dir;
+added += "/added";
+`,
+          "folder/appended.ts": module("appended"),
+          "folder/joined.ts": module("joined"),
+          "folder/added.ts": module("added"),
+          "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsx", strict: true } }),
+          "node_modules/react/package.json": JSON.stringify({ name: "react", type: "module", exports: { "./*": "./*.js" } }),
+          ...Object.fromEntries(
+            ["compiler-runtime.js", "jsx-runtime.js", "jsx-runtime.d.ts"].map(name => [
+              `node_modules/react/${name}`,
+              readFileSync(join(reactStandIn, name), "utf8"),
+            ]),
+          ),
+        });
+        const folder = String(dir);
+        const flags = ["--production", "--react-compiler", buildFlags.obfuscate];
+        built(await spawned([bunExe(), "compile", "app.tsx", "--outfile", "obfuscated", ...flags], folder, env));
+        const executable = join(folder, executableName("obfuscated"));
+        const { stdout, exitCode } = await spawned([executable], folder, env);
+        expect({ stdout, exitCode }).toEqual({
+          stdout: "<b>compiled fromComponent</b> also handled\nchosen small\nfound appended found joined found added\n",
+          exitCode: 0,
+        });
+        const bytes = bytesAndStoredStrings(executable);
+        const unspelled = ["fromComponent", "handled", "large", "small"];
+        const names = [...unspelled, "appended", "joined", "added"];
+        expect(names.filter(name => bytes.includes(name + "Unused"))).toEqual(["appended", "joined", "added"]);
+        expect(names.filter(name => bytes.includes(name + "Text"))).toEqual(["appended", "joined", "added"]);
+      }),
+    buildLimit,
+  );
+
+  test(
     "a name that only a type spells is not in the executable",
     () =>
       slot(async () => {

@@ -676,12 +676,16 @@ process.send("ready");
 );
 
 // Forks job.*, runs `act` on the worker, and prints what the primary saw of it. Both sides log to stdout.
-async function runWorker(act: string, job: Record<string, string>) {
+async function runWorker(
+  act: string,
+  job: Record<string, string>,
+  settings: { execArgv?: string[]; silent?: boolean } = {},
+) {
   using dir = tempDir("cluster-one-worker", {
     "primary.js": `
 const cluster = require("node:cluster");
 const fs = require("node:fs");
-cluster.setupPrimary({ exec: require("node:path").join(__dirname, ${JSON.stringify(Object.keys(job)[0])}) });
+cluster.setupPrimary({ exec: require("node:path").join(__dirname, ${JSON.stringify(Object.keys(job)[0])}), ...${JSON.stringify(settings)} });
 const worker = cluster.fork();
 const events = [];
 worker.on("online", () => events.push("online"));
@@ -737,7 +741,7 @@ describe.concurrent("worker.disconnect() right after fork()", () => {
       process.on("message", message => console.log(message.length)); process.send("ready");`,
     };
     expect(await runWorker(send, job)).toEqual({
-      stdout: [String(2 << 20), "ready, disconnect, exit 0"],
+      stdout: [String(2 << 20), "online, ready, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
@@ -752,7 +756,7 @@ describe.concurrent("worker.disconnect() right after fork()", () => {
     ],
   ])("reaches a worker that never uses its channel: %s", async (name, source) => {
     expect(await runWorker(`worker.disconnect();`, { [name]: source })).toEqual({
-      stdout: ["false", "disconnect, exit 0"],
+      stdout: ["false", "online, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
@@ -768,7 +772,134 @@ describe.concurrent("worker.disconnect() right after fork()", () => {
       });`,
     };
     expect(await runWorker(`worker.send("a"); worker.send("b"); worker.disconnect();`, job)).toEqual({
-      stdout: ["a", "b", "worker: disconnect", "disconnect, exit 0"],
+      stdout: ["a", "b", "worker: disconnect", "online, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+// https://github.com/oven-sh/bun/issues/51216
+describe.concurrent("a worker is set up before its program runs", () => {
+  test.each(["job.js", "job.mjs"])(
+    "%s that never loads node:cluster is online until it is disconnected",
+    async name => {
+      const act = `
+    cluster.once("online", online => events.push("cluster: " + (online === worker) + " " + worker.state));
+    worker.once("online", () => worker.send(21));
+    worker.once("message", () => worker.disconnect());`;
+      const job = {
+        [name]: `${exitBehindDisconnect}
+      console.log("NODE_UNIQUE_ID" in process.env);
+      process.on("message", n => process.send(n * 2));`,
+      };
+      expect(await runWorker(act, job)).toEqual({
+        stdout: ["false", "online, cluster: true online, 42, disconnect, exit 0"],
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.each(["job.js", "job.mjs"])("%s that exits on its first line was online", async name => {
+    const { stdout, stderr, exitCode } = await runWorker(``, { [name]: `process.exit(3);` });
+    // The end of the channel and the end of the process reach the primary in either order.
+    expect({ events: stdout[0].split(", ").sort(), stderr, exitCode }).toEqual({
+      events: ["disconnect", "exit 3", "online"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a preload does not see NODE_UNIQUE_ID", async () => {
+    const job = {
+      "job.js": `${exitBehindDisconnect} process.send("ready");`,
+      "preload.js": `console.log("NODE_UNIQUE_ID" in process.env);`,
+    };
+    expect(
+      await runWorker(`worker.once("message", () => worker.disconnect());`, job, { execArgv: ["-r", "./preload.js"] }),
+    ).toEqual({
+      stdout: ["false", "online, ready, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a worker that waits for a timer exits when it loses its primary", async () => {
+    const job = {
+      "job.js": `
+      const timer = setTimeout(() => console.log("the timer ran"), 60_000);
+      process.on("exit", code => console.log("worker: exit " + code));
+      process.send("ready");`,
+    };
+    expect(await runWorker(`worker.once("message", () => process.exit(0));`, job)).toEqual({
+      stdout: ["online, ready", "worker: exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("what the worker starts is no worker", async () => {
+    const job = {
+      "job.js": `${exitBehindDisconnect}
+      const isWorker = 'console.log("NODE_UNIQUE_ID" in process.env)';
+      const spawned = Bun.spawnSync({ cmd: [process.execPath, "-e", isWorker] }).stdout.toString().trim();
+      const forked = require("node:child_process").spawnSync(process.execPath, ["-e", isWorker]).stdout.toString().trim();
+      const { Worker, isMainThread, parentPort } = require("node:worker_threads");
+      if (isMainThread) {
+        new Worker(__filename).once("message", thread => process.send("spawned " + spawned + ", forked " + forked + ", " + thread));
+      } else {
+        parentPort.postMessage("thread is primary " + require("node:cluster").isPrimary);
+      }`,
+    };
+    expect(await runWorker(`worker.once("message", () => worker.disconnect());`, job)).toEqual({
+      stdout: ["online, spawned false, forked false, thread is primary true, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(!isLinux)("Bun.serve() in a worker still shares its port", async () => {
+    const job = {
+      "job.js": `${exitBehindDisconnect}
+      const first = Bun.serve({ port: 0, fetch: () => new Response("first") });
+      const second = Bun.serve({ port: first.port, fetch: () => new Response("second") });
+      process.send(first.port === second.port);
+      first.stop(true);
+      second.stop(true);`,
+    };
+    expect(await runWorker(`worker.once("message", () => worker.disconnect());`, job)).toEqual({
+      stdout: ["online, true, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a first listener on cluster.worker gets what the channel kept", async () => {
+    const job = {
+      "job.js": `${whenDisconnected}
+      disconnected.then(() => require("node:cluster").worker.on("message", message => console.log(message)));`,
+    };
+    expect(await runWorker(`worker.send("a"); worker.send("b"); worker.disconnect();`, job)).toEqual({
+      stdout: ["a", "b", "online, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a worker that runs bun test", async () => {
+    const job = {
+      "job.test.js": `${exitBehindDisconnect}
+      const { test } = require("bun:test");
+      test("in a worker", async () => {
+        const disconnected = new Promise(resolve => process.once("disconnect", resolve));
+        process.send("NODE_UNIQUE_ID" in process.env);
+        await disconnected;
+      });`,
+    };
+    const act = `worker.once("message", () => worker.disconnect());`;
+    expect(await runWorker(act, job, { execArgv: ["test"], silent: true })).toEqual({
+      stdout: ["online, false, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
@@ -793,7 +924,7 @@ test.skipIf(isWindows).concurrent("a worker keeps a net.Server for a first liste
     });`,
   };
   expect(await runWorker(send, job)).toEqual({
-    stdout: ["before", "server", "behind", "disconnect, exit 0"],
+    stdout: ["before", "server", "behind", "online, disconnect, exit 0"],
     stderr: "",
     exitCode: 0,
   });
@@ -822,7 +953,7 @@ test.skipIf(isWindows).concurrent("a worker keeps a net.Socket for a first liste
     });`,
   };
   expect(await runWorker(send, job)).toEqual({
-    stdout: ["before", "socket", "behind", "written by the worker, disconnect, exit 0"],
+    stdout: ["before", "socket", "behind", "written by the worker, online, disconnect, exit 0"],
     stderr: "",
     exitCode: 0,
   });
@@ -2986,7 +3117,12 @@ test.skipIf(isWindows)("an http server on port 0 keeps its port when bun --hot r
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+  // A debug build logs each reload.
+  expect({
+    stdout: stdout.trim().split("\n"),
+    stderr: stderr.replaceAll("DEBUG: Reloading...\n", ""),
+    exitCode,
+  }).toEqual({
     stdout: ["first 1 second 1", "first 2 second 2 true", "first 3 second 3 true", "true"],
     stderr: "",
     exitCode: 0,

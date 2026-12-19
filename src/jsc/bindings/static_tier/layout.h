@@ -228,7 +228,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(is_nearly_full, writes) X(str_fits, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
   X(arena_refill, writes) X(arena_own, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) \
   X(array_grow, writes) X(array_zeroed, writes) X(bytes_adopt, writes) X(bytes_view, writes) X(bytes_copy, writes) X(bytes_set, writes) \
-  X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_concat, writes) X(str_add, writes) \
+  X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_excerpt, writes) X(str_concat, writes) X(str_add, writes) \
   X(array_rotate, writes) X(array_sink, writes) X(typed_move, writes) X(typed_repeat, writes) X(str_repeat, writes) X(str_find_last, reads) X(str_digits, reads) \
   X(num_precision, writes) X(num_digits, writes) X(str_escape_uri, writes) X(bytes_digits, writes) X(str_undigits, writes) X(host_byte, writes) X(date_field, none) X(date_parse, writes) \
   X(math_asinh, none) X(math_acosh, none) X(math_atanh, none) X(math_hypot3, none) X(str_concat_onto, writes) X(str_piece, writes) X(str_count, reads) X(re_skip, reads) X(re_seek, reads) X(re_adopt, writes) X(symbol_hide, writes) \

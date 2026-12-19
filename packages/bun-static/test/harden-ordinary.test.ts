@@ -139,3 +139,22 @@ describe.each(Object.entries(MODES))("%s", (_, flags) => {
     "400000\n".repeat(6),
   );
 });
+
+for (const [name, field] of Object.entries({
+  "a value of JSON": `JSON.parse('["' + id + '","' + rest + '"]')[0]`,
+  "a wide value of JSON": `JSON.parse('["' + id + '","あ' + rest + '"]')[0]`,
+  "a key of JSON": `Object.keys(JSON.parse('{"' + id + '":"' + rest + '"}'))[0]`,
+  "a parameter": `new URLSearchParams(read("a=" + id + "&b=" + rest)).get("a")`,
+  "a component": `decodeURIComponent(read(id + "&" + rest).split("&")[0])`,
+  "a clone": `structuredClone(read(id + "&" + rest).split("&")[0])`,
+}))
+  check(
+    name + " does not keep its document alive",
+    `import { readFileSync } from "node:fs";
+    const rest = "y".repeat(5e5 + zero), ids = Array.from({ length: 1000 }, (_, n) => String(n).padEnd(36, "x"));
+    const size = () => +/VmRSS:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1], before = size();
+    const read = text => Buffer.from(text).toString(), kept = ids.map(id => ${field});
+    console.log(size() - before < 250_000, kept.join() === ids.join());`,
+    [],
+    "true true\n",
+  );

@@ -744,7 +744,7 @@ function decodeURIText(input, kept) {
     out += s.slice(from, at) + (kept && kept.includes(c) ? s.slice(at, at + 3) : c);
     from = at + 3 * more + 3;
   }
-  return out + s.slice(from);
+  return from ? out + s.slice(from) : $c_str_excerpt(s, 0, s.length);
 }
 implement(globalThis, {
   encodeURI: x => encodeURIText(x, 1),

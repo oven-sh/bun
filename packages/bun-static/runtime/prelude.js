@@ -2438,7 +2438,7 @@ class JSONReader {
     for (let out = "", i = this.at; ; i++) {
       const c = text.charCodeAt((i = $c_str_plain_end(text, i)));
       this.expect(c >= 32);
-      const piece = isKey ? $c_key_slice(text, this.at, i) : $c_str_slice(text, this.at, i);
+      const piece = isKey ? $c_key_slice(text, this.at, i) : $c_str_excerpt(text, this.at, i);
       out = out ? out + piece : piece;
       this.at = i + 1;
       if (c === 34) return out;

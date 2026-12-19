@@ -60,7 +60,7 @@ static P key_slice(P s, u64 from, u64 to) {
   if (from >= to || to > LEN(s)) return EMPTY;
   R* guess = &recent[(str_code(s, from) * 31 + str_code(s, to - 1) * 7 + to - from) & 255];
   if (*guess && LEN(R_P(*guess)) == to - from && str_matches(s, R_P(*guess), from)) return R_P(*guess);
-  P slice = str_slice(s, from, to), atom = interned(slice);
+  P slice = str_excerpt(s, from, to), atom = interned(slice);
   // The records of a document share their keys, even if the program does not mention those.
   if ((u64)atom >= HEAP && (HAS_PARTS || EXTRA(atom) & VIEW)) return atom;
   return R_P(*guess = P_R(atom));

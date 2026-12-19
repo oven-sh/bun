@@ -117,7 +117,7 @@ provide("URL", {
 
 function decodeForm(text) {
   "use shared";
-  if (!text.includes("%")) return text.includes("+") ? text.split("+").join(" ") : text;
+  if (!text.includes("%")) return text.includes("+") ? text.split("+").join(" ") : $c_str_excerpt(text, 0, text.length);
   const binary = $c_str_utf8(text);
   const bytes = new Uint8Array(binary.length);
   let count = 0;

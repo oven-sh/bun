@@ -846,6 +846,34 @@ export declare const removed: Removed;
     );
   });
 
+  test.each([
+    ["--minify-identifiers", "--minify-identifiers", ["index.d.ts", "index.js", "join.d.ts"]],
+    ["--format=cjs", "--format other than esm", ["index.d.ts", "index.js", "join.d.ts"]],
+    ["--no-bundle", "--no-bundle", ["index.d.ts", "index.js"]],
+    ["--sourcemap=inline", "--sourcemap=inline", ["index.d.ts", "index.js", "join.d.ts"]],
+  ])("%s: the declaration files, and a warning about the rest", async (flag, named, written) => {
+    using dir = tempDir("build-dts-left-out", project);
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", flag);
+    expect(built.stderr).toBe(noTypedFiles.replace("--minify-identifiers", named));
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual(written);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each(["external", "linked"])("--sourcemap=%s: the source map is kept", async kind => {
+    using dir = tempDir("build-dts-sourcemap", project);
+    const flags = ["--outdir", "out", "--dts", `--sourcemap=${kind}`];
+    const built = await bun(String(dir), "build", "./src/index.ts", ...flags);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual([
+      "index.aot.ts",
+      "index.d.ts",
+      "index.js",
+      "index.js.map",
+      "join.d.ts",
+    ]);
+    expect(readFileSync(join(String(dir), "out/index.js"), "utf8")).toContain("//# debugId=");
+  });
+
   test("a statement that never runs is left out", async () => {
     using dir = tempDir("build-dts-dead", {
       ...project,

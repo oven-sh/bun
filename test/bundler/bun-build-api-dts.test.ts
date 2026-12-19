@@ -313,6 +313,25 @@ export const b = () => helper();
     expect(filesIn(join(root, "out"))).toContain("index.aot.ts");
   });
 
+  test.each([
+    [{ format: "cjs" }, "a format other than esm"],
+    [{ sourcemap: "inline" }, "an inline source map"],
+  ] as const)("%j: the declaration files, and a warning about the rest", async (options, named) => {
+    using dir = tempDir("build-api-dts-left-out", project);
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      outdir: join(root, "out"),
+      tsconfig: join(root, "tsconfig.json"),
+      ...options,
+      dts: true,
+    });
+    expect(built.logs.map(log => [log.level, log.message])).toEqual([
+      ["warn", `the .aot.ts files that --aot compiles a package from are left out: they do not support ${named} yet`],
+    ]);
+    expect(filesIn(join(root, "out"))).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
+  });
+
   test("two builds at once keep their files apart", async () => {
     using dir = tempDir("build-api-dts-twice", {
       ...Object.fromEntries(Object.entries(project).map(([path, text]) => ["a/" + path, text])),

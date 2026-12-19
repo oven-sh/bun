@@ -1149,6 +1149,7 @@ pub struct FnOrArrowDataVisit {
     /// Since the start of the innermost "try" statement.
     pub(crate) has_return: bool,
     pub(crate) is_outside_fn_or_arrow: bool,
+    pub(crate) has_block_function_named_arguments: bool,
 
     /// This is used to silence unresolvable imports due to "require" calls inside
     /// a try/catch statement. The assumption is that the try/catch statement is
@@ -1809,7 +1810,7 @@ impl ReactRefresh {
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L408
     pub(crate) fn is_hook_name(id: &[u8]) -> bool {
-        id.len() >= 4 && id.starts_with(b"use") && id[3].is_ascii_uppercase()
+        matches!(id, [b'u', b's', b'e', b'A'..=b'Z', ..])
     }
 }
 

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b67fa75921796baff089a7934c37ec68d5b0c31979178126ce7226dc52e905f7.
+// Written against that file with the SHA-256 88feb706acae20efb346e18da1cb93a8e59ccae3dddb701f54aaa6c68e36adbf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -42,6 +42,7 @@ const {
   stopPerf,
   isStoppedModuleGraphRunning,
   builtinChannel,
+  reportUncaughtException,
 } = require("internal/shared");
 const timers = require("internal/timers");
 const kTimeout: typeof timers.kTimeout = timers.kTimeout;
@@ -55,6 +56,7 @@ const kDestroyOnRead: typeof netSymbols.kDestroyOnRead = netSymbols.kDestroyOnRe
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
+const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
 const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const readInProgress = netSymbols.readInProgress;
@@ -303,6 +305,7 @@ declare global {
       [kTimeout]: Timer | null;
       [kDestroyOnRead]: boolean;
       [kSharesWrites]?: boolean;
+      [kCarriesHttp2]?: boolean;
       [kupgraded]: Socket | null;
       [kOnUpgradedClose]: (() => void) | undefined;
       [kOwesRawClose]: boolean;
@@ -517,7 +520,7 @@ const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypePush = Array.prototype.push;
 const MathMax = Math.max;
 const MathMin = Math.min;
-const reportError = globalThis.reportError;
+const ObjectHasOwn = Object.hasOwn;
 
 interface UVErrnos {
   UV_EBADF: number;
@@ -762,8 +765,10 @@ function onWriteComplete(self: $Node.Socket, handle: SocketHandle, status) {
   self[kWriteReq] = undefined;
   let err: Error | null = null;
   if (status < 0) {
-    // https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
-    const reason = self.encrypted && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
+    // Only a write that still waits for the handshake: https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
+    const waitsForHandshake = self.encrypted && !self._secureEstablished;
+    const reason =
+      waitsForHandshake && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
     err = new ErrnoException(status, "write", reason);
   } else if (!self.destroyed) {
     self._unrefTimer();
@@ -1099,7 +1104,7 @@ function onClientHandshake(
   self.servername ||= false;
   self.alpnProtocol = socket.alpnProtocol;
   // Node has no try/catch around these emits; a listener throw reaches
-  // InternalCallbackScope as uncaughtException. reportError mirrors that
+  // InternalCallbackScope as uncaughtException. reportUncaughtException mirrors that
   // without changing Bun.connect's handshake-throw-to-error-handler contract.
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1107
   try {
@@ -1162,7 +1167,7 @@ function onClientHandshake(
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1810
     self.emit("secure", self);
   } catch (err) {
-    reportError(err);
+    reportUncaughtException(err);
   }
 }
 // Unlike node, a wrap rejects a bad certificate: node leaves that check to the app, and a forgotten check accepts anything.
@@ -1303,6 +1308,22 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
   }
 }
 
+// Node stops reading at the peer's end, so it hears of a reset behind that only from a write: the one in flight, or the next.
+// Without a listener that error would be an uncaught exception, so the socket closes quietly. No write of the stream's would tell a
+// socket whose handle node:http2 writes to, or node:http, which puts a _final of its own on the socket for as long.
+function isResetBehindEnd(self) {
+  return (
+    self[kended] &&
+    !self.destroyed &&
+    !self.writableFinished &&
+    self[kHandleClosed] === undefined &&
+    !self[kCarriesHttp2] &&
+    !ObjectHasOwn(self, "_final") &&
+    self.listenerCount("error") > 0 &&
+    self.listenerCount(kReadError) === 0
+  );
+}
+
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
@@ -1310,6 +1331,7 @@ function onHandleClose(self, handle, err) {
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
+  if (err && isResetBehindEnd(self)) return void onWriteComplete(self, handle, err.errno);
   onReadEnd(self, err);
   self[kHandleClosed]?.();
   // Node destroys the socket with this error. Where it isn't reported, a half-open socket ends its writable side at 'end' like any other.
@@ -1393,7 +1415,7 @@ const SocketHandlers = {
       full = self.push(buffer) === false;
     } catch (e) {
       // Node reports a throwing 'data' listener as uncaughtException and keeps reading.
-      reportError(e);
+      reportUncaughtException(e);
     }
     readInProgress.socket = readInProgress.chunk = undefined;
     if (full) readStop(self, socket);
@@ -1674,7 +1696,7 @@ const SocketHandlers = {
       try {
         onUpgradedConnect(self, self[kupgraded]!);
       } catch (err) {
-        reportError(err);
+        reportUncaughtException(err);
       }
     }
     const pauseOnConnect = server?.pauseOnConnect;
@@ -1720,7 +1742,7 @@ const SocketHandlers = {
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1810
       if (!server) self.emit("secure", self);
     } catch (err) {
-      reportError(err);
+      reportUncaughtException(err);
     }
   },
   error(this: $Node.SocketHandle<$Node.TLSSocket>, socket: $Node.SocketHandle<$Node.TLSSocket>, error) {
@@ -1894,7 +1916,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
   } catch (e) {
     // Thrown on, it would end at a TLSSocket's own 'error' listener.
     clientHandle.end();
-    reportError(e);
+    reportUncaughtException(e);
     return;
   }
 
@@ -1928,7 +1950,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
     options[kOnAccepted]?.(self, _socket);
     self.emit("connection", _socket);
   } catch (e) {
-    reportError(e);
+    reportUncaughtException(e);
   }
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: _socket });
   startPsk(_socket, clientHandle);
@@ -2267,7 +2289,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
             // The native data dispatch would otherwise route a throw to the
             // socket error handler; hand it to the uncaught-exception path
             // synchronously the way node's bare call does.
-            reportError(e);
+            reportUncaughtException(e);
           }
           if (self.destroyed) return;
           if (ret === false || self.isPaused()) {
@@ -2297,7 +2319,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
         } catch (e) {
           // Same as above: report then fall through so the next slice is
           // delivered, matching node's per-onStreamRead behavior.
-          reportError(e);
+          reportUncaughtException(e);
         }
         if (self.destroyed) return;
         if (ret === false || self.isPaused()) {
@@ -3663,7 +3685,7 @@ function afterOpenFd(_status, handle) {
     self.emit("connect", self);
     self.emit("ready");
   } catch (e) {
-    reportError(e);
+    reportUncaughtException(e);
   }
 }
 
@@ -3716,7 +3738,7 @@ function afterConnect(
       self.emit("connect");
       self.emit("ready");
     } catch (e) {
-      reportError(e);
+      reportUncaughtException(e);
     }
 
     if (self[kPerfHooksNetConnectContext] && hasObserver("net")) {

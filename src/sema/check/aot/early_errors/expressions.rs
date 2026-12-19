@@ -85,6 +85,14 @@ impl Checker<'_, '_> {
             && runs_in_static_block(hir, node)
     }
 
+    /// An arrow function's parameters have no `await` expression.
+    pub(in crate::check) fn awaits_in_arrow_parameters(&self, file: FileId, node: Node) -> bool {
+        let hir = self.hir(file);
+        self.is_in_compile_build(file)
+            && hir.rare_syntax & rare::SUSPENDS_IN_PARAMETERS != 0
+            && hir.is_in_parameters_of_arrow_function(node)
+    }
+
     pub(super) fn check_expression_early_errors(&mut self, file: FileId) {
         self.check_target_early_errors(file);
         self.check_arguments_early_errors(file);

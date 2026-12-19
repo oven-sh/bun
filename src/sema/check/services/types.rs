@@ -3,6 +3,7 @@
 use super::super::enclosing_declaration::Enclosing;
 use super::super::print;
 use super::*;
+use crate::check::relate::RelationSide;
 use crate::check::services::SignatureKind;
 
 impl<'c, 'p, 's> Services<'c, 'p, 's> {
@@ -371,6 +372,19 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                 _ => false,
             },
         }
+    }
+
+    /// `isDeeplyNestedType(ty, stack, stack.length, max_depth)`, where `stack` has the types around `ty`, the outermost
+    /// first.
+    pub fn is_deeply_nested_type(
+        &mut self,
+        ty: TypeId,
+        stack: &[TypeId],
+        max_depth: usize,
+    ) -> bool {
+        let stack: SmallVec<[(TypeId, u32); 16]> = stack.iter().copied().zip(0..).collect();
+        self.c
+            .is_deeply_nested_type(ty, [&stack, &[]], RelationSide::Source, max_depth, None)
     }
 
     /// `getBaseTypes`, which is only defined for the declared type of a class or interface.

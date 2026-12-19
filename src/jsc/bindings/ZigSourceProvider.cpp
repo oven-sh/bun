@@ -6,6 +6,7 @@
 #include "MimallocWTFMalloc.h"
 
 #include "ZigGlobalObject.h"
+#include "JSCommonJSModule.h"
 #include "wtf/Assertions.h"
 
 #include <JavaScriptCore/Completion.h>
@@ -80,6 +81,26 @@ extern "C" bool BunTest__shouldGenerateCodeCoverage(const BunString* sourceURL);
 extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 extern "C" void Bun__removeSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 
+extern "C" void Bun__storeWaitingSourceMap(void* bun_vm, const BunString* path);
+
+static void addToCodeCoverage(SourceProvider& provider)
+{
+    BunString sourceURL = Bun::toString(provider.sourceURL());
+    WTF::String sourceString = provider.source().toStringWithoutCopying();
+    BunString source = Bun::toString(sourceString);
+    ByteRangeMapping__generate(&sourceURL, &source, provider.asID(), provider.m_alreadyBundled);
+}
+
+void willRunModuleText(GlobalObject* globalObject, SourceProvider& provider)
+{
+    if (!std::exchange(provider.m_mayNeverRun, false)) [[likely]]
+        return;
+    BunString sourceURL = Bun::toString(provider.sourceURL());
+    Bun__storeWaitingSourceMap(globalObject->bunVM(), &sourceURL);
+    if (globalObject->vm().controlFlowProfiler() && BunTest__shouldGenerateCodeCoverage(&sourceURL))
+        addToCodeCoverage(provider);
+}
+
 Ref<SourceProvider> SourceProvider::create(
     Zig::GlobalObject* globalObject,
     ResolvedSource& resolvedSource,
@@ -97,12 +118,21 @@ Ref<SourceProvider> SourceProvider::create(
     auto string = resolvedSource.source_code.transferToWTFString();
     auto sourceURLString = resolvedSource.source_url.transferToWTFString();
 
+    // The record of such a file is made in Bun__analyzeTranspiledModule(), see Bun::hasRunAsCommonJS().
+    bool mayNeverRun = sourceType != JSC::SourceProviderSourceType::Program && !isBuiltin && !resolvedSource.already_bundled && Bun::hasCommonJSExtension(sourceURLString);
+    if (mayNeverRun)
+        sourceType = JSC::SourceProviderSourceType::BunTranspiledModule;
+
     bool isCodeCoverageEnabled = !!globalObject->vm().controlFlowProfiler();
 
     bool shouldGenerateCodeCoverage = false;
     if (isCodeCoverageEnabled && !isBuiltin) {
         BunString sourceURLBunString = Bun::toString(sourceURLString);
         shouldGenerateCodeCoverage = BunTest__shouldGenerateCodeCoverage(&sourceURLBunString);
+        // An import() of a CommonJS file that has run makes a text that never runs. It isn't always the same text, and then it would
+        // take the place of the one that ran.
+        if (shouldGenerateCodeCoverage && sourceType == JSC::SourceProviderSourceType::Program && Bun::hasFileRunAsCommonJS(globalObject, sourceURLString))
+            shouldGenerateCodeCoverage = false;
     }
 
     const auto getSourceOrigin = [&]() -> SourceOrigin {
@@ -140,12 +170,9 @@ Ref<SourceProvider> SourceProvider::create(
 
     auto provider = getProvider();
 
-    if (shouldGenerateCodeCoverage) {
-        BunString providerURL = Bun::toString(provider->sourceURL());
-        WTF::String providerSourceString = provider->source().toStringWithoutCopying();
-        BunString providerSource = Bun::toString(providerSourceString);
-        ByteRangeMapping__generate(&providerURL, &providerSource, provider->asID(), provider->m_alreadyBundled);
-    }
+    provider->m_mayNeverRun = mayNeverRun;
+    if (shouldGenerateCodeCoverage && !mayNeverRun)
+        addToCodeCoverage(provider);
 
     if (provider->m_alreadyBundled) {
         BunString str = Bun::toString(provider->sourceURL());

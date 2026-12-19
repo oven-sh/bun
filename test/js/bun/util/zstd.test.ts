@@ -1018,6 +1018,635 @@ it.each([1, 3, 5, 6, 12, 15, 19])("versions of a file match once the first is ou
   expect(zlib.zstdDecompressSync(frame).equals(input)).toBe(true);
 });
 
+// https://github.com/oven-sh/bun/issues/50501
+describe("a new version of a file", () => {
+  function stylesheet(length: number, indent = 2) {
+    const words = "color margin padding border display flex none auto 0 1px 2rem solid #fff #212529 inherit center";
+    const word = words.split(" ");
+    const picks = noise(4 * 1400, 8);
+    let text = "";
+    for (let i = 0; i < picks.length; i += 4) {
+      const [a, b, c, d] = [picks[i], picks[i + 1], picks[i + 2], picks[i + 3]];
+      if (a < 64) text += `}\n.${word[c >> 4]}-${i} {\n`;
+      text += `${Buffer.alloc(indent * (1 + (b >> 6)), " ")}${word[a & 15]}-${word[b & 15]}: ${word[c & 15]} ${d};\n`;
+    }
+    return Buffer.from(word.map(it => text.replaceAll(it, it.toUpperCase())).join("")).subarray(0, length);
+  }
+  /** Both versions. On average, one in `spacing` bytes gives way to the next of `edits`. */
+  function edited(old: Buffer, spacing: number, edits = [""]) {
+    const text = old.toString("latin1");
+    let kept = "";
+    for (let at = 0, i = 0; at < text.length; i++) {
+      const end = at + 1 + ((gaps[i] * spacing) >> 7);
+      kept += text.slice(at, end) + edits[i % edits.length];
+      at = end + 1;
+    }
+    return [old, Buffer.from(kept, "latin1")];
+  }
+  const params = (level: number | string) => ({ [zlib.constants.ZSTD_c_compressionLevel]: +level });
+  function decoded(frame: Buffer, input: Buffer, dictionary?: Buffer) {
+    expect(zlib.zstdDecompressSync(frame, { dictionary }).equals(input)).toBe(true);
+    return frame.length;
+  }
+  function sizeOf(input: Buffer, dictionary: Buffer | undefined, params: Record<number, number>) {
+    return decoded(zlib.zstdCompressSync(input, { dictionary, params }), input, dictionary);
+  }
+  /** A write ends at each of `ends`. */
+  async function streamedSizeOf(input: Buffer, options: zlib.ZstdOptions & { dictionary: Buffer }, ends: number[]) {
+    const stream = zlib.createZstdCompress(options);
+    const output = Array.fromAsync(stream);
+    ends.forEach((end, i) => stream.write(input.subarray(ends[i - 1], end)));
+    stream.end(input.subarray(ends.at(-1)));
+    return decoded(Buffer.concat(await output), input, options.dictionary);
+  }
+  const steps = (input: Buffer, step: number) => Array.from({ length: input.length / step }, (_, i) => (i + 1) * step);
+  const flush = zlib.constants.ZSTD_e_flush;
+
+  it.each([5, 9, 12, 13, 14, 19, 22])("repeats the most recent offset less one at level %d", level => {
+    const dictionary = noise(2000, 10);
+    const input = Buffer.concat([0, 401, 802, 1203].map(start => dictionary.subarray(start, start + 400)));
+    // What zstd 1.5.7 writes at levels 12 to 19.
+    expect(zlib.zstdCompressSync(input, { dictionary, params: params(level) }).toString("hex")).toBe(
+      "28b52ffd604005850000089104042c8d2f34bed0f802e3f4f90a",
+    );
+  });
+
+  let sheet: Buffer, indented: Buffer, gaps: Buffer, manyLines: Record<number, Buffer>;
+  beforeAll(() => {
+    [sheet, indented, gaps] = [stylesheet(270000), stylesheet(40000, 4), noise(10000, 9)];
+    manyLines = { 8: drawn(8), 24: drawn(24) };
+  });
+  const start = (length: number) => sheet.subarray(0, length);
+  const replaced = (old: Buffer, edit: (text: string) => string) => [old, Buffer.from(edit(old.toString()))];
+  function records() {
+    const text = noise(300, 13).toString("hex");
+    const lines = Array.from({ length: 100 }, (_, i) => `${text.slice(0, 350)}${i * 7919}${text.slice(350)}\n`);
+    return edited(Buffer.from(lines.join("")), 1000);
+  }
+  function zeros() {
+    const head = noise(300, 11);
+    const numbers = BigUint64Array.from(noise(8000, 12), it => BigInt(it + 1));
+    const kept = [head.subarray(0, 100), head.subarray(101, 200), head.subarray(201)];
+    return [Buffer.concat([head, Buffer.from(numbers.buffer)]), Buffer.concat([...kept, Buffer.alloc(60000)])];
+  }
+
+  // By level, what zstd 1.5.7 needs. Below level 13, or 16 for more than 256 KB, what it needs at that one.
+  describe.each<[string, () => Buffer[], number, Record<number, number>]>([
+    ["900 bytes lack one in 20", () => edited(start(900), 20), 1.1, { 5: 68, 11: 68, 13: 68, 19: 67 }],
+    ["1800 bytes lack one in 20", () => edited(start(1800), 20), 1.1, { 7: 101, 12: 101, 13: 101, 19: 100 }],
+    ["12000 bytes lack one in 60", () => edited(start(12000), 60), 1.1, { 11: 268, 13: 268, 14: 266, 19: 265 }],
+    ["40000 bytes lack one in 10", () => edited(start(40000), 10), 1.1, { 12: 5814, 13: 5814, 16: 3756, 22: 3756 }],
+    ["40000 bytes lack one in 10, with less effort", () => edited(start(40000), 10), 1.2, { 14: 3884, 15: 3867 }],
+    ["40000 bytes lack one in 20", () => edited(start(40000), 20), 1.1, { 11: 2703, 13: 2703, 14: 1919, 19: 1854 }],
+    [
+      "40000 bytes lack one in 60",
+      () => edited(start(40000), 60),
+      1.1,
+      { 9: 911, 13: 911, 14: 789, 15: 777, 16: 767, 17: 767, 18: 767, 19: 767, 20: 767, 21: 767, 22: 767 },
+    ],
+    ["40000 bytes lack one in 400", () => edited(start(40000), 400), 1.1, { 5: 189, 13: 189, 14: 186, 19: 186 }],
+    ["150000 bytes lack one in 30", () => edited(start(150000), 30), 1.1, { 9: 7654, 13: 7654, 14: 6461, 19: 5391 }],
+    ["270000 bytes lack one in 60", () => edited(start(270000), 60), 1.1, { 15: 5864, 16: 5864, 19: 5167 }],
+    ["records that are alike lack one in 1000", records, 1.1, { 5: 131, 13: 131, 14: 131, 19: 131, 22: 126 }],
+    ["zeros follow two bytes that lack", zeros, 1.1, { 5: 29, 9: 29, 13: 29, 19: 29 }],
+    [
+      "spaces are gone",
+      () => replaced(start(40000), it => it.replaceAll(": ", ":").replaceAll(" {", "{")),
+      1.1,
+      { 5: 1125, 13: 1125, 14: 1101, 19: 1121 },
+    ],
+    [
+      "lines are indented less",
+      () => replaced(indented, it => it.replaceAll("\n ", "\n")),
+      1.15,
+      { 5: 871, 13: 871, 14: 820, 15: 639, 19: 574, 22: 574 },
+    ],
+    ["one in 60 is replaced", () => edited(start(40000), 60, ["?", "!", "~"]), 1.1, { 5: 925, 9: 925, 13: 925 }],
+    [
+      "one in 60 lacks or is replaced",
+      () => edited(start(40000), 60, ["", "?", "", "", "!"]),
+      1.1,
+      { 9: 1120, 13: 1120, 14: 988, 19: 964 },
+    ],
+  ])("%s", (_, versions, slack, sizes) => {
+    let dictionary: Buffer, input: Buffer;
+    beforeAll(() => {
+      [dictionary, input] = versions();
+    });
+    it.each(Object.entries(sizes))("with the old one as the dictionary at level %s", (level, size) => {
+      expect(sizeOf(input, dictionary, params(level))).toBeLessThan(size * slack);
+    });
+  });
+
+  /** What follows a line is no hint where it is from. */
+  function drawn(kinds: number) {
+    const kind = Array.from(
+      { length: kinds },
+      (_, i) => `  ${noise(6 + (i % 7) * 3, 20 + i).toString("hex")}: ${i}px;\n`,
+    );
+    return Buffer.from(Array.from(noise(6000, 14), it => kind[it % kinds]).join(""));
+  }
+  const lines = (length: number, kinds: 8 | 24 = 24) => manyLines[kinds].subarray(0, length);
+  function relined(old: Buffer, added: number, dropped: number) {
+    const all = old.toString().split("\n");
+    const picks = noise(all.length, 15);
+    const kept: string[] = [];
+    for (let i = 0; i < all.length; i++) {
+      if (picks[i] % 16 === 0) {
+        const from = (picks[i] * all.length) >> 8;
+        kept.push(...all.slice(from, from + added));
+        i += dropped;
+      }
+      kept.push(all[i] ?? "");
+    }
+    return [old, Buffer.from(kept.join("\n"))];
+  }
+  const behind = (head: Buffer, [old, input]: Buffer[]) => [old, Buffer.concat([head, input])];
+  const inOne = (versions: Buffer[]) => [undefined, Buffer.concat(versions)];
+  const swapped = ([old, input]: Buffer[]) => {
+    return [old, Buffer.concat([input.subarray(input.length >> 1), input.subarray(0, input.length >> 1)])];
+  };
+  function without(old: Buffer, every: number) {
+    return [old, Buffer.from(old.toString("latin1").replace(RegExp(`([^]{${every - 1}})[^]`, "g"), "$1"), "latin1")];
+  }
+  /** Each version is an edit of the one before. */
+  function versions(first: Buffer, known: number[], wanted: number, edits = [""], spacing = 1500) {
+    const all = [first];
+    for (let i = 0; i < 3; i++) all.push(edited(all[i], spacing + i, edits)[1]);
+    return [Buffer.concat(known.map(it => all[it])), all[wanted]];
+  }
+  /** Up to `head`, something is added behind each `every` bytes. The rest lacks one in 100. */
+  function busy(
+    old: Buffer,
+    head: number,
+    every: number,
+    added = (at: number) => String.fromCharCode(128 + ((at * 7) % 127)),
+  ) {
+    let text = "";
+    let at = 0;
+    for (; at < head; at += every) text += old.toString("latin1", at, at + every) + added(at);
+    return [old, Buffer.concat([Buffer.from(text, "latin1"), edited(old.subarray(at), 100)[1]])];
+  }
+  const flipped = (old: Buffer, every: number) => [old, Buffer.from(old.map((it, i) => ((i + 1) % every ? it : ~it)))];
+  function overwritten(old: Buffer, spacing: number, width: number) {
+    const input = Buffer.from(old);
+    for (let at = 0, i = 0; (at += 4 + ((gaps[i++] * spacing) >> 7)) + width < old.length; at += width) {
+      input.fill(1 + (i % 7), at, at + width);
+    }
+    return [old, input];
+  }
+  /** Behind each `every` bytes, `dropped` bytes give way to `added` others. */
+  function patched([old, input]: Buffer[], every: number, added: number, dropped: number) {
+    const parts: Buffer[] = [];
+    for (let at = 0; at < input.length; at += every + dropped) {
+      parts.push(input.subarray(at, at + every), noise(added, at + 1, 63));
+    }
+    return [old, Buffer.concat(parts)];
+  }
+  function cut(old: Buffer, spacing: number) {
+    const parts: Buffer[] = [];
+    for (let at = 0, i = 0; at < old.length; at += 1 + ((i++ * 7) % 40)) {
+      parts.push(old.subarray(at, (at += 1 + ((gaps[i] * spacing) >> 7))));
+    }
+    return [old, Buffer.concat(parts)];
+  }
+  const periodic = (length: number, period: number) => Buffer.alloc(length, noise(period, period));
+  type Form = (below: (limit: number) => number) => string;
+  const forms = {
+    sensor: it => `temp=2${it(10)} hum=4${it(10)} pres=101${it(10)} bat=9${it(10)}\n`,
+    log: it => `2026-01-01T00:${10 + it(50)}:${10 + it(50)}Z INFO id=${it(250)}${it(250)} took ${it(250)}ms\n`,
+    signs: it => `x=${it(2) ? "-" : ""}1.0;y=${it(2) ? "-" : ""}1.0;z=${it(2) ? "-" : ""}0.5\n`,
+    flags: it => `{"a":${it(2)},"bb":${it(9)},"ccc":${it(2)},"dddd":${it(9)}}\n`,
+  } satisfies Record<string, Form>;
+  function filled(form: Form, count: number, seed: number) {
+    const picks = noise(8 * count, seed);
+    let i = 0;
+    return Buffer.from(Array.from({ length: count }, () => form(limit => picks[i++] % limit)).join(""));
+  }
+  /** What is in front of both versions has nothing but its form in common. */
+  function afterForms(form: Form, count: number, seed: number) {
+    return edited(lines(30000), 40).map((it, i) => Buffer.concat([filled(form, count, seed + i), it]));
+  }
+  const pixels = (seed: number) => without(Buffer.from(noise(12000, seed).map((it, i) => (i % 4 < 3 ? it : 255))), 4);
+  const after = (head: Buffer, [old, input]: Buffer[]) => [Buffer.concat([head, old]), input];
+  const letters = ["a", "b", "c", "d", "e"];
+  const holed = ([old, input]: Buffer[]) => [old, Buffer.concat([input.subarray(0, 3000), input.subarray(8000)])];
+  function triples() {
+    const text = noise(300, 13).toString("hex");
+    const line = (i: number) => `${text.slice(0, 300)}${((i / 3) | 0) * 7919}${text.slice(300)}\n`;
+    return Buffer.from(Array.from({ length: 60 }, (_, i) => line(i)).join(""));
+  }
+  function twice() {
+    const all = lines(24000);
+    const parts = [all.subarray(0, 12000), all.subarray(1000, 7000), all.subarray(12000)];
+    return replaced(Buffer.concat(parts), it => it.replaceAll("7px", "7p"));
+  }
+  function key(length: number) {
+    const text = noise(length, 21).toString("base64").slice(0, length);
+    return [Buffer.from(text.replace(/.{4}/g, "$&-")), Buffer.from(text)];
+  }
+  function dump(rows: number) {
+    const hex = noise(16 * rows, 23).toString("hex");
+    const row = (i: number) => hex.slice(32 * i, 32 * i + 32).replace(/.{4}/g, "$& ");
+    const text = Array.from({ length: rows }, (_, i) => `${(16 * i).toString(16).padStart(8, "0")}: ${row(i)}\n`);
+    return replaced(Buffer.from(text.join("")), it => it.replaceAll(" ", ""));
+  }
+  function runs(picks: Buffer, longest: number, byte: (pick: number) => number) {
+    const run = (i: number) => Buffer.alloc(1 + (picks[2 * i] % longest), byte(picks[2 * i + 1]));
+    return Buffer.concat(Array.from({ length: picks.length / 2 }, (_, i) => run(i)));
+  }
+
+  /** What zstd 1.5.7 needs at level 19, and by level, how many times as much is too much. */
+  type Case = [name: string, both: () => (Buffer | undefined)[], size: number, slacks: Record<number, number>];
+  function isSmall(...[, both, size, slacks]: Case) {
+    let dictionary: Buffer | undefined, input: Buffer;
+    beforeAll(() => {
+      [dictionary, input] = both() as [Buffer | undefined, Buffer];
+    });
+    it.each(Object.entries(slacks))("at level %s", (level, slack) => {
+      expect(sizeOf(input, dictionary, params(level))).toBeLessThan(size * slack);
+    });
+  }
+  describe.each<Case>([
+    ["8 kinds of lines lack one in 8", () => edited(lines(3000, 8), 8), 503, { 5: 1.1 }],
+    ["8 kinds of lines lack one in 30", () => edited(lines(12000, 8), 30), 725, { 5: 0.75, 12: 0.75 }],
+    ["24 kinds of lines lack every 40th", () => without(lines(40000), 40), 303, { 9: 1.2, 14: 1.25, 15: 1.1 }],
+    [
+      "24 kinds of lines lack spaces",
+      () => replaced(lines(40000), it => it.replaceAll(": ", ":")),
+      1555,
+      { 13: 0.55, 16: 0.55, 19: 0.6 },
+    ],
+    ["lines are gone from 3000 bytes", () => relined(lines(3000), 0, 3), 42, { 5: 1.1, 14: 1.15 }],
+    ["lines are gone from 40000 bytes", () => relined(lines(40000), 0, 3), 241, { 11: 1.25, 16: 1.25, 19: 1.2 }],
+    ["lines are new", () => relined(lines(40000), 3, 0), 517, { 5: 1.35, 13: 1.2, 14: 1.3, 17: 1.25 }],
+    ["the halves have changed places", () => swapped(edited(lines(60000), 12)), 7035, { 11: 1.2 }],
+    [
+      "the halves of 8 kinds of lines have changed places",
+      () => swapped(edited(lines(20000, 8), 40)),
+      681,
+      { 11: 2.4 },
+    ],
+    ["the halves lack one in 16", () => swapped(edited(lines(30000), 16)), 2708, { 9: 1.09, 11: 0.85 }],
+    ["the halves lack one in 12", () => swapped(edited(lines(40000), 12)), 4743, { 13: 0.87 }],
+    ["5000 bytes are gone", () => holed(edited(lines(30000), 60)), 524, { 5: 3.6, 9: 1.3 }],
+    ["one in 10 lacks or is replaced", () => edited(lines(30000), 10, ["", "\x01", "\x01"]), 4245, { 16: 1.08 }],
+    ["the first 8000 bytes have got more", () => busy(lines(40000), 8000, 12), 2306, { 5: 1.5 }],
+    ["the first 20000 bytes have got more", () => busy(lines(40000, 8), 20000, 12), 3382, { 9: 1.8, 13: 1.35 }],
+    [
+      "601 bytes again and again have got more",
+      () => busy(Buffer.alloc(12000, noise(601, 28, 3)), 12000, 12),
+      1673,
+      { 5: 1.15 },
+    ],
+    ["50 bytes are new in front of 3000", () => behind(noise(50, 16), edited(lines(3000), 100)), 120, { 14: 1.1 }],
+    ["12 bytes are new in front of 1000", () => behind(noise(12, 16), edited(lines(1000), 40)), 65, { 5: 0.99 }],
+    [
+      "50 bytes are new in front of 150000",
+      () => behind(noise(50, 16), edited(start(150000), 100)),
+      1914,
+      { 5: 1.15, 14: 1.1 },
+    ],
+    [
+      "5000 bytes are new in front of 150000",
+      () => behind(noise(5000, 16), edited(lines(150000, 8), 100)),
+      6987,
+      { 19: 1.15 },
+    ],
+    ["more than a block lacks one in 30", () => edited(lines(150000, 8), 30), 9690, { 9: 0.7, 14: 0.7 }],
+    ["3000 bytes lack one in 8", () => edited(start(3000), 8), 362, { 5: 1.25, 9: 1.25 }],
+    ["2 letters lack one in 30", () => edited(noise(12000, 24, 1), 30), 503, { 11: 1.1, 14: 1.1 }],
+    ["2 letters lack one in 100", () => edited(noise(12000, 24, 1), 100), 194, { 5: 1.1 }],
+    ["4 letters lack one in 12", () => edited(noise(3000, 24, 3), 12), 362, { 5: 1.34 }],
+    ["4 letters lack one in 30", () => edited(noise(6000, 24, 3), 30), 274, { 5: 1.3 }],
+    [
+      "bytes are added, replaced or gone",
+      () => edited(start(12000), 30, ["\x01\x02\x03", "\x04\x05\x06\x07\x08", ""]),
+      1246,
+      { 5: 1.3, 12: 1.2 },
+    ],
+    [
+      "semicolons are doubled behind 100 new bytes",
+      () =>
+        behind(
+          noise(100, 16, 63),
+          replaced(start(20000), it => it.replaceAll(";", ";;")),
+        ),
+      1617,
+      { 5: 1.4, 9: 1.3 },
+    ],
+    ["dashes are gone", () => key(40000), 14386, { 5: 0.1, 13: 0.1, 19: 0.1 }],
+    ["pixels are not transparent any more", () => pixels(22), 485, { 13: 1.1, 19: 1.1 }],
+    ["other pixels are not either", () => pixels(16), 606, { 12: 1.2, 19: 0.8 }],
+    ["every 6th byte is gone", () => without(start(12000), 6), 779, { 13: 0.8, 19: 0.9 }],
+    ["16 letters lack every 5th", () => without(noise(40000, 30, 15), 5), 7195, { 5: 0.4 }],
+    ["every 7th byte of lines is another one", () => flipped(lines(3000), 7), 339, { 5: 1.4 }],
+    ["2 bytes at a time are overwritten", () => overwritten(lines(12000), 20, 2), 753, { 12: 2.23 }],
+    ["5 bytes at a time are overwritten", () => overwritten(start(40000), 20, 5), 2745, { 5: 2.4 }],
+    [
+      "1000 bytes again and again have got more",
+      () => busy(Buffer.alloc(12000, noise(1000, 28, 3)), 12000, 12),
+      2740,
+      { 5: 1.19 },
+    ],
+    [
+      "more short runs lack one in 30",
+      () =>
+        edited(
+          runs(noise(6000, 33), 30, it => 32 * (it & 3)),
+          30,
+        ),
+      1640,
+      { 13: 1.62 },
+    ],
+    ["8 bytes give way to 8", () => patched(edited(lines(40000, 8), 20), 3000, 8, 8), 3567, { 5: 0.8 }],
+    ["9 bytes give way to 9", () => patched(edited(lines(40000), 100), 3000, 9, 9), 664, { 7: 1.4, 16: 1.1, 19: 1.1 }],
+    ["9 bytes give way to 9 more often", () => patched(edited(lines(12000, 8), 100), 300, 9, 9), 577, { 14: 1.3 }],
+    ["15 bytes give way to 12", () => patched(edited(lines(40000), 100), 3000, 12, 15), 747, { 5: 1.1, 14: 1.1 }],
+    ["100 bytes give way to 100", () => patched(edited(lines(40000), 100), 3000, 100, 100), 1583, { 5: 1.1, 19: 1.1 }],
+    ["200 bytes at a time are gone", () => patched(edited(lines(40000), 20), 3000, 0, 200), 2465, { 9: 1.2 }],
+    ["the first of 7000 bytes is gone", () => after(noise(1, 16), edited(lines(7000), 60)), 178, { 5: 1.1 }],
+    ["8 bytes are new in front of 7000", () => behind(noise(8, 16), edited(lines(7000), 60)), 187, { 12: 1.1 }],
+    ["2 bytes again and again lack one in 1000", () => edited(periodic(140000, 2), 1000), 508, { 16: 0.94 }],
+    ["8 bytes again and again lack one in 260", () => edited(periodic(140000, 8), 260), 1389, { 13: 0.75 }],
+    ["25 bytes again and again lack one in 100", () => edited(periodic(140000, 25), 100), 2533, { 12: 0.76 }],
+    ["25 bytes again and again lack one in 1000", () => edited(periodic(40000, 25), 1000), 161, { 19: 0.9 }],
+    ["100 bytes again and again lack up to 40", () => cut(periodic(12000, 100), 260), 163, { 16: 1.1 }],
+    ["one in 6 is replaced in more lines", () => edited(lines(12000, 8), 6, letters), 2754, { 5: 0.95 }],
+    ["one in 8 is replaced in lines", () => edited(lines(3000), 8, ["\x01"]), 344, { 12: 1.17 }],
+    ["every 5th of 40000 bytes is another one", () => flipped(start(40000), 5), 5163, { 5: 1.25 }],
+    ["other readings are in front", () => afterForms(forms.sensor, 400, 40), 2297, { 12: 1.08 }],
+    ["other logs are in front", () => afterForms(forms.log, 1500, 42), 12103, { 12: 1.07 }],
+    ["other signs are in front", () => afterForms(forms.signs, 400, 40), 1248, { 13: 1.17 }],
+    ["other flags are in front", () => afterForms(forms.flags, 400, 40), 1835, { 12: 1.15 }],
+    ["every 7th byte of more lines is another one", () => flipped(lines(12000), 7), 1344, { 5: 1.15 }],
+    ["one in 8 is replaced in more lines", () => edited(lines(40000, 8), 8, ["\x01"]), 6031, { 16: 0.8 }],
+    [
+      "9 bytes give way to 9 among many edits",
+      () => patched(edited(lines(40000, 8), 20), 3000, 9, 9),
+      3515,
+      { 7: 0.8 },
+    ],
+    ["9 bytes give way to 9 all the time", () => patched(edited(lines(40000), 20), 300, 9, 9), 3965, { 14: 1.1 }],
+    [
+      "15 bytes give way to 12 among many edits",
+      () => patched(edited(lines(40000, 8), 20), 3000, 12, 15),
+      3525,
+      { 5: 0.8 },
+    ],
+    ["14 bytes give way to 20", () => patched(edited(lines(12000, 8), 100), 300, 20, 14), 972, { 5: 1.2 }],
+    ["60 of 100 bytes are gone", () => patched([start(12000), start(12000)], 40, 0, 60), 253, { 12: 1.04 }],
+    ["4 bytes again and again lack one in 260", () => edited(periodic(140000, 4), 260), 1360, { 12: 0.88 }],
+    ["one in 5 lacks or gives way to one or two", () => edited(noise(3000, 30), 5, ["", "x", "yz"]), 688, { 5: 1.22 }],
+    ["many other readings are in front", () => afterForms(forms.sensor, 3000, 40), 9261, { 12: 1.09 }],
+    ["one in 6 is replaced in 40000 bytes of lines", () => edited(lines(40000, 8), 6, ["\x01"]), 6899, { 5: 1.2 }],
+    [
+      "8 kinds of lines lack one in 30 behind the old ones",
+      () => inOne(edited(lines(12000, 8), 30)),
+      1215,
+      { 16: 1.12 },
+    ],
+    ["every 5th byte is another one", () => flipped(noise(40000, 30), 5), 8045, { 5: 1.1 }],
+    ["every 5th of 16 letters is another one", () => flipped(noise(40000, 30, 15), 5), 24073, { 5: 0.2, 7: 0.19 }],
+    ["one in 3 of 64 letters is replaced", () => edited(noise(40000, 30, 63), 3, letters), 11743, { 5: 1.83 }],
+    ["one in 4 of 16 letters is replaced", () => edited(noise(12000, 30, 15), 4, ["\x01"]), 1911, { 5: 1.28 }],
+    ["one in 4 gives way to one or two", () => edited(noise(3000, 30), 4, ["\x01\x02", "\x03"]), 1312, { 5: 1.15 }],
+    ["one in 6 is replaced", () => edited(start(12000), 6, letters), 1801, { 12: 1.5 }],
+    ["one in 6 is replaced in lines", () => edited(lines(3000, 8), 6, letters), 485, { 12: 1.65 }],
+    ["one in 6 lacks or is replaced", () => edited(start(40000), 6, ["", "\x01"]), 8123, { 7: 1.28 }],
+    ["one in 10 lacks or is replaced in lines", () => edited(lines(40000), 10, ["", "\x01"]), 6086, { 7: 1.06 }],
+    [
+      "short runs lack one in 30",
+      () =>
+        edited(
+          runs(noise(400, 33), 30, it => 32 * (it & 3)),
+          30,
+        ),
+      152,
+      { 5: 1.38 },
+    ],
+    [
+      "40 bytes again and again lack one in 300",
+      () => edited(Buffer.alloc(40000, noise(40, 28, 63)), 300),
+      423,
+      { 12: 0.595 },
+    ],
+    ["40 bytes are new in front of 3000", () => behind(noise(40, 32), edited(lines(3000), 30)), 174, { 5: 1.2 }],
+    ["40 bytes are in front of the old one", () => after(noise(40, 32), edited(lines(12000), 70)), 249, { 9: 1.1 }],
+    [
+      "2000 bytes are in front of the old one",
+      () => after(noise(2000, 32), edited(lines(40000), 70)),
+      717,
+      { 5: 1.1, 16: 1.1 },
+    ],
+    ["lines lack one in 30 behind the old ones", () => inOne(edited(lines(12000), 30)), 1548, { 13: 1.2 }],
+    ["lines lack one in 60 behind the old ones", () => inOne(edited(lines(12000), 60)), 1319, { 11: 1.2 }],
+    ["100 rows of a dump lack spaces behind the old ones", () => inOne(dump(100)), 2767, { 19: 1.11 }],
+    ["300 rows of a dump lack spaces behind the old ones", () => inOne(dump(300)), 13307, { 19: 0.75 }],
+    ["there are three old ones", () => versions(start(40000), [0, 1, 2], 3), 122, { 14: 0.7, 19: 0.7 }],
+    [
+      "there are three old ones with lines",
+      () => versions(lines(40000, 8), [0, 1, 2], 3),
+      132,
+      { 5: 0.9, 14: 0.85, 19: 0.8 },
+    ],
+    ["three old ones have got more", () => versions(lines(40000, 8), [0, 1, 2], 3, ["\x01\x02"]), 174, { 14: 1.1 }],
+    ["there are two old ones of 20000 bytes", () => versions(lines(20000), [0, 1], 2, ["\x01"], 600), 79, { 5: 1.6 }],
+    [
+      "there are two old ones of 40000 bytes",
+      () => versions(lines(40000, 8), [0, 1], 2, ["\x01"], 600),
+      130,
+      { 9: 1.2 },
+    ],
+    [
+      "two old ones lack bytes or have got more",
+      () => versions(lines(40000), [0, 1], 2, ["", "\x01\x02"], 300),
+      293,
+      { 13: 1.04 },
+    ],
+    ["20000 bytes are known, and an old one", () => versions(start(20000), [1, 0], 1), 20, { 5: 1.5, 19: 1.2 }],
+    ["40000 bytes are between old ones", () => versions(start(40000), [0, 2, 1], 2), 26, { 5: 1.2 }],
+    ["8000 bytes are between old ones", () => versions(lines(8000), [0, 2, 1], 2), 25, { 9: 1.3, 16: 1.2 }],
+    ["records that come thrice lack one in 150", () => edited(triples(), 150), 560, { 5: 0.75, 13: 0.75 }],
+    ["records that come thrice lack one in 1000", () => edited(triples(), 1000), 85, { 5: 1.6, 16: 1.2 }],
+    ["a part comes twice in both", twice, 124, { 5: 1.1, 13: 1.1 }],
+    [
+      "runs lack one in 200",
+      () =>
+        edited(
+          runs(noise(960, 26), 60, it => 48 + (it & 7)),
+          200,
+        ),
+      123,
+      { 19: 1.01 },
+    ],
+  ])("%s", isSmall);
+
+  it.each([5, 13, 16])("follows what the tables have no room for at level %d", level => {
+    const [dictionary, input] = busy(noise(42000, 29, 31), 2000, 5, at => noise(6, at * 7919, 31).toString());
+    const small = { [zlib.constants.ZSTD_c_hashLog]: 6, [zlib.constants.ZSTD_c_chainLog]: 6 };
+    expect(sizeOf(input, dictionary, { ...params(level), ...small })).toBeLessThan(4000);
+  });
+
+  // Speed cannot be tested reliably. What bounds the time shows in a few bytes.
+  it.each<[string, () => Buffer[], number, number]>([
+    ["a short input", () => [filled(forms.sensor, 500, 42).subarray(20), filled(forms.sensor, 100, 43)], 7, 395],
+    ["pieces of three bytes", () => edited(lines(3000), 3), 12, 883],
+    ["catching up", () => edited(periodic(140000, 25), 5000), 16, 199],
+    ["what has paid off long ago", () => edited(periodic(140000, 8), 100), 5, 2626],
+    ["looking ahead", () => edited(periodic(40000, 8), 260), 16, 427],
+    ["what could be replaced", () => edited(periodic(40000, 8), 100), 14, 814],
+    ["what is found anyway", () => patched([start(40000), start(40000)], 40, 12, 12), 13, 7180],
+    ["what has not paid off", () => [filled(forms.signs, 500, 40), filled(forms.signs, 1500, 41)], 12, 1649],
+  ])("does not spend more on %s", (_, both, level, size) => {
+    const [dictionary, input] = both();
+    expect(sizeOf(input, dictionary, params(level))).toBe(size);
+  });
+
+  // What zstd 1.5.7 needs at level 19.
+  it.each([5, 13, 19])("with workers at level %d", level => {
+    const [dictionary, input] = edited(lines(40000), 60);
+    const workers = { [zlib.constants.ZSTD_c_nbWorkers]: 2 };
+    expect(sizeOf(input, dictionary, { ...params(level), ...workers })).toBeLessThan(801 * 1.1);
+  });
+
+  it.each(Object.entries({ 9: 1.25, 16: 1.1, 19: 1.1 }))("with long distance matching at level %s", (level, slack) => {
+    const [dictionary, input] = edited(lines(40000), 60);
+    const long = { [zlib.constants.ZSTD_c_enableLongDistanceMatching]: 1 };
+    expect(sizeOf(input, dictionary, { ...params(level), ...long })).toBeLessThan(801 * slack);
+  });
+
+  it.each([9, 13, 19])("behind a trained dictionary at level %d", level => {
+    const trained = readFileSync(path.join(__dirname, "../../../../src/zstd/decoder/tests/fixtures/dictionary"));
+    const [dictionary, input] = after(trained, edited(lines(40000), 60));
+    expect(sizeOf(input, dictionary, params(level))).toBeLessThan(824 * 1.1);
+  });
+
+  // From here to the streams: what is fine without following the old one, and not if it is followed blindly.
+  describe.each<Case>([
+    [
+      "600 bytes again and again lack every 1000th",
+      () => without(Buffer.alloc(100000, noise(600, 600)), 1000),
+      155,
+      { 9: 0.3 },
+    ],
+    [
+      "there is no old one, but long runs",
+      () => inOne([runs(noise(400, 33), 255, it => 32 * (it & 1))]),
+      277,
+      { 7: 0.8 },
+    ],
+    [
+      "long runs lack one in 30",
+      () =>
+        edited(
+          runs(noise(2000, 33), 150, it => 32 * (it & 1)),
+          30,
+        ),
+      987,
+      { 16: 0.9 },
+    ],
+    [
+      "one in 4 of 12000 gives way to one or two",
+      () => edited(noise(12000, 30), 4, ["\x01\x02", "\x03"]),
+      5138,
+      { 5: 1.18 },
+    ],
+    [
+      "there are two old ones of 20000 bytes",
+      () => versions(lines(20000), [0, 1], 2, ["\x01"], 600),
+      79,
+      { 16: 1.2, 19: 1.2 },
+    ],
+    ["25 bytes again and again lack up to 40", () => cut(periodic(40000, 25), 260), 478, { 16: 1.07 }],
+    [
+      "one in 8 of 40000 gives way to one or two",
+      () => edited(noise(40000, 30), 8, ["\x01\x02", "\x03"]),
+      9975,
+      { 7: 1.23 },
+    ],
+    ["replaced bytes are known", () => versions(start(8000), [1, 0], 1, ["\x01"]), 20, { 5: 1.5, 13: 1.3 }],
+    ["added bytes are known", () => versions(start(20000), [0, 2, 1], 2, ["\x01\x02"], 600), 20, { 19: 1.8 }],
+    ["8000 bytes are known, and an old one", () => versions(start(8000), [1, 0], 1), 20, { 9: 1.6 }],
+    ["40000 bytes are between old ones", () => versions(start(40000), [0, 2, 1], 2), 26, { 14: 1.2, 19: 1.2 }],
+    ["8000 bytes are between old ones", () => versions(lines(8000), [0, 2, 1], 2), 25, { 14: 1.2 }],
+    [
+      "there is no old one, but runs",
+      () => inOne([runs(noise(25000, 6), 24, it => 32 * (it & 3))]),
+      10624,
+      { 22: 0.94 },
+    ],
+  ])("a better source is not given up when %s", isSmall);
+
+  it.each([5, 13, 19])("does not follow the old one out of the window at level %d", level => {
+    const old = noise(4090, 3);
+    const parts = [old];
+    for (let at = 0, i = 0; at < old.length; i++) {
+      parts.push(old.subarray(at, (at += 100)));
+      if (i < 30) at++;
+      else parts.push(noise(6, i));
+    }
+    const input = Buffer.concat(parts);
+    const small = { [zlib.constants.ZSTD_c_windowLog]: 12 };
+    expect(sizeOf(input, undefined, { ...params(level), ...small })).toBeGreaterThan(input.length - 3700);
+  });
+
+  it.each([9, 13])("does not depend on what has been found in the frame before at level %d", level => {
+    const [dictionary, input] = versions(lines(20000, 8), [0, 2, 1], 2, [""], 600);
+    const options = { dictionary, params: params(level) };
+    const [one, other] = [noise(3000, 1), input].map(before => {
+      zlib.zstdCompressSync(before, options);
+      return zlib.zstdCompressSync(input, options);
+    });
+    expect(one.equals(other)).toBe(true);
+  });
+
+  it.each([5, 14])("does not depend on what has been followed in the frame before at level %d", level => {
+    const [dictionary, input] = edited(lines(140000), 100);
+    const options = { dictionary, params: params(level) };
+    const first = zlib.zstdCompressSync(input, options);
+    zlib.zstdCompressSync(input.subarray(5000), options);
+    expect(zlib.zstdCompressSync(input, options).equals(first)).toBe(true);
+  });
+
+  it.each(Object.entries({ 13: 1727, 14: 1366, 19: 1303 }))("as a stream at level %s", async (level, size) => {
+    const [dictionary, input] = edited(start(40000), 30);
+    const options = { dictionary, params: params(level) };
+    expect(await streamedSizeOf(input, options, steps(input, 5000))).toBeLessThan(size * 1.1);
+  });
+
+  // What zstd 1.5.7 needs at level 19.
+  it.each([5, 14, 16])("as a stream that is flushed again and again at level %d", async level => {
+    const [dictionary, input] = edited(lines(40000, 8), 60);
+    const options = { dictionary, flush, params: params(level) };
+    expect(await streamedSizeOf(input, options, steps(input, 1000))).toBeLessThan(1781);
+  });
+
+  it.each([9, 14, 19])("as a stream that is flushed after 3 bytes at level %d", async level => {
+    const [dictionary, input] = edited(lines(12000, 8), 100);
+    expect(await streamedSizeOf(input, { dictionary, flush, params: params(level) }, [3])).toBeLessThan(198 * 1.1);
+  });
+
+  it.each([5, 13])("as a stream that is flushed in a part that is known at level %d", async level => {
+    const [old, input] = edited(lines(40000), 100);
+    const options = { dictionary: Buffer.concat([old, input.subarray(5000, 20000)]), flush, params: params(level) };
+    expect(await streamedSizeOf(input, options, [18500])).toBeLessThan(398 * 1.1);
+  });
+
+  it("as a stream that is flushed in a part that is known at level 14", async () => {
+    const [old, input] = edited(lines(60000, 8), 70);
+    const options = { dictionary: Buffer.concat([old, input.subarray(20000, 36000)]), flush, params: params(14) };
+    expect(await streamedSizeOf(input, options, [34400])).toBeLessThan(901 * 1.1);
+  });
+
+  it.each(Object.entries({ 13: 1892, 14: 1423, 19: 1433 }))("behind the old one at level %s", (level, size) => {
+    const [old, input] = edited(start(40000), 30);
+    const frame = zstdCompressSync(Buffer.concat([old, input]), { level: +level });
+    expect(zstdDecompressSync(frame).equals(Buffer.concat([old, input]))).toBe(true);
+    expect(frame.length - zstdCompressSync(old, { level: +level }).length).toBeLessThan(size * 1.1);
+  });
+});
+
 describe.each([6, 9, 12, 15, 19])("data of another kind in front makes little difference at level %d", level => {
   const random = noise(1 << 19, 6);
   const repeated = (width: number, times: number) =>

@@ -41,7 +41,13 @@ impl Rule for NoArrayConstructor {
         if !is_reported {
             return;
         }
-        cx.report(e, USE_LITERAL).fix(|fixer| match fixer.file().language().tool() {
+        // Another `Array` can return anything, and a `[` on a new line can belong to the line before it.
+        let is_safe = || {
+            call.callee().symbol().is_none()
+                && !(ast_utils::is_start_of_expression_statement(e)
+                    && ast_utils::needs_preceding_semicolon(e))
+        };
+        cx.report(e, USE_LITERAL).fix_where_safe(is_safe, |fixer| match fixer.file().language().tool() {
             Tool::Oxlint => replace_as_oxlint(fixer, e, call),
             Tool::Eslint => Some(fixer.replace(e, [&b"["[..], get_arguments_text(e, call), b"]"].concat())),
         });

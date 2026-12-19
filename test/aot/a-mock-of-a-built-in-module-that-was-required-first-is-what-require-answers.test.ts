@@ -5,7 +5,8 @@ import { testOneByOne as test } from "./supported";
 
 // Under `bun run` the first require("bun:sqlite") leaves a module object in require.cache, and that object answers every later require().
 // mock.module() stores what its factory made into a module object that is there, so the next require() answers that very object.
-// Where there is none yet, require() answers the `default` of an object with `__esModule`, as a copy of bun:sqlite is, and else the object that the factory made.
+// Where there is none yet, require() answers the `default` of an object with `__esModule`, and else the object that the factory made. A copy of bun:sqlite has
+// `__esModule` and the module's own `default`: for that, require() answers the object too, but with --aot the `default`, the class Database.
 const steps: Record<string, (name: string, at: number) => string> = {
   // require() in the test file, in a CommonJS file, and in a file that is written while the test runs
   r: name => `tell("r", require("${name}"));`,
@@ -85,6 +86,10 @@ const inLayers = casesOfOneRun(
   test,
 );
 
+// What require() answers with --aot where a copy of the namespace object of bun:sqlite is the mock and nothing has required the module before.
+const ordersWithDefaultOfCopy = ["it", "t", "tr"];
+const withDefaultOfCopy = (line: string) => line.replace(/\b([a-zA-Z])=(T\d)(?= |$)/g, "$1=$2.default");
+
 // One with code whose exports say `__esModule`, one with code, one of native code.
 for (const name of ["bun:sqlite", "ws", "bun:jsc"]) {
   const casesIn = (project: typeof asOneProgram, orders: string[]) => {
@@ -94,20 +99,25 @@ for (const name of ["bun:sqlite", "ws", "bun:jsc"]) {
       orders.map((order, index) => `${order}: ${ran.get(ids[index])?.result} ${ran.get(ids[index])?.printed.trim()}`);
   };
 
+  const withAot = (plain: string[]) =>
+    plain.map(line =>
+      name === "bun:sqlite" && ordersWithDefaultOfCopy.includes(line.split(":")[0]) ? withDefaultOfCopy(line) : line,
+    );
+
   const toldAsOneProgram = casesIn(asOneProgram, orders);
   test(`require("${name}") in every order of require, import and mock`, async () => {
     const plain = toldAsOneProgram(await asOneProgram.ran());
     // The object that the factory made and its `default` are among the answers. The namespace object that an import got first is not.
     const lastAnswerOf = (order: string) => plain[orders.indexOf(order)].split(" ").at(-1);
-    expect(["ra", "ib", "ia"].map(lastAnswerOf)).toEqual(["R=A1", "R=B1.default", "R=A1"]);
+    expect(["ra", "ib", "ia", "it"].map(lastAnswerOf)).toEqual(["R=A1", "R=B1.default", "R=A1", "R=T1"]);
     expect(plain.filter(line => !line.includes(": pass "))).toEqual([]);
-    expect(toldAsOneProgram(await asOneProgram.ran(["--debug-aot"]))).toEqual(plain);
+    expect(toldAsOneProgram(await asOneProgram.ran(["--debug-aot"]))).toEqual(withAot(plain));
   });
 
   const toldInLayers = casesIn(inLayers, ordersInLayers);
   test(`require("${name}") where each test file is an image of its own`, async () => {
     const plain = toldInLayers(await inLayers.ran());
     expect(plain.filter(line => !line.includes(": pass "))).toEqual([]);
-    expect(toldInLayers(await inLayers.ran(["--debug-aot"], "TestRunLayers:0"))).toEqual(plain);
+    expect(toldInLayers(await inLayers.ran(["--debug-aot"], "TestRunLayers:0"))).toEqual(withAot(plain));
   });
 }

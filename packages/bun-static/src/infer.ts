@@ -728,7 +728,11 @@ export class Inference {
       c = this.typedClass(name);
     } else if (Array.isArray(o) && !snapshot.builtins.has(o))
       c = this.class(`[${path}]${this.id(proto)}`, "Array", "array", proto);
-    else if (properties.has(HIDDEN + "keys") || o instanceof snapshot.realm.WeakMap)
+    // An accessor belongs to the class, and so to all its instances.
+    else if (
+      (properties.has(HIDDEN + "keys") || o instanceof snapshot.realm.WeakMap) &&
+      properties.values().every(d => "value" in d)
+    )
       c = this.class(`<${path}>${this.id(proto)}`, name, "object", proto);
     else if (
       typeof o === "function" ||

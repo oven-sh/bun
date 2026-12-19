@@ -14,3 +14,4 @@ const steps = []; class A {} class B extends A { constructor() { (() => this)();
 const attempt = f => { try { return f(); } catch (e) { return e.message; } }; | return [attempt(() => btoa()), attempt(() => atob()), btoa(undefined)];
 const cause = 1; | const e = new Error("a" + zero, { cause }); delete e.cause; return Object.keys(Object.assign(e, { cause }));
 class Heir extends RegExp {} | /(a)/.test("a" + zero); try { return Heir.lastParen; } catch (e) { return RegExp.$1 + e.message; }
+const maps = [new Map(), new Map()]; Object.defineProperty(maps[0], "k", { get: () => 1 }); | return [maps[zero].set(1, 2).k, maps[zero + 1].k, maps[0].get(1), maps[1].size];

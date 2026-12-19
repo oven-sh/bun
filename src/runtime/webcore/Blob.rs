@@ -4437,10 +4437,15 @@ pub(crate) fn read_to_its_end(blob: &Blob) {
 /// can be made of what the stream has given, as when HTMLRewriter rewrites a file in place. A whole file that was empty or missing then may have
 /// some bytes by now, and the stream ends there. Those in /proc always say 0, which is no end.
 pub(crate) fn part_of_stream(blob: &Blob) -> SizeType {
-    if knows_size(blob) && blob.size.get() == 0 {
+    if was_empty(blob) {
         return (size_on_disk(blob).filter(|&size| size > 0)).unwrap_or(MAX_SIZE);
     }
     part_of_pipe(blob).min(blob.asked_size.get())
+}
+
+/// Whether `blob` is a whole file that was empty or missing when somebody asked for its size.
+pub(crate) fn was_empty(blob: &Blob) -> bool {
+    blob.size.get() == 0 && !blob.is_file_slice.get()
 }
 
 /// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked. Of a
@@ -4680,7 +4685,7 @@ pub(crate) fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
 }
 
 /// Some systems report the unread bytes of a pipe as its size.
-fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
+pub(crate) fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
     bun_sys::S::ISREG(stat.st_mode as _).then(|| stat.st_size.max(0) as SizeType)
 }
 

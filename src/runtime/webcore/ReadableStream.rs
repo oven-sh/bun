@@ -626,6 +626,7 @@ impl ReadableStream {
                         max_size: Cell::new(limit(webcore::blob::part_of_stream(blob))),
                         max_size_of_pipe: limit(webcore::blob::part_of_pipe(blob)),
                         is_file_slice: webcore::blob::is_slice_of_its_own(blob),
+                        was_empty: Cell::new(webcore::blob::was_empty(blob)),
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
                         ..Default::default()
                     },

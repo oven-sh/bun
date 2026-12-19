@@ -42,6 +42,9 @@ pub struct FileReader {
     pub(crate) max_size_of_pipe: Option<usize>,
     /// `blob::is_slice_of_its_own` of the blob that this reads.
     pub(crate) is_file_slice: bool,
+    /// `blob::was_empty` of the blob that this reads, until the first read. If `max_size` gives no end, the stream ends at the size that the file
+    /// has then.
+    pub(crate) was_empty: Cell<bool>,
     /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
     pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
@@ -72,6 +75,7 @@ impl Default for FileReader {
             max_size: Cell::new(None),
             max_size_of_pipe: None,
             is_file_slice: false,
+            was_empty: Cell::new(false),
             bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
             io_ref: Cell::new(None),
@@ -269,6 +273,7 @@ impl FileReader {
 
     /// `this` pins the JS wrapper too: a consumer (JS, or a native sink such as HTMLRewriter) can drop the stream's last GC root.
     pub(crate) fn read(this: &NativeRef<Self>, event: Option<IoEvent>) {
+        this.set_end_at_first_read();
         let result = this
             .reader
             .read_chunks(this.event_loop_ctx(), event, |chunk, state| {
@@ -482,6 +487,18 @@ impl FileReader {
         }
     }
 
+    /// In front of each read: see `was_empty`.
+    fn set_end_at_first_read(&self) {
+        if !self.was_empty.replace(false) || self.max_size.get().is_some() {
+            return;
+        }
+        // The files in /proc always say 0, which is no end.
+        let size = (self.reader.stat()).and_then(|stat| blob::size_of_regular_file(&stat));
+        if let Some(size) = size.filter(|&size| size > 0) {
+            self.reader.set_limit(Some(size as usize));
+        }
+    }
+
     /// Drop the native sink and end the stream locked to it: errored with the reader's `err`, else closed.
     fn detach_sink(self: &Source, err: Option<&streams::StreamError>) {
         self.sink_paused.set(false);
@@ -544,6 +561,7 @@ impl FileReader {
         }
         if !self.reader.has_pending_read() {
             let this = self.ref_guard();
+            self.set_end_at_first_read();
             self.on_read_result(self.reader.unpause());
             Self::read(&this, None);
         }
@@ -844,6 +862,7 @@ impl FileReader {
         self.flow.set(flow);
 
         if flag {
+            self.set_end_at_first_read();
             self.on_read_result(self.reader.unpause());
             if !self.reader.is_done() && !self.reader.has_pending_read() {
                 // Kick off a new read if needed
@@ -915,6 +934,7 @@ impl readable_stream::SourceContext for FileReader {
         }
 
         if !self.reader.has_pending_read() && self.flow.get() != Flow::Paused {
+            self.set_end_at_first_read();
             // A consumer is pulling again: undo the highwater pause from `on_read_chunk`.
             self.on_read_result(self.reader.unpause());
             let (amount_read, state, result) = self.reader.read_into(self.event_loop_ctx(), buffer);

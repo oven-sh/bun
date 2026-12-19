@@ -984,6 +984,26 @@ describe.each(["empty", "missing"])("a file that was %s when its size was asked 
     expect(length).toBe(mebibyte);
   });
 
+  it("stream() ends where the file does at the first read, if it was still empty before", async () => {
+    using dir = tempDir("bun-file-still-empty", {});
+    const path = join(String(dir), "source");
+    if (state === "empty") writeFileSync(path, "");
+    const file = Bun.file(path);
+    expect(file.size).toBe(0);
+    const stream = file.stream();
+    // A reader opens the file.
+    let reader = state === "empty" ? stream.getReader() : undefined;
+    writeFileSync(path, "abc");
+    reader ??= stream.getReader();
+    let text = "";
+    for (let i = 0, result; i < 10 && !(result = await reader.read()).done; i++) {
+      const chunk = Buffer.from(result.value!).toString();
+      text += chunk;
+      appendFileSync(path, chunk);
+    }
+    expect(text).toBe("abc");
+  });
+
   it.each([false, true])("fetch() and Bun.serve() send it, grown after that: %p", async grows => {
     using dir = tempDir("bun-file-filled", {});
     let source = filled(String(dir), 3000);

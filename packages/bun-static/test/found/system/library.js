@@ -185,6 +185,17 @@ const CASES = {
     log(await new Response(Bun.file(begun).stream()).text());
     for (const round of [1, 2]) for await (const chunk of fresh.stream()) log(round, chunk.length);
   },
+  async restOfInput() {
+    if (process.argv[3])
+      return log(await text((process.argv[3] === "all" ? Bun.stdin : Bun.stdin.slice(0, 3)).stream()));
+    const self = Bun.main.startsWith("/$") ? [process.execPath] : process.argv.slice(0, 2);
+    fs.writeFileSync("a", "abcdef");
+    for (const part of ["all", "slice"]) {
+      const stdin = fs.openSync("a");
+      fs.readSync(stdin, Buffer.alloc(2));
+      Bun.spawnSync([...self, "restOfInput", part], { stdin, stdout: "inherit" });
+    }
+  },
   async abortOfDroppedReader() {
     // Whether Bun hears of it depends on its collector.
     const keep = reader => (Bun.main.startsWith("/$") ? reader : (globalThis.kept = reader));

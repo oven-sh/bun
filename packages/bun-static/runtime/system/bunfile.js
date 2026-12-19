@@ -126,8 +126,8 @@ class BunFile {
     const { Source, streamOf } = require("./readable");
     const state = new Source(pull, async () => void (await (await source)?.close()), 0).start();
     if (typeof file !== "number") return streamOf(state);
-    // Bun streams a descriptor from the start of its file, but reads a body from where it is.
-    state.onLock = isOfBody => (rewinds = !isOfBody);
+    // Bun streams a descriptor from the start of its file, but reads a body, and the whole of stdin, from where it is.
+    state.onLock = isOfBody => (rewinds = !isOfBody && (file !== 0 || from !== undefined));
     return (this.#stream = streamOf(state));
   }
 }

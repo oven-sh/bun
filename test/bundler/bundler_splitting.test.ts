@@ -266,6 +266,17 @@ describe("bundler", () => {
       { a: "own polyfill", b: "polyfill", c: "own" },
     );
     runs(
+      "StaysBehindChunkWithExternalModuleThatAwaits",
+      {
+        "/a.js": `import "./client.js"; import "./own.js"; ${quiet}`,
+        "/c.js": `import "./client.js"; import "./own.js";`,
+        "/client.js": `import "ext";`,
+        ...shared,
+      },
+      { a: "own polyfill", b: "polyfill", c: "own" },
+      { external: ["ext"], runtimeFiles: { "/node_modules/ext/index.js": `await 0; export {};` } },
+    );
+    runs(
       "WithSplitRequireRunsAfterItsChunk",
       {
         "/a.js": `import "./loader.cjs"; import "./quiet.js";`,

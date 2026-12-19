@@ -62,8 +62,7 @@ pub(crate) fn find_early_wrapper_calls(
         }
         let chunk = &chunks[index];
         awaits[index] = imports_of(chunk, ImportKind::Stmt).any(|it| awaits[it])
-            || (ranges_of(chunk).iter())
-                .any(|it| flags[it.source_index.get() as usize].is_async_or_has_async_dependency);
+            || (ranges_of(chunk).iter()).any(|it| may_await(c, it));
         requires[index] = imports_of(chunk, ImportKind::Stmt).any(|it| requires[it])
             || imports_of(chunk, ImportKind::Require).next().is_some();
     }
@@ -289,6 +288,16 @@ fn steps_in_source_order<'c>(c: &'c LinkerContext, entry_chunk: &Chunk) -> Vec<S
         }
     }
     steps
+}
+
+/// An external module can have a top-level await too.
+fn may_await(c: &LinkerContext, range: &PartRange) -> bool {
+    let file = range.source_index.get();
+    let indices = range.part_index_begin as usize..range.part_index_end as usize;
+    c.graph.meta.items_flags()[file as usize].is_async_or_has_async_dependency
+        || (c.graph.ast.items_parts()[file as usize][indices].iter())
+            .flat_map(|part| import_statements(c, file, part))
+            .any(|it| matches!(step_of_import(c, it), Some(Step::External(_))))
 }
 
 /// What runs where the range prints.

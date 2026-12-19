@@ -1188,6 +1188,20 @@ function exposeEnvPairs(options) {
 //------------------------------------------------------------------------------
 type StdioStream = $Node.Readable | $Node.Writable | $Node.Socket;
 
+function defineLazily(child: ChildProcess, name: string, create: () => unknown) {
+  const set = (value: unknown) => {
+    Reflect.defineProperty(child, name, { __proto__: null, value, writable: true } as PropertyDescriptor);
+    return value;
+  };
+  Object.defineProperty(child, name, {
+    __proto__: null,
+    get: () => set(create()),
+    set,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 let isPollingFailedSpawn = false;
 
 function noop() {}
@@ -1351,8 +1365,6 @@ class ChildProcess extends EventEmitter {
             stream.destroy();
             return stream;
           }
-          case "undefined":
-            return undefined;
           default:
             return null;
         }
@@ -1397,8 +1409,6 @@ class ChildProcess extends EventEmitter {
             stream.destroy();
             return stream;
           }
-          case "undefined":
-            return undefined;
           default:
             return null;
         }
@@ -1425,11 +1435,14 @@ class ChildProcess extends EventEmitter {
     }
   }
 
+  declare stdin: $Node.Writable | null | undefined;
+  declare stdout: $Node.Readable | null | undefined;
+  declare stderr: $Node.Readable | null | undefined;
+  declare stdio: (StdioStream | null | undefined)[] | undefined;
   #stdin: $Node.Writable | null | undefined;
   #stdout: $Node.Readable | null | undefined;
   #stderr: $Node.Readable | null | undefined;
   #stdioObject: (StdioStream | null | undefined)[] | undefined;
-  #hasStdioFromBeforeSpawn = false;
   #stdioOptions;
   // For a process that did not start. The second is set until its channel disconnects.
   #createBrokenPipe: ((i: number) => StdioStream) | undefined;
@@ -1442,22 +1455,19 @@ class ChildProcess extends EventEmitter {
     for (let i = 0; i < length; i++) {
       const element = opts[i];
 
-      if (element === "undefined") {
-        return undefined;
-      }
       if (element !== "pipe" && element !== "socket-fd") {
         result[i] = null;
         continue;
       }
       switch (i) {
         case 0:
-          result[i] = this.stdin;
+          result[i] = this.#getStdin();
           continue;
         case 1:
-          result[i] = this.stdout;
+          result[i] = this.#getStdout();
           continue;
         case 2:
-          result[i] = this.stderr;
+          result[i] = this.#getStderr();
           continue;
         default:
           result[i] = this.#getBunSpawnIo(i, false);
@@ -1467,20 +1477,27 @@ class ChildProcess extends EventEmitter {
     return result;
   }
 
-  get stdin() {
+  #getStdin() {
     return (this.#stdin ??= this.#getBunSpawnIo(0, false));
   }
 
-  get stdout() {
+  #getStdout() {
     return (this.#stdout ??= this.#getBunSpawnIo(1, false));
   }
 
-  get stderr() {
+  #getStderr() {
     return (this.#stderr ??= this.#getBunSpawnIo(2, false));
   }
 
-  get stdio() {
+  #getStdio() {
     return (this.#stdioObject ??= this.#createStdioObject());
+  }
+
+  #defineStdioLazily() {
+    defineLazily(this, "stdin", () => this.#getStdin());
+    defineLazily(this, "stdout", () => this.#getStdout());
+    defineLazily(this, "stderr", () => this.#getStderr());
+    defineLazily(this, "stdio", () => this.#getStdio());
   }
 
   get connected(): boolean {
@@ -1562,6 +1579,7 @@ class ChildProcess extends EventEmitter {
     // child without a handle, as after a failed spawn, but with no 'error' and no 'close'.
     if (require("internal/shared").isStoppedModuleGraphRunning()) {
       this.#handle = null;
+      this.#defineStdioLazily();
       // (fork() always gives its child a channel: this one sends nothing.)
       if (has_ipc) {
         this.send = () => false;
@@ -1573,14 +1591,6 @@ class ChildProcess extends EventEmitter {
     if (spawnStartChannel.hasSubscribers) {
       exposeEnvPairs(options);
       spawnStartChannel.publish({ process: this, options });
-    }
-
-    if (this.#hasStdioFromBeforeSpawn) {
-      const self = this as any;
-      delete self.stdin;
-      delete self.stdout;
-      delete self.stderr;
-      delete self.stdio;
     }
 
     // normalizeSpawnargs has already prepended argv0 to the spawnargs array
@@ -1607,7 +1617,7 @@ class ChildProcess extends EventEmitter {
 
             if (hasSocketsToEagerlyLoad) {
               process.nextTick(() => {
-                void this.stdio;
+                this.#getStdio();
                 $debug("ChildProcess: onExit", exitCode, signalCode, err, this.pid);
               });
             }
@@ -1644,7 +1654,7 @@ class ChildProcess extends EventEmitter {
       if (hooks !== undefined) {
         hooks.initHandle(this.#handle, "PROCESSWRAP");
         for (let i = 0; i < 3; i++) {
-          if (this.#stdioOptions[i] === "pipe") hooks.initPipe(this.stdio![i]);
+          if (this.#stdioOptions[i] === "pipe") hooks.initPipe(this.#getStdio()![i]);
         }
       }
 
@@ -1680,9 +1690,16 @@ class ChildProcess extends EventEmitter {
       }
 
       if (hasSocketsToEagerlyLoad) {
-        for (let item of this.stdio!) {
+        const streams = this.#getStdio()!;
+        this.stdin = this.#getStdin();
+        this.stdout = this.#getStdout();
+        this.stderr = this.#getStderr();
+        this.stdio = streams;
+        for (let item of streams) {
           item?.ref?.();
         }
+      } else {
+        this.#defineStdioLazily();
       }
     } catch (ex) {
       const publishes = spawnErrorChannel.hasSubscribers && this.#handle === undefined;
@@ -1701,12 +1718,9 @@ class ChildProcess extends EventEmitter {
         this.#handle = null;
         (ex as SystemError).syscall = "spawn " + this.spawnfile;
         (ex as SystemError).spawnargs = Array.prototype.slice.$call(this.spawnargs, 1);
-        if (exCode === "EMFILE" || exCode === "ENFILE") {
-          // emfile/enfile error; in this case node does not initialize stdio streams.
-          this.#stdioOptions[0] = "undefined";
-          this.#stdioOptions[1] = "undefined";
-          this.#stdioOptions[2] = "undefined";
-        } else {
+        // emfile/enfile error; in this case node does not initialize stdio streams.
+        if (exCode !== "EMFILE" && exCode !== "ENFILE") {
+          this.#defineStdioLazily();
           this.#openPipesOfFailedSpawn(has_ipc ? serialization : undefined);
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
@@ -1977,82 +1991,6 @@ class ChildProcess extends EventEmitter {
     if (this.#processWrap) this.#processWrap.unref();
     else this.#setRefs(false, this.#channelHasRef);
     activeResources?.setHasRef(this, false);
-  }
-
-  // Static initializer to make stdio properties enumerable on the prototype
-  // This fixes libraries like tinyspawn that use Object.assign(promise, childProcess)
-  static {
-    function ownPropertySetter(name: string) {
-      return function (this: ChildProcess, value: unknown) {
-        // Not on a prototype or through a proxy: spawn() could not take the value away again.
-        if (!$isObject(this) || !(#handle in this) || !Object.isExtensible(this)) return;
-        if (this.#handle === undefined) this.#hasStdioFromBeforeSpawn = true;
-        // `stdio` keeps the streams of the process.
-        else this.#stdioObject ??= this.#createStdioObject();
-        Object.defineProperty(this, name, {
-          __proto__: null,
-          value,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      };
-    }
-
-    Object.defineProperties(this.prototype, {
-      stdin: {
-        __proto__: null,
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stdin ??= this.#getBunSpawnIo(0, false));
-          // Define as own enumerable property on first access
-          $putByValDirect(this, "stdin", value);
-          return value;
-        },
-        set: ownPropertySetter("stdin"),
-        enumerable: true,
-        configurable: true,
-      },
-      stdout: {
-        __proto__: null,
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stdout ??= this.#getBunSpawnIo(1, false));
-          // Define as own enumerable property on first access
-          $putByValDirect(this, "stdout", value);
-          return value;
-        },
-        set: ownPropertySetter("stdout"),
-        enumerable: true,
-        configurable: true,
-      },
-      stderr: {
-        __proto__: null,
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stderr ??= this.#getBunSpawnIo(2, false));
-          // Define as own enumerable property on first access
-          $putByValDirect(this, "stderr", value);
-          return value;
-        },
-        set: ownPropertySetter("stderr"),
-        enumerable: true,
-        configurable: true,
-      },
-      stdio: {
-        __proto__: null,
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stdioObject ??= this.#createStdioObject());
-          // Define as own enumerable property on first access
-          $putByValDirect(this, "stdio", value);
-          return value;
-        },
-        set: ownPropertySetter("stdio"),
-        enumerable: true,
-        configurable: true,
-      },
-    });
   }
 }
 

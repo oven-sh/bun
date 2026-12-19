@@ -3051,7 +3051,11 @@ describe("a fork that did not start", () => {
 
 it("the streams of a process that has not started can be assigned", () => {
   const streams = { stdin: null, stdout: {}, stderr: {}, stdio: [] };
-  for (const child of [new ChildProcess(), spawn("no-such-program-anywhere").on("error", () => {})]) {
+  for (const child of [
+    new ChildProcess(),
+    Object.create(ChildProcess.prototype),
+    spawn("no-such-program-anywhere").on("error", () => {}),
+  ]) {
     const copy = { ...Object.assign(child, streams) };
     for (const name in streams) expect(copy[name]).toBe(streams[name]);
   }

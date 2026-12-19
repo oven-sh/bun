@@ -18,6 +18,7 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
+import { once } from "node:events";
 import fs, {
   closeSync,
   constants,
@@ -1849,6 +1850,85 @@ describe("a WriteStream writes the chunks that wait together", () => {
     await new Promise<void>(resolve => stream.end(resolve));
     expect(readFileSync(path, "utf8")).toBe("abcdefghijklmnop");
     expect(positions).toEqual([0, 7, 14]);
+  });
+
+  describe("but not if the program has replaced _write()", () => {
+    type Write = fs.WriteStream["_write"];
+    const upperCase = (write: Write): Write =>
+      function (this: fs.WriteStream, chunk, encoding, callback) {
+        write.call(this, Buffer.from(String(chunk).toUpperCase()), encoding, callback);
+      };
+
+    async function textOf(makeStream: (path: string) => fs.WriteStream) {
+      using dir = tempDir("write-stream", { "file": "" });
+      const path = join(String(dir), "file");
+      const stream = makeStream(path);
+      const written: string[] = [];
+      for (const chunk of ["a", "b", "c"]) stream.write(chunk, () => written.push(chunk));
+      await new Promise<void>(resolve => stream.end(resolve));
+      expect(written).toEqual(["a", "b", "c"]);
+      return readFileSync(path, "utf8");
+    }
+
+    it("in a subclass", async () => {
+      class UpperCase extends fs.WriteStream {}
+      UpperCase.prototype._write = upperCase(fs.WriteStream.prototype._write);
+      expect(await textOf(path => new UpperCase(path))).toBe("ABC");
+    });
+
+    it("on a stream", async () => {
+      const makeStream = (path: string) => {
+        const stream = createWriteStream(path);
+        stream._write = upperCase(stream._write);
+        return stream;
+      };
+      expect(await textOf(makeStream)).toBe("ABC");
+    });
+
+    it("on the prototype, when the stream is there already", async () => {
+      const { _write } = fs.WriteStream.prototype;
+      const makeStream = (path: string) => {
+        const stream = createWriteStream(path);
+        fs.WriteStream.prototype._write = upperCase(_write);
+        return stream;
+      };
+      try {
+        expect(await textOf(makeStream)).toBe("ABC");
+      } finally {
+        fs.WriteStream.prototype._write = _write;
+      }
+    });
+
+    it("unless it has replaced _writev() too, which gets them together", async () => {
+      const sizes: number[] = [];
+      class Both extends fs.WriteStream {
+        _writev(chunks: { chunk: any; encoding: BufferEncoding }[], callback: (error?: Error | null) => void) {
+          sizes.push(chunks.length);
+          super._writev!(chunks, callback);
+        }
+      }
+      Both.prototype._write = upperCase(fs.WriteStream.prototype._write);
+      expect(await textOf(path => new Both(path))).toBe("abc");
+      expect(sizes).toEqual([3]);
+    });
+
+    it("stops at the first chunk that fails", async () => {
+      using dir = tempDir("write-stream", { "file": "" });
+      const path = join(String(dir), "file");
+      const stream = createWriteStream(path);
+      const { _write } = stream;
+      const seen: string[] = [];
+      stream._write = function (chunk, encoding, callback) {
+        seen.push(String(chunk));
+        if (String(chunk) === "b") callback(new Error("no b"));
+        else _write.call(this, chunk, encoding, callback);
+      };
+      const failed = once(stream, "error");
+      for (const chunk of ["a", "b", "c"]) stream.write(chunk);
+      expect((await failed)[0].message).toBe("no b");
+      expect(seen).toEqual(["a", "b"]);
+      expect(readFileSync(path, "utf8")).toBe("a");
+    });
   });
 });
 

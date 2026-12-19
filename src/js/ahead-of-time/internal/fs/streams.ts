@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a70612299da98d2c7652d15eaac39b85fbda7ca7423bbf814c9c6d6d35898296.
+// Written against that file with the SHA-256 c4acd771d5eb8f71deb6fb0d46fa604b1976aab461c6c4f099826095acecc0e6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -963,7 +963,20 @@ function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStrea
   return true;
 }
 
+// A program that has replaced _write() alone gets every chunk there, one after the other.
+function writeEach(stream: $Node.WriteStream, data: $Node.ChunkToWrite[], index: number, cb: ErrorCallback) {
+  const { chunk, encoding } = data[index];
+  stream._write(chunk, encoding, er => {
+    if (er || index + 1 === data.length) cb(er);
+    else if (stream.destroyed) cb($ERR_STREAM_DESTROYED("write"));
+    else process.nextTick(writeEach, stream, data, index + 1, cb);
+  });
+}
+
 writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.ChunkToWrite[], cb: ErrorCallback) {
+  // Not if a _writev() of the program has called this one.
+  if (this._write && this._write !== _write && this._writev === _writev) return writeEach(this, data, 0, cb);
+
   const len = data.length;
   const chunks: Buffer[] = new Array(len);
   let size = 0;
@@ -993,6 +1006,7 @@ writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.Ch
     // Don't return anything for legacy path - matches Node.js behavior
   }
 };
+const { _writev } = writeStreamPrototype;
 
 writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | null, cb: ErrorCallback) {
   const sink = this[kWriteStreamFastPath];

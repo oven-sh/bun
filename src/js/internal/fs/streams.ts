@@ -801,7 +801,20 @@ function handWritesToWritable(stream: FSStream, state: FSStream["_writableState"
   return true;
 }
 
+// A program that has replaced _write() alone gets every chunk there, one after the other.
+function writeEach(stream, data, index, cb) {
+  const { chunk, encoding } = data[index];
+  stream._write(chunk, encoding, er => {
+    if (er || index + 1 === data.length) cb(er);
+    else if (stream.destroyed) cb($ERR_STREAM_DESTROYED("write"));
+    else process.nextTick(writeEach, stream, data, index + 1, cb);
+  });
+}
+
 writeStreamPrototype._writev = function (data, cb) {
+  // Not if a _writev() of the program has called this one.
+  if (this._write && this._write !== _write && this._writev === _writev) return writeEach(this, data, 0, cb);
+
   const len = data.length;
   const chunks = new Array(len);
   let size = 0;
@@ -831,6 +844,7 @@ writeStreamPrototype._writev = function (data, cb) {
     // Don't return anything for legacy path - matches Node.js behavior
   }
 };
+const { _writev } = writeStreamPrototype;
 
 writeStreamPrototype._destroy = function (err, cb) {
   const sink = this[kWriteStreamFastPath];

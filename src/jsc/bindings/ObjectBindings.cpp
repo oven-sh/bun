@@ -427,10 +427,10 @@ extern "C" EncodedJSValue JSC__JSObject__copyEnumerableProperties(JSObject* obje
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (object->structure()->canPerformFastPropertyEnumerationCommon()) {
-        // Only an object that inherits straight from Object.prototype is cloned.
-        JSObject* clone = tryCreateObjectViaCloning(vm, globalObject, object);
-        if (clone && !(includesInherited && objectPrototypeMayHaveEnumerableProperties(globalObject)))
+    if (object->structure()->canPerformFastPropertyEnumerationCommon()
+        && object->getPrototypeDirect() == globalObject->objectPrototype()
+        && !(includesInherited && objectPrototypeMayHaveEnumerableProperties(globalObject))) {
+        if (JSObject* clone = tryCreateObjectViaCloning(vm, globalObject, object))
             return JSValue::encode(clone);
     }
     PropertyNameArrayBuilder names(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);

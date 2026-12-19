@@ -141,8 +141,6 @@ struct TrimCause {
     sentence: &'static str,
     places: Vec<SourcePosition>,
     is_about_build: bool,
-    /// Every other cause keeps what this one keeps, and more.
-    keeps_least: bool,
 }
 
 /// The program's text can't name a built-in like `%GeneratorFunction%`, so a record about one has no place to show.
@@ -169,7 +167,6 @@ fn collect_trim_causes(input: &ReportInput<'_>) -> Vec<TrimCause> {
                             | UnseenCodeCause::FlowResultDisabled
                             | UnseenCodeCause::OptionAdmitsCode
                     ),
-                    keeps_least: unseen.cause == UnseenCodeCause::LoadsCodeWithoutJSAccess,
                 });
                 causes.len() - 1
             }
@@ -185,9 +182,11 @@ fn collect_trim_causes(input: &ReportInput<'_>) -> Vec<TrimCause> {
     if causes.iter().any(is_root) {
         causes.retain(is_root);
     }
-    // A namespace of bun:ffi that goes out of sight names `cc` and `dlopen` at one place. That place is listed under the reason that keeps more.
+    // A namespace of bun:ffi that goes out of sight names `cc` and `dlopen` at one place. That place is listed under the reason that keeps more:
+    // every other cause keeps what a library without a handle of JavaScript keeps.
+    let of_library = unseen_code_sentence(UnseenCodeCause::LoadsCodeWithoutJSAccess);
     let (mut causes, keeping_least): (Vec<TrimCause>, Vec<TrimCause>) =
-        causes.into_iter().partition(|cause| !cause.keeps_least);
+        (causes.into_iter()).partition(|cause| cause.sentence != of_library);
     causes.extend(keeping_least);
     // What an eval() can do, it can do by loading code too. Each place is listed under the first reason that names it.
     let mut listed: Vec<SourcePosition> = Vec::new();

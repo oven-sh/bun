@@ -3538,38 +3538,17 @@ static bool bufferWriteVarWidthCheckValue(JSC::JSGlobalObject* lexicalGlobalObje
     return false;
 }
 
-// Null unless the receiver is a Uint8Array and the offset is a valid int32.
-static ALWAYS_INLINE uint8_t* bufferVarWidthBytes(JSValue thisValue, JSValue offsetValue, size_t byteLength)
+// Empty unless the receiver is a Uint8Array and both arguments are valid int32s.
+static ALWAYS_INLINE std::span<uint8_t> bufferVarWidthBytes(JSValue thisValue, JSValue offsetValue, JSValue byteLengthValue)
 {
     auto* view = dynamicDowncast<JSC::JSUint8Array>(thisValue);
-    if (!view || view->isResizableOrGrowableShared()) [[unlikely]]
-        return nullptr;
-    if (!offsetValue.isUInt32() || offsetValue.asUInt32() + byteLength > view->lengthRaw()) [[unlikely]]
-        return nullptr;
-    return view->typedVector() + offsetValue.asUInt32();
-}
-
-// Gives `access` the width as a constant, which removes its loops and shifts. Empty unless the width is an int32 from 1 to 6.
-static ALWAYS_INLINE JSValue withConstantWidth(JSValue byteLength, const auto& access)
-{
-    if (!byteLength.isInt32()) [[unlikely]]
+    if (!view || view->isResizableOrGrowableShared() || !offsetValue.isUInt32() || !byteLengthValue.isUInt32()) [[unlikely]]
         return {};
-    switch (byteLength.asInt32()) {
-    case 1:
-        return access(1);
-    case 2:
-        return access(2);
-    case 3:
-        return access(3);
-    case 4:
-        return access(4);
-    case 5:
-        return access(5);
-    case 6:
-        return access(6);
-    default:
+    size_t offset = offsetValue.asUInt32();
+    size_t byteLength = byteLengthValue.asUInt32();
+    if (byteLength > 6 || offset + byteLength > view->lengthRaw()) [[unlikely]]
         return {};
-    }
+    return { view->typedVector() + offset, byteLength };
 }
 
 // The integer that the low `byteLength` bytes of `bits` stand for.
@@ -3584,16 +3563,25 @@ template<bool isSigned, bool isLittleEndian>
 static ALWAYS_INLINE JSValue bufferVarWidthLoad(const uint8_t* address, size_t byteLength)
 {
     uint64_t bits = 0;
-    for (size_t i = 0; i < byteLength; ++i)
-        bits = (bits << 8) | address[isLittleEndian ? byteLength - 1 - i : i];
-    return jsNumber(bufferVarWidthInteger<isSigned>(bits, byteLength));
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 6; ++i) {
+        uint64_t byte = address[i];
+        bits = isLittleEndian ? bits | byte << 8 * i : bits << 8 | byte;
+        if (i + 1 == byteLength)
+            break;
+    }
+    return jsNumber(isSigned ? bufferVarWidthInteger<true>(bits, byteLength) : static_cast<int64_t>(bits));
 }
 
 template<bool isLittleEndian>
 static ALWAYS_INLINE void bufferVarWidthStore(uint8_t* address, size_t byteLength, uint64_t bits)
 {
-    for (size_t i = 0; i < byteLength; ++i, bits >>= 8)
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 6; ++i, bits >>= 8) {
         address[isLittleEndian ? i : byteLength - 1 - i] = static_cast<uint8_t>(bits);
+        if (i + 1 == byteLength)
+            break;
+    }
 }
 
 template<bool isSigned, bool isLittleEndian>
@@ -3631,13 +3619,10 @@ static NEVER_INLINE JSC::EncodedJSValue bufferReadVarWidthSlow(JSC::JSGlobalObje
 template<bool isSigned, bool isLittleEndian>
 static ALWAYS_INLINE JSC::EncodedJSValue bufferReadVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
-    JSValue result = withConstantWidth(callFrame->argument(1), [&](size_t width) ALWAYS_INLINE_LAMBDA {
-        auto* bytes = bufferVarWidthBytes(callFrame->thisValue(), callFrame->uncheckedArgument(0), width);
-        return bytes ? bufferVarWidthLoad<isSigned, isLittleEndian>(bytes, width) : JSValue();
-    });
-    if (!result) [[unlikely]]
+    auto bytes = bufferVarWidthBytes(callFrame->thisValue(), callFrame->argument(0), callFrame->argument(1));
+    if (bytes.empty()) [[unlikely]]
         return bufferReadVarWidthSlow<isSigned, isLittleEndian>(lexicalGlobalObject, callFrame);
-    return JSValue::encode(result);
+    return JSValue::encode(bufferVarWidthLoad<isSigned, isLittleEndian>(bytes.data(), bytes.size()));
 }
 
 template<bool isSigned, bool isLittleEndian>
@@ -3700,18 +3685,13 @@ static NEVER_INLINE JSC::EncodedJSValue bufferWriteVarWidthSlow(JSC::JSGlobalObj
 template<bool isSigned, bool isLittleEndian>
 static ALWAYS_INLINE JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
-    JSValue result = withConstantWidth(callFrame->argument(2), [&](size_t width) ALWAYS_INLINE_LAMBDA {
-        JSValue value = callFrame->uncheckedArgument(0);
-        JSValue offset = callFrame->uncheckedArgument(1);
-        auto* bytes = bufferVarWidthBytes(callFrame->thisValue(), offset, width);
-        if (!bytes || !value.isAnyInt() || bufferVarWidthInteger<isSigned>(value.asAnyInt(), width) != value.asAnyInt()) [[unlikely]]
-            return JSValue();
-        bufferVarWidthStore<isLittleEndian>(bytes, width, value.asAnyInt());
-        return jsNumber(offset.asUInt32() + width);
-    });
-    if (!result) [[unlikely]]
+    JSValue value = callFrame->argument(0);
+    JSValue offset = callFrame->argument(1);
+    auto bytes = bufferVarWidthBytes(callFrame->thisValue(), offset, callFrame->argument(2));
+    if (bytes.empty() || !value.isAnyInt() || bufferVarWidthInteger<isSigned>(value.asAnyInt(), bytes.size()) != value.asAnyInt()) [[unlikely]]
         return bufferWriteVarWidthSlow<isSigned, isLittleEndian>(lexicalGlobalObject, callFrame);
-    return JSValue::encode(result);
+    bufferVarWidthStore<isLittleEndian>(bytes.data(), bytes.size(), value.asAnyInt());
+    return JSValue::encode(jsNumber(offset.asUInt32() + bytes.size()));
 }
 
 } // namespace

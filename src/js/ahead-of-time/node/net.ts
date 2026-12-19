@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a01f39b40cf99000c4392495e0f4f5a8a97fa8ad3a7993c512cc5c16ebfb7e5a.
+// Written against that file with the SHA-256 e770027355b95ef172e0141909f382e41cff96986660d1d9bc4ee2b4aeab2b9b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -751,8 +751,6 @@ const kOnreadEmptyTail = Buffer.alloc(0);
 const kWriteReq = Symbol("kWriteReq");
 // How many bytes the kernel had taken when the timer last found a write queue that moved.
 const kLastBytesSent = Symbol("kLastBytesSent");
-// Windows only, where send() takes a write of any size and it counts as done: whether the peer hadn't acknowledged all of it when its end came.
-const kHadUndeliveredAtEnd = Symbol("kHadUndeliveredAtEnd");
 const kSocketClass = Symbol("kSocketClass");
 const kOnAccepted = Symbol("kOnAccepted");
 const kOnSecure = Symbol("kOnSecure");
@@ -1259,7 +1257,9 @@ function finishSocketEnd(self: $Node.Socket) {
     const hasUndeliveredOutput = $bindgen("socket_body.bind.ts", "hasUndeliveredOutput") as (
       handle: unknown,
     ) => boolean;
-    self[kHadUndeliveredAtEnd] = hasUndeliveredOutput(self._handle);
+    // Windows only, where send() takes a write of any size and it counts as done: whether the peer hadn't acknowledged all of it when its end came.
+    // kHungUp holds that until the handle closes.
+    self[kHungUp] = hasUndeliveredOutput(self._handle);
   }
   if (!self.allowHalfOpen) self.write = writeAfterFIN;
   self.push(null);
@@ -1335,12 +1335,13 @@ function isResetBehindEnd(self) {
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
+  const hadUndeliveredAtEnd = self[kHungUp];
   self[kHungUp] = self[kended];
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
   if (err && isResetBehindEnd(self)) {
-    if (self[kHadUndeliveredAtEnd] && !self[kWriteReq]) self.destroy(new ErrnoException(err.errno, "write"));
+    if (hadUndeliveredAtEnd && !self[kWriteReq]) self.destroy(new ErrnoException(err.errno, "write"));
     else onWriteComplete(self, handle, err.errno);
     return;
   }
@@ -2169,7 +2170,6 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
   this[kBytesRead] = 0;
   this[kBytesWritten] = undefined;
   this[kLastBytesSent] = 0;
-  this[kHadUndeliveredAtEnd] = false;
   this[kclosed] = false;
   this[kended] = false;
   this[kHungUp] = false;
@@ -4651,7 +4651,6 @@ function initSocketHandle(self: $Node.Socket) {
   self[kended] = false;
   self[kHungUp] = false;
   self[kLastBytesSent] = 0;
-  self[kHadUndeliveredAtEnd] = false;
   // Bytes the onread callback declined belong to the previous connection.
   if (self[kOnreadTail] !== undefined) {
     self[kOnreadTail] = undefined;

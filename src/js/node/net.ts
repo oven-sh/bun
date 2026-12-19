@@ -384,8 +384,6 @@ const kOnreadEmptyTail = Buffer.alloc(0);
 const kWriteReq = Symbol("kWriteReq");
 // How many bytes the kernel had taken when the timer last found a write queue that moved.
 const kLastBytesSent = Symbol("kLastBytesSent");
-// Windows only, where send() takes a write of any size and it counts as done: whether the peer hadn't acknowledged all of it when its end came.
-const kHadUndeliveredAtEnd = Symbol("kHadUndeliveredAtEnd");
 const kSocketClass = Symbol("kSocketClass");
 const kOnAccepted = Symbol("kOnAccepted");
 const kOnSecure = Symbol("kOnSecure");
@@ -869,7 +867,9 @@ function finishSocketEnd(self) {
   self[kended] = true;
   if (process.platform === "win32") {
     const hasUndeliveredOutput = $bindgen("socket_body.bind.ts", "hasUndeliveredOutput");
-    self[kHadUndeliveredAtEnd] = hasUndeliveredOutput(self._handle);
+    // Windows only, where send() takes a write of any size and it counts as done: whether the peer hadn't acknowledged all of it when its end came.
+    // kHungUp holds that until the handle closes.
+    self[kHungUp] = hasUndeliveredOutput(self._handle);
   }
   if (!self.allowHalfOpen) self.write = writeAfterFIN;
   self.push(null);
@@ -945,12 +945,13 @@ function isResetBehindEnd(self) {
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
+  const hadUndeliveredAtEnd = self[kHungUp];
   self[kHungUp] = self[kended];
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
   if (err && isResetBehindEnd(self)) {
-    if (self[kHadUndeliveredAtEnd] && !self[kWriteReq]) self.destroy(new ErrnoException(err.errno, "write"));
+    if (hadUndeliveredAtEnd && !self[kWriteReq]) self.destroy(new ErrnoException(err.errno, "write"));
     else onWriteComplete(self, handle, err.errno);
     return;
   }
@@ -1779,7 +1780,6 @@ function Socket(options?): void {
   this[kBytesRead] = 0;
   this[kBytesWritten] = undefined;
   this[kLastBytesSent] = 0;
-  this[kHadUndeliveredAtEnd] = false;
   this[kclosed] = false;
   this[kended] = false;
   this[kHungUp] = false;
@@ -4156,7 +4156,6 @@ function initSocketHandle(self) {
   self[kended] = false;
   self[kHungUp] = false;
   self[kLastBytesSent] = 0;
-  self[kHadUndeliveredAtEnd] = false;
   // Bytes the onread callback declined belong to the previous connection.
   if (self[kOnreadTail] !== undefined) {
     self[kOnreadTail] = undefined;

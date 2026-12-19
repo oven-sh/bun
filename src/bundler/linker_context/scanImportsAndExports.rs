@@ -17,6 +17,7 @@ use bun_ast::symbol::{self, Kind as SymbolKind};
 use bun_ast::{B, Binding, DeclaredSymbol, E, Expr, G, S, Stmt, StmtData};
 use bun_ast::{Dependency, ExportsKind, Ref};
 
+use crate::linker_context::wrap_shared_commonjs::wrap_shared_commonjs;
 use crate::linker_context_mod::LinkerCtx;
 use crate::linker_graph::{
     SymbolUseColumns, add_part_to_file, is_external_dynamic_import, top_level_symbol_to_parts,
@@ -505,6 +506,10 @@ pub(crate) fn scan_imports_and_exports(
         }
 
         mark_wrapped_cycles(meta.flags, ast.import_records);
+        // A framework also loads chunks that are no entry points, where nothing would call the wrapper.
+        if code_splitting && this.framework.is_none() {
+            wrap_shared_commonjs(this);
+        }
 
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars

@@ -236,6 +236,78 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("splitting/SharedLiftedCommonJSRunsAfterEarlierImport", {
+    files: {
+      "/a.js": `import "./setup.js"; import { value } from "./lib.cjs"; console.log("a", value);`,
+      "/b.js": `import lib from "./lib.cjs"; console.log("b", lib.value);`,
+      "/setup.js": `globalThis.config = 1;`,
+      "/lib.cjs": `exports.value = globalThis.config ?? 0; exports.unused = "REMOVE"; console.log("lib");`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(
+        readdirSync(api.outdir)
+          .map(file => api.readFile(`/out/${file}`))
+          .join(),
+      ).not.toContain("REMOVE");
+    },
+    run: [
+      { file: "/out/a.js", stdout: "lib\na 1" },
+      { file: "/out/b.js", stdout: "lib\nb 0" },
+    ],
+  });
+
+  itBundled("splitting/SharedLiftedCommonJSReadsExportAheadOfAssignment", {
+    files: {
+      "/a.js": `import "./own.js"; import { ready } from "./lib.cjs"; console.log(ready);`,
+      "/b.js": `import "./lib.cjs";`,
+      "/own.js": `console.log("own");`,
+      "/lib.cjs": `report(); exports.ready = true; function report() { console.log(exports.ready); }`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/a.js", stdout: "own\nundefined\ntrue" },
+  });
+
+  // Each entry point imports these files, and `runsInOrder` runs them in that order.
+  for (const [name, { a, b, runsInOrder, isWrapped }] of Object.entries({
+    RunsAfterWrappedFile: { a: "wrapped.cjs one.cjs", b: "one.cjs", runsInOrder: "ab", isWrapped: true },
+    TakesLaterOneAlong: { a: "two.cjs own.js one.cjs", b: "one.cjs two.cjs", runsInOrder: "ab", isWrapped: true },
+    NeedsNoWrapperWhenFirst: { a: "one.cjs own.js", b: "one.cjs", runsInOrder: "ab", isWrapped: false },
+    StaysAheadOfSharedFile: {
+      a: "own.js one.cjs two.cjs shared.js",
+      b: "one.cjs two.cjs shared.js",
+      runsInOrder: "b",
+      isWrapped: false,
+    },
+  })) {
+    const imports = (files: string) => files.replace(/\S+/g, `import "./$&";`);
+    itBundled(`splitting/SharedLiftedCommonJS${name}`, {
+      files: {
+        "/a.js": imports(a),
+        "/b.js": imports(b),
+        "/own.js": `console.log("own.js");`,
+        "/shared.js": `console.log("shared.js");`,
+        "/wrapped.cjs": `console.log("wrapped.cjs"); module.exports = {};`,
+        "/one.cjs": `console.log("one.cjs"); exports.one = 1;`,
+        "/two.cjs": `console.log("two.cjs"); exports.two = 2;`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      outdir: "/out",
+      onAfterBundle(api) {
+        expect(api.readFile("/out/a.js").includes("init_one()")).toBe(isWrapped);
+      },
+      run: [...runsInOrder].map(entry => ({
+        file: `/out/${entry}.js`,
+        stdout: (entry === "a" ? a : b).replaceAll(" ", "\n"),
+      })),
+    });
+  }
+
   itBundled("splitting/MultipleEntryPointsWithSharedCSS", {
     files: {
       "/entry1.js": `

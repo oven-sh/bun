@@ -445,6 +445,10 @@ if (targetModule.needsWrapper) {
 
 This function is the foundation of Bun's module compatibility system, ensuring that mixed ES6/CommonJS codebases work correctly while enabling optimal bundling strategies.
 
+#### `wrapSharedCommonJS.rs`
+
+**Purpose**: With code splitting, gives a lifted CommonJS file an `__esm` wrapper when its shared chunk would run it ahead of an entry point's earlier imports. The file is still tree-shaken. It gets no wrapper where that would put it behind shared code that the source runs after it.
+
 #### `doStep5.rs`
 
 **Purpose**: Creates namespace exports for every file.

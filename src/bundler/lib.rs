@@ -199,6 +199,9 @@ pub mod linker_context {
     #[path = "scanImportsAndExports.rs"]
     pub mod scan_imports_and_exports;
 
+    #[path = "wrapSharedCommonJS.rs"]
+    pub(crate) mod wrap_shared_commonjs;
+
     #[path = "computeChunks.rs"]
     pub mod compute_chunks;
 

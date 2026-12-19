@@ -1716,6 +1716,13 @@ impl ExprFlag {
     }
 }
 
+/// For the key "#secret" => "#e", whether the source map has the name "#secret" as well as its position.
+#[derive(Clone, Copy)]
+enum PrivateKeyMapping {
+    WithName,
+    WithoutName,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClauseItemAs {
     Import,
@@ -2734,6 +2741,7 @@ pub(crate) mod __gated_printer {
             self.indent();
 
             let properties = slice_of(class.properties);
+            let unnamed_field = self.private_field_to_map_without_name(properties);
             let mut moved_method = None;
             for (i, item) in properties.iter().enumerate() {
                 if let Some(name) =
@@ -2756,6 +2764,12 @@ pub(crate) mod __gated_printer {
                 self.print_semicolon_if_needed();
                 self.print_indent();
 
+                // V8 runs the initializers in a function that starts at the first one, and "static" has no mapping.
+                // "a = db; static b = f()" => "a=d;static b=f()", where Node.js would name that function's frame "db".
+                if keep_names::is_static_initializer(item) {
+                    self.end_mapped_name();
+                }
+
                 if item.kind == G::PropertyKind::ClassStaticBlock {
                     self.print(b"static");
                     self.print_space();
@@ -2765,7 +2779,11 @@ pub(crate) mod __gated_printer {
                     continue;
                 }
 
-                self.print_property(item);
+                if unnamed_field == Some(i) {
+                    self.print_property_with(item, PrivateKeyMapping::WithoutName);
+                } else {
+                    self.print_property(item);
+                }
 
                 if item.value.is_none() {
                     self.print_semicolon_after_statement();
@@ -2786,6 +2804,21 @@ pub(crate) mod __gated_printer {
             }
             self.print(b"}");
             self.is_in_class = was_in_class;
+        }
+
+        /// V8 runs the instance initializers in a function that starts at the first field, so for
+        /// "#secret; b = f()" => "#e;b=f()" Node.js would name that frame "#secret", as it does with esbuild.
+        fn private_field_to_map_without_name(&self, properties: &[G::Property]) -> Option<usize> {
+            if !self.generate_source_map || !self.options.full_source_map {
+                return None;
+            }
+            let mut fields = (properties.iter().enumerate())
+                .filter(|(_, it)| it.value.is_none() && !keep_names::is_static_initializer(it));
+            let (index, first) = fields.clone().next()?;
+            // "#a; #b;" runs no code, so "#a" keeps its name.
+            (matches!(first.key?.data, ExprData::EPrivateIdentifier(_))
+                && fields.any(|(_, it)| it.initializer.is_some()))
+            .then_some(index)
         }
 
         fn print_class_declaration(&mut self, class: &G::Class) {
@@ -4336,6 +4369,9 @@ pub(crate) mod __gated_printer {
                             self.print(b"[");
                             self.add_source_mapping(e.index.loc);
                             self.print_expr(e.index, Level::Lowest, ExprFlag::none());
+                            // "handlers[action]()" => "h[a]()", where the mapping of "a" would reach the call,
+                            // and Node.js would name the frame of the handler "action". esbuild maps the "]".
+                            self.end_mapped_name();
                             self.print(b"]");
                         }
                     }
@@ -5537,15 +5573,25 @@ pub(crate) mod __gated_printer {
         /// esbuild maps a modifier to `property.Loc`, which `G::Property` does not have.
         #[inline]
         fn end_name_before_modifier(&mut self, item: &G::Property) {
-            if self.generate_source_map
-                && self.maps_every_token()
-                && item.flags.contains(js_ast::flags::Property::IsMethod)
-            {
+            if item.flags.contains(js_ast::flags::Property::IsMethod) {
+                self.end_mapped_name();
+            }
+        }
+
+        /// A mapping lasts until the next one: after "{ other, async f() {} }" => "{other:o,async f(){}}",
+        /// "async" would have the name "other". This includes `--target=bun`, whose output can run in Node.js.
+        #[inline]
+        pub(crate) fn end_mapped_name(&mut self) {
+            if self.generate_source_map && self.options.full_source_map {
                 self.source_map_builder.end_name(self.writer.slice());
             }
         }
 
-        pub(crate) fn print_property(&mut self, item_in: &G::Property) {
+        pub(crate) fn print_property(&mut self, item: &G::Property) {
+            self.print_property_with(item, PrivateKeyMapping::WithName);
+        }
+
+        fn print_property_with(&mut self, item_in: &G::Property, private_key: PrivateKeyMapping) {
             let mut item = *item_in;
             if self.dialect != Dialect::Json {
                 if item.kind == G::PropertyKind::Spread {
@@ -5635,7 +5681,12 @@ pub(crate) mod __gated_printer {
             if self.dialect != Dialect::Json
                 && item.flags.contains(js_ast::flags::Property::IsComputed)
             {
-                self.end_name_before_modifier(&item);
+                // A method or the instance initializers can start at this "[": "static a = db; [key] = f()".
+                // A folded key, as in "[Kind.Save] = f()" => "save=f()", has no "[" and its own mapping.
+                let is_field = item.value.is_none();
+                if is_field || item.flags.contains(js_ast::flags::Property::IsMethod) {
+                    self.end_mapped_name();
+                }
                 self.print(b"[");
                 self.print_expr(key, Level::Comma, ExprFlag::none());
                 self.print(b"]");
@@ -5661,7 +5712,13 @@ pub(crate) mod __gated_printer {
             match &key.data {
                 ExprData::EPrivateIdentifier(priv_) => {
                     debug_assert!(self.dialect != Dialect::Json);
-                    self.print_symbol_at(key.loc, priv_.ref_);
+                    match private_key {
+                        PrivateKeyMapping::WithName => self.print_symbol_at(key.loc, priv_.ref_),
+                        PrivateKeyMapping::WithoutName => {
+                            self.add_source_mapping(key.loc);
+                            self.print_symbol(priv_.ref_);
+                        }
+                    }
                 }
                 ExprData::EString(key_str) => {
                     let key_str = key_str.flattened(self.bump);

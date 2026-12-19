@@ -9,12 +9,13 @@ use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::schema::api;
 use bun_sys::Fd;
 
-use super::build::compile_to_executable;
+use super::build::{compile_to_executable, jsc_options};
 use super::configuration::{self, NamedBy, request_from_context};
 use super::printing::{exit_with_failure, print_outcome};
 use super::reports::write_metafiles;
 use super::{CompileCommand, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin};
 use crate::cli::build_command::{BuildCommand, has_only_html_entry_points};
+use crate::cli::build_plugins::{BuildOutcome, BuildPlugins, Written};
 use crate::cli::command::{Context, ContextData};
 use crate::cli::compile_options;
 
@@ -72,6 +73,12 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     }
 
     let configuration = configuration::configure(&mut *ctx, named_by)?;
+    let plugins = BuildPlugins::start(
+        ctx,
+        configuration.transpiler,
+        &configuration.outfile,
+        jsc_options(),
+    );
     let output = (ctx.bundler_options.aot.as_ref()).map_or_default(|aot| aot.output);
     let location = configuration::output_location(
         &configuration.outfile,
@@ -85,7 +92,7 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
         ctx,
         configuration,
         &event_loop,
-        None,
+        plugins.as_ref().map(BuildPlugins::setup),
         CompileProduct::Executable {
             outfile: &location.outfile,
         },
@@ -99,8 +106,23 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     let finished = bun_core::time::nano_timestamp();
     let log = request.log;
     match result {
-        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, finished),
-        Err(failure) => exit_with_failure(log, request.origin, request.executable.target, &failure),
+        Ok(mut outcome) => {
+            let written = Written::Executable {
+                path: &location.outfile,
+                maps: false,
+            };
+            let files = &mut outcome.output_files[..];
+            let exit_code = plugins.as_ref().map_or(0, |host| {
+                host.finish(log, BuildOutcome::Built { files, written })
+            });
+            print_outcome(log, outcome, &location.outfile, output, finished, exit_code)
+        }
+        Err(failure) => {
+            if let Some(host) = &plugins {
+                host.finish(log, BuildOutcome::Failed);
+            }
+            exit_with_failure(log, request.origin, request.executable.target, &failure)
+        }
     }
 }
 

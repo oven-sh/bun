@@ -18,6 +18,7 @@ use super::{FetchHeaders, ReadableStream};
 
 use super::blob::store::Data as StoreData;
 use super::blob::{Blob, BodyFacts};
+use super::fetch::node_mode;
 use super::fetch::request_init::HeadersInit;
 use bun_ptr::weak_ptr::WeakPtrData;
 
@@ -897,6 +898,7 @@ impl Response {
         mut init: Init,
         init_value: JSValue,
     ) -> JsResult<RefPtr<Response>> {
+        let implies_text = node_mode::is_on() && body.is_string();
         let body: Body = 'brk: {
             if body.is_undefined_or_null() {
                 break 'brk Body::new(BodyValue::Null);
@@ -921,6 +923,9 @@ impl Response {
                     source.put_content_type_default(headers, global_this)?;
                 }
             }
+        }
+        if implies_text {
+            node_mode::put_type_of_string_body(&mut init.headers, global_this)?;
         }
 
         let response = RefPtr::new(Response {

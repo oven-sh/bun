@@ -10,6 +10,7 @@ use crate::api::AnyRequestContext;
 use crate::generated_bindgen::response::js_Request as js;
 use crate::webcore::BlobExt as _;
 use crate::webcore::body::{self, BodyHiveHandle, BodyMixin, Value as BodyValue};
+use crate::webcore::fetch::node_mode;
 use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, FetchHeaders, ReadableStream, Response};
@@ -946,6 +947,7 @@ impl Request {
             input: input.map(request_init::Input::Object),
         };
 
+        let mut implies_text = false;
         let body = sources.object_member(|object| {
             let copy = match Pristine::of(&object) {
                 Pristine::Request(request) => copy_body(&*request, cx)?,
@@ -965,6 +967,7 @@ impl Request {
             {
                 return Err(global.throw_type_error(format_args!("keepalive")));
             }
+            implies_text = node_mode::is_on() && value.is_string();
             BodyValue::from_js(global, value).map(Some)
         })?;
 
@@ -1055,7 +1058,9 @@ impl Request {
 
         let body = body.unwrap_or(BodyValue::Null);
         let mut headers = headers.flatten();
-        if let Some(headers) = &mut headers {
+        if implies_text {
+            node_mode::put_type_of_string_body(&mut headers, global)?;
+        } else if let Some(headers) = &mut headers {
             body.put_content_type_default(headers, global)?;
         }
 

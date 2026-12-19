@@ -13,6 +13,18 @@ const JSC::ClassInfo JSCommonJSExtensions::s_info = { "CommonJSExtensions"_s, &B
 
 JSC::EncodedJSValue builtinLoader(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, BunLoaderType loaderType);
 
+// As in Node.js, the loader of ".js" goes by the name of the file, which can be a TypeScript file.
+static BunLoaderType scriptLoaderForFile(StringView path)
+{
+    if (path.endsWith(".ts"_s) || path.endsWith(".mts"_s) || path.endsWith(".cts"_s))
+        return BunLoaderTypeTS;
+    if (path.endsWith(".tsx"_s))
+        return BunLoaderTypeTSX;
+    if (path.endsWith(".jsx"_s))
+        return BunLoaderTypeJSX;
+    return BunLoaderTypeJS;
+}
+
 // These functions are separate so that assigning one to the other can be
 // detected and use the corresponding loader.
 JSC_DEFINE_HOST_FUNCTION(jsLoaderJS, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -165,7 +177,7 @@ void onAssign(Zig::GlobalObject* globalObject, JSC::PropertyName propertyName, J
     if (callData.type == JSC::CallData::Type::Native) {
         auto* untaggedPtr = callData.native.function.untaggedPtr();
         if (untaggedPtr == &jsLoaderJS) {
-            loader = BunLoaderTypeJS;
+            loader = scriptLoaderForFile(*name);
         } else if (untaggedPtr == &jsLoaderJSON) {
             loader = BunLoaderTypeJSON;
         } else if (untaggedPtr == &jsLoaderNode) {
@@ -198,6 +210,7 @@ bool JSCommonJSExtensions::put(JSC::JSCell* cell, JSC::JSGlobalObject* globalObj
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     onAssign(defaultGlobalObject(globalObject), propertyName, value);
     RETURN_IF_EXCEPTION(scope, false);
+    slot.disableCaching();
     scope.release();
     return Base::put(cell, globalObject, propertyName, value, slot);
 }
@@ -241,12 +254,14 @@ JSC::EncodedJSValue builtinLoader(JSC::JSGlobalObject* globalObject, JSC::CallFr
     RETURN_IF_EXCEPTION(scope, {});
     if (specifierWtfString.contains('\0')) [[unlikely]]
         return Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "path"_s, specifier, "must be a string, Uint8Array, or URL without null bytes"_s);
+    if (loaderType == BunLoaderTypeJS)
+        loaderType = scriptLoaderForFile(specifierWtfString);
     bool hasGoneOn = resumeDelegatedRequire(global, mod, specifierWtfString);
     RETURN_IF_EXCEPTION(scope, {});
     if (hasGoneOn)
         return JSC::JSValue::encode(jsUndefined());
     if (loaderType != BunLoaderTypeJSON) {
-        bool hasRun = evaluateCompiledFileForDefaultLoader(global, mod, specifierWtfString, loaderType == BunLoaderTypeTS);
+        bool hasRun = evaluateCompiledFileForDefaultLoader(global, mod, specifierWtfString, loaderType == BunLoaderTypeTS || loaderType == BunLoaderTypeTSX);
         RETURN_IF_EXCEPTION(scope, {});
         if (hasRun)
             return JSC::JSValue::encode(jsUndefined());

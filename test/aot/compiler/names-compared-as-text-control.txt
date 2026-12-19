@@ -300,6 +300,11 @@ allows src/sema/import_sites/named_paths.rs an export of node:child_process
     return find_members_below_module(module).is_some_and(|names| names.iter().any(|it| FUNCTIONS.contains(&atoms.bytes(*it))));
 finds src/sema/import_sites/named_paths.rs ==
     return name == known::bind;
+allows src/aot/compile/program_reach/receivers.rs the function that a wrapper hands its `this` on to
+    match hir.member_key(method) {
+        Some((function, MemberKey::Name(known::call | known::apply))) => Some(function),
+        _ => None,
+    }
 allows src/aot/modules/wrapped.rs the call of a function literal
     let callee = match hir.member_key(user) {
         Some((object, MemberKey::Name(known::call))) if object == written => user,

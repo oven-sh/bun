@@ -190,6 +190,8 @@ bitflags::bitflags! {
         const IS_UNREAD_CSS_STUB = 1 << 3;
         /// A source phase import names this WebAssembly file.
         const IS_IMPORTED_AS_SOURCE = 1 << 4;
+        /// `apply_barrel_optimization` deferred re-exports of this file because of `"sideEffects": false`.
+        const HAS_DEFERRED_REEXPORTS = 1 << 5;
     }
 }
 

@@ -32,6 +32,12 @@ const gcBlobs: SourceMapURL[] = [];
  * unreachable, the oldest blobs will get freed.
  */
 let gcSize = 1024 * 1024 * 2; // 2MB
+let notifyDropped: ((id: string) => void) | undefined;
+
+/** The server keeps the source map of each update for this page until the page drops it. */
+export function onSourceMapDropped(listener: (id: string) => void) {
+  notifyDropped = listener;
+}
 
 /**
  * Modern port of the error-stack-parser library
@@ -142,9 +148,7 @@ export function derefMapping(value: SourceMapURL) {
   const refs = --value.refs;
   if (refs <= 0) {
     if (value.size > gcSize) {
-      const url = value.url;
       revokeObjectURL(value);
-      blobToSourceMap.delete(url);
     } else {
       gcBlobs.push(value);
       // Count up to gcSize, then delete old blobs
@@ -164,7 +168,12 @@ export function derefMapping(value: SourceMapURL) {
 
 export function revokeObjectURL(value: SourceMapURL) {
   URL.revokeObjectURL(value.url);
-  // TODO: notify the server that the source map is no longer needed
+  blobToSourceMap.delete(value.url);
+  // Two updates with the same content have one source map.
+  for (const { id } of blobToSourceMap.values()) {
+    if (id === value.id) return;
+  }
+  notifyDropped?.(value.id);
 }
 
 // These methods are exported for testing only

@@ -60,22 +60,28 @@ pub(crate) fn resolve_import<'a>(
         record.loader = Some(Loader::Empty);
     }
 
-    // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
-    if record.kind == ImportKind::Require
-        && record.loader.is_none()
-        && !result.flags.is_external()
-        && path.is_file()
-        && !strings::contains_char(path.name().filename, b'.')
-        && path.loader(&transpiler.options.loaders).is_none()
-        && path.is_node_module()
-        && is_javascript_module(path.text)
-    {
+    if !result.flags.is_external() && requires_module_without_extension(transpiler, record, &path) {
         record.loader = Some(Loader::Js);
         // The "type" of its package is only for ".js" files.
         result.module_type = ModuleType::Unknown;
     }
 
     Ok(result)
+}
+
+/// `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
+pub(crate) fn requires_module_without_extension(
+    transpiler: &Transpiler<'_>,
+    record: &ImportRecord<'_>,
+    path: &fs::Path,
+) -> bool {
+    record.kind == ImportKind::Require
+        && record.loader.is_none()
+        && path.is_file()
+        && !strings::contains_char(path.name().filename, b'.')
+        && path.loader(&transpiler.options.loaders).is_none()
+        && path.is_node_module()
+        && is_javascript_module(path.text)
 }
 
 /// Parsing is not enough: "1.0" and "example.com" are valid JavaScript.

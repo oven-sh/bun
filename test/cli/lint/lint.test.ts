@@ -39,7 +39,7 @@ import { basename, dirname, join, parse, posix, sep, win32 } from "node:path";
 import { endChildren, spawn } from "../children";
 import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
-import { directoryOf, filesOf, cases as fixCases, flagSets } from "./oracle/plugins/oxlint/fixes";
+import { directoryOf, filesOf, cases as fixCases, flagSets, withoutHeldBack } from "./oracle/plugins/oxlint/fixes";
 import whatOxlintFixes from "./oracle/plugins/oxlint/fixes.expected.json";
 import whatOxlintMarks from "./oracle/plugins/oxlint/labels.json";
 import { filesOf as filesOfMessages, helpsOf, entries as messages, messagesOf } from "./oracle/plugins/oxlint/messages";
@@ -283,6 +283,27 @@ describe.concurrent("bun lint", () => {
           "c/a.js:4:11 process no-redeclare",
         ].sort(),
       );
+    });
+
+    test("globals behind a `/// <reference`, with a tab or in capitals", async () => {
+      const { stdout } = await lint(
+        {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { lib: ["es2022"], types: [], checkJs: true, noEmit: true },
+            include: ["src"],
+          }),
+          "lib/space.d.ts": "declare var space: number;\n",
+          "lib/tab.d.ts": "declare var tab: number;\n",
+          "lib/capitals.d.ts": "declare var capitals: number;\n",
+          "src/declares.d.ts": "declare var declared: number;\n",
+          "src/space.ts": `/// <reference path="../lib/space.d.ts" />\nexport {};\n`,
+          "src/tab.ts": `/// <reference\tpath="../lib/tab.d.ts" />\nexport {};\n`,
+          "src/capitals.ts": `/// <Reference path="../lib/capitals.d.ts" />\nexport {};\n`,
+          "src/uses.js": "export const all = [declared, space, tab, capitals, nothing];\n",
+        },
+        ["-f", "unix", "--infer-globals", "src/uses.js"],
+      );
+      expect(reports(stdout)).toEqual(["src/uses.js:1:53 nothing no-undef"]);
     });
 
     // TypeScript defines these three in JavaScript files without a declaration.
@@ -3784,6 +3805,21 @@ describe.concurrent("bun lint", () => {
         isDebug || isASAN ? 120_000 : 30_000,
       );
 
+      // oxlint 1.87 sorts them with --fix, but `Object.keys()` has the order of the source.
+      test("only --fix-dangerously sorts the keys that sort-keys reports", async () => {
+        const rules = { "sort-keys": "error" };
+        const oxlintrc = JSON.stringify({ plugins: [], categories: { correctness: "off" }, rules });
+        const code = "console.log(Object.keys({ b: 1, a: 2 }));\n";
+        const files = { ".oxlintrc.json": oxlintrc, "a.js": code };
+        for (const flags of [["--fix"], ["--fix", "--fix-suggestions"]]) {
+          const result = await lint(files, [...flags, "a.js"], { reads: ["a.js"] });
+          expect(result.files["a.js"]).toBe(code);
+          expect(result.stdout).toContain("sort-keys");
+        }
+        const result = await lint(files, ["--fix-dangerously", "a.js"], { reads: ["a.js"] });
+        expect(result.files["a.js"]).toBe("console.log(Object.keys({ a: 2, b: 1 }));\n");
+      });
+
       // oxlint 1.87 removes it with --fix, but then the function no longer yields to its caller.
       test("only --fix-dangerously removes an await that unicorn/no-unnecessary-await reports", async () => {
         const code = "async function worker() {\n  await null;\n  const retries = await 3;\n  return retries;\n}\n";
@@ -4818,14 +4854,14 @@ maybe(() => { return f; });
         "a fix that removes a type keeps what follows it apart, with %s",
         async (_, config) => {
           const rows = [
-            ["const x1 = a as string\n(o as any).p = 2", "const x1 = a;\n(o as any).p = 2"],
+            ["const x1 = a as string\n(o).p = 2", "const x1 = a;\n(o).p = 2"],
             ["const x2 = l as number[] // d\n[0].toFixed()", "const x2 = l; // d\n[0].toFixed()"],
             ["const x3 = a as string /* d */\n`${b}`.trim()", "const x3 = a; /* d */\n`${b}`.trim()"],
-            ["const x4 = a as unknown as string\n(o as any).p = 2", "const x4 = a;\n(o as any).p = 2"],
-            ["const x5 = () => a as string\n(o as any).p = 2", "const x5 = () => a;\n(o as any).p = 2"],
-            ["if (b) a as string\n(o as any).p = 2", "if (b) a;\n(o as any).p = 2"],
+            ["const x4 = a as unknown as string\n(o).p = 2", "const x4 = a;\n(o).p = 2"],
+            ["const x5 = () => a as string\n(o).p = 2", "const x5 = () => a;\n(o).p = 2"],
+            ["if (b) a as string\n(o).p = 2", "if (b) a;\n(o).p = 2"],
             ["class A {\n  p = a as string\n  [a] = 1\n}", "class A {\n  p = a;\n  [a] = 1\n}"],
-            ["const x6 = a as string\n;(o as any).p = 2", "const x6 = a\n;(o as any).p = 2"],
+            ["const x6 = a as string\n;(o).p = 2", "const x6 = a\n;(o).p = 2"],
             ["const x7 = `${a as string}`", "const x7 = `${a}`"],
             // Both fixes are applied at once.
             ["const x8 = a as string\nb + c as number * 2", "const x8 = a\n;(b + c) * 2"],
@@ -4852,7 +4888,8 @@ maybe(() => { return f; });
             ...config,
             "a.ts": file(0),
           };
-          const result = await lint(texts, ["--type-aware", "--fix", "a.ts"], { reads: ["a.ts"] });
+          // `--fix` doesn't remove `as G`, because `g<string>` has another type.
+          const result = await lint(texts, ["--type-aware", "--fix-dangerously", "a.ts"], { reads: ["a.ts"] });
           expect(result.files["a.ts"]).toBe(file(1));
         },
       );
@@ -6588,7 +6625,9 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
+                flags === "fix"
+                  ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
+                  : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
               ]),
             ),
           );
@@ -8645,6 +8684,82 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       const reports = (name: string) => results.find(it => basename(it.filePath) === name)?.messages;
       const positions = names.map(name => reports(name)?.map(it => `${it.line}:${it.column} ${it.ruleId}`));
       expect(positions).toEqual(rows.map(row => row[1]));
+    });
+
+    describe("keeps a fix apart from the code around it", () => {
+      const configs = (rule: string, options?: string): [string, Record<string, string>][] => {
+        const level = options ? ["error", options] : "error";
+        const oxlintrc = { plugins: ["typescript"], categories: { correctness: "off" }, rules: { [rule]: level } };
+        return [
+          ["a bunfig.toml", { "bunfig.toml": `[lint.rules]\n"${rule}" = ${JSON.stringify(level)}\n` }],
+          ["an .oxlintrc.json", { ".oxlintrc.json": JSON.stringify(oxlintrc) }],
+        ];
+      };
+      const fix = async (config: Record<string, string>, rows: string[][]) => {
+        const file = (at: 0 | 1) => `${rows.map(it => it[at]).join("\n")}\nexport {}\n`;
+        const result = await lint({ ...config, "a.ts": file(0) }, ["--fix", "a.ts"], { reads: ["a.ts"] });
+        expect(result.files["a.ts"]).toBe(file(1));
+      };
+
+      // ESLint's fix writes `returna != b`. oxlint's starts with a `!`.
+      test.each(configs("no-unneeded-ternary").slice(0, 1))("no-unneeded-ternary, with %s", async (_, config) => {
+        await fix(config, [
+          ["function f1() { return(a == b) ? false : true }", "function f1() { return a != b }"],
+          ["function f2() { throw(a === b) ? false : true }", "function f2() { throw a !== b }"],
+          ["function* f3() { yield(a == b) ? false : true }", "function* f3() { yield a != b }"],
+          ["if (a) f(); else(a == b) ? false : true", "if (a) f(); else a != b"],
+          ["switch (a) { case(a == b) ? false : true: f() }", "switch (a) { case a != b: f() }"],
+          ["function f4() { return(a) ? false : true }", "function f4() { return!(a) }"],
+          ["function f5() { return (a == b) ? false : true }", "function f5() { return a != b }"],
+          ["const x1 = () => ({}.p == b) ? false : true", "const x1 = () => ({}.p != b)"],
+          ["const x2 = ({}.p == b) ? false : true", "const x2 = {}.p != b"],
+        ]);
+      });
+
+      // ESLint's and oxlint's fixes call, index or continue the line before.
+      test.each(configs("yoda"))("yoda, with %s", async (_, config) => {
+        await fix(config, [
+          ["const x1 = a\n0 === (b) && f()", "const x1 = a\n;(b) === 0 && f()"],
+          ["f()\nnull === [b][0] && f()", "f()\n;[b][0] === null && f()"],
+          ["f()\n0 === `${b}`.length && f()", "f()\n;`${b}`.length === 0 && f()"],
+          ["f()\n0 < -b && f()", "f()\n;-b > 0 && f()"],
+          ["f()\n0 === /b/.lastIndex && f()", "f()\n;/b/.lastIndex === 0 && f()"],
+          ["f();\n0 === (b) && f()", "f();\n(b) === 0 && f()"],
+          ["if (a)\n0 === (b) && f()", "if (a)\n(b) === 0 && f()"],
+          ["{ f() }\n0 === (b) && f()", "{ f() }\n(b) === 0 && f()"],
+          // It would start with a block.
+          ["f()\n0 === {}[a] && f()", "f()\n0 === {}[a] && f()"],
+          ["const x2 = () => 0 === {}[a] && f()", "const x2 = () => 0 === {}[a] && f()"],
+        ]);
+      });
+
+      // typescript-eslint's and oxlint's fixes put the arguments into the comment.
+      test.each(configs("typescript/consistent-generic-constructors"))(
+        "consistent-generic-constructors, with %s",
+        async (_, config) => {
+          await fix(config, [
+            ["const x1: // b\n  Map<string, B> = new Map(a)", "const x1 = new Map// b\n<string, B>(a)"],
+            ["const x2: /* b */ Map<string, B> = new Map(a)", "const x2 = new Map/* b */<string, B>(a)"],
+            ["const x3: Map<string, B> = new Map", "const x3 = new Map<string, B>()"],
+          ]);
+        },
+      );
+
+      test.each(configs("typescript/consistent-generic-constructors", "type-annotation"))(
+        "consistent-generic-constructors with type annotations, with %s",
+        async (_, config) => {
+          await fix(config, [
+            ["class C1 { p? = new Map<string, B>(a) }", "class C1 { p?: Map<string, B> = new Map(a) }"],
+            [
+              'class C2 { static "p"? = new Map<string, B>(a) }',
+              'class C2 { static "p"?: Map<string, B> = new Map(a) }',
+            ],
+            ["class C3 { [a]? = new Map<string, B>(a) }", "class C3 { [a]?: Map<string, B> = new Map(a) }"],
+            ["class C4 { [(a)] = new Map<string, B>(a) }", "class C4 { [(a)]: Map<string, B> = new Map(a) }"],
+            ["class C5 { p = new Map<string, B>(a) }", "class C5 { p: Map<string, B> = new Map(a) }"],
+          ]);
+        },
+      );
     });
 
     describe("doesn't write fixes that cause a syntax error", () => {

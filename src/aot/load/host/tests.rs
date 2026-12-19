@@ -31,6 +31,7 @@ use crate::options::{LoadOptions, PathOptions, RemovableOptions, TestRunOptions}
 
 const MAIN: &[u8] = b"/project/main.ts";
 const TEMPLATE: &[u8] = b"/project/hello.tmpl";
+const MADE_DECLARATIONS: &[u8] = b"/project/made.d.ts";
 const DATA: &[u8] = b"/project/a.data";
 const NEVER_LOADED: &[u8] = b"/project/never.ts";
 const DEFERRED_TEMPLATE: &[u8] = b"/project/deferred.tmpl";
@@ -102,7 +103,7 @@ impl SourceProvider for ScriptedProvider {
     fn load(&self, request: &LoadRequest<'_>, log: &mut Log) -> Result<Loaded, Failed> {
         self.record_call("load", request.module.path);
         let (text, loader): (&'static [u8], Loader) = match request.module.path {
-            TEMPLATE | VIRTUAL_CONFIG => (TYPESCRIPT_TEXT, Loader::Ts),
+            TEMPLATE | VIRTUAL_CONFIG | MADE_DECLARATIONS => (TYPESCRIPT_TEXT, Loader::Ts),
             DATA | VIRTUAL_DATA => (b"{\"a\":1}", Loader::Json),
             ERASED | b"/project/erased.js" => (ERASED_TEXT, Loader::Js),
             ASSET => (ASSET_FROM_PLUGIN, Loader::File),
@@ -1320,6 +1321,51 @@ fn html_import_in_executable_waits_for_its_bundle() {
         let source = payload_of(&text);
         let expected = (SourceKind::Data, Loader::Text);
         assert_eq!((source.kind, source.loader), expected);
+        assert!(fixture.take_messages().is_empty());
+    });
+}
+
+#[test]
+fn plugins_are_asked_for_html_that_is_loaded_as_text() {
+    with_host(&[("page.html", "<p></p>")], |fixture| {
+        let host = fixture.host;
+        let attribute = |value: &[u8]| vec![(b"type".to_vec(), value.to_vec())];
+        host.note_import_attributes(PAGE, attribute(b"html"));
+        assert!(!host.is_read_by_plugin(PAGE));
+        host.note_import_attributes(PAGE, attribute(b"text"));
+        assert!(host.is_read_by_plugin(PAGE));
+        assert_eq!(&*fixture.read_code(PAGE), b"<p></p>");
+        assert_eq!(fixture.take_calls(), ["load /project/page.html"]);
+        let page = fixture.parse(PAGE, loader_of(host, PAGE, None));
+        assert_eq!(payload_of(&page).loader, Loader::Html);
+    });
+}
+
+#[test]
+fn declaration_file_that_code_loads_is_what_a_plugin_makes_of_it() {
+    let on_disk = "export declare const n: number;";
+    let files = [("made.d.ts", on_disk), ("plain.d.ts", on_disk)];
+    with_host(&files, |fixture| {
+        let host = fixture.host;
+        assert_eq!(&*host.read_source(MADE_DECLARATIONS), on_disk.as_bytes());
+        assert!(fixture.take_calls().is_empty());
+
+        let loader = loader_of(host, MADE_DECLARATIONS, None);
+        assert_eq!(loader, to_host_loader_of_attribute(Loader::Ts));
+        assert_eq!(fixture.take_calls(), ["load /project/made.d.ts"]);
+        let code = fixture.parse(MADE_DECLARATIONS, loader);
+        assert_eq!(code.hir.kind, FileKind::Code(ScriptKind::Ts));
+        assert!(!code.hir.has_errors);
+        let in_place = host.loader_of_code_in_place_of_typed_file(MADE_DECLARATIONS);
+        assert_eq!(in_place, Some(loader));
+        assert_eq!(&*host.read_source(MADE_DECLARATIONS), on_disk.as_bytes());
+        assert!(fixture.take_calls().is_empty());
+
+        let plain = b"/project/plain.d.ts";
+        assert_eq!(loader_of(host, plain, None), BY_NAME);
+        assert_eq!(fixture.take_calls(), ["load /project/plain.d.ts"]);
+        let declarations = fixture.parse(plain, BY_NAME);
+        assert_eq!(declarations.hir.kind, FileKind::Declaration);
         assert!(fixture.take_messages().is_empty());
     });
 }

@@ -1884,6 +1884,30 @@ describe.concurrent("bun pm cache rm", () => {
     expect(await readdirSorted(sibling)).toEqual(["keep.txt"]);
   });
 
+  test.if(isWindows)("the node.exe that other versions of Bun made are deleted", async () => {
+    using side = tempDir("pm-cache-rm-node", {
+      ...sideFiles,
+      "tmp/bun-node-0123abcde/node.exe": "",
+      "tmp/bun-node-0123abcde/4567.tmp": "",
+      "tmp/bun-node-0123abcdf/node.exe": "",
+      "tmp/bun-node-0123abcdf/notes.txt": "",
+      "tmp/bun-node-mine/node.exe": "",
+    });
+    using root = tempDir("pm-cache-rm-node-project", projectFiles);
+    const proj = join(String(root), "proj");
+    const tmp = join(String(side), "tmp");
+
+    const dryRun = await pmCache(["rm", "--dry-run"], proj, cacheEnv(String(side)));
+    expect(dryRun.stdout).toContain(`dry run: would delete ${join(tmp, "bun-node-0123abcde")}\n`);
+    const all = [".keep", "bun-node-0123abcde", "bun-node-0123abcdf", "bun-node-mine"];
+    expect(await readdirSorted(tmp)).toEqual(all);
+    expect(await pmCache(["rm"], proj, cacheEnv(String(side)))).toEqual(cleared);
+    // What isn't Bun's stays.
+    expect(await readdirSorted(tmp)).toEqual([".keep", "bun-node-0123abcdf", "bun-node-mine"]);
+    expect(await readdirSorted(join(tmp, "bun-node-0123abcdf"))).toEqual(["notes.txt"]);
+    expect(await readdirSorted(join(tmp, "bun-node-mine"))).toEqual(["node.exe"]);
+  });
+
   test("a cache directory that is a symlink is emptied, and the link still works", async () => {
     using side = tempDir("pm-cache-rm-root-symlink", {
       ...sideFiles,

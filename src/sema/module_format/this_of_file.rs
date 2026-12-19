@@ -108,6 +108,18 @@ pub fn evaluates_own_this(hir: &File<'_>, function: FnId, jsx_takes_this: bool) 
     is_found
 }
 
+pub fn list_own_this(hir: &File<'_>, function: FnId) -> Vec<ExprId> {
+    let mut stack = Vec::new();
+    push_children(hir, TreeNode::Function(function), &mut stack);
+    let mut found = Vec::new();
+    let (decisions, values) = (Decisions::default(), ValuesBehindClasses::Visited);
+    visit_this_below(hir, &decisions, stack, values, false, |this| {
+        found.push(this);
+        ControlFlow::Continue(())
+    });
+    found
+}
+
 #[derive(Default)]
 pub struct ThisPositions {
     positions: Box<[u32]>,

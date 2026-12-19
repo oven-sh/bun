@@ -73,7 +73,7 @@ test("postgres: a failing simple query leaves an unrelated cached prepared state
         buffered = pgReadFrontendMessages(buffered, (type, body) => {
           switch (String.fromCharCode(type)) {
             case "P":
-              parses.push(body.subarray(0, body.indexOf(0)).toString("latin1"));
+              parses.push(body.subarray(0, body.indexOf(0)).toString("latin1").replace(/_[0-9a-f]{16}$/, ""));
               out.push(pgParseComplete());
               break;
             case "D":

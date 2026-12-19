@@ -4,7 +4,7 @@ use crate::parser::{FindSymbolResult, LOC_MODULE_SCOPE};
 use bun_ast as js_ast;
 use bun_ast::{Ref, Scope};
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn find_symbol(&mut self, loc: bun_ast::Loc, name: &'a [u8]) -> FindSymbolResult {
         self.find_symbol_with_record_usage::<true>(loc, name)
     }
@@ -71,37 +71,34 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 // Is the symbol a member of this scope's TypeScript namespace?
-                // `scope.ts_namespace` is only assigned behind `IS_TYPESCRIPT_ENABLED`
-                // guards, so the probe is dead for JS inputs — gate it so the
-                // load+branch fold away in the `TYPESCRIPT == false` monomorphization.
-                if Self::IS_TYPESCRIPT_ENABLED {
-                    if let Some(ts) = &mut scope.ts_namespace {
-                        let exported: &js_ast::TSNamespaceMemberMap = &ts.exported_members;
-                        if let Some(member) = exported.get(name) {
-                            if member.data.is_enum() == ts.is_enum_scope {
-                                declare_loc = member.loc;
-                                // If this is an identifier from a sibling TypeScript namespace, then we're
-                                // going to have to generate a property access instead of a simple reference.
-                                // Lazily-generate an identifier that represents this property access.
-                                if let Some(existing) = ts.property_accesses.get(name) {
-                                    break 'brk *existing;
-                                }
-                                let new_ref = Self::push_symbol(
-                                    &mut self.symbols,
-                                    &mut self.ts_use_counts,
-                                    self.source,
-                                    js_ast::symbol::Kind::Other,
-                                    name,
-                                );
-                                ts.property_accesses.insert(name, new_ref);
-                                self.symbols[new_ref.inner_index() as usize].namespace_alias =
-                                    Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
-                                        namespace_ref: ts.arg_ref,
-                                        alias: js_ast::StoreStr::new(name),
-                                        ..Default::default()
-                                    }));
-                                break 'brk new_ref;
+                // JavaScript has none.
+                if let Some(ts) = &mut scope.ts_namespace {
+                    let exported: &js_ast::TSNamespaceMemberMap = &ts.exported_members;
+                    if let Some(member) = exported.get(name) {
+                        if member.data.is_enum() == ts.is_enum_scope {
+                            declare_loc = member.loc;
+                            // If this is an identifier from a sibling TypeScript namespace, then we're
+                            // going to have to generate a property access instead of a simple reference.
+                            // Lazily-generate an identifier that represents this property access.
+                            if let Some(existing) = ts.property_accesses.get(name) {
+                                break 'brk *existing;
                             }
+                            let new_ref = Self::push_symbol(
+                                &mut self.symbols,
+                                &mut self.ts_use_counts,
+                                self.options.ts,
+                                self.source,
+                                js_ast::symbol::Kind::Other,
+                                name,
+                            );
+                            ts.property_accesses.insert(name, new_ref);
+                            self.symbols[new_ref.inner_index() as usize].namespace_alias =
+                                Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                                    namespace_ref: ts.arg_ref,
+                                    alias: js_ast::StoreStr::new(name),
+                                    ..Default::default()
+                                }));
+                            break 'brk new_ref;
                         }
                     }
                 }

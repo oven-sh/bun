@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 187149b53a9f2817dfa45fdb83095da5cf50ca1a44dfe0a8bc21c06681f11625.
+// Written against that file with the SHA-256 815ee8aef96630c68db2749a0ece01d40cd2d917073779fb7a4da679ce679198.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -80,6 +80,7 @@ const enum Flag {
   HasPaused = 1 << 25,
   Paused = 1 << 26,
   DataListening = 1 << 27,
+  FlowsNextTurn = 1 << 28,
 }
 
 const enum WritableFlag {
@@ -1611,15 +1612,29 @@ Readable.prototype.pause = function (this: $Node.Readable) {
 function flow(stream: $Node.Readable) {
   const state: ReadableState = IS_COMPILED_AHEAD_OF_TIME ? stateOf(stream) : stream._readableState;
   $debug("flow");
-  if (IS_COMPILED_AHEAD_OF_TIME) {
-    while (
-      (state[kState] & Flag.Flowing) !== 0 &&
-      ($findsDeclaredMember(stream, "read", Readable) ? read.$call(stream, stateOf(stream), NaN) : stream.read()) !==
-        null
-    );
-    return;
+  while ((state[kState] & (Flag.Flowing | Flag.FlowsNextTurn)) === Flag.Flowing) {
+    const hadListener = (state[kState] & Flag.DataListening) !== 0;
+    if (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(stream, "read", Readable)) {
+      if (read.$call(stream, stateOf(stream), NaN) === null) return;
+    } else if (stream.read() === null) return;
+    // Nobody is left to take the next chunk, which a native source has at once. In Node.js it comes in a later turn of the event loop, when
+    // `await once(stream, "data")` has gone on and listens again.
+    if (
+      hadListener &&
+      (state[kState] & (Flag.Flowing | Flag.DataListening)) === Flag.Flowing &&
+      (stream as { $bunNativePtr?: unknown }).$bunNativePtr !== undefined
+    ) {
+      state[kState] |= Flag.FlowsNextTurn;
+      setImmediate(flowAgain, stream);
+      return;
+    }
   }
-  while ((state[kState] & Flag.Flowing) !== 0 && stream.read() !== null);
+}
+
+function flowAgain(stream: $Node.Readable) {
+  const state: ReadableState = IS_COMPILED_AHEAD_OF_TIME ? stateOf(stream) : stream._readableState;
+  state[kState] &= ~Flag.FlowsNextTurn;
+  flow(stream);
 }
 
 // Wrap an old-style stream as the async data source.

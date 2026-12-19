@@ -63,6 +63,7 @@ pub use crate::linker_context::metafile_builder as MetafileBuilder;
 // do_step5 / create_exports_for_file are inherent methods on LinkerContext (see
 // `linker_context/doStep5.rs`), not free functions — no item re-export.
 pub(crate) use crate::linker_context::compute_cross_chunk_dependencies::compute_cross_chunk_dependencies;
+use crate::linker_context::find_awaited_chunks::find_awaited_chunks;
 pub(crate) use crate::linker_context::generate_chunks_in_parallel::generate_chunks_in_parallel;
 pub(crate) use crate::linker_context::rename_symbols_in_chunk::rename_symbols_in_chunk;
 
@@ -737,6 +738,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             self.check_for_memory_corruption();
         }
 
+        if let Some(await_classes) = find_awaited_chunks(self, &mut chunks)? {
+            self.graph.await_classes = await_classes;
+            for chunk_index in self.graph.files.items_entry_point_chunk_index_mut() {
+                *chunk_index.get_mut() = 0;
+            }
+            chunks = compute_chunks(self, log)?;
+            let again = find_awaited_chunks(self, &mut chunks)?;
+            debug_assert!(again.is_none());
+        }
+
         compute_cross_chunk_dependencies(self, &mut chunks)?;
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
@@ -968,7 +979,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // An output that is not written anywhere has `sources` relative to the working directory.
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
-            chunk_abs_dir.set(dir);
+            chunk_abs_dir = crate::options::source_map_dir(dir);
             // An inline map ends up in the page.
             let pages = (is_in_html && !has_map_file).then_some(chunks);
             let page = pages.into_iter().flatten().find(|it| {
@@ -2142,12 +2153,20 @@ impl<'a> LinkerContext<'_, 'a> {
             *chunks_with_hash.entry(own).or_default() += 1;
         }
         for (chunk, own) in chunks.iter().zip(&mut own) {
-            if self.framework.is_none()
-                && matches!(chunk.content, crate::chunk::Content::Css(_))
-                && chunks_with_hash.get(own) > Some(&1)
-            {
+            if self.framework.is_some() || chunks_with_hash.get(own) <= Some(&1) {
+                continue;
+            }
+            if matches!(chunk.content, crate::chunk::Content::Css(_)) {
                 let entry_point = self.get_source(chunk.entry_point.source_index());
                 *own = bun_wyhash::hash_with_seed(*own, entry_point.path.pretty);
+            }
+            // The server and a page each have a chunk of a file that both of them load lazily.
+            if !matches!(chunk.content, crate::chunk::Content::Html)
+                && chunk
+                    .flags
+                    .contains(crate::chunk::Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD)
+            {
+                *own = bun_wyhash::hash_with_seed(*own, b"browser");
             }
         }
 
@@ -2880,6 +2899,30 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    /// In a bundle that is an ES module, a direct `eval` finds no `require`. The symbol of the one that the wrapper of this CommonJS
+    /// file has to declare for it.
+    pub(crate) fn require_for_direct_eval(&self, source_index: crate::IndexInt) -> Option<Ref> {
+        let targets = self.graph.ast.items_target();
+        let scope = &self.graph.ast.items_module_scope()[source_index as usize];
+        if self.options.output_format != Format::Esm
+            || !scope.contains_direct_eval
+            || targets[source_index as usize] == Target::Browser
+        {
+            return None;
+        }
+        // The file can have a `require` of its own.
+        let require = scope.members.get(b"require")?.ref_;
+        if self.graph.symbols.get_const(require)?.kind != bun_ast::symbol::Kind::Unbound {
+            return None;
+        }
+        // The runtime's `__require` for Node.js imports "node:module", also in the chunk of a page, which couldn't load then.
+        let has_page = || {
+            (self.graph.entry_points.items_source_index().iter())
+                .any(|&it| targets[it as usize] == Target::Browser)
+        };
+        (self.options.target != Target::Node || !has_page()).then_some(require)
+    }
+
     /// Creates the synthetic wrapper part (CommonJS or ESM) for a wrapped
     /// file and records its part index.
     pub(crate) fn create_wrapper_for_file(
@@ -2957,6 +3000,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         1,
                         crate::Index::RUNTIME,
                     );
+                    if self.require_for_direct_eval(source_index).is_some() {
+                        let runtime_require = self.runtime_function(b"__require");
+                        self.graph.generate_symbol_import_and_use(
+                            source_index,
+                            part_index,
+                            runtime_require,
+                            1,
+                            crate::Index::RUNTIME,
+                        );
+                    }
                 }
             }
 

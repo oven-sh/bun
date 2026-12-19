@@ -6,6 +6,14 @@ import { bunEnv, bunExe, tempDir } from "harness";
 const long = Array.from({ length: 6000 }, (_, i) => `function f${i}(a, b) { return a * ${i} + b; }`).join("\n");
 const says = (name: string) => `console.log("${name}"); exports.value = "${name}";\n`;
 
+// What an import() leads to gets its place when its module has been transpiled, and of two modules that are transpiled at the same time either can
+// be through first. So the second import() begins when the first one has led to begins.cjs, which has no CommonJS file before it.
+const secondBegins = {
+  "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
+  "later.mjs": `while (!globalThis.begins) await new Promise(setImmediate); await import("./second.mjs");`,
+  "begins.cjs": `globalThis.begins = true; exports.value = 1;`,
+};
+
 // The loader can have the text of b.cjs before a.cjs runs, which takes it out of require.cache, as tests do to load a module again.
 const usesB = { "b.cjs": says("b"), "module.mjs": `import b from "./b.cjs"; console.log(b.value + b.value);` };
 const idOfB = `const id = require.resolve("./b.cjs");`;
@@ -181,9 +189,9 @@ const programs: [title: string, files: Record<string, string>, printed: string][
   [
     "one that two import() calls lead to",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
-      "first.mjs": `import "./slow.cjs"; import "./polyfill.cjs";`,
-      "second.mjs": `import "./polyfill.cjs"; import "./library.cjs";\n` + long,
+      ...secondBegins,
+      "first.mjs": `import "./begins.cjs"; import "./slow.cjs"; import "./polyfill.cjs";`,
+      "second.mjs": `import "./polyfill.cjs"; import "./library.cjs";`,
       "slow.cjs": says("slow") + long + long,
       "polyfill.cjs": says("polyfill"),
       "library.cjs": says("library"),
@@ -193,9 +201,9 @@ const programs: [title: string, files: Record<string, string>, printed: string][
   [
     "one that two import() calls lead to through an ES module",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
-      "first.mjs": `import "./slow.cjs"; import "./module.mjs";`,
-      "second.mjs": `import "./module.mjs"; import "./requires.cjs";\n` + long,
+      ...secondBegins,
+      "first.mjs": `import "./begins.cjs"; import "./slow.cjs"; import "./module.mjs";`,
+      "second.mjs": `import "./module.mjs"; import "./requires.cjs";`,
       "module.mjs": `import "./polyfill.cjs";`,
       "slow.cjs": says("slow") + long + long,
       "polyfill.cjs": says("polyfill"),
@@ -207,9 +215,9 @@ const programs: [title: string, files: Record<string, string>, printed: string][
   [
     "one that the second import() leads to without what the first has before it",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
-      "first.mjs": `import "./polyfill.cjs"; import "./library.cjs";`,
-      "second.mjs": `import "./library.cjs"; import "./last.cjs";\n` + long,
+      ...secondBegins,
+      "first.mjs": `import "./begins.cjs"; import "./polyfill.cjs"; import "./library.cjs";`,
+      "second.mjs": `import "./library.cjs"; import "./last.cjs";`,
       "polyfill.cjs": says("polyfill") + long + long,
       "library.cjs": says("library"),
       "last.cjs": says("last"),
@@ -264,9 +272,8 @@ let let = ;`,
   [
     "behind a cycle that two import() calls lead to",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
-      "later.mjs": `await new Promise(resolve => setTimeout(resolve, 5)); await import("./second.mjs");`,
-      "first.mjs": `import "./b.mjs"; import "./d.mjs"; import "./e.cjs";`,
+      ...secondBegins,
+      "first.mjs": `import "./b.mjs"; import "./d.mjs"; import "./begins.cjs"; import "./e.cjs";`,
       "b.mjs": `import "./c.mjs"; import "./first.mjs";`,
       "c.mjs": `import "./b.mjs";`,
       "d.mjs": `import "./c.mjs";`,
@@ -279,13 +286,11 @@ let let = ;`,
   [
     "below a chain of modules that a later import() leads to",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
-      "later.mjs": `while (!globalThis.begins) await new Promise(setImmediate); await import("./second.mjs");`,
+      ...secondBegins,
       "first.mjs": `import "./chain1.mjs";`,
       "chain1.mjs": `import "./chain2.mjs";`,
       "chain2.mjs": `import "./chain3.mjs";`,
       "chain3.mjs": `import "./begins.cjs"; import "./e.cjs";`,
-      "begins.cjs": `globalThis.begins = true; exports.value = 1;`,
       "second.mjs": `import "./chain1.mjs"; import "./f.cjs";`,
       "e.cjs": says("e") + long + long,
       "f.cjs": says("f"),
@@ -376,6 +381,88 @@ test.concurrent("a Bun.ModuleGraph that is disposed while its files are asked fo
   expect({ stdout: stdout.endsWith("a b"), stderr, exitCode }).toEqual({ stdout: true, stderr: "", exitCode: 0 });
 });
 
+test.concurrent("what a Bun.ModuleGraph has imported isn't kept track of while others still load", async () => {
+  const files = {
+    "graphs.mjs": `
+      import { trackedImportCount } from "bun:internal-for-testing";
+      let left = 200, most = 0;
+      const load = async () => {
+        while (left-- > 0) {
+          await new Bun.ModuleGraph().import("./main.mjs");
+          most = Math.max(most, trackedImportCount());
+        }
+      };
+      await Promise.all([load(), load(), load(), load()]);
+      console.log(most < 100 ? "few" : most);
+    `,
+    "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "a.cjs": `exports.value = 1;`,
+    "b.cjs": `exports.value = 2;`,
+  };
+  expect(await run(["graphs.mjs"], files)).toEqual({ stdout: "few", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a Bun.ModuleGraph is disposed while its files wait for each other", async () => {
+  const files = {
+    "graphs.mjs": `
+      for (let turns = 0; turns < 20; turns++) {
+        const graph = new Bun.ModuleGraph();
+        graph.import("./disposed.mjs").catch(() => {});
+        for (let i = 0; i < turns; i++) await new Promise(resolve => setImmediate(resolve));
+        graph.dispose();
+      }
+      await new Bun.ModuleGraph().import("./main.mjs");
+    `,
+    "disposed.mjs": `import "./slow.cjs"; import "./fast.cjs";`,
+    "slow.cjs": `exports.value = 1;\n` + long,
+    "fast.cjs": `exports.value = 1;`,
+    "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+  };
+  expect(await run(["graphs.mjs"], files)).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a file of a Bun.ModuleGraph disposes it while others wait behind it", async () => {
+  const files = {
+    "graphs.mjs": `
+      const graph = new Bun.ModuleGraph({ globals: { dispose: () => graph.dispose() } });
+      graph.import("./disposed.mjs").catch(() => {});
+      await import("./main.mjs");
+    `,
+    "disposed.mjs": `import "./disposes.cjs"; import "./slow.cjs"; import "./behind.cjs";`,
+    "disposes.cjs": says("disposes") + `dispose(); globalThis.begins = true;`,
+    "slow.cjs": says("slow") + long + long,
+    "behind.cjs": says("behind"),
+    "main.mjs": `while (!globalThis.begins) await new Promise(setImmediate); await import("./after.mjs");`,
+    "after.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+  };
+  expect(await run(["graphs.mjs"], files)).toEqual({ stdout: "disposes a b", stderr: "", exitCode: 0 });
+});
+
+test.concurrent(
+  "a file that two Bun.ModuleGraphs and the program load waits for what stands before it there",
+  async () => {
+    const files = {
+      "graphs.mjs": `
+      globalThis.order = [];
+      const orders = [[], []];
+      const [fast, slow] = orders.map(order => new Bun.ModuleGraph({ globals: { order } }));
+      await Promise.all([slow.import("./slow.mjs"), fast.import("./fast.mjs"), import("./fast.mjs")]);
+      console.log([order, ...orders].map(it => it.join("+")).join(" "));
+    `,
+      "fast.mjs": `import "./shared.cjs";`,
+      "slow.mjs": `import "./slow.cjs"; import "./shared.cjs";`,
+      "slow.cjs": `exports.value = order.push("slow");\n` + long + long,
+      "shared.cjs": `exports.value = order.push("shared");`,
+    };
+    const result = await run(["graphs.mjs"], files);
+    expect(result).toEqual({ stdout: "shared shared slow+shared", stderr: "", exitCode: 0 });
+  },
+);
+
 test.concurrent.each(["cjs", "mjs", "[cm]js"])("a plugin loads the files: %s", async extension => {
   const files = {
     "plugin.js": `
@@ -433,7 +520,7 @@ test.concurrent("a plugin imports a module while a file is asked for", async () 
   expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
 });
 
-test.concurrent("the test files of a run with --isolate", async () => {
+test.concurrent.each(["--isolate", "--isolate=modules"])("the test files of a run with %s", async isolate => {
   const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
   const files = {
     "1.test.mjs": testFile,
@@ -443,7 +530,7 @@ test.concurrent("the test files of a run with --isolate", async () => {
     "a.cjs": says("a"),
     "b.cjs": says("b"),
   };
-  const { stdout, exitCode } = await run(["test", "--isolate"], files);
+  const { stdout, exitCode } = await run(["test", isolate], files);
   expect({ printed: stdout.replace(/^bun test \S+ \S+ /, "").split(/\s+/), exitCode }).toEqual({
     printed: ["a", "b", "a", "b"],
     exitCode: 0,

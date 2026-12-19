@@ -1495,6 +1495,9 @@ enum RowEvidence {
     Walked,
     /// The root's copy, which may be this edge's own binding, placed there from this row.
     WalkedToRoot,
+    /// The root depends on the package itself, and the walk from the package's own key at the root
+    /// found another dependency of the root. The resolver also asks the root first.
+    OwnRootDependency,
     /// The walk found a copy that is outside an optional peer's range. If the peer resolved to any
     /// other package, that package would be printed in this row's own path.
     Refused,
@@ -2152,6 +2155,11 @@ pub(crate) fn parse_into_binary_lockfile(
     // A missing "packages" object is parsed like an empty one.
     let pkgs_expr = root.get(b"packages");
     let pkg_rows: &[JSON::E::PropertyJSON] = pkgs_expr.as_ref().map_or(&[], object_rows);
+    // Bun 1.4.3 and older could write a row without a name for the global package.json.
+    let pkg_rows = match pkg_rows {
+        [first, rest @ ..] if first.key.slice().is_empty() => rest,
+        rows => rows,
+    };
 
     let workspace_infos = object_rows(&workspaces_obj).iter().map(|row| &row.value);
     let pkg_infos = (pkg_rows.iter())
@@ -2885,6 +2893,18 @@ pub(crate) fn parse_into_binary_lockfile(
         for root_dep in pkg_deps[PackageID::ROOT].get(dependencies) {
             root_dep_names.insert(root_dep.name_hash, ());
         }
+        let peer_names = PeerNames {
+            catalogs,
+            overrides,
+            dependencies,
+            pkg_deps,
+            pkg_names,
+            pkg_resolutions,
+            string_buf,
+        };
+        // Peers for which the walk found an alias that only their dependents may provide. That's
+        // decided below, when every other dependency is resolved.
+        let mut aliased_peers: Vec<AliasedPeer> = Vec::new();
         for row in pkg_rows {
             let pkg_path = row.key.slice();
 
@@ -2934,11 +2954,23 @@ pub(crate) fn parse_into_binary_lockfile(
                         ) {
                             Ok((&id, mut evidence)) => {
                                 let own_entry = evidence == RowEvidence::OwnEntry;
+                                let has_peer_name =
+                                    !dep.behavior.is_peer() || peer_names.is_named(dep, id);
                                 if evidence == RowEvidence::WalkedToRoot
                                     && dep.behavior.is_peer()
                                     && root_dep_names.contains(&dep.name_hash)
                                 {
-                                    evidence = RowEvidence::RootDependency;
+                                    evidence = if (has_peer_name || dep.behavior.is_optional_peer())
+                                        && !overrides.has_rule_for_name(dep.name_hash)
+                                        && peer_names.is_root_dependency(
+                                            resolutions,
+                                            pkg_path,
+                                            pkg_id,
+                                        ) {
+                                        RowEvidence::OwnRootDependency
+                                    } else {
+                                        RowEvidence::RootDependency
+                                    };
                                 } else if dep.behavior.is_optional_peer()
                                     && !own_entry
                                     && !pkg_resolutions[id].satisfies_dependency_version(
@@ -2948,6 +2980,23 @@ pub(crate) fn parse_into_binary_lockfile(
                                     )
                                 {
                                     evidence = RowEvidence::Refused;
+                                }
+                                if !has_peer_name
+                                    && !peer_names.is_declared_alias(
+                                        resolutions,
+                                        core::iter::once(PackageID::ROOT).chain(member_ids()),
+                                        pkg_id,
+                                        dep,
+                                        id,
+                                    )
+                                {
+                                    aliased_peers.push(AliasedPeer {
+                                        owner: pkg_id,
+                                        row: dep_id,
+                                        alias: id,
+                                        evidence,
+                                    });
+                                    continue 'deps;
                                 }
                                 if bound_by[dep_id] > evidence {
                                     continue 'deps;
@@ -2983,6 +3032,15 @@ pub(crate) fn parse_into_binary_lockfile(
             }
         }
 
+        for peer in aliased_peers {
+            if bound_by[peer.row] <= peer.evidence
+                && peer_names.is_alias_of_every_dependent(resolutions, &peer)
+            {
+                bound_by[peer.row] = peer.evidence;
+                resolutions[peer.row] = peer.alias.into();
+            }
+        }
+
         // The install that wrote bun.lock did not resolve these, so they stay unresolved even if
         // the loops above found a package of the same name.
         for &dep_id in &unresolved_rows {
@@ -2999,6 +3057,119 @@ pub(crate) fn parse_into_binary_lockfile(
     }
 
     Ok(())
+}
+
+/// A peer dependency next to which a package with a different name is printed.
+struct AliasedPeer {
+    owner: PackageID,
+    row: DependencyID,
+    alias: PackageID,
+    evidence: RowEvidence,
+}
+
+/// Decides which packages the path walk may bind a peer dependency to.
+struct PeerNames<'a> {
+    catalogs: &'a CatalogMap,
+    overrides: &'a OverrideMap,
+    dependencies: &'a IdSlice<DependencyID, Dependency>,
+    pkg_deps: &'a IdSlice<PackageID, DependencySlice>,
+    pkg_names: &'a IdSlice<PackageID, String>,
+    pkg_resolutions: &'a IdSlice<PackageID, Resolution>,
+    string_buf: &'a [u8],
+}
+
+impl PeerNames<'_> {
+    /// Returns true if `id` is the package that `peer` asks for, or that a rule in `overrides`
+    /// replaces it with.
+    fn is_named(&self, peer: &Dependency, id: PackageID) -> bool {
+        let asks_for = |asked: &Dependency| {
+            let name = match &self.catalogs.resolve_range(self.string_buf, asked).value {
+                DependencyVersionValue::Npm(npm) => npm.name,
+                DependencyVersionValue::DistTag(dist_tag) => dist_tag.name,
+                DependencyVersionValue::Git(_)
+                | DependencyVersionValue::Github(_)
+                | DependencyVersionValue::Tarball(_)
+                | DependencyVersionValue::Folder(_)
+                | DependencyVersionValue::Symlink(_) => {
+                    return self.pkg_resolutions[id].tag != ResolutionTag::Npm;
+                }
+                _ => peer.name,
+            };
+            self.pkg_names[id].eql(name, self.string_buf, self.string_buf)
+        };
+        asks_for(peer)
+            || (self.overrides.has_rule_for_name(peer.name_hash)
+                && (self.overrides.values())
+                    .filter(|rule| rule.name_hash == peer.name_hash)
+                    .any(asks_for))
+    }
+
+    /// Returns true if the root's own dependency on `package` is printed at `pkg_path`.
+    fn is_root_dependency(
+        &self,
+        resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+        pkg_path: &[u8],
+        package: PackageID,
+    ) -> bool {
+        self.pkg_deps[PackageID::ROOT].ids().any(|row| {
+            let dep = &self.dependencies[row];
+            resolutions[row] == package
+                && !dep.behavior.is_peer()
+                && dep.name.slice(self.string_buf) == pkg_path
+        })
+    }
+
+    /// Returns true if `owner` has a dependency of its own under the name of `peer`, or if one of
+    /// `projects`, the root and the workspaces, installs `id` under that name.
+    fn is_declared_alias(
+        &self,
+        resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+        mut projects: impl Iterator<Item = PackageID>,
+        owner: PackageID,
+        peer: &Dependency,
+        id: PackageID,
+    ) -> bool {
+        self.rows_named(owner, peer)
+            .any(|row| !self.dependencies[row].behavior.is_peer())
+            || projects.any(|project| {
+                self.rows_named(project, peer)
+                    .any(|row| resolutions[row] == id)
+            })
+    }
+
+    /// The rule of `enqueue::alias_of_every_dependent`.
+    fn is_alias_of_every_dependent(
+        &self,
+        resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+        peer: &AliasedPeer,
+    ) -> bool {
+        let mut has_dependent = false;
+        for dependent in self.pkg_deps.ids() {
+            let depends_on_owner = self.pkg_deps[dependent].ids().any(|row| {
+                resolutions[row] == peer.owner && !self.dependencies[row].behavior.is_peer()
+            });
+            if !depends_on_owner {
+                continue;
+            }
+            has_dependent = true;
+            if !(self.rows_named(dependent, &self.dependencies[peer.row]))
+                .any(|row| self.dependencies[row].version.is_npm_alias())
+            {
+                return false;
+            }
+        }
+        has_dependent
+    }
+
+    fn rows_named(
+        &self,
+        package: PackageID,
+        peer: &Dependency,
+    ) -> impl Iterator<Item = DependencyID> {
+        self.pkg_deps[package].ids().filter(move |&row| {
+            (self.dependencies[row].name).eql(peer.name, self.string_buf, self.string_buf)
+        })
+    }
 }
 
 /// Resolve a peer dependency edge the way the fresh resolver's
@@ -3403,6 +3574,10 @@ fn parse_append_dependencies(
 
             for row in object_rows(&deps) {
                 let name_str = row.key.slice();
+                if name_str.is_empty() {
+                    // See `pkg_rows` in `parse_into_binary_lockfile`.
+                    continue;
+                }
 
                 let name_hash = StringBuilder::string_hash(name_str);
                 let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash);

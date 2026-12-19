@@ -1,4 +1,4 @@
-import { describe } from "bun:test";
+import { describe, expect } from "bun:test";
 import { itBundled } from "./expectBundled";
 
 // Not describe.concurrent: the backend:"cli" cases each spawn a full
@@ -485,6 +485,42 @@ console.log("PRELOAD");
       setCwd: true,
     },
   });
+
+  for (const [name, specifier, isOnDisk] of [
+    ["Exports", "has-exports", true],
+    ["Main", "@scope/has-main", true],
+    ["Imports", "#internal", true],
+    ["Absent", "absent", false],
+  ] as const) {
+    itBundled(`compile/ErrorNamesAutoloadPackageJson${name}`, {
+      compile: true,
+      files: {
+        "/entry.js": /* js */ `
+          const load = path => import(path);
+          const error = await load(process.cwd() + "/plugin/index.js").catch(e => e);
+          console.log(error.message.split(" imported from ")[0]);
+          throw error;
+        `,
+      },
+      runtimeFiles: {
+        "/plugin/index.js": `import ${JSON.stringify(specifier)};`,
+        "/plugin/package.json": JSON.stringify({ name: "plugin", imports: { "#internal": "./internal.js" } }),
+        "/plugin/internal.js": "",
+        "/node_modules/has-exports/package.json": JSON.stringify({ name: "has-exports", exports: "./lib.js" }),
+        "/node_modules/has-exports/lib.js": "",
+        "/node_modules/@scope/has-main/package.json": JSON.stringify({ name: "@scope/has-main", main: "lib.js" }),
+        "/node_modules/@scope/has-main/lib.js": "",
+      },
+      run: {
+        stdout: `Cannot find package '${specifier}'`,
+        exitCode: 1,
+        setCwd: true,
+        validate({ stderr }) {
+          expect(stderr.includes("--compile-autoload-package-json")).toBe(isOnDisk);
+        },
+      },
+    });
+  }
 
   // Test that package.json exports are NOT loaded when autoloadPackageJson: false (default)
   // The import should fail because my-runtime-pkg/utils cannot be resolved without package.json exports

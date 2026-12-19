@@ -4909,7 +4909,7 @@ describe("bundler", () => {
     },
     target: "browser",
     onAfterBundle(api) {
-      api.expectFile("/out.js").not.toContain("Cannot require module");
+      api.expectFile("/out.js").not.toContain("MODULE_NOT_FOUND");
     },
     run: { stdout: "ok" },
   });
@@ -4931,7 +4931,7 @@ describe("bundler", () => {
     },
     target: "browser",
     onAfterBundle(api) {
-      api.expectFile("/out.js").not.toContain("Cannot require module");
+      api.expectFile("/out.js").not.toContain("MODULE_NOT_FOUND");
     },
     run: { stdout: "try:false" },
   });

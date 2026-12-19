@@ -18,7 +18,7 @@ type PResult<T> = crate::CrateResult<T>;
 // The 30+ per-token `t_*` helpers are private; only `parse_prefix` is surfaced. Helper
 // names pfx_-prefixed to avoid colliding with parseStmt.rs / parseSuffix.rs mixins on the same `P`.
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     fn pfx_t_super(p: &mut Self, level: Level) -> PResult<Expr> {
         let loc = p.lexer.loc();
         let super_range = p.lexer.range();
@@ -179,6 +179,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 name_range;
                         }
 
+                        p.lexer.record_operator(loc);
                         let value = p.parse_expr(Level::Prefix)?;
                         if p.lexer.token == T::TAsteriskAsterisk {
                             p.lexer.unexpected()?;
@@ -550,7 +551,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
-            if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
+            if !p.options.ts || name_text != b"implements" {
                 if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
@@ -568,7 +569,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Even anonymous classes can have TypeScript type parameters
-        if Self::IS_TYPESCRIPT_ENABLED {
+        if p.options.ts {
             let _ = p.skip_type_script_type_parameters(
                 TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
                     | TypeParameterFlag::ALLOW_CONST_MODIFIER,
@@ -579,8 +580,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             class_keyword,
             name,
             &ParseClassOptions {
-                allow_ts_decorators: Self::IS_TYPESCRIPT_ENABLED
-                    || p.options.features.standard_decorators,
+                allow_ts_decorators: p.options.ts || p.options.features.standard_decorators,
                 ..Default::default()
             },
         )?;
@@ -609,7 +609,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
-            if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
+            if !p.options.ts || name_text != b"implements" {
                 if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
@@ -627,7 +627,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Even anonymous classes can have TypeScript type parameters
-        if Self::IS_TYPESCRIPT_ENABLED {
+        if p.options.ts {
             let _ = p.skip_type_script_type_parameters(
                 TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
                     | TypeParameterFlag::ALLOW_CONST_MODIFIER,
@@ -674,7 +674,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut target = Expr::EMPTY;
         p.parse_expr_with_flags(Level::Member, flags, &mut target)?;
 
-        if Self::IS_TYPESCRIPT_ENABLED {
+        if p.options.ts {
             // Skip over TypeScript type arguments here if there are any
             if p.lexer.token == T::TLessThan {
                 let _ = p.try_skip_type_script_type_arguments_with_backtracking()?;
@@ -912,7 +912,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         //     <A[]>(x)
         //     <A>(x) => {}
         //     <A = B>(x) => {}
-        if Self::IS_TYPESCRIPT_ENABLED && p.is_jsx_enabled() {
+        if p.options.ts && p.is_jsx_enabled() {
             if p.is_ts_arrow_fn_jsx()? {
                 let _ =
                     p.skip_type_script_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
@@ -941,7 +941,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Ok(element);
         }
 
-        if Self::IS_TYPESCRIPT_ENABLED {
+        if p.options.ts {
             // This is either an old-style type cast or a generic lambda function
 
             // "<T>(x)"

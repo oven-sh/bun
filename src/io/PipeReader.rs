@@ -82,6 +82,8 @@ bitflags::bitflags! {
         const READ_FAILED              = 1 << 11;
         /// POSIX: the owner asks for reads from inside the delivery of a chunk, so those that no poll event started share the `TurnBudget` of the turn. Without it each call has its own, and takes all that was queued when it began.
         const PULLED                   = 1 << 12;
+        /// macOS: a pipe in the file system, which kqueue can't wait for. See `fifo_watch`.
+        const FIFO                     = 1 << 13;
     }
 }
 
@@ -367,6 +369,10 @@ impl PosixBufferedReader {
         self.handle.set_file(memfd.into());
     }
 
+    fn is_fifo(&self) -> bool {
+        cfg!(target_os = "macos") && self.has_flag(ReaderFlags::FIFO)
+    }
+
     fn get_file_type(&self) -> FileType {
         let flags = self.flags.get();
         if flags.contains(ReaderFlags::SOCKET) {
@@ -374,7 +380,8 @@ impl PosixBufferedReader {
         }
 
         if flags.contains(ReaderFlags::POLLABLE) {
-            if flags.contains(ReaderFlags::NONBLOCKING) {
+            // One read for each time that there is something to read, see `is_fifo_readable`.
+            if flags.contains(ReaderFlags::NONBLOCKING) && !self.is_fifo() {
                 return FileType::NonblockingPipe;
             }
 
@@ -414,6 +421,13 @@ impl PosixBufferedReader {
 
     pub fn get_fd(&self) -> Fd {
         self.handle.get_fd()
+    }
+
+    /// `None` once the file has been closed.
+    pub fn stat(&self) -> Option<sys::Stat> {
+        Some(self.get_fd())
+            .filter(|fd| *fd != Fd::INVALID)
+            .and_then(|fd| sys::fstat(fd).ok())
     }
 
     pub fn pause(&self) {
@@ -480,6 +494,15 @@ impl PosixBufferedReader {
             if self.handle.is_closed() || !self.has_flag(ReaderFlags::POLLABLE) {
                 return ReadResult::Pending;
             }
+            #[cfg(target_os = "macos")]
+            if self.is_fifo() {
+                if let Err(err) = self.handle.add_fifo_poll(ev) {
+                    return ReadResult::Err(err);
+                }
+            } else {
+                self.handle.add_poll(ev);
+            }
+            #[cfg(not(target_os = "macos"))]
             self.handle.add_poll(ev);
         }
 
@@ -501,7 +524,7 @@ impl PosixBufferedReader {
         ev: EventLoopHandle,
         pipe: sys::File,
     ) -> sys::Result<ReadResult> {
-        self.start(ev, pipe.into(), true)
+        sys::Result::Ok(self.start_inner(ev, pipe.into(), true))
     }
 
     /// Like `start_exclusive_pipe`, but reads nothing until `unpause`.
@@ -517,11 +540,25 @@ impl PosixBufferedReader {
         file: MaybeOwnedFile,
         is_pollable: bool,
     ) -> sys::Result<ReadResult> {
+        #[cfg(target_os = "macos")]
+        {
+            let is_fifo = is_pollable && crate::fifo_watch::is_fifo(file.fd());
+            self.update_flags(|f| f.set(ReaderFlags::FIFO, is_fifo));
+        }
+        sys::Result::Ok(self.start_inner(ev, file, is_pollable))
+    }
+
+    fn start_inner(
+        &self,
+        ev: EventLoopHandle,
+        file: MaybeOwnedFile,
+        is_pollable: bool,
+    ) -> ReadResult {
         if !is_pollable {
             self.buffer.with_taken(Vec::clear);
             self.update_flags(|f| f.remove(ReaderFlags::IS_DONE));
             self.handle.set_file(file);
-            return sys::Result::Ok(ReadResult::Pending);
+            return ReadResult::Pending;
         }
         self.update_flags(|f| f.insert(ReaderFlags::POLLABLE));
         if file.is_owned() || self.get_fd() != file.fd() {
@@ -529,10 +566,10 @@ impl PosixBufferedReader {
         }
         // With nothing left to read the fd is never waited on: like a non-pollable source, the owner's first read request ends the reader.
         if self.limit.reached() {
-            return sys::Result::Ok(ReadResult::Pending);
+            return ReadResult::Pending;
         }
 
-        sys::Result::Ok(self.register_poll(ev))
+        self.register_poll(ev)
     }
 
     // Exists for consistently with Windows.
@@ -616,9 +653,20 @@ impl PosixBufferedReader {
     /// For a read that no poll event started. A used-up limit is reported without reading, so there is nothing to wait for.
     fn readiness(&self, file_type: FileType, fd: Fd) -> bun_core::Pollable {
         if file_type == FileType::Pipe && !self.limit.reached() {
-            return bun_core::is_readable(fd);
+            return self.is_readable(fd);
         }
         bun_core::Pollable::Ready
+    }
+
+    fn is_readable(&self, fd: Fd) -> bun_core::Pollable {
+        #[cfg(target_os = "macos")]
+        if self.is_fifo() {
+            return match crate::fifo_watch::is_fifo_readable(fd) {
+                true => bun_core::Pollable::Ready,
+                false => bun_core::Pollable::NotReady,
+            };
+        }
+        bun_core::is_readable(fd)
     }
 
     /// Every kind uses its non-blocking primitive: `RWF_NOWAIT`/poll-guarded reads for pipes, `MSG_DONTWAIT` for sockets; regular files cannot block.
@@ -818,11 +866,12 @@ impl<'a> ReadLoop<'a> {
         let (fd, file_type) = reader.begin_read().ok_or(ReadResult::Pending)?;
         reader.renew_budget(ev, file_type, event.is_some());
         let received_hup = match event {
-            Some(event) => {
+            // The report can be older than the last read.
+            Some(event) if !reader.is_fifo() => {
                 bun_sys::syslog!("onPoll({}) = {}", fd, event.size_or_offset);
                 event.is_hup()
             }
-            None => match reader.readiness(file_type, fd) {
+            _ => match reader.readiness(file_type, fd) {
                 bun_core::Pollable::Ready => false,
                 bun_core::Pollable::Hup => true,
                 bun_core::Pollable::NotReady => return Err(reader.register_poll(*ev)),
@@ -909,10 +958,11 @@ impl<'a> ReadLoop<'a> {
         }
 
         // One read per wakeup, unless the pipe hung up. The consumer may have opened a new writer since, and a FIFO rejects RWF_NOWAIT, so ask again before a read that could block.
-        if !self.received_hup {
+        let reads_on = reader.is_fifo() && reader.has_flag(ReaderFlags::NONBLOCKING);
+        if !self.received_hup && !reads_on {
             return ControlFlow::Break(reader.register_poll(*self.ev));
         }
-        match bun_core::is_readable(self.fd) {
+        match reader.is_readable(self.fd) {
             bun_core::Pollable::Hup => {}
             bun_core::Pollable::Ready => self.received_hup = false,
             bun_core::Pollable::NotReady => {
@@ -991,6 +1041,11 @@ impl WindowsBufferedReader {
 
     pub fn has_source(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// `None` if this reads no file on a disk.
+    pub fn stat(&self) -> Option<sys::Stat> {
+        self.with_source(ReadSource::stat)?
     }
 
     /// Both keep their owner.

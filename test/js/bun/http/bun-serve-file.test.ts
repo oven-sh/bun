@@ -2093,8 +2093,7 @@ test("reads a Bun.file(fd) body at its offset, not at the descriptor's position"
   }
 });
 
-// kqueue doesn't wake a FIFO reader when an empty pipe's last writer closes.
-test.skipIf(!isLinux)("Response(Bun.file(fifo)) ends the body when the EOF arrives after the data", async () => {
+test.skipIf(isWindows)("Response(Bun.file(fifo)) ends the body when the EOF arrives after the data", async () => {
   using dir = tempDir("serve-fifo-eof", {});
   const fifo = join(String(dir), "body.fifo");
   mkfifo(fifo);
@@ -3012,6 +3011,27 @@ test.skipIf(isWindows)("the next response can read a FIFO fd after an aborted Re
   } finally {
     closeSync(fd);
   }
+});
+
+test.each<[string, (path: string) => BodyInit]>([
+  ["Bun.file()", path => Bun.file(path)],
+  ["Bun.file().slice()", path => Bun.file(path).slice(1)],
+  ["Bun.file().stream()", path => Bun.file(path).stream()],
+])("req.signal aborts when the client leaves before %s is sent", async (_, body) => {
+  using dir = tempDir("serve-file-abort", { "large.bin": Buffer.alloc(LARGE_SIZE) });
+  const aborted = Promise.withResolvers<void>();
+  await using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    idleTimeout: 0,
+    fetch(req) {
+      req.signal.addEventListener("abort", () => aborted.resolve());
+      client.destroy();
+      return new Response(body(join(String(dir), "large.bin")));
+    },
+  });
+  const client = netConnect(server.port!, "127.0.0.1", () => client.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+  await aborted.promise;
 });
 
 // kqueue drops the registration of a closed fd by itself.

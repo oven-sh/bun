@@ -86,7 +86,7 @@ describe("a name under a query of which the build makes no second module", () =>
       using _ = dir;
       expect(await printedIn(project, bunExe(), "./main.mjs")).toBe(everyLoad);
       built(await build());
-      const bundled = everyLoad.replace("outside left out", "outside threw Error undefined");
+      const bundled = everyLoad.replace("outside left out", "outside threw Error MODULE_NOT_FOUND");
       expect(await printedIn(project, executable)).toBe(bundled);
       expect(await printedIn(elsewhere, executable)).toBe(
         bundled.replace("?raw words", "?raw threw ResolveMessage ERR_MODULE_NOT_FOUND"),

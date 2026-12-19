@@ -217,6 +217,29 @@ impl Checker<'_, '_> {
         self.flow_memo.far_walk = Some(steps);
     }
 
+    /// Asks whether the end of each function of `file` can be reached, and discards the visit after the first. Returns the
+    /// answers, with the number of queries that each took, or `None` if this visit can't be discarded.
+    pub fn find_reachable_ends_of_discarded_visit(
+        &mut self,
+        file: FileId,
+    ) -> Option<Vec<(bool, u64)>> {
+        let (functions, bound) = (&self.hir(file).fns, self.bound(file));
+        let mut answers = Vec::new();
+        for (function, info) in functions.iter().zip(bound.fns.iter()) {
+            if !matches!(function.body, FnBody::Block(_)) {
+                continue;
+            }
+            let (before, end) = (self.work, info.end);
+            let is_reachable = end != UNREACHABLE && self.is_reachable(file, end);
+            answers.push((is_reachable, self.work - before));
+            self.task.discard();
+            if !self.was_discarded() {
+                return None;
+            }
+        }
+        Some(answers)
+    }
+
     pub fn count_kept_walks(&self) -> usize {
         self.flow_memo.evolved_arrays.len()
     }

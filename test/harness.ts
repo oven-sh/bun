@@ -1516,11 +1516,11 @@ export function toBeWorkspaceLink(actual: any, expectedLinkPath: string) {
 
 function listFDs(): string[] {
   if (isMacOS) return fs.readdirSync("/dev/fd");
-  // Not what another thread has open for a moment: libc asks /sys how many processors there are.
+  // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
   const open = new Set(
     fs.readdirSync("/proc/self/fd").filter(fd => {
       try {
-        return !fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith("/sys/");
+        return !/^\/(sys|proc)\//.test(fs.readlinkSync(`/proc/self/fd/${fd}`));
       } catch {
         return false;
       }
@@ -2419,6 +2419,16 @@ export function githubTarball(rootDir: string, files: Record<string, string | Ui
   return new Bun.Archive(entries, { compress: "gzip" }).bytes();
 }
 
+/** Environment variables that make git read each URL as the repository in the given folder. */
+export function gitInsteadOf(folders: Record<string, string>) {
+  const env: Record<string, string> = { GIT_CONFIG_COUNT: `${Object.keys(folders).length}` };
+  Object.entries(folders).forEach(([url, folder], i) => {
+    env[`GIT_CONFIG_KEY_${i}`] = `url.${Bun.pathToFileURL(folder).href}.insteadOf`;
+    env[`GIT_CONFIG_VALUE_${i}`] = url;
+  });
+  return env;
+}
+
 /**
  * A git repository on disk standing in for one on a real host, for the cases whose point is the specifier
  * (`bitbucket:user/repo`, `git@github.com:user/repo.git`): bun has to turn it into one of `cloneUrls`, which git then
@@ -2449,16 +2459,11 @@ export async function hostedGitRepository(cloneUrls: string[], files: Record<str
   await git("-c", "init.defaultBranch=main", "init", "--quiet");
   await git("add", "-A", "--force");
   await git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init");
-  const key = `url.${Bun.pathToFileURL(String(dir)).href}.insteadOf`;
-  const config: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: `${cloneUrls.length}` };
-  cloneUrls.forEach((url, i) => {
-    config[`GIT_CONFIG_KEY_${i}`] = key;
-    config[`GIT_CONFIG_VALUE_${i}`] = url;
-  });
+  const config = gitInsteadOf(Object.fromEntries(cloneUrls.map(url => [url, String(dir)])));
   return {
     /** Of its only commit. */
     sha: await git("rev-parse", "HEAD"),
-    env: { ...bunEnv, ...config },
+    env: { ...bunEnv, GIT_ALLOW_PROTOCOL: "file", ...config },
     [Symbol.dispose]: () => dir[Symbol.dispose](),
   };
 }

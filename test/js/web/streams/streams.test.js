@@ -6060,6 +6060,25 @@ describe("a byte stream gets a chunk that fs.write() is reading", () => {
     expect(chunk).toEqual(content(3000));
   });
 
+  test("only the bytes of the chunk are copied", async () => {
+    const buffer = new ArrayBuffer(1024 * 1024);
+    const chunks = [0, 1, 2].map(i => new Uint8Array(buffer, 1000 * i, 1000).fill(i + 1));
+    const saved = await duringWrite(async startWrite => {
+      let controller;
+      const stream = new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+      const reader = stream.getReader();
+      startWrite(chunks[0]);
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
+        const { value } = await reader.read();
+        expect(value).toEqual(chunk);
+        expect([value.byteOffset, value.buffer.byteLength]).toEqual([0, 1000]);
+      }
+    });
+    expect(saved).toEqual(chunks[0]);
+    expect(buffer.byteLength).toBe(1024 * 1024);
+  });
+
   test("read(view) and respondWithNewView() take such a view", async () => {
     const view = content(3000);
     const saved = await duringWrite(async startWrite => {

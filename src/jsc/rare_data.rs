@@ -119,6 +119,7 @@ impl EntropyCache {
         bun_boringssl::rand_bytes(&mut self.cache);
         self.index = 0;
     }
+    #[inline(always)]
     fn copy_to(&mut self, out: &mut [u8]) {
         if self.index + out.len() > self.cache.len() {
             self.fill();
@@ -672,6 +673,7 @@ impl RareData {
         bytes
     }
     /// Random bytes: up to an eighth of the cache comes from it, more from BoringSSL directly.
+    #[inline(always)]
     pub fn fill_with_entropy(&self, out: &mut [u8]) {
         if out.len() > EntropyCache::SIZE / 8 {
             return bun_boringssl::rand_bytes(out);

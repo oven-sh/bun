@@ -1458,6 +1458,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 .collect(),
             loaders: loader_tuple.values,
         });
+        ctx.file_with_loaders = None;
     }
 
     opts.tsconfig_override = args.option(b"--tsconfig-override").map(|ts| {

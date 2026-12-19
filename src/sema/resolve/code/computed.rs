@@ -682,6 +682,12 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
                 return Ok(());
             }
             CodeResolution::File(file)
+                if !self.is_whole_alternative
+                    && (self.resolver.code_host()).is_for_other_libc(file.path) =>
+            {
+                return Ok(());
+            }
+            CodeResolution::File(file)
                 if self.leaves_installed_packages_on_disk && is_in_node_modules(file.path) =>
             {
                 return Err(ComputedUnknown::ConfigPaths);

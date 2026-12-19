@@ -6,7 +6,7 @@ use bun_core::fmt::for_terminal;
 use bun_core::{Global, Output, strings};
 use bun_semver::{self as Semver, SlicedString};
 
-use bun_install::dependency::{self, DependencyExt as _, TagExt as _};
+use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::CatalogMap;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{
@@ -466,7 +466,7 @@ fn catalogable_verbatim(literal: &[u8]) -> bool {
         | dependency::Tag::DistTag
         | dependency::Tag::Git
         | dependency::Tag::Github => true,
-        dependency::Tag::Tarball => Dependency::is_remote_tarball(literal),
+        dependency::Tag::Tarball => dependency::is_http_url(literal),
         _ => false,
     }
 }

@@ -20,7 +20,7 @@ fn define_value_can_be_used_in_assign_target(data: Data) -> bool {
     )
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// The user-specified define or known global that `expr`, which ends in `name` and is not visited yet, matches.
     #[inline]
     pub(super) fn find_dot_define(
@@ -128,13 +128,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         let id = self.instantiate_define_expr(loc, value, UsedAs::Value);
         let name = self.arena.alloc_slice_copy(self.unbound_name(&id)?);
-        let is_shadowed = (self
-            .open_scopes()
-            .find_map(|scope| scope.members.get(b"globalThis")))
-        .is_some_and(|it| {
-            self.symbols[it.ref_.inner_index() as usize].kind != symbol::Kind::Unbound
-        });
-        if is_shadowed {
+        if self.is_global_this_shadowed() {
             let is_strict = self.is_strict_mode()
                 || (self.options.bundle && self.options.output_format == Format::Esm);
             return (!is_strict).then_some(id);
@@ -225,7 +219,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// "a.b.c" as if it were written at `loc`, except that no define applies to it.
     #[inline(never)]
     #[optimize(size)]
-    pub(super) fn instantiate_define_parts(
+    pub(crate) fn instantiate_define_parts(
         &mut self,
         loc: Loc,
         parts: &[&'a [u8]],
@@ -297,6 +291,22 @@ pub(super) fn end_substituted_optional_chain(
         && (is_substituted || !matches!(target.data, Data::EUndefined(_) | Data::EBinary(_)))
     {
         *chain = None;
+    }
+}
+
+/// "import.meta.env.KEY" => "import.meta.env?.KEY"
+#[cold]
+pub(super) fn allow_missing_import_meta_env(
+    chain: &mut Option<OptionalChain>,
+    target: &Expr,
+    used_as: UsedAs,
+) {
+    if chain.is_none()
+        && !used_as.is_assigned_or_deleted()
+        && !used_as.is_callee()
+        && matches!(target.data, Data::EDot(env) if *env.name == *b"env" && matches!(env.target.data, Data::EImportMeta(_)))
+    {
+        *chain = Some(OptionalChain::Start);
     }
 }
 

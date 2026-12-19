@@ -143,6 +143,12 @@ pub struct RefusedText<'a> {
     pub length: usize,
 }
 
+pub struct LibraryOfAddon {
+    pub path: Vec<u8>,
+    /// Whether the addon finds it in the executable. Only with musl is that ever false.
+    pub can_be_embedded: bool,
+}
+
 pub trait SourceProvider: Sync {
     fn work_beside_engine(&self, _paths: &PathsOfProgram<'_>) {}
 
@@ -263,6 +269,16 @@ pub trait SourceProvider: Sync {
         false
     }
 
+    /// Whether `keep_bytes_of_data_file` was called for a file below `folder`. As with `is_embedding_undecided`, whether `node:fs` finds the folder is known only later.
+    fn holds_undecided_files(&self, _folder: &[u8]) -> bool {
+        false
+    }
+
+    /// The root directory with which a path built from `import.meta` in `module_path` leads to `source_path`, if it doesn't with the one of this build.
+    fn find_root_that_reaches(&self, _module_path: &[u8], _source_path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Whether `--asset` embeds the file or folder `source_path` and that path, as written, climbs two or more folders above the root directory while `module_path` lies at or below it. The folder of such a module is `/$bunfs/root` or lies below it, and that has one folder above it.
     fn is_asset_unreachable(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false
@@ -318,8 +334,18 @@ pub trait SourceProvider: Sync {
         Vec::new()
     }
 
+    /// Whether `path` is an addon or a shared library of an installed package for the C library that Bun isn't linked with, musl or glibc.
+    fn is_for_other_libc(&self, _path: &[u8]) -> bool {
+        false
+    }
+
     /// The shared libraries in the folder of `addon`, a file of an installed package, that this machine can load.
     fn list_libraries_beside_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The shared libraries that `addon` needs, and those that they need in turn, where its loader finds them by a path of the addon. Not those of the operating system.
+    fn find_libraries_of_addon(&self, _addon: &[u8]) -> Vec<LibraryOfAddon> {
         Vec::new()
     }
 
@@ -328,7 +354,7 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Emits `warning` later if `node:fs` won't find `source_path` in the executable.
+    /// Emits `warning` later if `node:fs` won't find `source_path` in the executable: a file, or a folder with all that it holds on the disk of the build.
     fn warn_if_not_embedded(&self, _source_path: &[u8], _warning: Msg) {}
 
     fn parse_data<'s>(

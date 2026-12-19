@@ -39,10 +39,15 @@ const inside = `require("node:path").join(require("node:path").dirname(Bun.main)
 
 describe.each(
   Object.entries({
-    "the module object of the file that asked shows neither exports nor a loader nor children": [
+    "the module object of the file that asked shows neither exports nor children": [
       `const parent = module.parent; return [typeof parent, typeof parent.exports, typeof parent.require, (parent.children ?? []).length].join()`,
       "undefined",
-      "object,undefined,undefined,0",
+      "object,undefined,function,0",
+    ],
+    "the require of that module object is refused the files of the program": [
+      `const ask = name => { try { return typeof module.parent.require(name); } catch (error) { return error.message.split(" ", 2).join(" "); } }; return [${inside}, "part", "./asks.js"].map(ask).join()`,
+      "undefined",
+      "Cannot load,Cannot load,Cannot load",
     ],
     "its own require of the package finds the files on disk, a second copy": [
       `const found = require("part"); return found.twice("ab") + " " + (found === handed)`,

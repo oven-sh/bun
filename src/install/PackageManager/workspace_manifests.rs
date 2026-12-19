@@ -308,6 +308,19 @@ impl DeclaredDependencies {
             .resolve_range(self.string_bytes(), self.dependency(row))
     }
 
+    /// Whether an override installs a different package than the one that package.json names.
+    /// `installed` is the lockfile that the rows were loaded with.
+    pub fn installs_another_package(&self, row: &DeclaredDependency, installed: &Lockfile) -> bool {
+        let declared = match &self.range(row).value {
+            DependencyValue::Npm(npm) => npm.name,
+            DependencyValue::DistTag(dist_tag) => dist_tag.name,
+            _ => return false,
+        };
+        let installed_name = installed.packages.items_name()[row.package_id];
+        installed_name.slice(installed.buffers.string_bytes.as_slice())
+            != declared.slice(self.string_bytes())
+    }
+
     /// The newest version that the declared range allows, under the minimum release age.
     pub fn find_update<'m>(
         &self,

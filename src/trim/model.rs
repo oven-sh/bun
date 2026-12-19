@@ -394,6 +394,11 @@ impl TrimPlan {
         self.unrequested = unrequested;
     }
 
+    /// Whether the result is a template, which other executables are cut from.
+    pub fn makes_template(&self) -> bool {
+        self.keeps_table
+    }
+
     pub fn decision(&self) -> &Decision {
         &self.decision
     }

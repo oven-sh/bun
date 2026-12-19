@@ -273,10 +273,18 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
         Some(&crate::AdditionalFile::OutputFile(asset)) => Some(asset),
         _ => None,
     };
+    // A style sheet is printed even if nothing uses the module that imports it. Then it has no entry bits.
+    let mut style_sheets: bun_hash::FxHashSet<u32> = Default::default();
+    for (chunk_index, ch) in chunks.iter().enumerate() {
+        if chunks_to_write.is_set(chunk_index) && matches!(ch.content, Content::Css(_)) {
+            style_sheets.extend(ch.files_with_parts_in_chunk.keys());
+        }
+    }
     let mut used_assets = bun_hash::FxHashSet::default();
     let mut mark_used = |file: usize, by: usize| {
         if let Some(asset) = asset_of(file)
-            && file_entry_bits[by].has_intersection(&entry_point_bits)
+            && (file_entry_bits[by].has_intersection(&entry_point_bits)
+                || style_sheets.contains(&(by as u32)))
         {
             used_assets.insert(asset);
         }
@@ -285,6 +293,14 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
     // An import of a copied file is external, so it gives the file no entry bits.
     for import in &bundle.imports_of_copies {
         mark_used(import.copied, import.importer);
+    }
+    let import_records = linker_graph.ast.items_import_records();
+    for &style_sheet in &style_sheets {
+        for record in import_records[style_sheet as usize].iter() {
+            if record.source_index.is_valid() {
+                mark_used(record.source_index.get() as usize, style_sheet as usize);
+            }
+        }
     }
 
     for output_file in additional_output_files {

@@ -196,8 +196,8 @@ bitflags::bitflags! {
         /// A split `import()`: the target's chunk exports the namespace object as `default`.
         const CROSS_CHUNK_IMPORT_DEFAULT = 1 << 29;
 
-        /// An `import()` of a CommonJS module that `require()` runs again after it threw.
-        const KEEPS_ERROR_OF_COMMONJS = 1 << 30;
+        /// An import of a CommonJS module that `require()` runs again after it threw.
+        const IMPORTS_COMMONJS_ONCE = 1 << 30;
     }
 }
 

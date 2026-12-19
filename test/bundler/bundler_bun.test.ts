@@ -379,6 +379,59 @@ error: Hello World`,
       expect(api.readFile("/out.js")).toContain(`import fromImport from "bun:not-a-builtin";`);
     },
   });
+  // https://github.com/oven-sh/bun/issues/9416
+  for (const [target, format] of [
+    ["node", "esm"],
+    ["node", "cjs"],
+    ["bun", "cjs"],
+    ["bun", "esm"],
+  ] as const) {
+    for (const minified of [false, true]) {
+      itBundled(`bun/OutputForBunInBundle-${target}-${format}${minified ? "-minified" : ""}`, {
+        target,
+        format,
+        outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+        files: {
+          "/entry.js": `
+            import { events, sep } from "./library.js";
+            console.log(typeof events.EventEmitter, sep(), typeof require("./minified.js").events.EventEmitter);
+          `,
+          // What "bun build --target=bun" writes for "export const events = require("events");"
+          "/library.js": `// @bun
+var __require = import.meta.require;
+
+// library.ts
+var events = __require("events");
+var sep = () => __require("path").posix.sep;
+export {
+  sep,
+  events
+};
+`,
+          "/minified.js": `#!/usr/bin/env bun
+// @bun
+var r=import.meta.require;var e=r("events");export{e as events};
+`,
+        },
+        minifySyntax: minified,
+        minifyIdentifiers: minified,
+        minifyWhitespace: minified,
+        run: { runtime: target, stdout: "function / function" },
+      });
+    }
+  }
+  itBundled("bun/WrittenImportMetaRequireIsUndefinedInNode", {
+    target: "node",
+    format: "esm",
+    outfile: "/out.mjs",
+    files: {
+      "/entry.js": `
+        const require = import.meta.require;
+        console.log(require, import.meta.require ? "Bun" : "Node.js");
+      `,
+    },
+    run: { runtime: "node", stdout: "undefined Node.js" },
+  });
   itBundled("bun/UnknownBunSpecifierInExecutable", {
     backend: "cli",
     compile: true,

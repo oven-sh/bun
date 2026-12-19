@@ -319,6 +319,10 @@ test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadPackage
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadPackageJsonExportsEnabled
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadTsconfigPathsCLI
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadTsconfigPathsEnabled
+test/bundler/bundler_compile_autoload.test.ts: bundler > compile/ErrorNamesAutoloadPackageJsonAbsent
+test/bundler/bundler_compile_autoload.test.ts: bundler > compile/ErrorNamesAutoloadPackageJsonExports
+test/bundler/bundler_compile_autoload.test.ts: bundler > compile/ErrorNamesAutoloadPackageJsonImports
+test/bundler/bundler_compile_autoload.test.ts: bundler > compile/ErrorNamesAutoloadPackageJsonMain
 test/bundler/bundler_compile_embedded.test.ts: bundler > compile/Bun.embeddedFiles
 test/bundler/bundler_compile_embedded.test.ts: bundler > compile/Bun.isStandaloneExecutable
 test/bundler/bundler_compile_embedded.test.ts: bundler > compile/DynamicImportEmbeddedEntryPoint

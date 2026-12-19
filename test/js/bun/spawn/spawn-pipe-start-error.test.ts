@@ -243,8 +243,8 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
 `;
 
 // The argument selects what to construct; the report is the error it threw
-// plus how many fds and Subprocess/Terminal wrappers outlive it, relative to a
-// baseline taken just before. Both classes create their prototype (which
+// plus which fds and how many Subprocess/Terminal wrappers outlive it, relative
+// to a baseline taken just before. Both classes create their prototype (which
 // heapStats counts under the class name) lazily, so the baseline is taken
 // after materializing it. Releases that happen asynchronously (the child's
 // pidfd once its exit is reaped, a wrapper that becomes collectable only then)
@@ -253,9 +253,15 @@ const FIXTURE = /* js */ `
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { heapStats } from "bun:jsc";
 const kind = process.argv[2];
-// Not what another thread has open for a moment: libc asks /sys how many processors there are.
-const lasts = fd => { try { return !readlinkSync("/proc/self/fd/" + fd).startsWith("/sys/"); } catch { return false; } };
-const openFds = () => readdirSync("/proc/self/fd").filter(lasts).length;
+// Each with what it is, as another thread can have a file open for a moment: libc reads /proc/stat or a file in /sys to
+// learn how many processors there are.
+const openFds = () => readdirSync("/proc/self/fd").flatMap(fd => {
+  try {
+    return [fd + " " + readlinkSync("/proc/self/fd/" + fd)];
+  } catch {
+    return [];
+  }
+});
 // Running or zombie. The kernel lists them per spawning thread, which is this one, unless it was built without
 // CONFIG_PROC_CHILDREN. Then every process is asked for its parent, the field after its parenthesized name and state.
 const children = () => {
@@ -292,7 +298,7 @@ if (kind !== "terminal") {
 // the work pool, some time after the call.
 const quiet = { cmd: ["true"], stdin: "ignore", stdout: "ignore", stderr: "ignore" };
 if (kind.includes("unwatchable") || kind.startsWith("sync-") || kind.endsWith("-running")) Bun.spawnSync(quiet);
-const fdBaseline = openFds();
+const fdBaseline = new Set(openFds());
 const wrapperBaseline = wrappers();
 
 // The terminal is reachable only from this call, so once it returns nothing
@@ -402,11 +408,17 @@ if (kind === "sync-stdin-buffer") {
 // What the call left behind. FAIL_SIGKILL=1 goes for this too.
 for (const pid of children()) process.kill(Number(pid), process.env.FAIL_SIGKILL ? "SIGTERM" : "SIGKILL");
 const deadline = performance.now() + 2000;
-while ((openFds() > fdBaseline || wrappers() > wrapperBaseline) && performance.now() < deadline) {
+let leakedFds;
+let leakedWrappers;
+while (true) {
+  leakedFds = openFds().filter(fd => !fdBaseline.has(fd));
+  leakedWrappers = wrappers() - wrapperBaseline;
+  // What is reported is what this has looked at: another look could find what another thread has open just then.
+  if ((leakedFds.length === 0 && leakedWrappers <= 0) || performance.now() >= deadline) break;
   Bun.gc(true);
   await Bun.sleep(5);
 }
-console.log(JSON.stringify({ error, write, sync, onExit, shell, leakedFds: openFds() - fdBaseline, leakedWrappers: wrappers() - wrapperBaseline }));
+console.log(JSON.stringify({ error, write, sync, onExit, shell, leakedFds, leakedWrappers }));
 `;
 
 let dir: ReturnType<typeof tempDir> | undefined;
@@ -451,7 +463,7 @@ describe.skipIf(!isLinux || !cc)(
       expect(await runFixture("stdin-pipe")).toEqual({
         report: {
           error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
-          leakedFds: 0,
+          leakedFds: [],
           leakedWrappers: 0,
         },
         stderr: "",
@@ -464,7 +476,7 @@ describe.skipIf(!isLinux || !cc)(
         report: {
           error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
           sync: { children: 0, next: 0 },
-          leakedFds: 0,
+          leakedFds: [],
           leakedWrappers: 0,
         },
         stderr: "",
@@ -481,7 +493,7 @@ describe.skipIf(!isLinux || !cc)(
         expect(await runFixture("stdin-buffer", { BUN_FEATURE_FLAG_DISABLE_MEMFD: "1" })).toEqual({
           report: {
             error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
-            leakedFds: 0,
+            leakedFds: [],
             leakedWrappers: 0,
           },
           stderr: "",
@@ -496,7 +508,7 @@ describe.skipIf(!isLinux || !cc)(
         report: {
           error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
           sync: { children: 0, next: 0 },
-          leakedFds: 0,
+          leakedFds: [],
           leakedWrappers: 0,
         },
         stderr: "",
@@ -511,7 +523,7 @@ describe.skipIf(!isLinux || !cc)(
         report: {
           error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
           sync: { children: 0, next: "next\n" },
-          leakedFds: 0,
+          leakedFds: [],
           leakedWrappers: 0,
         },
         stderr: "",
@@ -521,7 +533,7 @@ describe.skipIf(!isLinux || !cc)(
 
     test.concurrent("new Bun.Terminal() closes the pty fds exactly once", async () => {
       expect(await runFixture("terminal")).toEqual({
-        report: { error: { message: "Failed to start terminal writer" }, leakedFds: 0, leakedWrappers: 0 },
+        report: { error: { message: "Failed to start terminal writer" }, leakedFds: [], leakedWrappers: 0 },
         stderr: "",
         exitCode: 0,
       });
@@ -547,7 +559,7 @@ describe.skipIf(!isLinux || !cc)(
         report: {
           error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
           sync: { children: 0, next: 0 },
-          leakedFds: 0,
+          leakedFds: [],
           leakedWrappers: 0,
         },
         stderr: "",
@@ -647,7 +659,7 @@ test.skipIf(!isLinux || !cc)(
         error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
         sync: { children: 0, next: 0 },
         onExit: 1,
-        leakedFds: 0,
+        leakedFds: [],
         leakedWrappers: 0,
       },
       stderr: "",
@@ -679,7 +691,7 @@ describe.skipIf(!isLinux || !cc)("a shell command is ended, reaped and finished"
     ["whose stdin writer fails to register", "shell-stdin-buffer-running", { BUN_FEATURE_FLAG_DISABLE_MEMFD: "1" }],
   ])("%s", async (_, kind, env) => {
     expect(await runFixture(kind, env)).toEqual({
-      report: { error: null, sync: { children: 0, next: 0 }, shell: 1, leakedFds: 0, leakedWrappers: 0 },
+      report: { error: null, sync: { children: 0, next: 0 }, shell: 1, leakedFds: [], leakedWrappers: 0 },
       stderr: "",
       exitCode: 0,
     });
@@ -788,7 +800,7 @@ describe.skipIf(!isLinux || !cc)("a child that has to be ended and cannot be sig
       report: {
         error: { code: "ENOSPC", message: "ENOSPC: no space left on device, epoll_ctl" },
         sync: { children: 1, next },
-        leakedFds: 0,
+        leakedFds: [],
         leakedWrappers: 0,
       },
       stderr: "",
@@ -811,7 +823,7 @@ describe.skipIf(!isLinux || !cc)("a Bun.Terminal whose reader fails to register 
       ["Bun.spawn() with terminal options", "spawn-terminal"],
     ])("%s throws and releases the pty", async (_, kind) => {
       expect(await runFixture(kind, { FAIL_EPOLL_CTL: mode })).toEqual({
-        report: { error: { message: "Failed to start terminal reader" }, leakedFds: 0, leakedWrappers: 0 },
+        report: { error: { message: "Failed to start terminal reader" }, leakedFds: [], leakedWrappers: 0 },
         stderr: "",
         exitCode: 0,
       });
@@ -832,7 +844,7 @@ describe.skipIf(!isLinux || !cc)("a Bun.Terminal whose writer fails to re-arm it
     ["a write behind queued bytes", "terminal-write-twice", "1"],
   ])("%s releases the terminal", async (_, kind, skip) => {
     expect(await runFixture(kind, { FAIL_EPOLL_CTL: "pty-writer-mod", FAIL_EPOLL_CTL_SKIP: skip })).toEqual({
-      report: { error: null, write: { closed: true, drains: 0 }, leakedFds: 0, leakedWrappers: 0 },
+      report: { error: null, write: { closed: true, drains: 0 }, leakedFds: [], leakedWrappers: 0 },
       stderr: "",
       exitCode: 0,
     });

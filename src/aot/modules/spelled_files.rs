@@ -4,9 +4,9 @@ use crate::ir::for_each_mut;
 use crate::load::SourceKind;
 use crate::load::sources::parsed_source;
 use bun_core::strings::{last_index_of_char, split};
-use bun_sema::bind::{Binding, CommonJsVariable};
+use bun_sema::bind::{Binding, CommonJsVariable, Parent};
 use bun_sema::fold::{Constant, Decision};
-use bun_sema::hir::{ExprId, ExprKind};
+use bun_sema::hir::{BinOp, ExprId, ExprKind, File};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{CodeAnswer, FileId, Files};
 use bun_sema::resolve::join;
@@ -101,6 +101,29 @@ pub(super) fn program_loads_by_name_that_no_pattern_holds(input: &BindInput<'_, 
     })
 }
 
+/// The two texts of `import(isLarge ? "./large.js" : "./small.js")`, and those of `import("./" + "a.js")`.
+fn add_parts_of_specifier(hir: &File<'_>, specifier: ExprId, parts: &mut FxHashSet<ExprId>) {
+    let mut pending: SmallVec<[ExprId; 4]> = SmallVec::new();
+    pending.extend(specifier.some());
+    while let Some(part) = pending.pop() {
+        let part = hir.skip_type_assertions(part);
+        parts.insert(part);
+        match hir[part].kind {
+            ExprKind::Cond { branches, .. } => {
+                let branches = hir.branches(branches);
+                pending.extend([branches.yes, branches.no]);
+            }
+            ExprKind::Binary {
+                op: BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma | BinOp::Add,
+                left,
+                right,
+            } => pending.extend([left, right]),
+            ExprKind::Template { exprs } => pending.extend(hir.ids(exprs)),
+            _ => {}
+        }
+    }
+}
+
 fn find_files_spelled_by(
     files: &Files<'_>,
     files_by_spelling: &FilesBySpelling<'_>,
@@ -118,8 +141,19 @@ fn find_files_spelled_by(
     let sites = files.analysis(file).import_sites.iter();
     let sites =
         sites.filter(|site| !stores_require || !matches!(site.kind, ImportSiteKind::Require(_)));
-    let resolved: FxHashSet<ExprId> = sites.map(|site| site.specifier_node).collect();
+    let mut resolved = FxHashSet::default();
+    for site in sites {
+        resolved.insert(site.specifier_node);
+        let mut alternatives = files.analysis(file).alternatives_of(&site.specifier).iter();
+        if alternatives.all(|it| matches!(it, ImportSpecifier::Constant(_))) {
+            add_parts_of_specifier(files.hir(file), site.specifier_node, &mut resolved);
+        }
+    }
     for (index, expression) in files.hir(file).exprs.iter().enumerate() {
+        // The React Compiler leaves the expressions of a function that it has compiled in the list.
+        if matches!(bound.parent_of_expr(ExprId(index as u32)), Parent::None) {
+            continue;
+        }
         let text = match expression.kind {
             ExprKind::String(text) => text,
             ExprKind::Call(_) => match decisions.decision(ExprId(index as u32)) {

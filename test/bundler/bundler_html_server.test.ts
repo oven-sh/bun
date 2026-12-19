@@ -138,4 +138,25 @@ describe.concurrent("bundler", () => {
       },
     });
   }
+
+  // https://github.com/oven-sh/bun/issues/48731
+  // The directory of the program isn't the current one.
+  itBundled("html-server/FilesBesideTheProgram", {
+    target: "bun",
+    outdir: "/out",
+    files: {
+      "/server.js": /* js */ `
+        import page from "./page/index.html";
+        await using server = Bun.serve({ port: 0, routes: { "/": page } });
+        const html = await (await fetch(server.url)).text();
+        const script = await fetch(new URL(html.match(/src="([^"]+)"/)[1], server.url));
+        console.log(html.includes("<h1>Page</h1>"), script.status, (await script.text()).includes("loaded"));
+        console.log((await fetch(new URL("/out/server.js", server.url))).status);
+      `,
+      "/page/index.html": `<h1>Page</h1><script type="module" src="./app.js"></script>`,
+      "/page/app.js": `console.log("loaded");`,
+    },
+    // "/page/index.html" in the current directory has the name of the built page, but isn't it.
+    run: [false, true].map(setCwd => ({ file: "/out/server.js", setCwd, stdout: "true 200 true\n404" })),
+  });
 });

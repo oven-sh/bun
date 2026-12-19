@@ -40,11 +40,14 @@ const { SocketAddress, BlockList } = require("node:net");
 
 // The native binding hands certificates over as DER bytes; expose them as
 // X509Certificate objects like Node does.
-let X509Certificate: $BunModules["node:crypto"]["X509Certificate"] | undefined;
+const x509CertificateFromDER: (der: Uint8Array) => import("node:crypto").X509Certificate = $newCppFunction(
+  "NodeTLS.cpp",
+  "x509CertificateFromDER",
+  1,
+);
 function wrapCertificate(der: Uint8Array | undefined) {
   if (der === undefined) return undefined;
-  X509Certificate ??= require("node:crypto").X509Certificate;
-  return new X509Certificate(Buffer.from(der.buffer ?? der, der.byteOffset ?? 0, der.byteLength));
+  return x509CertificateFromDER(der);
 }
 
 // Stand-ins for the Node.js primordials used by the original source.

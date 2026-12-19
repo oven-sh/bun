@@ -14,6 +14,8 @@ pub(crate) enum Step {
     Done,
     /// Call again when the descriptor is ready.
     Wait,
+    /// Call again when this one is ready, which the op keeps open.
+    WaitFor(Interest, Fd),
     /// Call again now, unless the job was cancelled.
     Again,
 }
@@ -88,7 +90,7 @@ impl<Op: FdOp> FdJob<Op> {
         Job::<Self>::schedule(cx, Self { op, result: Ok(()) }, js);
     }
 
-    fn advance(mut job: Running<Self>, wait: FdWait, mut step: Result<Step, Box<SystemError>>) {
+    fn advance(mut job: Running<Self>, mut wait: FdWait, mut step: Result<Step, Box<SystemError>>) {
         let result = loop {
             step = match step {
                 Ok(Step::Done) => break Ok(()),
@@ -96,6 +98,10 @@ impl<Op: FdOp> FdJob<Op> {
                     Ok(poller) => return poller.park(Parked(job.suspend((wait, Ok(()))))),
                     Err(err) => break Err(err.into()),
                 },
+                Ok(Step::WaitFor(interest, fd)) => {
+                    wait.change(interest, fd);
+                    Ok(Step::Wait)
+                }
                 Ok(Step::Again) => match job.shared().check_cancelled(&wait) {
                     Ok(()) => job.off().op.step(wait.fd(), false),
                     Err(err) => break Err(err.into()),

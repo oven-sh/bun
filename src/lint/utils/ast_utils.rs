@@ -613,6 +613,12 @@ pub fn can_tokens_be_adjacent<'t>(
         || (left != Numeric && right == Numeric && right_text.starts_with(b"."))
 }
 
+/// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
+pub fn joins_token_before<'a: 't, 't>(node: Expr<'a>, first: impl Into<TokenOrText<'t>>) -> bool {
+    let before = node.file().token_before(node);
+    before.is_some_and(|it| it.end() == node.span().start && !can_tokens_be_adjacent(it, first))
+}
+
 // ───────────────────────────── kinds of nodes ─────────────────────────────
 
 /// True if `func` is an ESTree `FunctionDeclaration`, `FunctionExpression` or `ArrowFunctionExpression`: it has a body

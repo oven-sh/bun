@@ -31,8 +31,8 @@ type RegisterSuite = (name: string, fn: () => unknown, options?: object) => void
 interface BunTest {
   test: Register & { todo: Register; skip: Register };
   describe: RegisterSuite & { todo: RegisterSuite; skip: RegisterSuite };
-  beforeAll(fn: (done: Done) => void): void;
-  afterAll(fn: (done: Done) => void): void;
+  beforeAll(fn: (done: Done) => void, timeout?: number): void;
+  afterAll(fn: (done: Done) => void, timeout?: number): void;
 }
 
 const kDefaultName = "<anonymous>";
@@ -1587,6 +1587,9 @@ class TestNode {
   subtestChain: Promise<unknown> = Promise.resolve();
   failedSubtests = 0;
   firstSubtestError: unknown = undefined;
+  // Of the root: the top-level test that is running. The tests of a module that it imports are its subtests, though
+  // the module has no async context.
+  runningTest: TestNode | undefined = undefined;
   // First failure from a before hook created while this test was running.
   hookFailure: unknown = undefined;
   // From tracing:node.test:start to tracing:node.test:end.
@@ -1670,10 +1673,14 @@ class TestNode {
 // Bumped by the runner's enter_file. Bound privately rather than read off the
 // bun:test module object, which is public API.
 const fileGeneration: () => number = $bindgen("jest.bind.ts", "fileGeneration");
+// What bun:test's clock gives a hook with a timeout of its own.
+const hookTimeout: (own: number) => number = $bindgen("jest.bind.ts", "nodeTestHookTimeout");
 // Overrides the running bun:test sequence result: `false` → skip, `true` → todo.
 // `done` binds the intended sequence so a late call after the bun:test watchdog
 // moved on cannot write onto the currently-running test.
 const markCurrentResult: (todo: boolean, done: Done) => void = $bindgen("jest.bind.ts", "nodeTestMarkResult");
+
+const isCalledByRunningModule: () => boolean = $newCppFunction("BunPlugin.cpp", "jsFunctionIsCalledByRunningModule", 0);
 
 let rootNode: TestNode | undefined;
 let rootGeneration = -1;
@@ -2213,7 +2220,7 @@ function registerAfterAll(owner: TestNode, hook?: Hook) {
         finish(err ?? new Error("after hook failed"));
       },
     );
-  });
+  }, bunTestHookTimeout(hook));
   owner.pendingAfterAll++;
 }
 
@@ -2582,7 +2589,13 @@ function scheduleSubtest(parent: TestNode, child: TestNode, fn: TestFn, ownTodo:
     try {
       startTrace(child);
       await runOwnBeforeHooks(parent);
-      failure = await executeTestNode(child, fn);
+      const root = getRootNode();
+      root.runningTest = child;
+      try {
+        failure = await executeTestNode(child, fn);
+      } finally {
+        if (root.runningTest === child) root.runningTest = parent;
+      }
     } catch (err) {
       failure = err;
       traceHookError(child, "before", err);
@@ -2709,12 +2722,37 @@ function bunTestOptions(options: TestOptions) {
   return undefined;
 }
 
+// The body of a module that a test imports has no async context, and what it declares belongs to that test.
+// Nothing else without one does: a timer or a promise from the top level of a file may come while any test runs.
+function runningNodeOfCaller(): TestNode | undefined {
+  const node = currentNode();
+  if (node !== undefined) return node;
+  let { runningTest } = getRootNode();
+  // The suite that a subtest was in may have ended since.
+  while (runningTest?.finished) runningTest = runningTest.parent;
+  return runningTest !== undefined && isCalledByRunningModule() ? runningTest : undefined;
+}
+
+function bunTestHookTimeout(hook: Hook | undefined) {
+  return typeof hook?.timeout === "number" ? hookTimeout(hook.timeout) : undefined;
+}
+
 function currentCollectionParent(): TestNode {
   const node = currentNode();
   if (node !== undefined && !node.isExecutionPhase && node.isSuite) {
     return node;
   }
   return getRootNode();
+}
+
+async function executeTopLevelTestNode(node: TestNode, fn: TestFn) {
+  const root = getRootNode();
+  root.runningTest = node;
+  try {
+    return await executeTestNode(node, fn);
+  } finally {
+    if (root.runningTest === node) root.runningTest = undefined;
+  }
 }
 
 function createTopLevelTestRunner(node: TestNode, fn: TestFn, declaredTodo = false) {
@@ -2726,7 +2764,7 @@ function createTopLevelTestRunner(node: TestNode, fn: TestFn, declaredTodo = fal
     // the flag was only inherited; under a run() child the suite registers as a
     // plain describe so bun:test has no todo scope to consult.
     const todoBefore = node.todoFlag;
-    executeTestNode(node, fn).then(
+    executeTopLevelTestNode(node, fn).then(
       failure => {
         // A runtime t.skip()/t.todo() overrides bun:test's pass/fail accounting
         // (Node counts these as skip/todo even when the body threw); a declared
@@ -2756,7 +2794,7 @@ function addTest(
   const { name, options, fn } = parseTestArgs(arg0, arg1, arg2);
   const { ownTags } = validateTestOptions(options);
 
-  const runningNode = executionParent ?? currentNode();
+  const runningNode = executionParent ?? runningNodeOfCaller();
   if (runningNode !== undefined) {
     if (runningNode.finished) {
       // t.test() escaped its parent: Node fails the late subtest but resolves
@@ -2860,7 +2898,7 @@ function addSuite(
   const { name, options, fn } = parseTestArgs(arg0, arg1, arg2);
   const { ownTags } = validateTestOptions(options);
 
-  const runningNode = executionParent ?? currentNode();
+  const runningNode = executionParent ?? runningNodeOfCaller();
   if (runningNode !== undefined && runningNode.finished) {
     return Promise.resolve(undefined);
   }
@@ -3009,7 +3047,7 @@ function before(arg0: unknown, arg1: unknown) {
         done(err ?? new Error("before hook failed"));
       },
     );
-  });
+  }, bunTestHookTimeout(hook));
 }
 
 function after(arg0: unknown, arg1: unknown) {

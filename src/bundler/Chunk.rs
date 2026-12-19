@@ -52,6 +52,8 @@ pub struct Chunk<'a> {
 
     /// We must not keep pointers to this type until all chunks have been allocated.
     pub(crate) entry_bits: AutoBitSet,
+    /// See `LinkerGraph::await_classes`.
+    pub(crate) await_class: u32,
 
     /// Owned as a `Box<[u8]>` so dropping the chunk slice frees it.
     pub(crate) final_rel_path: Box<[u8]>,
@@ -95,6 +97,7 @@ impl Default for Chunk<'_> {
             id_key: b"",
             files_with_parts_in_chunk: ArrayHashMap::new(),
             entry_bits: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
+            await_class: 0,
             final_rel_path: Box::default(),
             template: PathTemplate::default(),
             cross_chunk_imports: Vec::new(),
@@ -224,6 +227,19 @@ impl<'a> Chunk<'a> {
     #[inline]
     pub(crate) fn entry_bits(&self) -> &AutoBitSet {
         &self.entry_bits
+    }
+
+    /// With code splitting, the files with the same key are in one chunk.
+    pub(crate) fn key(
+        entry_bits: &AutoBitSet,
+        entry_points: usize,
+        await_class: u32,
+    ) -> Cow<'_, [u8]> {
+        let bits = entry_bits.bytes(entry_points);
+        if await_class == 0 {
+            return Cow::Borrowed(bits);
+        }
+        Cow::Owned([bits, &await_class.to_le_bytes()].concat())
     }
 }
 
@@ -984,6 +1000,10 @@ pub struct JavaScriptChunk {
     /// `compute_cross_chunk_dependencies` sorts this chunk's `import`
     /// statements by it.
     pub(crate) reached_chunks_in_order: Box<[u32]>,
+    /// Those of them in which a file that runs ahead of this chunk's files
+    /// comes after a top-level `await`. `find_awaited_chunks` leaves the ones
+    /// that this chunk has to import for that.
+    pub(crate) awaited_chunks: Box<[u32]>,
     /// Bindings declared in this chunk that another chunk imports; named by `cross_chunk_names`.
     pub(crate) exports_to_other_chunks: ArrayHashMap<Ref, ()>,
     pub(crate) imports_from_other_chunks: ImportsFromOtherChunks,

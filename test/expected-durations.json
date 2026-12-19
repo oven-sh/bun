@@ -16,6 +16,18 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/code-from-disk-behind-a-resolve-hook.test.ts": {
+    "default": 4500,
+    "asan": 18000
+  },
+  "aot/init-paths-in-an-executable.test.ts": {
+    "default": 4400,
+    "asan": 17600
+  },
+  "aot/commonjs-files-on-disk-run-in-the-same-order-each-time.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
     "asan": 49400
@@ -9977,9 +9989,9 @@
     "windows-aarch64": 4500
   },
   "cli/test/parallel-startup-failure.test.ts": {
-    "default": 100,
-    "asan": 438,
-    "musl": 100,
+    "default": 400,
+    "asan": 8000,
+    "musl": 400,
     "windows": 100,
     "windows-aarch64": 100
   },
@@ -21362,6 +21374,10 @@
     "windows": 36,
     "windows-aarch64": 26
   },
+  "js/node/test/parallel/test-fastutf8stream-full-write-utf8.js": {
+    "default": 30,
+    "asan": 80
+  },
   "js/node/test/parallel/test-fastutf8stream-minlength.js": {
     "default": 23,
     "asan": 52,
@@ -21410,6 +21426,14 @@
     "musl": 13,
     "windows": 16,
     "windows-aarch64": 26
+  },
+  "js/node/test/parallel/test-fastutf8stream-write-arraybufferview.js": {
+    "default": 30,
+    "asan": 80
+  },
+  "js/node/test/parallel/test-fastutf8stream-write-buffer.js": {
+    "default": 30,
+    "asan": 80
   },
   "js/node/test/parallel/test-fastutf8stream-write.js": {
     "default": 33,
@@ -42589,11 +42613,11 @@
     "windows-aarch64": 426
   },
   "js/node/test_runner/node-test.test.ts": {
-    "default": 1900,
-    "asan": 7500,
-    "musl": 2200,
-    "windows": 3200,
-    "windows-aarch64": 3200
+    "default": 4100,
+    "asan": 12000,
+    "musl": 4400,
+    "windows": 5800,
+    "windows-aarch64": 5800
   },
   "js/node/timers.promises/timers.promises.test.ts": {
     "default": 200,

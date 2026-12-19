@@ -1001,23 +1001,28 @@ pub(crate) fn parse_arguments<'a>(
         return Err(global.throw(format_args!("{}(): Cannot set both retry and repeats", signature)));
     }
 
-    let default_timeout_ms: Option<u32> = jest::Jest::runner().and_then(|runner| match (runner.default_timeout_ms, cfg.kind) {
-        (0, _) => None,
-        // Vitest's default `hookTimeout`
-        (ms, FunctionKind::VitestHook) => Some(ms.max(10_000)),
-        (ms, _) => Some(ms),
-    });
-    let override_timeout_ms: Option<u32> = jest::Jest::runner().and_then(|runner| {
-        Some(runner.default_timeout_override.get()).filter(|&ms| ms != u32::MAX)
-    });
-    let vi_timeout_ms: Option<u32> = jest::Jest::runner().and_then(|runner| match cfg.kind {
-        FunctionKind::TestOrDescribe => runner.vi_config.get().test_timeout,
-        FunctionKind::Hook | FunctionKind::VitestHook => runner.vi_config.get().hook_timeout,
-    });
-    result.options.timeout =
-        result.options.inherited.timeout.or(vi_timeout_ms).or(override_timeout_ms).or(default_timeout_ms).unwrap_or(0);
+    result.options.timeout = result.options.inherited.timeout.unwrap_or_else(|| default_timeout_ms(cfg.kind));
 
     Ok(result)
+}
+
+/// The timeout of a test or a hook that names none. 0: it has none.
+pub(crate) fn default_timeout_ms(kind: FunctionKind) -> u32 {
+    let Some(runner) = jest::Jest::runner() else {
+        return 0;
+    };
+    let vi_config = runner.vi_config.get();
+    let vi_timeout_ms = match kind {
+        FunctionKind::TestOrDescribe => vi_config.test_timeout,
+        FunctionKind::Hook | FunctionKind::VitestHook => vi_config.hook_timeout,
+    };
+    let override_timeout_ms = Some(runner.default_timeout_override.get()).filter(|&ms| ms != u32::MAX);
+    vi_timeout_ms.or(override_timeout_ms).unwrap_or_else(|| match (runner.default_timeout_ms, kind) {
+        (0, _) => 0,
+        // Vitest's default `hookTimeout`
+        (ms, FunctionKind::VitestHook) => ms.max(10_000),
+        (ms, _) => ms,
+    })
 }
 
 impl fmt::Display for ScopeFunctions {

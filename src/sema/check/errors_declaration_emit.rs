@@ -765,16 +765,19 @@ struct DeclarationEmit<'c, 'p, 's> {
     cjs_export_assignment_name: Option<Vec<u8>>,
     cjs_export_members: Vec<Statement>,
     witnessed_cjs_exports: Vec<Vec<u8>>,
-    /// `expandoHosts` for the variables that are emitted as functions, keyed by statement.
-    expando_hosts: FxHashMap<StmtId, Vec<Statement>>,
+    /// `expandoHosts` for the variables that are emitted as functions.
+    expando_hosts: FxHashMap<ExpandoHost, Vec<Statement>>,
     /// `expandoHosts` for the function declarations, keyed by statement: the signature, which `transformExpandoHost`
     /// prints where the first assignment is transformed, outside of the function.
     expando_host_signatures: FxHashMap<StmtId, Vec<u8>>,
-    /// `expandoMembers`, keyed by the host's statement.
-    expando_members: FxHashMap<StmtId, Vec<Statement>>,
-    /// `deferredExpandoAssignments`, keyed by the host's statement.
-    deferred_expando_assignments: FxHashMap<StmtId, Vec<ExprId>>,
+    /// `expandoMembers`
+    expando_members: FxHashMap<ExpandoHost, Vec<Statement>>,
+    /// `deferredExpandoAssignments`
+    deferred_expando_assignments: FxHashMap<ExpandoHost, Vec<ExprId>>,
 }
+
+/// What properties are assigned to: the statement that declares it and, if that declares variables, which of them.
+type ExpandoHost = (StmtId, VarDeclId);
 
 impl Checker<'_, '_> {
     /// `shouldStripInternal` for a node of `file` that isn't a parameter. `pos` is `node.Pos()`.
@@ -3715,10 +3718,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             Some((d, _)) => bound.var_stmt[d.idx()].some(),
             None => self.c.files().statement_of_declaration(file, declaration),
         };
+        let expando_host = root.map(|root| (root, variable.map_or(VarDeclId::NONE, |(d, _)| d)));
         if !is_visible {
             // "printing the type of a visible declaration may still late-mark it as visible"
-            if let Some(root) = root {
-                let deferred = self.deferred_expando_assignments.entry(root).or_default();
+            if let Some(host) = expando_host {
+                let deferred = self.deferred_expando_assignments.entry(host).or_default();
                 deferred.push(e);
             }
             return;
@@ -3732,13 +3736,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             return;
         }
-        // `transformExpandoHost`: it's emitted as a function, replacing the whole statement. The signature is printed
+        // `transformExpandoHost`: it's emitted as a function, which replaces a variable. The signature is printed
         // here, with the enclosing declaration of the assignments. The rest of a function declaration is emitted when
         // it's visited.
         let host_function = match (variable, declaration, root) {
             (Some((d, function)), ..) => bound.var_stmt[d.idx()]
                 .some()
-                .filter(|statement| !self.expando_hosts.contains_key(statement))
+                .filter(|&statement| !self.expando_hosts.contains_key(&(statement, d)))
                 .map(|statement| (statement, function, hir.node(d))),
             (None, Decl::Fn(function), Some(statement)) => {
                 let is_printed = self.expando_host_signatures.contains_key(&statement);
@@ -3756,7 +3760,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.tracker.get_symbol_accessibility_diagnostic = saved;
             if let Some((d, _)) = variable {
                 let host = self.expando_host(statement, name, &signature);
-                self.expando_hosts.insert(statement, host);
+                self.expando_hosts.insert((statement, d), host);
                 if let Some(isolated_declarations) = &mut self.tracker.isolated_declarations {
                     self.c
                         .iso_report_expandos(isolated_declarations, hir.node(d));
@@ -3827,8 +3831,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 }
             }
         }
-        if let Some(root) = root {
-            let members = self.expando_members.entry(root).or_default();
+        if let Some(host) = expando_host {
+            let members = self.expando_members.entry(host).or_default();
             let is_export = |it: &Statement| it.kind == StatementKind::ExportDeclaration;
             let had_export = members.iter().any(is_export);
             // "so they remain exported after the `export {}` is added"
@@ -4313,17 +4317,27 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             return None;
         }
-        // `createFullExpandoBlock`
-        for e in self
-            .deferred_expando_assignments
-            .remove(&s)
-            .unwrap_or_default()
-        {
-            self.transform_expando_assignment(e);
+        // `createFullExpandoBlock`, for each variable that's emitted as a function. The others stay in the statement.
+        let hosts: SmallVec<[ExpandoHost; 1]> = match kind {
+            StmtKind::Var(decls) => decls.iter().map(|d| (s, d)).collect(),
+            _ => SmallVec::from([(s, VarDeclId::NONE)]),
+        };
+        for host in &hosts {
+            let deferred = self.deferred_expando_assignments.remove(host);
+            for e in deferred.unwrap_or_default() {
+                self.transform_expando_assignment(e);
+            }
         }
-        if let Some(host) = self.expando_hosts.get(&s) {
-            let host = host.clone();
-            return Some(self.create_full_expando_block(s, host));
+        let mut functions = Vec::new();
+        let is_first_a_function =
+            (hosts.first()).is_some_and(|it| self.expando_hosts.contains_key(it));
+        for host in hosts {
+            if let Some(function) = self.expando_hosts.get(&host).cloned() {
+                functions.append(&mut self.create_full_expando_block(host, function));
+            }
+        }
+        if is_first_a_function && let Some(first) = functions.first_mut() {
+            first.comments = self.leading_comments(hir[s].loc.pos);
         }
         let saved = (
             self.enclosing,
@@ -4418,7 +4432,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     Some(signature) => signature.clone(),
                     None => self.transform_signature(f),
                 };
-                if self.expando_members.contains_key(&s) {
+                if self.expando_members.contains_key(&(s, VarDeclId::NONE)) {
                     Some(self.expando_host(s, hir[f].name, &signature))
                 } else {
                     // A function isn't `IsImplicitlyExportedJSDocDeclaration`.
@@ -4455,8 +4469,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.tracker.error_name_node,
             self.needs_declare,
         ) = saved;
-        let mut emitted = emitted?;
-        let mut comments = self.leading_comments(hir[s].loc.pos);
+        let Some(mut emitted) = emitted else {
+            return (!functions.is_empty()).then_some(functions);
+        };
+        let mut comments = match is_first_a_function {
+            true => Vec::new(),
+            false => self.leading_comments(hir[s].loc.pos),
+        };
         // The modifiers of a function made from an `@overload` tag are clones of its host's and have their positions.
         // Where `ensureModifiers` returns them, the first is emitted with the comments before the host.
         if let StmtKind::Fn(f) = kind
@@ -4478,7 +4497,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             statement.comments = comments;
             statement.text = self.with_comments((None, hir[s].loc.end), &statement.text);
         }
-        Some(self.create_full_expando_block(s, emitted))
+        functions.append(&mut self.create_full_expando_block((s, VarDeclId::NONE), emitted));
+        Some(functions)
     }
 
     /// Returns the function declaration whose `@overload` tag the function `f` is made from.
@@ -4523,10 +4543,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         host
     }
 
-    /// `createFullExpandoBlock`: `host`, which is emitted for the statement `s`, and a namespace with its assigned
-    /// properties.
-    fn create_full_expando_block(&mut self, s: StmtId, mut host: Vec<Statement>) -> Vec<Statement> {
-        let Some(members) = self.expando_members.get(&s).cloned() else {
+    /// `createFullExpandoBlock`: `host`, which is emitted for `(s, variable)`, and a namespace with its assigned properties.
+    fn create_full_expando_block(
+        &mut self,
+        (s, variable): ExpandoHost,
+        mut host: Vec<Statement>,
+    ) -> Vec<Statement> {
+        let Some(members) = self.expando_members.get(&(s, variable)).cloned() else {
             return host;
         };
         let hir = self.c.hir(self.file());
@@ -4538,8 +4561,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 ModuleName::Ident(name) => name,
                 _ => Atom::NONE,
             },
-            StmtKind::Var(decls) => match decls.iter().next().map(|d| hir[hir[d].pat].kind) {
-                Some(PatKind::Ident(name)) => name,
+            StmtKind::Var(_) => match hir[hir[variable].pat].kind {
+                PatKind::Ident(name) => name,
                 _ => Atom::NONE,
             },
             _ => Atom::NONE,
@@ -4812,6 +4835,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             // `visitDeclarationSubtree`
             if self.c.should_strip_internal(self.file(), hir[d].loc.pos)
                 || !self.is_binding_name_visible(pat)
+                || self.expando_hosts.contains_key(&(s, d))
             {
                 continue;
             }

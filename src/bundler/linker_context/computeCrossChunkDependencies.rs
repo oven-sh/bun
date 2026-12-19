@@ -49,6 +49,7 @@ pub(crate) fn compute_cross_chunk_dependencies<'a>(
             wrapper_refs: ast.wrapper_ref,
             exports_refs: ast.exports_ref,
             sorted_and_filtered_export_aliases: meta.items_sorted_and_filtered_export_aliases(),
+            runtime_export_aliases: meta.items_runtime_export_aliases(),
             resolved_exports: meta.items_resolved_exports(),
             entry_point_kinds: files.items_entry_point_kind(),
             parts_live: &c.graph.parts_live,
@@ -77,6 +78,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     wrapper_refs: &'a [Ref],
     exports_refs: &'a [Ref],
     sorted_and_filtered_export_aliases: &'a [js_meta::SortedAndFilteredExportAliases],
+    runtime_export_aliases: &'a [js_meta::SortedAndFilteredExportAliases],
     resolved_exports: &'a [ResolvedExports],
     entry_point_kinds: &'a [crate::EntryPoint::Kind],
     parts_live: &'a [AutoBitSet],
@@ -171,44 +173,11 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                 // Record each symbol used in this part. This will later be matched up
                 // with our map of which chunk a given symbol is declared in to
                 // determine if the symbol needs to be imported from another chunk.
-                'refs: for &ref_ in used_refs {
-                    let ref_to_use = {
-                        let mut ref_to_use = ref_;
-                        let mut symbol = symbols.get_const(ref_to_use).unwrap();
-
-                        // Ignore unbound symbols
-                        if symbol.kind == bun_ast::symbol::Kind::Unbound {
-                            continue 'refs;
-                        }
-
-                        // Ignore symbols that are going to be replaced by undefined
-                        if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
-                            continue 'refs;
-                        }
-
-                        // If this is imported from another file, follow the import
-                        // reference and reference the symbol in that file instead
-                        if let Some(import_data) = imports_to_bind.get(&ref_to_use) {
-                            ref_to_use = import_data.data.import_ref;
-                            symbol = symbols.get_const(ref_to_use).unwrap();
-                        } else if wrap == WrapKind::Cjs && ref_to_use.eql(wrapper_ref) {
-                            // The only internal symbol that wrapped CommonJS files export
-                            // is the wrapper itself.
-                            continue 'refs;
-                        }
-
-                        // If this is an ES6 import from a CommonJS file, it will become a
-                        // property access off the namespace symbol instead of a bare
-                        // identifier. In that case we want to pull in the namespace symbol
-                        // instead. The namespace symbol stores the result of "require()".
-                        if let Some(namespace_alias) = &symbol.namespace_alias {
-                            // Nothing declares the namespace of a file without exports.
-                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
-                                continue 'refs;
-                            }
-                            ref_to_use = namespace_alias.namespace_ref;
-                        }
-                        ref_to_use
+                for &used_ref in used_refs {
+                    let Some(ref_to_use) =
+                        find_used_symbol(symbols, imports_to_bind, wrap, wrapper_ref, used_ref)
+                    else {
+                        continue;
                     };
 
                     if cfg!(debug_assertions) {
@@ -289,7 +258,12 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
 
                 // Ensure "exports" is included if the current output format needs it
                 // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1049-L1051
-                if flags.force_include_exports_for_entry_point || default_is_namespace {
+                let runtime_aliases =
+                    &deps.runtime_export_aliases[chunk.entry_point.source_index() as usize];
+                if flags.force_include_exports_for_entry_point
+                    || default_is_namespace
+                    || !runtime_aliases.is_empty()
+                {
                     chunk_meta.imports.put(
                         deps.exports_refs[chunk.entry_point.source_index() as usize],
                         (),
@@ -387,6 +361,52 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
             return Ok(inert);
         }
     }
+}
+
+/// What a use of `used_ref` in a file reads, if it is one of the symbols that a chunk can import from another.
+pub(crate) fn find_used_symbol(
+    symbols: &bun_ast::symbol::Map,
+    imports_to_bind: &RefImportData,
+    wrap: WrapKind,
+    wrapper_ref: Ref,
+    used_ref: Ref,
+) -> Option<Ref> {
+    let mut symbol = symbols.get_const(used_ref).unwrap();
+
+    // Ignore unbound symbols
+    if symbol.kind == bun_ast::symbol::Kind::Unbound {
+        return None;
+    }
+
+    // Ignore symbols that are going to be replaced by undefined
+    if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+        return None;
+    }
+
+    // If this is imported from another file, follow the import
+    // reference and reference the symbol in that file instead
+    let mut ref_to_use = used_ref;
+    if let Some(import_data) = imports_to_bind.get(&used_ref) {
+        ref_to_use = import_data.data.import_ref;
+        symbol = symbols.get_const(ref_to_use).unwrap();
+    } else if wrap == WrapKind::Cjs && used_ref.eql(wrapper_ref) {
+        // The only internal symbol that wrapped CommonJS files export
+        // is the wrapper itself.
+        return None;
+    }
+
+    // If this is an ES6 import from a CommonJS file, it will become a
+    // property access off the namespace symbol instead of a bare
+    // identifier. In that case we want to pull in the namespace symbol
+    // instead. The namespace symbol stores the result of "require()".
+    if let Some(namespace_alias) = &symbol.namespace_alias {
+        // Nothing declares the namespace of a file without exports.
+        if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+            return None;
+        }
+        ref_to_use = namespace_alias.namespace_ref;
+    }
+    Some(ref_to_use)
 }
 
 fn compute_cross_chunk_dependencies_with_chunk_metas(
@@ -520,6 +540,14 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                     import_kind,
                     chunk_index: lazy_chunk_index,
                 });
+            }
+        }
+    }
+
+    for chunk in chunks.iter_mut() {
+        if let chunk::Content::Javascript(js) = &mut chunk.content {
+            for &awaited in &js.awaited_chunks {
+                js.imports_from_other_chunks.entry(awaited).or_default();
             }
         }
     }

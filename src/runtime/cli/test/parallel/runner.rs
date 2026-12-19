@@ -610,7 +610,21 @@ fn run_files(
         reporter.jest.default_timeout_override.set(u32::MAX);
         running.emit_done(link, reporter, vm);
     }
+    exit_if_unwritable(&link.channel);
     files_run
+}
+
+/// A worker whose results cannot reach the coordinator must not look like one that is done.
+fn exit_if_unwritable(channel: &Channel) {
+    if let Some(err) = channel.write_error.take() {
+        Output::err(
+            err,
+            "test worker could not write to the process that started it",
+            (),
+        );
+        Output::flush();
+        Global::exit(1);
+    }
 }
 
 /// For each file of `compiled_program::for_each_first_load`: u32, 1 where the load was synchronous, and str path.
@@ -756,6 +770,7 @@ pub(crate) fn run_as_worker(
     // Drain backpressure-buffered frames so the coordinator sees repeat_bufs / coverage_file.
     let channel = &link.channel;
     vm.run_with_api_lock(|| tick_until(vm, || !channel.has_pending_writes() || channel.done.get()));
+    exit_if_unwritable(channel);
     // Mirror TestCommand::exec's exit path so BUN_DESTRUCT_VM_ON_EXIT teardown
     // (lastChanceToFinalize) runs; bypassing it leaks JSC-owned native state.
     vm.exit_handler.exit_code.set(0);

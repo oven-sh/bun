@@ -4802,8 +4802,10 @@ async function step<T>(name: string, promise: Promise<T>) {
 }
 
 // macOS 26 can lose a reset that is sent while data is on its way, from Node.js too. One that arrived shows within a few
-// turns of the loop. Otherwise a byte to the port, which is closed by now, draws another.
+// turns of the loop. Otherwise a byte to the port, which is closed by now, draws another. Any closed connection answers it
+// like that, so there the tests only show that no FIN was sent.
 async function pokeUnlessReset(socket: net.Socket) {
+  if (process.platform !== "darwin") return;
   for (let turns = 0; turns < 1000 && !socket.destroyed; turns++) await new Promise(resolve => setImmediate(resolve));
   if (!socket.destroyed) socket.write("?");
 }

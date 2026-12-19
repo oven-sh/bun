@@ -13,9 +13,9 @@ use bun_ast::{
 
 /// Try to optimize "typeof x === 'undefined'" to "typeof x > 'u'" or similar
 /// Returns the optimized expression if successful, None otherwise
-fn try_optimize_typeof_undefined<'a, const TYPESCRIPT: bool>(
+fn try_optimize_typeof_undefined<'a>(
     e_: &mut E::Binary,
-    p: &mut P<'a, '_, TYPESCRIPT>,
+    p: &mut P<'a, '_>,
     replacement_op: js_ast::op::Code,
 ) -> Option<Expr> {
     if p.options.features.is_library {
@@ -81,10 +81,10 @@ fn try_optimize_typeof_undefined<'a, const TYPESCRIPT: bool>(
 // canonical `ExprData::eql<P, K: EqlKindT>` (Expr.rs). Kept as a free fn so
 // the call sites don't each repeat the `LooseEql`/`StrictEql` type-select.
 #[inline]
-fn data_eql<'a, const STRICT: bool, const TYPESCRIPT: bool>(
+fn data_eql<'a, const STRICT: bool>(
     left: &ExprData,
     right: &ExprData,
-    p: &mut P<'a, '_, TYPESCRIPT>,
+    p: &mut P<'a, '_>,
 ) -> Equality {
     if STRICT {
         ExprData::eql::<_, StrictEql>(left, right, p)
@@ -105,10 +105,7 @@ pub struct BinaryExpressionVisitor {
 }
 
 impl BinaryExpressionVisitor {
-    pub(crate) fn visit_right_and_finish<'a, const TYPESCRIPT: bool>(
-        v: &mut Self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-    ) -> Expr {
+    pub(crate) fn visit_right_and_finish<'a>(v: &mut Self, p: &mut P<'a, '_>) -> Expr {
         let e_ = &mut *v.e;
 
         // Mark the control flow as dead if the branch is never taken
@@ -166,13 +163,15 @@ impl BinaryExpressionVisitor {
             _ => {}
         }
 
-        Self::fold_visited_operands(v, p)
+        let is_assignment = e_.op == Op::Code::BinAssign;
+        let expr = Self::fold_visited_operands(v, p);
+        match is_assignment {
+            true => p.make_implicit_globals(expr),
+            false => expr,
+        }
     }
 
-    pub(crate) fn fold_visited_operands<'a, const TYPESCRIPT: bool>(
-        v: &mut Self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-    ) -> Expr {
+    pub(crate) fn fold_visited_operands<'a>(v: &mut Self, p: &mut P<'a, '_>) -> Expr {
         let e_handle: StoreRef<E::Binary> = v.e;
         let e_ = &mut *v.e;
 
@@ -238,7 +237,7 @@ impl BinaryExpressionVisitor {
                 }
             }
             Op::Code::BinLooseEq => {
-                match data_eql::<false, TYPESCRIPT>(&e_.left.data, &e_.right.data, p) {
+                match data_eql::<false>(&e_.left.data, &e_.right.data, p) {
                     Equality::RequireMainAndModule => {
                         p.ignore_usage_of_runtime_require();
                         p.ignore_usage(p.module_ref);
@@ -268,7 +267,7 @@ impl BinaryExpressionVisitor {
                 // TODO: warn about typeof string
             }
             Op::Code::BinStrictEq => {
-                match data_eql::<true, TYPESCRIPT>(&e_.left.data, &e_.right.data, p) {
+                match data_eql::<true>(&e_.left.data, &e_.right.data, p) {
                     Equality::RequireMainAndModule => {
                         p.ignore_usage(p.module_ref);
                         p.ignore_usage_of_runtime_require();
@@ -291,7 +290,7 @@ impl BinaryExpressionVisitor {
                 // TODO: warn about typeof string
             }
             Op::Code::BinLooseNe => {
-                match data_eql::<false, TYPESCRIPT>(&e_.left.data, &e_.right.data, p) {
+                match data_eql::<false>(&e_.left.data, &e_.right.data, p) {
                     Equality::RequireMainAndModule => {
                         p.ignore_usage(p.module_ref);
                         p.ignore_usage_of_runtime_require();
@@ -318,7 +317,7 @@ impl BinaryExpressionVisitor {
                 }
             }
             Op::Code::BinStrictNe => {
-                match data_eql::<true, TYPESCRIPT>(&e_.left.data, &e_.right.data, p) {
+                match data_eql::<true>(&e_.left.data, &e_.right.data, p) {
                     Equality::RequireMainAndModule => {
                         p.ignore_usage(p.module_ref);
                         p.ignore_usage_of_runtime_require();
@@ -422,10 +421,7 @@ impl BinaryExpressionVisitor {
         expr
     }
 
-    pub(crate) fn check_and_prepare<'a, const TYPESCRIPT: bool>(
-        v: &mut Self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-    ) -> Option<Expr> {
+    pub(crate) fn check_and_prepare<'a>(v: &mut Self, p: &mut P<'a, '_>) -> Option<Expr> {
         // Snapshot the `Copy` arena handle before taking the working `&mut`
         // via `StoreRef::DerefMut`, so the early-return re-wrap below does not
         // overlap `e_`'s borrow of `v.e`.

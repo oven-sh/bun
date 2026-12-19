@@ -834,24 +834,49 @@ pub(crate) fn defines_from_transform_options(
         };
         insert_define(&mut define, key, data, log);
     }
-    fn env_key(name: &[u8]) -> Vec<&[u8]> {
-        let mut parts: Vec<&[u8]> = vec![b"process", b"env"];
-        parts.extend(strings::split(name, b"."));
-        parts
+    const PROCESS_ENV: &[&[u8]] = &[b"process", b"env"];
+    const IMPORT_META_ENV: &[&[u8]] = &[b"import", b"meta", b"env"];
+    /// The variable "A.B" is read as `process.env["A.B"]` and as `process.env.A.B`.
+    fn env_keys<'n>(object: &[&'n [u8]], name: &'n [u8]) -> [Vec<&'n [u8]>; 2] {
+        [vec![name], strings::split(name, b".").collect()].map(|path| [object, &path].concat())
     }
-    if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+    let is_for_served_page = framework_env.is_some_and(|env| env.is_for_served_page);
+    define.allows_missing_import_meta_env = is_for_served_page;
+    let mut project_keys: Vec<defines::Parts> = Vec::new();
+    if let Some(env) = framework_env
+        && env.node_env != ForceNodeEnv::Unspecified
+    {
+        let keys = (maybe_input_define.into_iter())
+            .flat_map(|input| input.keys.iter())
+            .chain(env.later_define_keys.iter());
+        project_keys.extend(keys.filter_map(|key| defines::parse_global_name(key)));
         // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
         env_defines.retain(|&(name, _)| {
-            define.get(&env_key(name)).is_none()
-                && define.get(&[b"process", b"env", name]).is_none()
+            !env_keys(PROCESS_ENV, name).iter().any(|key| {
+                define.get(key).is_some()
+                    || (project_keys.iter()).any(|own| defines::are_parts_equal(own, key))
+            })
         });
     }
+    // Of `import.meta.env`, a define for all of `process.env` or `import.meta.env` keeps out every variable.
+    let is_in_project_define = |key: &Vec<&[u8]>| {
+        (project_keys.iter()).any(|own| {
+            (key.get(..own.len())).is_some_and(|start| defines::are_parts_equal(own, start))
+        })
+    };
     for &(name, value) in &env_defines {
         let data = DefineData {
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
-        define.insert(&env_key(name), data);
+        let process_keys = env_keys(PROCESS_ENV, name);
+        if is_for_served_page {
+            let import_meta_keys = env_keys(IMPORT_META_ENV, name);
+            if !(process_keys.iter().chain(&import_meta_keys)).any(is_in_project_define) {
+                define.insert(&import_meta_keys[1], data.clone());
+            }
+        }
+        define.insert(&process_keys[1], data);
         define.inlined_variables.push(name.into());
     }
     for key in drop.iter().filter(|key| !key.is_empty()) {
@@ -1161,7 +1186,8 @@ pub struct BundleOptions<'a> {
     pub no_bundle_trivia: bun_ast::trivia::TriviaOptions,
     pub footer: Cow<'static, [u8]>,
     pub banner: Cow<'static, [u8]>,
-    pub define: Box<defines::Define>,
+    /// Shared with the options of the workers.
+    pub define: std::sync::Arc<defines::Define>,
     pub drop: Box<[Box<[u8]>]>,
     pub drop_labels: Box<[Box<[u8]>]>,
     /// Set of enabled feature flags for dead-code elimination via `import { feature } from "bun:bundle"`.
@@ -1430,7 +1456,7 @@ impl<'a> BundleOptions<'a> {
             no_bundle_trivia: self.no_bundle_trivia,
             footer: self.footer.clone(),
             banner: self.banner.clone(),
-            define: self.define.clone(),
+            define: std::sync::Arc::clone(&self.define),
             drop: self.drop.clone(),
             drop_labels: self.drop_labels.clone(),
             bundler_feature_flags: self
@@ -1669,7 +1695,7 @@ impl<'a> BundleOptions<'a> {
             None if self.production => Some(b"production"),
             node_env => node_env,
         };
-        self.define = defines_from_transform_options(
+        let mut define = defines_from_transform_options(
             log,
             self.transform_options.define.as_ref(),
             self.target,
@@ -1682,18 +1708,19 @@ impl<'a> BundleOptions<'a> {
             self.dead_code_elimination && self.minify_syntax,
             arena,
         )?;
-        self.define.drop_labels.clone_from(&self.drop_labels);
+        define.drop_labels.clone_from(&self.drop_labels);
         for ext in (self.transform_options.loaders.iter()).flat_map(|it| &it.extensions) {
             if (self.loaders.get(&**ext)).is_some_and(|it| it.is_data() || it.is_javascript_like())
             {
-                let seed = self.define.user_hash.unwrap_or(0);
-                self.define.user_hash = Some(bun_wyhash::hash_with_seed(seed, ext));
-                self.define.parsed_extensions.push(ext.clone());
+                let seed = define.user_hash.unwrap_or(0);
+                define.user_hash = Some(bun_wyhash::hash_with_seed(seed, ext));
+                define.parsed_extensions.push(ext.clone());
             }
         }
         if self.compile_mode.is_standalone_html() {
-            defines::narrow_compile_defines(&mut self.define);
+            defines::narrow_compile_defines(&mut define);
         }
+        self.define = define.into();
         self.defines_loaded = true;
         Ok(())
     }
@@ -1737,7 +1764,7 @@ impl<'a> BundleOptions<'a> {
             banner: Cow::Borrowed(b""),
             // `define` is filled by `load_defines` later;
             // initialize empty so the struct is well-formed before `load_defines` runs.
-            define: Box::new(defines::Define::default()),
+            define: std::sync::Arc::default(),
             loaders,
             output_dir: Box::from(transform.output_dir.as_deref().unwrap_or(b"out")),
             target,
@@ -2073,6 +2100,12 @@ pub struct Env {
 
     /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
     pub node_env: ForceNodeEnv,
+
+    /// `Bun.serve` builds this for a browser, so `import.meta.env` has what `process.env` has.
+    pub is_for_served_page: bool,
+
+    /// The keys of the defines of the project that are added after `load_defines`.
+    pub later_define_keys: Box<[Box<[u8]>]>,
 }
 
 impl Default for Env {
@@ -2083,6 +2116,8 @@ impl Default for Env {
             files: Box::default(),
             disable_default_env_files: false,
             node_env: ForceNodeEnv::Unspecified,
+            is_for_served_page: false,
+            later_define_keys: Box::default(),
         }
     }
 }
@@ -2375,6 +2410,38 @@ fn path_template_print_tolerates_malformed_brackets() {
     assert_eq!(find_unterminated_placeholder(b"[foo]-[name].[ext]"), None);
 }
 
+/// The end of `dir` may not exist yet. It stays as written.
+fn real_path_of_dir(dir: &[u8]) -> Option<bun_paths::Path> {
+    let mut buf = bun_paths::path_buffer_pool::get();
+    for ancestor in bun_paths::ancestors(dir) {
+        if let Ok(real) = bun_sys::realpath(&bun_paths::Path::from(ancestor), &mut buf) {
+            return Some(bun_paths::Path::join(&[real, &dir[ancestor.len()..]]));
+        }
+    }
+    None
+}
+
+/// What the `sources` of a source map in `dir` are relative to. They are real paths, so if `dir` leads through a link to the project,
+/// as "/tmp" does on macOS, it's the real path of `dir`. A link from the project to another place is kept.
+pub(crate) fn source_map_dir(dir: &[u8]) -> bun_paths::Path {
+    use bun_paths::Path;
+    let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
+    let dir = Path::resolve(&[cwd, dir]);
+    let distance_to_cwd = |dir: &[u8]| {
+        let path = Path::relative(dir, cwd).into_portable();
+        strings::split(&path, b"/")
+            .take_while(|&it| it == b"..")
+            .count()
+    };
+    if bun_paths::is_parent_or_equal(cwd, &dir) != bun_paths::ParentEqual::Unrelated {
+        return dir;
+    }
+    match real_path_of_dir(&dir) {
+        Some(real) if distance_to_cwd(&real) < distance_to_cwd(&dir) => real,
+        _ => dir,
+    }
+}
+
 impl PathTemplate {
     pub(crate) fn needs(&self, field: PlaceholderField) -> bool {
         path_template_needs(&self.data, field)
@@ -2401,13 +2468,8 @@ impl PathTemplate {
         if cfg!(windows) && !matches!(bun_paths::volume(&dir), [_, b':']) {
             return;
         }
-        let mut buf = bun_paths::path_buffer_pool::get();
-        for ancestor in bun_paths::ancestors(&dir) {
-            if let Ok(real) = bun_sys::realpath(&Path::from(ancestor), &mut buf) {
-                let real = Path::join(&[real, &dir[ancestor.len()..]]);
-                self.placeholder.dir = Path::relative(root_dir, &real).as_bytes().into();
-                return;
-            }
+        if let Some(real) = real_path_of_dir(&dir) {
+            self.placeholder.dir = Path::relative(root_dir, &real).as_bytes().into();
         }
     }
 

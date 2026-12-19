@@ -92,6 +92,8 @@ pub(crate) mod node_fs_watcher;
 #[cfg(not(windows))]
 #[path = "node/path_watcher.rs"]
 pub(crate) mod path_watcher;
+#[path = "node/settleable_write.rs"]
+mod settleable_write;
 #[cfg(windows)]
 #[path = "node/win_watcher.rs"]
 pub(crate) mod win_watcher;

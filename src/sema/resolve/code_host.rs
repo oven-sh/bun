@@ -107,6 +107,11 @@ pub trait CodeHost: Host {
         false
     }
 
+    /// Whether `path` is native code for the C library that Bun isn't linked with, musl or glibc.
+    fn is_for_other_libc(&self, _path: &[u8]) -> bool {
+        false
+    }
+
     fn note_file_left_out(
         &self,
         _request: &ComputedCodeRequest<'_>,

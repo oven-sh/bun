@@ -66,7 +66,7 @@ type SubstituteStatus = ControlFlow<Outcome>;
 const SUCCESS: SubstituteStatus = Break(Outcome::Success);
 const FAILURE: SubstituteStatus = Break(Outcome::Failure);
 
-impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+impl P<'_, '_> {
     pub(crate) fn substitute_single_use_symbol_in_stmt(
         &mut self,
         mut stmt: Stmt,

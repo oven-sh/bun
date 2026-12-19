@@ -80,7 +80,7 @@ async function pack(root: string, folder = "library") {
 
 /**
  * Compiles and runs the program. `aotFiles`: how many files besides the entry point were compiled with their types.
- * `compiledFrom`: the .aot.ts files among the inputs of the build.
+ * `compiledFrom`: the .aot.ts files whose code was compiled. A file that only gives types has no format in the metafile.
  */
 async function compile(root: string, folder = "app", entry = "app.ts") {
   const app = join(root, folder);
@@ -96,7 +96,9 @@ async function compile(root: string, folder = "app", entry = "app.ts") {
   const ran = built.exitCode === 0 ? await spawned([join(app, name)], app, environment(root)) : undefined;
   const plain = await spawned([bunExe(), entry], app, environment(root));
   const typedFiles = Number(/^SourceFilesChecked (\d+)$/m.exec(built.stderr)?.[1]);
-  const inputs = built.exitCode === 0 ? Object.keys(JSON.parse(readFileSync(metafile, "utf8")).inputs) : undefined;
+  const listed: Record<string, { format?: string }> =
+    built.exitCode === 0 ? JSON.parse(readFileSync(metafile, "utf8")).inputs : {};
+  const inputs = built.exitCode === 0 ? Object.keys(listed).filter(file => listed[file].format) : undefined;
   return {
     said,
     aotFiles: inputs && typedFiles - Number(entry.endsWith(".ts")),

@@ -210,6 +210,14 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer | undef
 
 // EOF is pushed a tick after the last chunk. After a destroy() in between, Node emits 'close' without 'end'.
 function pushEof(stream: NativeReadable) {
+  const state = stream._readableState;
+  if (state.dataEmitted && state.flowing && stream.listenerCount("data") === 0) {
+    // In Node.js, `await once(stream, "data")` has gone on and listens again when EOF comes: it's a read of its own.
+    setImmediate(pushEofNow, stream);
+  } else pushEofNow(stream);
+}
+
+function pushEofNow(stream: NativeReadable) {
   if (!stream.destroyed) stream.push(null);
 }
 
@@ -217,6 +225,10 @@ function pushEof(stream: NativeReadable) {
 // the consumer paused); stop the native reader so kernel backpressure reaches
 // the writer (readStop, like net.Socket). The next `_read()` re-enables it.
 function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
+  const state = stream._readableState;
+  // A read(n) is going on that returns only what was buffered before, so a 'readable' listener hears of this chunk by the event alone.
+  // In Node.js no chunk of a pipe comes during a read().
+  if (state.sync && !state.flowing && state.length > 0) state.needReadable = true;
   if (!stream.push(chunk)) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);

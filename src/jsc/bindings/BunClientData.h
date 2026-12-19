@@ -313,7 +313,24 @@ public:
         uint64_t keyListID { 0 };
         JSC::Structure* structure { nullptr };
     };
-    CloneStructure& cloneStructureFor(uint64_t keyListID) { return m_cloneStructures[(keyListID * 0x9E3779B97F4A7C15) >> 58]; }
+    JSC::Structure* cloneStructureFor(uint64_t keyListID)
+    {
+        for (const CloneStructure& known : cloneStructureSetFor(keyListID)) {
+            if (known.keyListID == keyListID)
+                return known.structure;
+        }
+        return nullptr;
+    }
+    void setCloneStructureFor(uint64_t keyListID, JSC::Structure* structure)
+    {
+        CloneStructureSet& set = cloneStructureSetFor(keyListID);
+        size_t replaced = 0;
+        while (replaced < set.size() - 1 && set[replaced].keyListID != keyListID)
+            ++replaced;
+        // The newest comes first. The oldest leaves.
+        std::move_backward(set.begin(), set.begin() + replaced, set.begin() + replaced + 1);
+        set[0] = { keyListID, structure };
+    }
 
     // The structures of the last objects that were made for `req.headers`, and the names that they were made for.
     struct RequestHeadersStructures {
@@ -338,7 +355,10 @@ public:
 private:
     bool isWebCoreJSClientData() const final { return true; }
 
-    std::array<CloneStructure, 64> m_cloneStructures {};
+    // The objects of one value often have several shapes. With one place for each hash, two of them could replace each other at every copy.
+    using CloneStructureSet = std::array<CloneStructure, 4>;
+    CloneStructureSet& cloneStructureSetFor(uint64_t keyListID) { return m_cloneStructures[(keyListID * 0x9E3779B97F4A7C15) >> 60]; }
+    std::array<CloneStructureSet, 16> m_cloneStructures {};
     RequestHeadersStructures m_requestHeadersStructures;
     std::unique_ptr<JSC::DecoderStringTable> m_decoderStringTable;
     RefPtr<JSC::PrelinkedModuleGraph> m_prelinkedModuleGraph;

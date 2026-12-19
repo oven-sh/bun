@@ -190,6 +190,8 @@ test("spyon", () => {
 });
 ```
 
+A spy on an exported function replaces the export in the file that declares it, even if you pass the namespace of a file that re-exports it. It reaches every file that imports the function and calls inside the declaring file, so spy on the namespace of that file to make this clear.
+
 ### Advanced Spy Usage
 
 ```ts title="test.ts" icon="/icons/typescript.svg"
@@ -537,7 +539,7 @@ A test file can mock a module that the preload script already mocked. With `vi.m
 
 Top-level `vi.mock()`, `vi.unmock()`, `vi.hoisted()`, `jest.mock()` and `jest.unmock()` calls are hoisted above the file's imports, as in Vitest and Jest. This way, a module is mocked before the file or anything it imports loads it.
 
-A hoisted factory can't use the file's top-level variables, because they aren't initialized yet. Declare what the factory needs with `vi.hoisted()`. A `const` or `let` that only holds strings, numbers or other primitive literals is hoisted along with the calls, as in Jest.
+A hoisted factory can't use the file's top-level variables, because they aren't initialized yet. Declare what the factory needs with `vi.hoisted()`. The same goes for the file's imports, unless they stand above the import that loads the mocked module. Load what the factory needs with `await vi.hoisted(() => import("./fixtures"))`, and get the original module with `jest.requireActual()` or `importOriginal`. A `const` or `let` that only holds strings, numbers or other primitive literals is hoisted along with the calls, as in Jest.
 
 ```ts title="test.ts" icon="/icons/typescript.svg"
 import { test, expect, vi } from "bun:test";

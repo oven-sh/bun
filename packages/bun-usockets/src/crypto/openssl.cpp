@@ -2283,6 +2283,15 @@ static void ssl_discard_queued_input(struct us_socket_t *s) {
   }
 }
 
+static int ssl_has_undelivered_output(struct us_socket_t *s) {
+#ifdef _WIN32
+  /* Only the alert is on its way behind a failed handshake. A peer that goes on sending is told by the reset, and Windows
+   * sends none once its input has been read. */
+  if (s->ssl_fatal_error && !SSL_is_init_finished(s_ssl(s))) return 0;
+#endif
+  return us_internal_reset_would_drop_output(s);
+}
+
 struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void *reason) {
   if (s->ssl && s->ssl_in_use) {
     /* A JS callback running from inside SSL_do_handshake/SSL_read (ALPN, SNI,
@@ -2370,7 +2379,7 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
    * SSL_SENT_SHUTDOWN already set (ssl_handle_shutdown then returns 1). */
   if (code != LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN || ssl_handle_shutdown(s)) {
     /* With nothing on its way the reset is the point: it stops a peer that is still sending. */
-    if (code == LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN && !reason && bsd_has_undelivered_output(us_poll_fd(&s->p))) {
+    if (code == LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN && !reason && ssl_has_undelivered_output(s)) {
       ssl_discard_queued_input(s);
     }
     return us_internal_socket_close_raw(s, code, reason);

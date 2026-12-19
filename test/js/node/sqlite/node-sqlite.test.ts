@@ -123,6 +123,30 @@ describe("DatabaseSync", () => {
     expect(() => db.exec("SELECT 1")).toThrow(/database is not open/);
   });
 
+  test("run() returns an ordinary object of its own each time", () => {
+    using db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE t (n)");
+    const insert = db.prepare("INSERT INTO t VALUES (?)");
+    const first = insert.run(1) as any;
+    const second = insert.run(2) as any;
+    expect(Object.keys(first)).toEqual(["changes", "lastInsertRowid"]);
+    expect(Object.getPrototypeOf(first)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(first, "changes")).toEqual({
+      value: 1,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    first.extra = true;
+    delete first.changes;
+    expect(first).toEqual({ lastInsertRowid: 1, extra: true });
+    expect(second).toEqual({ changes: 1, lastInsertRowid: 2 });
+    expect(insert.run(3)).toEqual({ changes: 1, lastInsertRowid: 3 });
+
+    insert.setReadBigInts(true);
+    expect(insert.run(4)).toEqual({ changes: 1n, lastInsertRowid: 4n });
+  });
+
   test("deferred open via { open: false }", () => {
     using dir = tempDir("node-sqlite-deferred", {});
     const p = path.join(String(dir), "db.sqlite");

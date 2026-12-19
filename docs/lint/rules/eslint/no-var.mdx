@@ -14,7 +14,7 @@ deprecated: false
 
 A `var` belongs to the whole function, not to the block it's written in, and you can read it before the line that declares it. `let` and `const` are scoped to their block and can't be used before they're declared, which turns a class of silent bugs into errors.
 
-`--fix` rewrites `var` to `let` where that can't change what the code does.
+`--fix` rewrites `var` to `let` where that can't change what the code does. It leaves a `var` alone if something can use the variable before the line that declares it, where a `var` is `undefined` and a `let` throws. That includes a function that uses the variable and is called, or passed on as a callback, before that line.
 
 This rule is on by default in TypeScript files.
 

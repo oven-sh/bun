@@ -17,6 +17,10 @@ enum State<E> {
     Parsing {
         stored: bool,
     },
+    /// Parsed again under its name. `same`: the server describes it as before so far.
+    Comparing {
+        same: bool,
+    },
     Prepared,
     Failed(E),
 }
@@ -26,30 +30,58 @@ enum State<E> {
 pub struct Statement<E, C> {
     ref_count: Cell<u32>,
     /// Empty: the unnamed statement, which no other request runs.
-    pub name: Box<[u8]>,
+    name: JsCell<Box<[u8]>>,
     /// The type Parse declares for each parameter. 0 leaves it to the server.
     pub declared: Box<[u32]>,
     described: JsCell<Box<[u32]>>,
+    /// The body of its RowDescription, empty for NoData. `None`: unnamed, or neither has arrived.
+    row_description: JsCell<Option<Box<[u8]>>>,
     state: JsCell<State<E>>,
     pub columns: C,
 }
 
 impl<E, C> Statement<E, C> {
-    /// `id`: `None` is the unnamed statement.
-    pub fn new(id: Option<u64>, declared: Box<[u32]>, columns: C) -> RefPtr<Self> {
-        let name = id.map(|id| format!("P{id}").into_bytes().into());
+    pub fn new(name: Box<[u8]>, declared: Box<[u32]>, columns: C) -> RefPtr<Self> {
         RefPtr::new(Statement {
             ref_count: Cell::new(1),
-            name: name.unwrap_or_default(),
+            name: JsCell::new(name),
             declared,
             described: JsCell::default(),
+            row_description: JsCell::default(),
             state: JsCell::new(State::Unparsed { stored: false }),
             columns,
         })
     }
 
+    pub fn name(&self) -> &[u8] {
+        self.name.get()
+    }
+
     pub fn is_named(&self) -> bool {
-        !self.name.is_empty()
+        !self.name().is_empty()
+    }
+
+    fn is_described(&self) -> bool {
+        self.row_description.get().is_some()
+    }
+
+    /// Before its next Parse: the server can have a statement of its name that is described differently.
+    pub fn needs_new_name(&self) -> bool {
+        self.is_named()
+            && !self.is_described()
+            && matches!(self.state.get(), State::Unparsed { stored: true })
+    }
+
+    /// Returns the old name, for the host to close.
+    pub fn rename(&self, name: Box<[u8]>) -> Box<[u8]> {
+        self.forget_description();
+        self.state.set(State::Unparsed { stored: false });
+        self.name.replace(name)
+    }
+
+    fn forget_description(&self) {
+        self.described.take();
+        self.row_description.take();
     }
 
     pub fn is_unparsed(&self) -> bool {
@@ -141,6 +173,16 @@ enum Reply {
 #[must_use]
 pub struct Turn(u64);
 
+/// How a Bind is sent. The server refused the ones before it because the statement was lost or stale.
+#[derive(Clone, Copy)]
+enum Attempt {
+    First,
+    /// The statement was prepared again.
+    Second,
+    /// The statement is unnamed, and parsed and bound in one batch.
+    Last,
+}
+
 pub struct Entry<R, E, C> {
     turn: Turn,
     pub request: R,
@@ -148,8 +190,7 @@ pub struct Entry<R, E, C> {
     protocol: Protocol,
     stage: Stage,
     reply: Reply,
-    /// The server refused its Bind because the named statement was lost or stale.
-    retried: bool,
+    attempt: Attempt,
 }
 
 impl<R, E, C> Entry<R, E, C> {
@@ -191,7 +232,8 @@ impl<R, E, C> Entry<R, E, C> {
 #[derive(Clone, Copy)]
 pub enum Step {
     Query,
-    /// `close`: the name is taken. `bind`: in the same batch.
+    /// `close`: it is parsed again under its name. `bind`: in the same batch.
+    /// The host renames a statement that `needs_new_name` first.
     Parse {
         close: bool,
         bind: bool,
@@ -202,7 +244,12 @@ pub enum Step {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     Canceled,
+    /// The server has no statement of that name.
+    LostStatement,
+    /// The result columns of the statement changed.
     StaleStatement,
+    /// Says nothing about a statement that was prepared before: the next Parse can succeed.
+    Transient,
     Other,
 }
 
@@ -280,7 +327,7 @@ impl<R, E, C> Pipeline<R, E, C> {
             protocol,
             stage: Stage::Queued,
             reply: Reply::Deliver,
-            retried: false,
+            attempt: Attempt::First,
         });
         turn
     }
@@ -354,13 +401,15 @@ impl<R, E, C> Pipeline<R, E, C> {
             _ if next.is_rejected() => return Some((next, None)),
             (_, State::Failed(_)) => return Some((next, None)),
             (Protocol::Simple, _) => idle.then_some(Step::Query)?,
-            (_, State::Parsing { .. }) => return None,
+            (_, State::Parsing { .. } | State::Comparing { .. }) => return None,
             (_, State::Prepared) => (idle || self.has_room(buffered)).then_some(Step::Bind)?,
-            (Protocol::Extended { describe_first }, &State::Unparsed { stored }) => idle
-                .then_some(Step::Parse {
-                    close: stored,
-                    bind: !describe_first,
-                })?,
+            (Protocol::Extended { describe_first }, State::Unparsed { .. }) => {
+                let again = next.statement.is_described();
+                idle.then_some(Step::Parse {
+                    close: again,
+                    bind: !describe_first && !again,
+                })?
+            }
         };
         Some((next, Some(step)))
     }
@@ -378,8 +427,11 @@ impl<R, E, C> Pipeline<R, E, C> {
         let Some(entry) = self.queue.get_mut(self.written).filter(|_| its_turn) else {
             return false;
         };
-        if let Step::Parse { close: stored, .. } = step {
-            entry.statement.state.set(State::Parsing { stored });
+        if let Step::Parse { close, .. } = step {
+            entry.statement.state.set(match close {
+                true => State::Comparing { same: true },
+                false => State::Parsing { stored: false },
+            });
             self.parsing = true;
         }
         entry.stage = match step {
@@ -439,6 +491,11 @@ impl<R, E, C> Pipeline<R, E, C> {
 
     pub fn on_parameter_description(&mut self, types: Box<[u32]>) -> Result<(), AnyPostgresError> {
         let statement = &self.head()?.statement;
+        if let &State::Comparing { same } = statement.state.get() {
+            let same = same && *statement.described() == *types;
+            statement.state.set(State::Comparing { same });
+            return Ok(());
+        }
         statement.described.set(types);
         if let State::Parsing { .. } = statement.state.get() {
             statement.state.set(State::Prepared);
@@ -447,22 +504,34 @@ impl<R, E, C> Pipeline<R, E, C> {
         Ok(())
     }
 
-    pub fn on_row_description(&mut self) -> Result<(), AnyPostgresError> {
-        let stage = &mut self.head_mut()?.stage;
-        if let Stage::Preparing { describing } | Stage::Binding { describing } = stage {
+    /// `body`: of the RowDescription, empty for NoData. `false`: the host keeps the columns it has.
+    pub fn on_row_description(&mut self, body: &[u8]) -> Result<bool, AnyPostgresError> {
+        let head = self.head_mut()?;
+        if let Stage::Preparing { describing } | Stage::Binding { describing } = &mut head.stage {
             *describing = false;
         }
-        Ok(())
+        let statement = &head.statement;
+        if let &State::Comparing { same } = statement.state.get() {
+            if same && statement.row_description.get().as_deref() == Some(body) {
+                statement.state.set(State::Prepared);
+            } else {
+                // Its name stood for the old description, so it `needs_new_name`.
+                statement.forget_description();
+                statement.state.set(State::Unparsed { stored: true });
+            }
+            return Ok(false);
+        }
+        if statement.is_named() {
+            statement.row_description.set(Some(body.into()));
+        }
+        Ok(true)
     }
 
-    /// And NoData.
     pub fn on_bind_complete(&mut self) -> Result<(), AnyPostgresError> {
-        let head = self.head_mut()?;
-        head.stage = match head.stage {
-            Stage::Preparing { .. } => Stage::Preparing { describing: false },
-            Stage::Binding { .. } => Stage::Running,
-            stage => stage,
-        };
+        let stage = &mut self.head_mut()?.stage;
+        if let Stage::Binding { .. } = stage {
+            *stage = Stage::Running;
+        }
         Ok(())
     }
 
@@ -483,17 +552,20 @@ impl<R, E, C> Pipeline<R, E, C> {
         }
     }
 
-    /// With the request that it belongs to. `replace`: gives the statement of a retry.
+    /// With the request that it belongs to. `replace`: gives the statement of a retry. For
+    /// `StaleStatement` a new one, for `LostStatement` an unnamed one that declares the types of the lost one.
     pub fn on_error(
         &mut self,
         kind: ErrorKind,
         error: E,
-        replace: impl FnOnce(&Entry<R, E, C>) -> RefPtr<Statement<E, C>>,
+        replace: impl FnOnce(&Entry<R, E, C>, ErrorKind) -> RefPtr<Statement<E, C>>,
     ) -> Option<(&Entry<R, E, C>, OnError)> {
         let head = self.queue.front_mut()?;
         let statement = &*head.statement;
-        let lost = |stored| {
-            if kind == ErrorKind::Canceled {
+        let refused = |stored| {
+            if kind == ErrorKind::Canceled
+                || (kind == ErrorKind::Transient && statement.is_described())
+            {
                 // It says nothing about the statement: the next request parses it again.
                 statement.state.set(State::Unparsed { stored });
                 return Cached::Keep;
@@ -506,26 +578,49 @@ impl<R, E, C> Pipeline<R, E, C> {
             }
         };
         let cached = match (statement.state.get(), head.stage) {
-            (&State::Parsing { stored }, _) => lost(stored),
+            (&State::Parsing { stored }, _) => refused(stored),
+            (State::Comparing { .. }, _) => refused(true),
             // After BindComplete the same code comes from the query itself.
-            (State::Prepared, Stage::Binding { .. })
-                if kind == ErrorKind::StaleStatement && statement.is_named() =>
+            // `Unparsed`: the Bind of an earlier request found it lost.
+            (State::Prepared | State::Unparsed { .. }, Stage::Binding { .. })
+                if statement.is_named()
+                    && matches!(kind, ErrorKind::LostStatement | ErrorKind::StaleStatement) =>
             {
+                let lost = kind == ErrorKind::LostStatement;
+                if lost {
+                    statement.state.set(State::Unparsed { stored: true });
+                }
+                let next = match head.attempt {
+                    Attempt::First => Some(Attempt::Second),
+                    Attempt::Second if lost => Some(Attempt::Last),
+                    Attempt::Second | Attempt::Last => None,
+                };
                 // A retry would run after what is written behind it, or get 25P02 in a transaction block.
-                if self.written == 1 && self.transaction_status == b'I' && !head.retried {
-                    head.statement = replace(head);
+                if let Some(next) = next
+                    && self.written == 1
+                    && self.transaction_status == b'I'
+                {
+                    let is_last = matches!(next, Attempt::Last);
+                    if is_last {
+                        head.protocol = Protocol::Extended {
+                            describe_first: false,
+                        };
+                    }
+                    if is_last || !lost {
+                        head.statement = replace(head, kind);
+                    }
                     head.stage = Stage::Preparing { describing: false };
-                    head.retried = true;
+                    head.attempt = next;
                     self.written = 0;
                     let cancelled = head.is_cancelling();
                     return Some((head, OnError::Retry { cancelled }));
                 }
-                Cached::Close
+                if lost { Cached::Keep } else { Cached::Close }
             }
             (
                 State::Prepared,
                 Stage::Preparing { describing: true } | Stage::Binding { describing: true },
-            ) => lost(true),
+            ) => refused(true),
             _ => Cached::Keep,
         };
         let keep_error = !head.is_rejected();

@@ -552,15 +552,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     UTF8CString utf8;
 
     // Support embedded .node files
-    // See src/standalone_graph/StandaloneModuleGraph.rs for what this "$bunfs" thing is
-#if OS(WINDOWS)
-#define StandaloneModuleGraph__base_path "B:/~BUN/"_s
-#else
-#define StandaloneModuleGraph__base_path "/$bunfs/"_s
-#endif
     [[maybe_unused]] bool fromEmbedded = false;
     [[maybe_unused]] WTF::String embeddedName;
-    if (filename.startsWith(StandaloneModuleGraph__base_path) || Bun::hasCompiledModules()) {
+    {
         BunString bunStr = Bun::toString(filename);
         auto resolved = Bun::OwnedString::adopt(Bun__resolveEmbeddedNodeFile(&bunStr));
         embeddedName = filename;

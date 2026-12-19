@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b2bcaf42d1059300878ec6c47dedc64de6db893d3b9b84de78f4b5209a0f5d8d.
+// Written against that file with the SHA-256 8fffa3ba06aa1a8d51d6f642dc6d4773c984d23a0c369a1b5577979fc141b3da.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -600,7 +600,6 @@ function WriteStream(
     if (!write) this._write = null!;
     if (!writev) this._writev = null!;
   } else {
-    this._writev = undefined;
     $assert(this[kFs].write, "assuming user does not delete fs.write!");
   }
 
@@ -724,6 +723,14 @@ function writeAll(
   );
 }
 
+// The stream has put the chunks together, not the program, which hears of a failed write(), as in Node.js.
+function nameAsWrite(er: NodeJS.ErrnoException) {
+  const { syscall, message } = er;
+  if (syscall !== "writev" && syscall !== "pwritev") return;
+  er.syscall = "write";
+  if (message?.endsWith(syscall)) er.message = message.slice(0, -syscall.length) + "write";
+}
+
 function writevAll(
   this: $Node.WriteStream,
   chunks: Buffer[],
@@ -732,7 +739,7 @@ function writevAll(
   cb: ErrorCallback,
   retries = 0,
 ) {
-  this[kFs].writev!(this.fd, chunks, this.pos, (er, bytesWritten, buffers) => {
+  this[kFs].writev!(this.fd, chunks, pos, (er, bytesWritten, buffers) => {
     // No data currently available and operation should be retried later.
     if (er?.code === "EAGAIN") {
       er = null;
@@ -740,6 +747,7 @@ function writevAll(
     }
 
     if (this.destroyed || er) {
+      if (er && this[kFs] === fs) nameAsWrite(er);
       return cb(er || $ERR_STREAM_DESTROYED("writev"));
     }
 
@@ -747,7 +755,7 @@ function writevAll(
 
     retries = bytesWritten ? 0 : retries + 1;
     size -= bytesWritten!;
-    pos! += bytesWritten!;
+    if (pos !== undefined) pos += bytesWritten!;
 
     // Try writing non-zero number of bytes up to 5 times.
     if (retries > 5) {
@@ -964,7 +972,20 @@ function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStrea
   return true;
 }
 
+// A program that has replaced _write() alone gets every chunk there, one after the other.
+function writeEach(stream: $Node.WriteStream, data: $Node.ChunkToWrite[], index: number, cb: ErrorCallback) {
+  const { chunk, encoding } = data[index];
+  stream._write(chunk, encoding, er => {
+    if (er || index + 1 === data.length) cb(er);
+    else if (stream.destroyed) cb($ERR_STREAM_DESTROYED("write"));
+    else process.nextTick(writeEach, stream, data, index + 1, cb);
+  });
+}
+
 writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.ChunkToWrite[], cb: ErrorCallback) {
+  // Not if a _writev() of the program has called this one.
+  if (this._write && this._write !== _write && this._writev === _writev) return writeEach(this, data, 0, cb);
+
   const len = data.length;
   const chunks: Buffer[] = new Array(len);
   let size = 0;
@@ -994,6 +1015,7 @@ writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.Ch
     // Don't return anything for legacy path - matches Node.js behavior
   }
 };
+const { _writev } = writeStreamPrototype;
 
 writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | null, cb: ErrorCallback) {
   const sink = this[kWriteStreamFastPath];

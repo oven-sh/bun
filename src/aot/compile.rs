@@ -155,6 +155,12 @@ impl fmt::Debug for BuildFailed {
     }
 }
 
+struct AdjacentWebAssembly {
+    named_by: FileId,
+    path: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
 pub(crate) struct Build<'a> {
     options: &'a Options<'a>,
     provider: &'a dyn SourceProvider,
@@ -176,12 +182,14 @@ pub(crate) struct Build<'a> {
     /// Found while the host of the load is there. Said once it is known which code is left out.
     resolves_that_miss: Vec<Diagnostic>,
     missing_node_workers: Vec<Diagnostic>,
-    /// WebAssembly files that no import brings, each with the file that names it.
-    adjacent_web_assembly: Vec<(FileId, Vec<u8>)>,
+    /// WebAssembly files that no import brings.
+    adjacent_web_assembly: Vec<AdjacentWebAssembly>,
     /// The files that are compiled only because a Worker may start from one of them. Sorted.
     files_of_guesses: Vec<FileId>,
     /// Those of them that failed to load, and what failed. Sorted.
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
+    /// `Code::TextIsReadDifferently`
+    files_read_differently: Vec<Diagnostic>,
     pub(crate) started_workers: StartedWorkers,
     importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
@@ -541,6 +549,7 @@ impl<'a> Build<'a> {
             adjacent_web_assembly: Vec::new(),
             files_of_guesses: Vec::new(),
             refused_guessed_files: Vec::new(),
+            files_read_differently: Vec::new(),
             started_workers: StartedWorkers::default(),
             importers: Vec::new(),
             stays_in_compiled_files: false,
@@ -569,6 +578,7 @@ impl<'a> Build<'a> {
                 build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
                 build.stop_if_errors(Stage::BindModules)?;
                 let units = build.check_and_lower(&loaded, &bound);
+                build.report_files_read_differently(&loaded);
                 (loaded.finish_asset_reads)();
                 build.diagnostics.add_load_messages(loaded.messages);
                 build.stop_if_errors(Stage::Lower)?;
@@ -581,6 +591,18 @@ impl<'a> Build<'a> {
             steps.end("what the load drops behind the link");
         }
         output
+    }
+
+    /// Only if the program has no other error.
+    fn report_files_read_differently(&mut self, loaded: &LoadedBuild<'_, '_>) {
+        let found = core::mem::take(&mut self.files_read_differently);
+        if self.diagnostics.has_errors() && !self.diagnostics.has_internal_errors() {
+            return;
+        }
+        let view = loaded.project(ProjectId::Application).view();
+        for diagnostic in found {
+            self.diagnostics.add(Some(view), diagnostic);
+        }
     }
 
     fn emit(

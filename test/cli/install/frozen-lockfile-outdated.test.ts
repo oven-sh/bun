@@ -318,6 +318,30 @@ describe.concurrent("--frozen-lockfile fails when", () => {
     expect(after.exitCode).toBe(0);
   });
 
+  test.each([
+    ["a tarball", (port: number) => `http://localhost:${port}/added.tgz`],
+    ["a repository", (port: number) => `git+http://localhost:${port}/added.git`],
+  ] as const)("package.json adds %s, and sends no request to its server", async (_, specifier) => {
+    const { packageDir, lock } = await installed();
+    const requests: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return new Response(null, { status: 404 });
+      },
+    });
+    await writeRoot(packageDir, { ...root, dependencies: { ...root.dependencies, added: specifier(server.port!) } });
+
+    const frozen = await bun(packageDir, "install", "--frozen-lockfile");
+
+    expect(frozen.stderr).toContain(frozenError);
+    expect(frozen.stderr).toContain(`${dependenciesNote()}: added was added\n`);
+    expect(requests).toEqual([]);
+    expect(await lockText(packageDir)).toBe(lock);
+    expect(frozen.exitCode).toBe(1);
+  });
+
   test("and prints what changed, also as bun install --production", async () => {
     const unpatched = without(root, "patchedDependencies");
     const { packageDir, lock } = await installed(unpatched);

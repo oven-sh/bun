@@ -482,7 +482,6 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
     if (!write) this._write = null;
     if (!writev) this._writev = null;
   } else {
-    this._writev = undefined;
     $assert(this[kFs].write, "assuming user does not delete fs.write!");
   }
 
@@ -581,8 +580,16 @@ function writeAll(data, size, pos, cb, retries = 0) {
   });
 }
 
+// The stream has put the chunks together, not the program, which hears of a failed write(), as in Node.js.
+function nameAsWrite(er) {
+  const { syscall, message } = er;
+  if (syscall !== "writev" && syscall !== "pwritev") return;
+  er.syscall = "write";
+  if (message?.endsWith(syscall)) er.message = message.slice(0, -syscall.length) + "write";
+}
+
 function writevAll(chunks, size, pos, cb, retries = 0) {
-  this[kFs].writev(this.fd, chunks, this.pos, (er, bytesWritten, buffers) => {
+  this[kFs].writev(this.fd, chunks, pos, (er, bytesWritten, buffers) => {
     // No data currently available and operation should be retried later.
     if (er?.code === "EAGAIN") {
       er = null;
@@ -590,6 +597,7 @@ function writevAll(chunks, size, pos, cb, retries = 0) {
     }
 
     if (this.destroyed || er) {
+      if (er && this[kFs] === fs) nameAsWrite(er);
       return cb(er || $ERR_STREAM_DESTROYED("writev"));
     }
 
@@ -597,7 +605,7 @@ function writevAll(chunks, size, pos, cb, retries = 0) {
 
     retries = bytesWritten ? 0 : retries + 1;
     size -= bytesWritten;
-    pos += bytesWritten;
+    if (pos !== undefined) pos += bytesWritten;
 
     // Try writing non-zero number of bytes up to 5 times.
     if (retries > 5) {
@@ -802,7 +810,20 @@ function handWritesToWritable(stream: FSStream, state: FSStream["_writableState"
   return true;
 }
 
+// A program that has replaced _write() alone gets every chunk there, one after the other.
+function writeEach(stream, data, index, cb) {
+  const { chunk, encoding } = data[index];
+  stream._write(chunk, encoding, er => {
+    if (er || index + 1 === data.length) cb(er);
+    else if (stream.destroyed) cb($ERR_STREAM_DESTROYED("write"));
+    else process.nextTick(writeEach, stream, data, index + 1, cb);
+  });
+}
+
 writeStreamPrototype._writev = function (data, cb) {
+  // Not if a _writev() of the program has called this one.
+  if (this._write && this._write !== _write && this._writev === _writev) return writeEach(this, data, 0, cb);
+
   const len = data.length;
   const chunks = new Array(len);
   let size = 0;
@@ -832,6 +853,7 @@ writeStreamPrototype._writev = function (data, cb) {
     // Don't return anything for legacy path - matches Node.js behavior
   }
 };
+const { _writev } = writeStreamPrototype;
 
 writeStreamPrototype._destroy = function (err, cb) {
   const sink = this[kWriteStreamFastPath];

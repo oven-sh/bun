@@ -157,6 +157,8 @@ pub mod js_meta {
         pub(crate) is_imported: bool,
         /// A `require()` in a `try` block loads this file, directly or through other files.
         pub(crate) is_required_in_try: bool,
+        /// Of a CommonJS file: an ES module of its own cycle has an `import` statement of it.
+        pub(crate) is_imported_in_cycle: bool,
         /// Of a wrapped ES module: `import` statements or `require()` calls lead back to it.
         pub(crate) is_on_cycle: bool,
         /// It has a call, a constant or an enum for the printer's `late_fold` to inline.
@@ -171,6 +173,9 @@ pub mod js_meta {
         pub resolved_exports: ResolvedExports,
         pub resolved_export_star: ExportData,
         pub sorted_and_filtered_export_aliases: SortedAndFilteredExportAliases,
+        /// Of an entry point: the names of the wrapped CommonJS files below its `export *`. Nothing binds to them. The entry point
+        /// reads them from its exports object, after `__reExport()` has put them there.
+        pub runtime_export_aliases: SortedAndFilteredExportAliases,
         pub top_level_symbol_to_parts_overlay: TopLevelSymbolToParts,
         pub cjs_export_copies: CjsExportCopies,
         pub wrapper_part_index: Index,
@@ -189,6 +194,7 @@ pub mod js_meta {
                 resolved_exports: ResolvedExports::default(),
                 resolved_export_star: ExportData::default(),
                 sorted_and_filtered_export_aliases: AstAlloc::vec(),
+                runtime_export_aliases: AstAlloc::vec(),
                 top_level_symbol_to_parts_overlay: TopLevelSymbolToParts::default(),
                 cjs_export_copies: AstAlloc::vec(),
                 wrapper_part_index: Index::default(),
@@ -206,6 +212,7 @@ pub mod js_meta {
             resolved_exports: ResolvedExports,
             resolved_export_star: ExportData,
             sorted_and_filtered_export_aliases: SortedAndFilteredExportAliases,
+            runtime_export_aliases: SortedAndFilteredExportAliases,
             top_level_symbol_to_parts_overlay: TopLevelSymbolToParts,
             cjs_export_copies: CjsExportCopies,
             wrapper_part_index: Index,
@@ -258,6 +265,10 @@ pub struct LinkerGraph<'a> {
     pub(crate) stable_source_indices: Vec<u32>,
 
     pub(crate) is_scb_bitset: BitSet,
+
+    /// With code splitting, per file: which top-level `await`s it depends on, as a number. Files with different
+    /// numbers go into different chunks. Empty unless `find_awaited_chunks` needs that.
+    pub(crate) await_classes: Vec<u32>,
 
     /// This is for cross-module inlining of detected inlinable constants
     pub(crate) const_values: bun_ast::ConstValuesMap,
@@ -316,6 +327,7 @@ impl<'a> LinkerGraph<'a> {
             reachable_files: Vec::new(),
             stable_source_indices: Vec::new(),
             is_scb_bitset: BitSet::default(),
+            await_classes: Vec::new(),
             const_values: bun_ast::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
@@ -549,14 +561,16 @@ pub(crate) fn is_external_dynamic_import(
     record: &bun_ast::ImportRecord,
     source_index: u32,
 ) -> bool {
-    if !code_splitting || record.source_index.get() == source_index {
+    if !code_splitting {
         return false;
     }
     let crosses_chunk = match record.kind {
+        // Also of the file itself: nothing wraps it for that.
         ImportKind::Dynamic => true,
-        ImportKind::Require => record
-            .flags
-            .contains(bun_ast::ImportRecordFlags::CROSS_CHUNK_REQUIRE),
+        ImportKind::Require => {
+            record.source_index.get() != source_index
+                && (record.flags).contains(bun_ast::ImportRecordFlags::CROSS_CHUNK_REQUIRE)
+        }
         _ => false,
     };
     crosses_chunk && entry_point_kinds[record.source_index.get() as usize].is_entry_point()
@@ -918,6 +932,10 @@ impl<'a> LinkerGraph<'a> {
         for v in self.ast.items_parts_mut() {
             bun_alloc::transfer_arena(v, heap);
         }
+    }
+
+    pub(crate) fn await_class(&self, file: crate::IndexInt) -> u32 {
+        self.await_classes.get(file as usize).copied().unwrap_or(0)
     }
 
     /// Marks each file that imports an async one, directly or through others, as async.

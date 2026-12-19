@@ -5,6 +5,7 @@ use bun_core;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
+use crate::typescript::typescript_only;
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
@@ -37,7 +38,7 @@ fn export_star_name<'a>(arena: &'a bun_alloc::Arena, path: &[u8]) -> &'a [u8] {
     arena.alloc_slice_copy(&buf)
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     // Note on `#[inline]` / `#[inline(never)]` / `#[cold]` annotations across the `t_*` arms:
     // `parse_stmt` is invoked once per leading statement token; profiling showed its
     // stack-adjust prologue/epilogue dominating because LLVM was hoisting the larger
@@ -46,15 +47,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // trivial forwarders in so the `parse_stmts_up_to → parse_stmt → t_* → parse_*` chain
     // loses a hop on the hot statements (`;`, `function`, `var`, `const`, `return`, …).
     //
-    // `P` is monomorphized over `TYPESCRIPT` (JSX is a runtime field, not a
-    // type parameter — see `parser.rs`), so every `#[inline(never)]`
-    // `t_*` becomes 2 sibling symbols that the linker would otherwise interleave with the
-    // hot ones. Anything that can't fire on a plain `bun run` of a `.js`/`.ts` script — the
+    // Anything that can't fire on a plain `bun run` of a `.js`/`.ts` script — the
     // TS-only keyword forms (`enum`, `@decorator`, `type`/`namespace`/`module`/`declare`),
     // `with` (illegal in strict/module code), `do … while`, `debugger`, and `label:` — is
-    // additionally `#[cold]` so LLVM parks all of those instantiations together in
-    // `.text.unlikely`, leaving the bytes that actually execute on startup dense instead of
-    // spread across sibling monomorphizations that fault-around drags in.
+    // additionally `#[cold]` so LLVM parks all of those together in
+    // `.text.unlikely`, leaving the bytes that actually execute on startup dense.
 
     #[inline]
     fn t_semicolon(p: &mut Self) -> Result<Stmt> {
@@ -79,7 +76,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         opts: &mut ParseStatementOptions<'a>,
         loc: bun_ast::Loc,
     ) -> Result<Stmt> {
-        if !Self::IS_TYPESCRIPT_ENABLED {
+        if !p.options.ts {
             p.lexer.unexpected()?;
             return Err(crate::Error::SyntaxError);
         }
@@ -90,7 +87,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     fn t_at(p: &mut Self, opts: &mut ParseStatementOptions<'a>) -> Result<Stmt> {
         // Parse decorators before class statements, which are potentially exported
-        if Self::IS_TYPESCRIPT_ENABLED || p.options.features.standard_decorators {
+        if p.options.ts || p.options.features.standard_decorators {
             let scope_index = p.current_scope.children.len();
             let ts_decorators = p.parse_type_script_decorators()?;
 
@@ -120,8 +117,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // (but reject "export @decorator export class Foo {}")
             if p.lexer.token != T::TClass
                 && !(p.lexer.token == T::TExport && !opts.is_export())
-                && !(Self::IS_TYPESCRIPT_ENABLED && p.lexer.is_contextual_keyword(b"abstract"))
-                && !(Self::IS_TYPESCRIPT_ENABLED && p.lexer.is_contextual_keyword(b"declare"))
+                && !(p.options.ts && p.lexer.is_contextual_keyword(b"abstract"))
+                && !(p.options.ts && p.lexer.is_contextual_keyword(b"declare"))
             {
                 p.lexer.expected(T::TClass)?;
             }
@@ -180,7 +177,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         p.lexer.next()?;
 
-        if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TEnum {
+        if p.options.ts && p.lexer.token == T::TEnum {
             return p.parse_typescript_enum_stmt(loc, opts);
         }
 
@@ -446,7 +443,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut value = p.parse_binding(Default::default())?;
 
                 // Skip over types
-                if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon {
+                if p.options.ts && p.lexer.token == T::TColon {
                     p.lexer.expect(T::TColon)?;
                     p.skip_type_script_type(Level::Lowest)?;
                 }
@@ -901,7 +898,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             T::TImport => {
                 // "export import foo = bar"
-                if Self::IS_TYPESCRIPT_ENABLED && opts.scope != StatementScope::Nested {
+                if p.options.ts && opts.scope != StatementScope::Nested {
                     opts.export = Export::Named;
                     return p.parse_stmt(opts);
                 }
@@ -911,7 +908,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             T::TEnum => {
-                if !Self::IS_TYPESCRIPT_ENABLED {
+                if !p.options.ts {
                     p.lexer.unexpected()?;
                     return Err(crate::Error::SyntaxError);
                 }
@@ -926,7 +923,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return p.parse_stmt(opts);
                 }
 
-                if Self::IS_TYPESCRIPT_ENABLED {
+                if p.options.ts {
                     if p.lexer.is_contextual_keyword(b"as") {
                         // "export as namespace ns;"
                         p.lexer.next()?;
@@ -954,7 +951,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return p.parse_fn_stmt(async_range.loc, opts, Some(async_range));
                 }
 
-                if Self::IS_TYPESCRIPT_ENABLED {
+                if p.options.ts {
                     use typescript::identifier::StmtIdentifier;
                     if let Some(ident) = typescript::identifier::for_str(p.lexer.identifier) {
                         match ident {
@@ -1182,7 +1179,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let expr = p.parse_expr(Level::Comma)?;
 
                 // Handle the default export of an abstract class in TypeScript
-                if Self::IS_TYPESCRIPT_ENABLED
+                if p.options.ts
                     && is_identifier
                     && (p.lexer.token == T::TClass || opts.ts_decorators.is_some())
                     && name == b"abstract"
@@ -1349,7 +1346,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     p.lexer.expect_or_insert_semicolon()?;
 
-                    if Self::IS_TYPESCRIPT_ENABLED {
+                    if p.options.ts {
                         // export {type Foo} from 'bar';
                         // ->
                         // nothing
@@ -1409,7 +1406,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 p.lexer.expect_or_insert_semicolon()?;
 
-                if Self::IS_TYPESCRIPT_ENABLED {
+                if p.options.ts {
                     // export {type Foo};
                     // ->
                     // nothing
@@ -1433,7 +1430,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // "export = value;"
 
                 p.esm_export_keyword = previous_export_keyword; // This wasn't an ESM export statement after all
-                if Self::IS_TYPESCRIPT_ENABLED {
+                if p.options.ts {
                     p.lexer.next()?;
                     let value = p.parse_expr(Level::Lowest)?;
                     p.lexer.expect_or_insert_semicolon()?;
@@ -1522,7 +1519,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return Err(crate::Error::SyntaxError);
                 }
                 let import_clause = p.parse_import_clause()?;
-                if Self::IS_TYPESCRIPT_ENABLED {
+                if p.options.ts {
                     if import_clause.had_type_only_imports && import_clause.items.is_empty() {
                         p.lexer.expect_contextual_keyword(b"from")?;
                         let _ = p.parse_path()?;
@@ -1649,7 +1646,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ));
                 }
 
-                if Self::IS_TYPESCRIPT_ENABLED {
+                if p.options.ts {
                     // Skip over type-only imports
                     if default_name == b"type" {
                         match p.lexer.token {
@@ -1873,7 +1870,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return Self::parse_labeled_stmt(p, opts, loc, expr.loc, ident.ref_);
                 }
 
-                if Self::IS_TYPESCRIPT_ENABLED {
+                if p.options.ts {
                     if let Some(ts_stmt) = js_lexer::TypescriptStmtKeyword::from_bytes(name) {
                         // Hand the cold TS-keyword statement forms (`type`/`interface`/`namespace`/
                         // `module`/`abstract`/`global`/`declare`) to an out-of-line helper so the
@@ -1910,6 +1907,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loc: bun_ast::Loc,
         ts_stmt: js_lexer::TypescriptStmtKeyword,
     ) -> Result<Option<Stmt>> {
+        typescript_only!(Self::parse_stmt_fallthrough_ts_keyword);
         match ts_stmt {
             js_lexer::TypescriptStmtKeyword::TsStmtType => {
                 if p.lexer.token == T::TIdentifier && !p.lexer.has_newline_before {

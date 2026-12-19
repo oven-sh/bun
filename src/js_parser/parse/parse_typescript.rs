@@ -7,6 +7,7 @@ use crate::p::P;
 use crate::parser::{
     Export, FnOrArrowDataParse, ParseStatementOptions, Ref, StatementScope, TypeArgumentsIn,
 };
+use crate::typescript::typescript_only;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::EFlags;
 use bun_ast::flags;
@@ -33,12 +34,12 @@ fn clone_ts_member_data(d: &TSNamespaceMemberData) -> TSNamespaceMemberData {
     }
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn parse_type_script_decorators(
         &mut self,
     ) -> Result<&'a mut [ExprNodeIndex], Error> {
         let p = self;
-        if !Self::IS_TYPESCRIPT_ENABLED && !p.options.features.standard_decorators {
+        if !p.options.ts && !p.options.features.standard_decorators {
             return Ok(&mut []);
         }
 
@@ -114,7 +115,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if p.lexer.has_newline_before {
                         break;
                     }
-                    if !Self::IS_TYPESCRIPT_ENABLED {
+                    if !p.options.ts {
                         p.lexer.unexpected()?;
                         return Err(crate::Error::SyntaxError);
                     }
@@ -195,9 +196,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 _ => {
                     // "@x<y>" / "@x.y<z>"
-                    if Self::IS_TYPESCRIPT_ENABLED
+                    let less_than = p.lexer.loc();
+                    if p.options.ts
                         && p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?
                     {
+                        p.lexer.record_type_arguments(less_than);
                         continue;
                     }
                     break;
@@ -213,6 +216,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loc: bun_ast::Loc,
         opts: &mut ParseStatementOptions,
     ) -> Result<Stmt, Error> {
+        typescript_only!(Self::parse_type_script_namespace_stmt);
         let p = self;
         // "namespace foo {}";
         let name_loc = p.lexer.loc();
@@ -484,6 +488,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         default_name_loc: bun_ast::Loc,
         default_name: &'a [u8],
     ) -> Result<Stmt, Error> {
+        typescript_only!(Self::parse_type_script_import_equals_stmt);
         let p = self;
         p.lexer.expect(T::TEquals)?;
 
@@ -576,6 +581,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loc: bun_ast::Loc,
         opts: &mut ParseStatementOptions,
     ) -> Result<Stmt, Error> {
+        typescript_only!(Self::parse_typescript_enum_stmt);
         let p = self;
         p.lexer.expect(T::TEnum)?;
         let name_loc = p.lexer.loc();

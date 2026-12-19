@@ -464,6 +464,9 @@ pub struct Resolver<'a> {
     /// When this is null, it is as if it is set to `&.{ path.dirname(referrer) }`.
     pub custom_dir_paths: Option<&'a [bun_core::String]>,
 
+    /// What the last call of `Module._initPaths()` took from `NODE_PATH`. The virtual machine of this resolver owns it.
+    pub commonjs_global_folders: Option<bun_ptr::BackRef<bun_ptr::JsCell<Box<[Box<[u8]>]>>>>,
+
     /// The importer is a file that the executable loaded from disk, so files on disk take precedence over compiled ones.
     pub resolves_for_code_from_disk: bool,
 
@@ -587,6 +590,7 @@ impl<'a> Resolver<'a> {
             // Transient per-resolve scratch (only set for `require(..., {paths})`);
             // never carried across worker init.
             custom_dir_paths: None,
+            commonjs_global_folders: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
@@ -786,6 +790,7 @@ impl<'a> Resolver<'a> {
             outfile_of_build: None,
             prefer_module_field: true,
             custom_dir_paths: None,
+            commonjs_global_folders: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
@@ -1105,6 +1110,31 @@ impl<'a> Resolver<'a> {
     pub fn looks_in_executable_alone(&self, source_dir: &[u8], import_path: &[u8]) -> bool {
         self.custom_dir_paths.is_none()
             && self.looks_in_executable_alone_from(source_dir, import_path)
+    }
+
+    /// For a package that was not found: whether an executable would have to read package.json files to find it, and was not built for that.
+    /// The package is on disk then, or an `#import` asks for its own package.json.
+    pub fn needs_package_json(&self, source_dir: &[u8], specifier: &[u8]) -> bool {
+        if self.opts.load_package_json || strings::contains_char(specifier, 0) {
+            return false;
+        }
+        let is_embedded =
+            ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir);
+        if specifier.starts_with(b"#") {
+            return !is_embedded;
+        }
+        let name = match crate::package_json::Package::parse_name(specifier) {
+            Some(name) if !name.is_empty() && is_package_path(specifier) => name,
+            _ => return false,
+        };
+        let folder = match is_embedded {
+            true => Fs::FileSystem::get().top_level_dir(),
+            false => source_dir,
+        };
+        bun_paths::ancestors(bun_paths::without_trailing_sep(folder)).any(|folder| {
+            let parts = [folder, b"node_modules", name, b"package.json"];
+            bun_sys::exists(bun_paths::Path::resolve(&parts).as_bytes())
+        })
     }
 
     /// The same for one folder, be it the importer's or one that `require.resolve(name, { paths })` was given.
@@ -2702,7 +2732,12 @@ impl<'a> Resolver<'a> {
             return false;
         }
         if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
-            return self.bust_dir_cache_for_new_node_modules(import_source_file);
+            let source_dir = bun_paths::dirname_or_root(import_source_file);
+            let mut busted = self.bust_dir_cache_for_new_node_modules(import_source_file);
+            for target in self.tsconfig_targets(source_dir, specifier, kind) {
+                busted |= self.bust_dir_cache_of_new_file(source_dir, &target);
+            }
+            return busted;
         }
         let specifier = path_of_specifier(specifier, kind);
         let joined = bun_paths::Path::resolve(&[import_source_file, b"..", &specifier]);
@@ -2937,9 +2972,14 @@ impl<'a> Resolver<'a> {
             .env_loader()
             .and_then(|env| env.get(b"NODE_PATH"))
             .unwrap_or(b"");
-        if !node_path.is_empty() {
+        let given = (this.commonjs_global_folders).filter(|_| kind.is_common_js());
+        let given: &[Box<[u8]>] = given.as_ref().map_or(&[], |it| &it.get().get()[..]);
+        if !node_path.is_empty() || !given.is_empty() {
             let delim = if cfg!(windows) { b';' } else { b':' };
-            for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
+            // A module that came from a folder of the start is still found when it is required again.
+            let of_start = (node_path.split(|&b| b == delim))
+                .filter(|s| !s.is_empty() && !given.iter().any(|it| **it == **s));
+            for path in given.iter().map(|it| &**it).chain(of_start) {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
                 // The cache would go on missing a scope that the running program installs.
@@ -4418,8 +4458,6 @@ impl<'a> Resolver<'a> {
         unreachable!()
     }
 
-    // This closely follows the behavior of "tryLoadModuleUsingPaths()" in the
-    // official TypeScript compiler
     pub(crate) fn match_tsconfig_paths(
         &mut self,
         tsconfig: &TSConfigJSON,
@@ -4428,6 +4466,27 @@ impl<'a> Resolver<'a> {
         as_written: bool,
         out: &mut MatchResult,
     ) -> MatchStatus {
+        let mut load = |this: &mut Self, target: &[u8]| {
+            this.load_as_file_or_directory(target, kind, out)
+                .is_success()
+        };
+        if self.find_tsconfig_paths_target(tsconfig, path, as_written, &mut load) {
+            MatchStatus::Success
+        } else {
+            MatchStatus::NotFound
+        }
+    }
+
+    /// Calls `accepts` with each target that `paths` has for `path`, until it returns true.
+    // This closely follows the behavior of "tryLoadModuleUsingPaths()" in the
+    // official TypeScript compiler
+    fn find_tsconfig_paths_target(
+        &mut self,
+        tsconfig: &TSConfigJSON,
+        path: &[u8],
+        as_written: bool,
+        accepts: &mut dyn FnMut(&mut Self, &[u8]) -> bool,
+    ) -> bool {
         if let Some(debug) = self.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(
                 "Matching \"{}\" against \"paths\" in \"{}\"",
@@ -4471,11 +4530,8 @@ impl<'a> Resolver<'a> {
                             }
                         }
 
-                        if self
-                            .load_as_file_or_directory(absolute_original_path, kind, out)
-                            .is_success()
-                        {
-                            return MatchStatus::Success;
+                        if accepts(self, absolute_original_path) {
+                            return true;
                         }
                     }
                 }
@@ -4541,16 +4597,46 @@ impl<'a> Resolver<'a> {
                     continue;
                 };
 
-                if self
-                    .load_as_file_or_directory(absolute_original_path, kind, out)
-                    .is_success()
-                {
-                    return MatchStatus::Success;
+                if accepts(self, absolute_original_path) {
+                    return true;
                 }
             }
         }
 
-        MatchStatus::NotFound
+        false
+    }
+
+    /// Where the tsconfig.json around `source_dir` has the file or folder of `specifier`, without a separator at the end.
+    pub fn tsconfig_targets(
+        &mut self,
+        source_dir: &[u8],
+        specifier: &[u8],
+        kind: ast::ImportKind,
+    ) -> Vec<Box<[u8]>> {
+        let mut targets: Vec<Box<[u8]>> = Vec::new();
+        if !is_package_path(specifier) || !bun_paths::is_absolute(source_dir) {
+            return targets;
+        }
+        let Some(dir_info) = self.dir_info_cached(source_dir).ok().flatten() else {
+            return targets;
+        };
+        let as_written = kind.is_entry_point();
+        for dir in [self.real_dir_of_preserved_link(dir_info), Some(dir_info)] {
+            let Some(tsconfig) = dir.and_then(|dir| self.enclosing_tsconfig_json(dir)) else {
+                continue;
+            };
+            let mut add = |_: &mut Self, target: &[u8]| {
+                targets.push(bun_paths::without_trailing_sep(target).into());
+                false
+            };
+            self.find_tsconfig_paths_target(&tsconfig, specifier, as_written, &mut add);
+            if tsconfig.has_base_url() {
+                let specifier = path_for_tsconfig(specifier, as_written);
+                let target = bun_paths::Path::resolve(&[&tsconfig.base_url, &specifier]);
+                targets.push(bun_paths::without_trailing_sep(&target).into());
+            }
+        }
+        targets
     }
 
     /// A `paths` substitution written as a declaration file exists for type checking

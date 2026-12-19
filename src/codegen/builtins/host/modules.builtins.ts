@@ -405,8 +405,17 @@ export default b.declarations(
   b.static("node:module.runMain", b.property(b.any)),
   b.static("node:module._cache", b.property(moduleCache)),
   b.static("node:module._extensions", b.property(moduleExtensions)),
-  // It returns undefined and converts nothing.
-  b.static("node:module._load", { ...loadsModule, readsStateBeforeConversions: true }),
+  b.static("node:module._load", {
+    args: { specifier: b.any, parent: b.any.optional, isMain: b.bool.loose.optional },
+    returns: b.any,
+    capability: "js",
+    throws: true,
+    uses: {
+      specifier: [b.retained, b.loadedAsModule],
+      parent: [b.retained, b.runs("ToPrimitive", b.named("filename"))],
+    },
+    implementation: b.generic,
+  }),
   // nodeModuleWrapper in NodeModuleModule.cpp keeps nothing: every read calls getWrapperArrayProxy, which makes a proxy of a new array.
   b.static("node:module.wrapper", {
     getter: b.object,

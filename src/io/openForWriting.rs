@@ -12,6 +12,11 @@ pub trait OpenForWritingInput {
         is_nonblocking: &mut bool,
         openat: &dyn Fn(Fd, &ZStr, i32, Mode) -> bun_sys::Result<Fd>,
     ) -> bun_sys::Result<Fd>;
+
+    /// What is duplicated instead of opened.
+    fn original(&self) -> Option<Fd> {
+        None
+    }
 }
 
 impl OpenForWritingInput for crate::PathOrFileDescriptor<'_> {
@@ -30,6 +35,13 @@ impl OpenForWritingInput for crate::PathOrFileDescriptor<'_> {
                 bun_sys::openat_a(dir, path, input_flags, mode)
             }
             Fd(fd_) => bun_sys::dup(*fd_),
+        }
+    }
+
+    fn original(&self) -> Option<Fd> {
+        match self {
+            crate::PathOrFileDescriptor::Path(_) => None,
+            crate::PathOrFileDescriptor::Fd(fd) => Some(*fd),
         }
     }
 }
@@ -135,7 +147,8 @@ where
             is_nonblocking = (flags as i32 & bun_sys::O::NONBLOCK) != 0;
 
             if !is_nonblocking {
-                if bun_sys::set_nonblocking(fd).is_ok() {
+                let original = input_path.original().unwrap_or(fd);
+                if bun_sys::set_duplicate_nonblocking(original, fd).is_ok() {
                     is_nonblocking = true;
                 }
             }

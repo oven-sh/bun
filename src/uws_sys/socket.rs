@@ -318,6 +318,12 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         matches!(self.socket, InternalSocket::Connected(s) if s.close_would_drop_output())
     }
 
+    /// Whether the peer has not acknowledged all that `send()` has taken. Only for Windows, where `send()` takes any number of bytes at once.
+    #[cfg(windows)]
+    pub fn has_undelivered_output(&self) -> bool {
+        matches!(self.socket, InternalSocket::Connected(s) if s.has_undelivered_output())
+    }
+
     /// What the read side holds right now, without waiting for the loop to
     /// poll. Transports the loop does not `recv()` report nothing queued.
     pub fn queued_input(&self) -> QueuedInput {

@@ -37,7 +37,7 @@ pub(crate) enum MockHoistOrder {
     InPlace,
 }
 
-impl<'a, const TS: bool> P<'a, '_, TS> {
+impl<'a> P<'a, '_> {
     /// Picks the transpiler cache key, so `bun test` and `bun run` have to compute the same answer.
     pub(crate) fn uses_test_api(&self) -> bool {
         self.has_hoisted_mock_stmt

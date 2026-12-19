@@ -120,6 +120,50 @@ fn cwd_or_exit(buf: &mut bun_paths::PathBuffer) -> &[u8] {
 pub(crate) struct PackageManagerCommand;
 
 impl PackageManagerCommand {
+    /// `bun-node-<commit>` or `bun-node-debug`, where `bun run` makes the `node.exe` that scripts find.
+    #[cfg(windows)]
+    fn is_node_folder_of_other_version(name: &[u8]) -> bool {
+        let is_of_bun = (name.strip_prefix(b"bun-node-")).is_some_and(|version| {
+            version == b"debug" || (version.len() >= 7 && version.iter().all(u8::is_ascii_hexdigit))
+        });
+        is_of_bun && name != bun_install::RunCommand::WINDOWS_TEMP_DIR_NAME.as_bytes()
+    }
+
+    /// Deletes what `bun run` made in `folder`, and then the folder if nothing else is in it. A program that runs stays.
+    /// Returns whether there was something to delete.
+    #[cfg(windows)]
+    fn delete_node_alias(parent: &Dir, folder: &[u8], dry_run: bool) -> bool {
+        let options = bun_sys::OpenDirOptions {
+            iterate: true,
+            no_follow: true,
+        };
+        let Ok(dir) = parent.open_dir(folder, options) else {
+            return false;
+        };
+        let is_of_bun = |name: &[u8]| {
+            matches!(name, b"node.exe" | b"bun.exe")
+                || (name.strip_suffix(b".tmp"))
+                    .is_some_and(|stem| stem.iter().all(u8::is_ascii_hexdigit))
+        };
+        let mut files = Vec::new();
+        let mut entries = bun_sys::iterate_dir(dir.fd());
+        while let Ok(Some(entry)) = entries.next() {
+            let name = entry.name.slice_u8();
+            if entry.kind() == bun_sys::EntryKind::File && is_of_bun(name) {
+                files.push(Path::from(name));
+            }
+        }
+        if files.is_empty() || dry_run {
+            return !files.is_empty();
+        }
+        for file in &files {
+            let _ = dir.delete_file_z(file);
+        }
+        drop(dir);
+        let _ = bun_sys::rmdirat(parent.fd(), &Path::from(folder));
+        true
+    }
+
     pub(crate) fn handle_load_lockfile_errors_for(
         load_lockfile: &LoadResult,
         log_level: LogLevel,
@@ -567,6 +611,18 @@ impl PackageManagerCommand {
                             }
                         };
                         let name = entry.name.slice_u8();
+                        #[cfg(windows)]
+                        if entry.kind() == bun_sys::EntryKind::Directory
+                            && Self::is_node_folder_of_other_version(name)
+                        {
+                            if Self::delete_node_alias(&tmp_dir, name, dry_run) && dry_run {
+                                bun_core::prettyln!(
+                                    "<r><d>dry run:<r> would delete {}",
+                                    bun_fmt::escape_control_chars(&Path::from_parts(&[tmp, name])),
+                                );
+                            }
+                            continue;
+                        }
                         let is_bunx_root = name == bunx_root_name.as_slice();
                         if is_bunx_root || name.starts_with(prefix.as_slice()) {
                             let packages = if is_bunx_root {

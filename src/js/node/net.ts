@@ -865,6 +865,12 @@ function finishSocketEnd(self) {
   // destroy() isn't an EOF from the peer, so it emits 'close' without 'end'.
   if (self[kended] || self.destroyed) return;
   self[kended] = true;
+  if (process.platform === "win32") {
+    const hasUndeliveredOutput = $bindgen("socket_body.bind.ts", "hasUndeliveredOutput");
+    // Windows only, where send() takes a write of any size and it counts as done: whether the peer hadn't acknowledged all of it when its end came.
+    // kHungUp holds that until the handle closes.
+    self[kHungUp] = hasUndeliveredOutput(self._handle);
+  }
   if (!self.allowHalfOpen) self.write = writeAfterFIN;
   self.push(null);
   Duplex.prototype.read.$call(self, 0);
@@ -939,11 +945,16 @@ function isResetBehindEnd(self) {
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
+  const hadUndeliveredAtEnd = self[kHungUp];
   self[kHungUp] = self[kended];
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
-  if (err && isResetBehindEnd(self)) return void onWriteComplete(self, handle, err.errno);
+  if (err && isResetBehindEnd(self)) {
+    if (hadUndeliveredAtEnd && !self[kWriteReq]) self.destroy(new ErrnoException(err.errno, "write"));
+    else onWriteComplete(self, handle, err.errno);
+    return;
+  }
   onReadEnd(self, err);
   self[kHandleClosed]?.();
   // Node destroys the socket with this error. Where it isn't reported, a half-open socket ends its writable side at 'end' like any other.

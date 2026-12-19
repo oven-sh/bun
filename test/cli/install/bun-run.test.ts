@@ -1,6 +1,17 @@
 import { $ } from "bun";
 import { describe, expect, it } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, statSync } from "fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "fs";
 import {
   bunEnv as bunEnv_,
   bunExe,
@@ -12,7 +23,7 @@ import {
   tempDir,
   tempDirWithFiles,
 } from "harness";
-import { basename, dirname, join } from "path";
+import { basename, delimiter, dirname, join } from "path";
 
 const bunEnv: typeof bunEnv_ = {
   ...bunEnv_,
@@ -1523,6 +1534,32 @@ describe.concurrent("bun run", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: ["ok"], stderr: "$ node watch.js\n", exitCode: 0 });
   });
 
+  it("scripts find node in PATH and in NODE where bun stands in for it", async () => {
+    using dir = tempDir("bun-run-stands-in-for-node", {
+      "package.json": JSON.stringify({
+        name: "stands-in",
+        scripts: { go: `node a.js && "$NODE" a.js && "$npm_node_execpath" a.js` },
+      }),
+      "a.js": `console.log(typeof Bun);`,
+    });
+    const env = Object.fromEntries(
+      Object.entries(bunEnv).filter(([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH"].includes(k.toUpperCase())),
+    );
+    env.PATH = (process.env.PATH ?? "")
+      .split(delimiter)
+      .filter(p => p && !["node", "node.exe", "node.cmd"].some(name => existsSync(join(p, name))))
+      .join(delimiter);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "--silent", "go"],
+      cwd: String(dir),
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\nobject\nobject\n", stderr: "", exitCode: 0 });
+  });
+
   // https://github.com/oven-sh/bun/issues/44033
   // Without a node in PATH, scripts get a `node.exe` that is a hard link to bun. A hard link cannot
   // cross volumes, so with %TEMP% on another drive it goes beside bun.exe.
@@ -1636,9 +1673,8 @@ describe.concurrent("bun run", () => {
           .sort()
           .map(name => [name, statSync(join(folder, name), { bigint: true }).ino]);
       const made = files();
-      expect(made.map(([name]) => name)).toEqual(["bun.exe", "node.exe"]);
-      // The two are one file, and the next run uses it again.
-      expect(made[0][1]).toBe(made[1][1]);
+      // Only node is a copy. The next run uses it again.
+      expect(made.map(([name]) => name)).toEqual(["node.exe"]);
       expect(await run(temp, "--bun")).toEqual(found);
       expect(files()).toEqual(made);
 
@@ -1649,12 +1685,65 @@ describe.concurrent("bun run", () => {
     60_000, // diskpart creates, formats and mounts a volume
   );
 
+  it.if(isWindows)("scripts of two installs of one version find node at the same time", async () => {
+    using dir = tempDir("bun-run-two-installs", {
+      "package.json": JSON.stringify({ name: "two", scripts: { v: `node -e "console.log(process.execPath)"` } }),
+      "a/.keep": "",
+      "b/.keep": "",
+      "rebuilt/.keep": "",
+      "temp/.keep": "",
+    });
+    const installs = ["a", "b"].map(folder => join(String(dir), folder, "bun.exe"));
+    for (const [index, install] of installs.entries()) {
+      copyFileSync(bunExe(), install);
+      utimesSync(install, 1_700_000_000 + index, 1_700_000_000 + index);
+    }
+    const temp = join(String(dir), "temp");
+    const env = Object.fromEntries(
+      Object.entries(bunEnv).filter(
+        ([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH", "TMPDIR", "TEMP", "TMP"].includes(k.toUpperCase()),
+      ),
+    );
+    env.TEMP = env.TMP = temp;
+    env.PATH = (process.env.PATH ?? "")
+      .split(";")
+      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
+      .join(";");
+    const run = async (bun: string) => {
+      await using proc = Bun.spawn({ cmd: [bun, "run", "v"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { folder: dirname(dirname(stdout.trim())).toLowerCase(), stderr, exitCode };
+    };
+    const found = { folder: temp.toLowerCase(), stderr: '$ node -e "console.log(process.execPath)"\n', exitCode: 0 };
+    const idOf = (file: string) => statSync(file, { bigint: true }).ino;
+    expect(await run(installs[0])).toEqual(found);
+    const [folder] = readdirSync(temp).filter(name => name.startsWith("bun-node"));
+    const node = join(temp, folder, "node.exe");
+    for (let round = 0; round < 5; round++) {
+      expect(await Promise.all([...installs, ...installs, ...installs].map(run))).toEqual(Array(6).fill(found));
+      // Both are the same build, so one `node.exe` is for both.
+      expect(idOf(node)).toBe(idOf(installs[0]));
+    }
+
+    // Another build has another time in its headers, and gets a `node.exe` of its own.
+    const bytes = readFileSync(bunExe());
+    const timeOfLink = bytes.readUInt32LE(0x3c) + 8;
+    bytes.writeUInt32LE((bytes.readUInt32LE(timeOfLink) ^ 1) >>> 0, timeOfLink);
+    const rebuilt = join(String(dir), "rebuilt", "bun.exe");
+    writeFileSync(rebuilt, bytes);
+    expect(await run(rebuilt)).toEqual(found);
+    expect(idOf(node)).toBe(idOf(rebuilt));
+  });
+
   // So it is for an account that isn't an administrator's if bun.exe is in Program Files. Windows refuses a hard link to such a file.
-  it.if(isWindows)("scripts find node if bun.exe can't be written to", async () => {
+  it.if(isWindows)("scripts find node if bun.exe can't be written to, and bun stays the one in PATH", async () => {
     using dir = tempDir("bun-run-node-read-only", {
       "package.json": JSON.stringify({
         name: "read-only",
-        scripts: { v: `node -e "console.log(process.execPath)"` },
+        scripts: {
+          v: `node -e "console.log(process.execPath)"`,
+          b: `bun -e "console.log(process.execPath)"`,
+        },
       }),
       "bin/.keep": "",
       "temp/.keep": "",
@@ -1671,18 +1760,33 @@ describe.concurrent("bun run", () => {
       ),
     );
     env.TEMP = env.TMP = temp;
-    env.PATH = (process.env.PATH ?? "")
+    const withoutNode = (process.env.PATH ?? "")
       .split(";")
-      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
-      .join(";");
+      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")));
+    env.PATH = [dirname(bun), ...withoutNode].join(";");
+    const run = async (script: "v" | "b") => {
+      await using proc = Bun.spawn({
+        cmd: [bun, "run", script],
+        cwd: String(dir),
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const command = script === "v" ? "node" : "bun";
+      expect({ stderr, exitCode }).toEqual({
+        stderr: `$ ${command} -e "console.log(process.execPath)"\n`,
+        exitCode: 0,
+      });
+      return stdout.trim();
+    };
     const files = new Set<string>();
     for (let start = 0; start < 2; start++) {
-      await using proc = Bun.spawn({ cmd: [bun, "run", "v"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: '$ node -e "console.log(process.execPath)"\n', exitCode: 0 });
-      const node = stdout.trim();
+      const node = await run("v");
       expect(dirname(dirname(node)).toLowerCase()).toBe(temp.toLowerCase());
       files.add(`${node} ${statSync(node, { bigint: true }).ino}`);
+      expect(readdirSync(dirname(node))).toEqual(["node.exe"]);
+      expect((await run("b")).toLowerCase()).toBe(bun.toLowerCase());
     }
     // One copy is enough for both.
     expect(files.size).toBe(1);
@@ -1757,7 +1861,7 @@ describe.concurrent("bun run", () => {
       "package.json": JSON.stringify({
         name: "shim-uid",
         scripts: {
-          go: `node -e 'console.log(process.env.PATH.split(":").find(e => /bun-node/.test(e))); console.log(typeof Bun);'`,
+          go: `node -e 'console.log(process.env.PATH.split(":").find(e => /bun-node/.test(e))); console.log(typeof Bun);' && "$NODE" -e 'console.log(typeof Bun)' && "$npm_node_execpath" -e 'console.log(typeof Bun)'`,
         },
       }),
     });
@@ -1771,12 +1875,12 @@ describe.concurrent("bun run", () => {
     });
 
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    const [shimDir, bunType] = stdout.trim().split("\n");
+    const [shimDir, ...bunTypes] = stdout.trim().split("\n");
 
     expect(stderr).not.toContain("error");
-    expect({ shimDir, bunType, exitCode }).toEqual({
+    expect({ shimDir, bunTypes, exitCode }).toEqual({
       shimDir: expect.stringMatching(new RegExp(`/bun-node-${process.getuid!()}(-|$)`)),
-      bunType: "object",
+      bunTypes: ["object", "object", "object"],
       exitCode: 0,
     });
   });

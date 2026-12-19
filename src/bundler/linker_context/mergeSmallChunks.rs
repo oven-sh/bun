@@ -1000,6 +1000,7 @@ pub(crate) fn merge_small_chunks(
     // "exports-only"`). Chunks loaded together with it still fold into each
     // other. `--compile` leaves the chunks of user entry points alone too.
     let export_aliases = this.graph.meta.items_sorted_and_filtered_export_aliases();
+    let runtime_aliases = this.graph.meta.items_runtime_export_aliases();
     let loaders = this.parse_graph().input_files.items_loader();
     // The host can load such a file as `entry.js?v=1`; an `import "./entry.js"` in a chunk would then run it a second time.
     let host_names_url = |source_index: usize| {
@@ -1012,6 +1013,7 @@ pub(crate) fn merge_small_chunks(
             || flags[source_index].wrap == WrapKind::Cjs
             || flags[source_index].needs_synthetic_default_export
             || !export_aliases[source_index].is_empty()
+            || !runtime_aliases[source_index].is_empty()
     };
     let group_of_file: &mut [usize] = temp.alloc_slice_fill_copy(files_len, usize::MAX);
     let mut inits: Vec<u32> = Vec::new();

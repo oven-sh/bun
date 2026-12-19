@@ -759,7 +759,7 @@ macro_rules! impl_into_expr_data_boxed {
     ($($ty:ident => $variant:ident),* $(,)?) => {
         $(
             impl IntoExprData for E::$ty {
-                #[inline]
+                #[inline(always)]
                 fn into_data_store(self) -> Data {
                     Data::$variant(data::Store::append(self))
                 }

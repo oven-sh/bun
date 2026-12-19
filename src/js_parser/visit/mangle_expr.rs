@@ -8,7 +8,7 @@ use bun_ast::simplify::{HelperContext as _, inline_spreads_in_arguments, mangle_
 use bun_ast::{E, Expr, ExprData, G, Loc, flags};
 use bun_core::strings;
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// "null?.a" => "void 0". The rest of the chain then has "void 0" for a target, and goes the same way.
     #[inline(never)]
     pub(crate) fn fold_optional_chain(&mut self, target: Expr) -> Option<Expr> {
@@ -246,7 +246,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn mangle_class(&self, class: &mut G::Class) {
         // Lowering hands the keys to the decorators, and assigns fields only if no key is computed
         if class.decorators != G::ClassDecorators::None
-            || (TYPESCRIPT && !self.options.use_define_for_class_fields)
+            || (self.options.ts && !self.options.use_define_for_class_fields)
         {
             return;
         }

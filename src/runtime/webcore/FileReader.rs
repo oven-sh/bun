@@ -150,7 +150,7 @@ impl Lazy {
             PathOrFileDescriptor::Path(path) => {
                 match sys::File::open(
                     path.slice_z(&mut bun_paths::Path::new()),
-                    sys::O::RDONLY | sys::O::NONBLOCK | sys::O::CLOEXEC,
+                    sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY | sys::O::CLOEXEC,
                     0,
                 ) {
                     Ok(opened) => {
@@ -471,6 +471,14 @@ impl FileReader {
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
+        }
+    }
+
+    /// Of the file that is read, or will be opened. `None` once it has been closed.
+    pub(crate) fn stat_file(&self) -> Option<sys::Stat> {
+        match self.lazy.get() {
+            Lazy::Blob(store) => blob::stat_file(store.data.as_file()).ok(),
+            Lazy::None => self.reader.stat(),
         }
     }
 

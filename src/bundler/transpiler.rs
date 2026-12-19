@@ -186,7 +186,7 @@ impl<'a> Transpiler<'a> {
                 && self.options.define.get(&key).is_none()
             {
                 let data = defines::string_constant(value, self.arena);
-                self.options.define.insert_in_specifiers(&key, data);
+                std::sync::Arc::make_mut(&mut self.options.define).insert_in_specifiers(&key, data);
             }
         }
     }
@@ -813,8 +813,8 @@ pub struct ParseOptions<'a, 'b> {
     pub dirname_fd: FD,
     pub file_descriptor: Option<FD>,
 
-    /// On exception, we might still want to watch the file.
-    pub opened_file: Option<&'b mut Option<bun_sys::File>>,
+    /// On exception, we might still want to watch the file. `Some(None)`: it was read, and is closed already.
+    pub opened_file: Option<&'b mut Option<Option<bun_sys::File>>>,
 
     pub path: bun_paths::fs::Path<'a>,
     pub loader: options::Loader,
@@ -1222,7 +1222,8 @@ impl<'a> Transpiler<'a> {
             if let Some(opened_file) = this_parse.opened_file
                 && let Some(bun_sys::MaybeOwnedFile::Owned(file)) = entry.file
             {
-                *opened_file = Some(file);
+                // Windows may refuse to put another file in the place of one that is open.
+                *opened_file = Some((!bun_watcher::WATCHES_BY_PATH).then_some(file));
             }
             bun_ast::Source {
                 path: bun_paths::fs::Path {
@@ -1301,6 +1302,7 @@ impl<'a> Transpiler<'a> {
                     resolve_dir: None,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
+                    replaces_require_of_bun_output: false,
                     framework: None,
                     repl_mode: self.options.repl_mode,
                     lower_toml_datetimes: false,

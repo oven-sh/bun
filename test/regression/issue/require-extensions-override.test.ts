@@ -249,13 +249,13 @@ test("Module._extensions override should handle cross-assignment correctly", asy
         process.exit(1);
       }
 
-      // And .ts files should reject TypeScript syntax
+      // And .ts files still do: as in Node.js, the loader of .js goes by the name of the file
       try {
-        require("./typescript-syntax.ts");
-        console.log("ERROR: .ts with JS loader should reject TypeScript");
-        process.exit(1);
+        const tsWithJS = require("./typescript-syntax.ts");
+        console.log("SUCCESS: .ts with JS loader accepts TypeScript:", tsWithJS.value);
       } catch (err) {
-        console.log("SUCCESS: .ts with JS loader correctly rejects TypeScript");
+        console.log("ERROR: .ts with JS loader failed:", err.message);
+        process.exit(1);
       }
     `,
     "typescript-syntax.js": `
@@ -280,7 +280,7 @@ test("Module._extensions override should handle cross-assignment correctly", asy
 
   expect(exitCode).toBe(0);
   expect(stdout).toContain("SUCCESS: .js with TS loader accepts TypeScript");
-  expect(stdout).toContain("SUCCESS: .ts with JS loader correctly rejects TypeScript");
+  expect(stdout).toContain("SUCCESS: .ts with JS loader accepts TypeScript: typescript");
 });
 
 test("Module._extensions override chain should preserve correct loader", async () => {

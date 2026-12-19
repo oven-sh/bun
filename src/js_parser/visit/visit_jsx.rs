@@ -27,7 +27,7 @@ fn only_spread_object(properties: &[G::Property]) -> Option<bun_ast::StoreRef<E:
     }
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     // PERF(port:frame): keep these large, infrequently-taken arms out of the
     // `visit_expr_as` dispatcher frame. Without `inline(never)` LLVM folds the
     // big match arms into the recursive dispatcher, inflating its stack frame to
@@ -63,7 +63,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     fn preserve_jsx_element(&mut self, e: &mut Expr, component: Option<&mut Expr>) {
         // Like tsc, keep the import of the factory for whatever compiles the element
-        if TYPESCRIPT && !self.options.bundle {
+        if self.options.ts && !self.options.bundle {
             self.jsx_classic_member_expression(e.loc, |jsx| &jsx.factory);
             self.jsx_classic_member_expression(e.loc, |jsx| &jsx.fragment);
         }

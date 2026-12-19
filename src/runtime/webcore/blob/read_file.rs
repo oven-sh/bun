@@ -155,7 +155,52 @@ impl ReadFile {
 
     /// The descriptor of stdin, for one, blocks in read().
     fn must_wait(&self, fd: Fd) -> bool {
-        self.could_block && bun_core::is_readable(fd) == bun_core::Pollable::NotReady
+        self.could_block && !bun_io::fd_wait::is_readable(fd)
+    }
+
+    #[inline]
+    fn reserve(&mut self, expected: usize) -> bun_sys::Result<()> {
+        // The extra bytes avoid a resize for a little trailing data.
+        (self.buffer.try_reserve_exact(expected.saturating_add(16)))
+            .map_err(|_| bun_sys::Error::from_code(bun_sys::E::ENOMEM, bun_sys::Tag::read))
+    }
+
+    /// Reads a slice of a regular file at its own offset: others of the same descriptor may be read at the same time. Not inlined, so that a
+    /// whole file pays nothing for it.
+    #[inline(never)]
+    fn read_slice(&mut self, fd: Fd, size: SizeType) -> Result<(), Box<SystemError>> {
+        let expected = size.saturating_sub(self.offset).min(self.max_length);
+        self.reserve(expected as usize)?;
+        loop {
+            let max = (self.max_length as usize).saturating_sub(self.buffer.len());
+            if max == 0 {
+                break;
+            }
+            if self.buffer.len() == self.buffer.capacity() {
+                self.buffer.reserve(64 * 1024);
+            }
+            let position = self.offset as i64 + self.buffer.len() as i64;
+            let read = |spare: BorrowedCursor<'_, u8>| {
+                crate::node::fs::pread_descriptor(fd, spare, position)
+            };
+            match append_with(&mut self.buffer, max, read) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    let mut err = Box::<SystemError>::from(err);
+                    err.path = path_for_error(&self.store.data.as_file().pathlike);
+                    return Err(err);
+                }
+            }
+        }
+        if self.store.data.as_file().pathlike.is_fd() {
+            // Where read() would have left the descriptor of the program.
+            let _ = bun_sys::set_file_offset(fd, self.offset + self.buffer.len() as u64);
+        }
+        if self.buffer.len() + 16_000 < self.buffer.capacity() {
+            self.buffer.shrink_to_fit();
+        }
+        Ok(())
     }
 
     /// One read of up to `max` bytes, appended to `buffer`.
@@ -190,6 +235,18 @@ impl ReadFile {
     }
 }
 
+/// When the other side of a terminal closes, read() fails with EIO on Linux: on one side from then on, on the other one for a moment,
+/// before it returns 0. A process in the background gets EIO too, from a terminal that is still there.
+#[cfg(not(windows))]
+fn is_end_of_terminal(fd: Fd, err: &bun_sys::Error) -> bool {
+    if err.get_errno() != bun_sys::E::EIO || bun_core::is_readable(fd) != bun_core::Pollable::Hup {
+        return false;
+    }
+    // ENOTTY: another device, such as one that was unplugged. EIO: a terminal that has no settings any more.
+    (bun_sys::posix::tcgetattr(fd.native()))
+        .map_or_else(|err| err.get_errno() == bun_sys::E::EIO, |_| true)
+}
+
 #[cfg(not(windows))]
 impl FdOp for ReadFile {
     const INTEREST: Interest = Interest::Readable;
@@ -218,6 +275,10 @@ impl FdOp for ReadFile {
         };
 
         if self.offset > 0 {
+            if !self.could_block {
+                self.read_slice(fd.get(), stat.st_size.max(0) as SizeType)?;
+                return Ok((fd, Step::Done));
+            }
             // A pipe cannot seek, and is read anyway.
             let _ = bun_sys::set_file_offset(fd.get(), self.offset);
         }
@@ -236,10 +297,7 @@ impl FdOp for ReadFile {
             return Ok((fd, Step::Wait));
         }
         if !self.could_block || expected > 0 {
-            // The extra bytes avoid a resize for a little trailing data.
-            self.buffer
-                .try_reserve_exact((expected as usize).saturating_add(16))
-                .map_err(|_| bun_sys::Error::from_code(bun_sys::E::ENOMEM, bun_sys::Tag::read))?;
+            self.reserve(expected as usize)?;
         }
         let step = self.step(fd.get(), false)?;
         Ok((fd, step))
@@ -257,6 +315,7 @@ impl FdOp for ReadFile {
             }
             match self.read_some(fd, max, &mut stack_buffer) {
                 Ok(0) => break,
+                Err(err) if is_end_of_terminal(fd, &err) => break,
                 // It may never end.
                 Ok(_) if self.could_block => return Ok(Step::Again),
                 Ok(_) => {}

@@ -374,16 +374,35 @@ pub(crate) fn load(
         return Err(crate::Error::InvalidLockfile);
     }
 
-    // `name_hash` is derived from `name`. Recompute it, as loading `bun.lock` does.
+    // The hashes are derived from the text. Recompute them, as loading `bun.lock` does.
     {
         let string_bytes = lockfile.buffers.string_bytes.as_slice();
         let package::PackageColumnsMut {
             name: names,
             name_hash: name_hashes,
+            resolution: package_resolutions,
+            dependencies,
+            resolutions,
             ..
         } = lockfile.packages.split_mut();
         for (name, name_hash) in names.iter().zip(name_hashes.iter_mut()) {
             *name_hash = semver::string::Builder::string_hash(name.slice(string_bytes));
+        }
+        for resolution in package_resolutions.iter_mut() {
+            if let Some(npm) = resolution.try_npm_mut() {
+                npm.version.tag.update_hashes(string_bytes);
+            }
+        }
+        // In `bun.lock`, only the first root entry has dependencies.
+        for ((resolution, dependencies), resolutions) in (package_resolutions.iter())
+            .zip(dependencies.iter_mut())
+            .zip(resolutions.iter_mut())
+            .skip(1)
+        {
+            if resolution.tag == ResolutionTag::Root {
+                *dependencies = Default::default();
+                *resolutions = Default::default();
+            }
         }
     }
 
@@ -610,7 +629,8 @@ pub(crate) fn load(
     Ok(res)
 }
 
-/// Everything after the load indexes with these unchecked. Not `String`s: `slice` checks them.
+/// Everything after the load indexes with these unchecked. Of the `String`s, only the parts of a package's folder name are checked.
+/// `slice` returns "" for any other that isn't in the buffer.
 fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
     let metas = lockfile.packages.items_meta();
     let dependencies_len = lockfile.buffers.dependencies.len();
@@ -637,6 +657,19 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
 
     (packages.items_resolution().first()).is_some_and(|root| root.tag == ResolutionTag::Root)
         && (packages.items_meta().iter_enumerated()).all(|(id, meta)| meta.id == id)
+        && (packages.items_name().iter().zip(packages.items_resolution())).all(
+            |(name, resolution)| {
+                let string_bytes = buffers.string_bytes.as_slice();
+                name.is_within(string_bytes)
+                    && match resolution.kind() {
+                        ResolutionKind::Npm(npm) => npm.version.tag.is_within(string_bytes),
+                        ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
+                            repo.resolved.is_within(string_bytes)
+                        }
+                        _ => true,
+                    }
+            },
+        )
         && (packages.items_dependencies().iter())
             .zip(packages.items_resolutions())
             .all(|(dependencies, resolutions)| {

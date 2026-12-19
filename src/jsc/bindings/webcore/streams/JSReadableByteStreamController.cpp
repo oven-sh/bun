@@ -674,8 +674,20 @@ void readableByteStreamControllerEnqueue(JSGlobalObject* globalObject, JSReadabl
         Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: chunk ArrayBuffer is zero-length or detached"_s);
         return;
     }
-    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferArrayBufferImpl(globalObject, *buffer);
-    RETURN_IF_EXCEPTION(scope, void());
+    RefPtr<JSC::ArrayBuffer> transferredBuffer;
+    if (!buffer->isDetachable() && !buffer->isShared() && !buffer->isWasmMemory()) [[unlikely]] {
+        // It is pinned and stays attached: see transferArrayBufferByCopying(). Only the bytes of the chunk are copied here,
+        // as it can be a small view of a large buffer.
+        transferredBuffer = JSC::ArrayBuffer::tryCreate(chunk->span());
+        if (!transferredBuffer) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return;
+        }
+        byteOffset = 0;
+    } else {
+        transferredBuffer = transferArrayBufferImpl(globalObject, *buffer);
+        RETURN_IF_EXCEPTION(scope, void());
+    }
     if (!controller->m_pendingPullIntos.isEmpty()) {
         JSPullIntoDescriptor* firstPendingPullInto = controller->m_pendingPullIntos.first().get();
         if (firstPendingPullInto->m_buffer->isDetached()) {

@@ -390,6 +390,17 @@ mod tests {
         }
     }
 
+    bun_alloc::bss_map_inner! { first_map : usize, 4, true }
+    bun_alloc::bss_map_inner! { second_map : usize, 4, true }
+
+    #[test]
+    fn each_map_has_its_own_hash_of_a_key() {
+        // SAFETY: no other code uses these singletons.
+        let [first, second] = [first_map(), second_map()].map(|map| unsafe { &mut *map });
+        assert_eq!(first.get_or_put(b"/a").hash, first.get_or_put(b"/a/").hash);
+        assert_ne!(first.get_or_put(b"/a").hash, second.get_or_put(b"/a").hash);
+    }
+
     bun_alloc::bss_map_inner! { overflowing_map : usize, 4, true }
 
     #[test]

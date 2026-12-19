@@ -65,7 +65,7 @@ impl<'a> Reassignments<'a> {
     }
 }
 
-impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+impl P<'_, '_> {
     #[inline]
     pub(crate) fn note_assignment_to(&mut self, target: &Expr) {
         match target.data {

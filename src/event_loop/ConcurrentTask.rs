@@ -149,7 +149,7 @@ const _: () = assert!(core::mem::size_of::<Task>() == 2 * core::mem::size_of::<u
 /// What outlived its context (a pool job, a queued task, a timer that was not swept) holds an id
 /// no live context has.
 #[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Default, Debug)]
 pub struct ContextId(u32);
 
 impl ContextId {

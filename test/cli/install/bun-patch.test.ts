@@ -1233,6 +1233,30 @@ describe.concurrent.each([
   });
 });
 
+// git on Windows needs an option to open such a file.
+test.concurrent("a package with a path of more than 260 characters", async () => {
+  const part = Buffer.alloc(100, "a").toString();
+  const long = `${part}/${part}/${part}.js`;
+  await using project = await installedProject(
+    { dependencies: { "pkg-to-patch": "file:./dep.tgz" } },
+    {
+      files: {
+        "dep.tgz": await packTarball({
+          "package.json": JSON.stringify({ name: "pkg-to-patch", version: "1.0.0" }),
+          [part]: { [part]: { [`${part}.js`]: "module.exports = 'original';\n" } },
+        }),
+      },
+    },
+  );
+  const { dir, env } = project;
+  await expectPrepared(dir, env, "pkg-to-patch", "pkg-to-patch", "node_modules/pkg-to-patch");
+  await Bun.write(join(dir, "node_modules", "pkg-to-patch", long), patched);
+  await bunOk(dir, env, "patch", "--commit", "node_modules/pkg-to-patch");
+
+  const [patch] = Object.values((await Bun.file(join(dir, "package.json")).json()).patchedDependencies) as string[];
+  expect(await Bun.file(join(dir, patch)).text()).toContain(`diff --git a/${long} b/${long}\n`);
+});
+
 // bundled-transitive@1.0.0 bundles no-deps@1.0.0 and has a regular dependency on one-dep@1.0.0. The
 // root alias takes the name `one-dep`, so the hoisted linker nests one-dep@1.0.0 next to the bundled copy.
 const bundledAndNested = { dependencies: { "bundled-transitive": "1.0.0", "one-dep": "npm:no-deps@2.0.0" } };
@@ -1412,8 +1436,8 @@ describe.concurrent("a package folder that can't be renamed", () => {
   );
 
   // Renaming a folder fails, except for folders inside one of Bun's temporary folders, which are new, like in the upper
-  // layer of overlayfs. locked.js can't be renamed or deleted, like a file that a Windows process has opened
-  // exclusively. With -DNO_D_TYPE, listing a folder that isn't new doesn't say which entries are folders, like on some
+  // layer of overlayfs. With -DSTUCK, renaming only fails for the folder with that name, like for a mount point.
+  // locked.js can't be renamed or deleted, like a file that a Windows process has opened exclusively. With -DNO_D_TYPE, listing a folder that isn't new doesn't say which entries are folders, like on some
   // FUSE and network file systems.
   const shimC = /* c */ `
 #define _GNU_SOURCE
@@ -1449,10 +1473,17 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     errno = EBUSY;
     return -1;
   }
+#ifdef STUCK
+  if (strcmp(oldpath, STUCK) == 0) {
+    errno = EBUSY;
+    return -1;
+  }
+#else
   if (!is_new(olddirfd, oldpath) && fstatat(olddirfd, oldpath, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode)) {
     errno = EXDEV;
     return -1;
   }
+#endif
   int (*real)(int, const char *, int, const char *) = dlsym(RTLD_NEXT, "renameat");
   return real(olddirfd, oldpath, newdirfd, newpath);
 }
@@ -1503,7 +1534,59 @@ long syscall(long number, ...) {
   }
 
   // bun-musl is statically linked, so LD_PRELOAD cannot intercept renameat.
-  describe.skipIf(!isLinux || isMusl || !cc).each(["hoisted", "isolated"] as const)("%s linker", linker => {
+  const canShim = isLinux && !isMusl && !!cc;
+
+  // The new files go into the old folder, which has the marker of the earlier patch. Root can rename the folder
+  // although node_modules is read-only.
+  test.skipIf(!isWindows && !canShim && process.getuid!() === 0)(
+    "bun install applies the patch that a project goes back to",
+    async () => {
+      const patchOf = (line: string) =>
+        `diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1 +1,2 @@\n // original\n+${line}\n`;
+      await using project = await installedProject(
+        {
+          dependencies: { "pkg-to-patch": "file:./dep.tgz" },
+          patchedDependencies: { "pkg-to-patch@./dep.tgz": "pkg.patch" },
+        },
+        {
+          files: {
+            "dep.tgz": await packTarball({
+              "package.json": JSON.stringify({ name: "pkg-to-patch", version: "1.0.0" }),
+              "index.js": "// original\n",
+              "readme.md": "readme\n",
+            }),
+            "pkg.patch": patchOf("// first"),
+          },
+        },
+      );
+      using shimDir = tempDir("bun-patch-shim", { "shim.c": shimC });
+      const { dir, env } = project;
+      const nodeModules = join(dir, "node_modules");
+      const folder = join(nodeModules, "pkg-to-patch");
+      const installed = async () => ({
+        index: await Bun.file(join(folder, "index.js")).text(),
+        markers: readdirSync(folder).filter(name => name.startsWith(".bun-tag-")).length,
+      });
+      expect(await installed()).toEqual({ index: "// original\n// first\n", markers: 1 });
+
+      await Bun.write(join(dir, "pkg.patch"), patchOf("// second"));
+      if (isWindows) {
+        const open = openSync(join(folder, "readme.md"), "r");
+        await runBun(dir, env, "install").finally(() => closeSync(open));
+      } else {
+        const shimmed = canShim ? await withShim(env, String(shimDir), '-DSTUCK="pkg-to-patch"') : env;
+        if (!canShim) chmodSync(nodeModules, 0o555);
+        await bunOk(dir, shimmed, "install").finally(() => chmodSync(nodeModules, 0o755));
+        expect(await installed()).toEqual({ index: "// original\n// second\n", markers: 1 });
+      }
+
+      await Bun.write(join(dir, "pkg.patch"), patchOf("// first"));
+      await bunOk(dir, env, "install");
+      expect(await installed()).toEqual({ index: "// original\n// first\n", markers: 1 });
+    },
+  );
+
+  describe.skipIf(!canShim).each(["hoisted", "isolated"] as const)("%s linker", linker => {
     test.each([
       ["", []],
       [", and a listing does not say what is a folder", ["-DNO_D_TYPE"]],

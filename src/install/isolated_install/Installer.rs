@@ -1636,18 +1636,17 @@ impl<'a> Installer<'a> {
                 }
             }
 
+            let dest = if uses_global_store || link_in_place {
+                self.real_store_path(entry_id, Which::Staging)
+            } else {
+                self.local_staging_path(entry_id, staging)
+            };
             let mut backend =
                 InstallMethod::from_u8(self.supported_backend.load(Ordering::Relaxed));
             let linked: sys::Result<()> = 'backend: loop {
-                // Rebuilt per iteration; this only re-runs once on an EXDEV/OPNOTSUPP retry.
-                let dest = if uses_global_store || link_in_place {
-                    self.real_store_path(entry_id, Which::Staging)
-                } else {
-                    self.local_staging_path(entry_id, staging)
-                };
-                let dest_subpath = match dest {
-                    Ok(dest) => OSPath::from(&dest),
-                    Err(err) => break 'backend Err(err),
+                let dest_subpath = match &dest {
+                    Ok(dest) => OSPath::from(dest),
+                    Err(err) => break 'backend Err(err.clone()),
                 };
                 match backend {
                     InstallMethod::Clonefile => {
@@ -1774,7 +1773,7 @@ impl<'a> Installer<'a> {
 
             if uses_global_store
                 || link_in_place
-                || self.commit_local_store_package(entry_id, staging)
+                || dest.is_ok_and(|staging| self.commit_local_store_package(entry_id, staging))
             {
                 return Ok(made_entry);
             }
@@ -2456,15 +2455,11 @@ impl<'a> Installer<'a> {
 
     /// Moves the package to its final path, which is what the next install checks before skipping
     /// it. Returns false if the caller should link in place instead.
-    fn commit_local_store_package(&self, entry_id: StoreEntryId, mode: Staging) -> bool {
-        let (Ok(staging), Ok(final_)) = (
-            self.local_staging_path(entry_id, mode),
-            self.store_path(entry_id),
-        ) else {
+    fn commit_local_store_package(&self, entry_id: StoreEntryId, staging: Path) -> bool {
+        let staging = sys::DeleteTreeOnDrop::new(Fd::cwd(), staging);
+        let Ok(final_) = self.store_path(entry_id) else {
             return false;
         };
-
-        let staging = sys::DeleteTreeOnDrop::new(Fd::cwd(), staging);
         if rename_staging_into_place(Fd::cwd(), &staging, &final_).is_ok() {
             staging.keep();
             return true;

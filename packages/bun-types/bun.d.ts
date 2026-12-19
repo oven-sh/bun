@@ -5606,7 +5606,7 @@ declare module "bun" {
    * const file = Bun.file(fd);
    * ```
    *
-   * @param fileDescriptor An open file descriptor
+   * @param fileDescriptor An open file descriptor. Bun doesn't close it: close it yourself when nothing uses the file anymore
    */
   function file(fileDescriptor: number, options?: BlobPropertyBag): BunFile;
 
@@ -11962,12 +11962,13 @@ declare module "bun" {
    * The structure of Bun's lockfile, `bun.lock`
    */
   type BunLockFile = {
-    lockfileVersion: 0 | 1 | 2;
+    /** Bun writes `3` if `overrides` has nested or version-scoped rules */
+    lockfileVersion: 0 | 1 | 2 | 3;
     workspaces: {
       [workspace: string]: BunLockFileWorkspacePackage;
     };
     /** @see https://bun.com/docs/install/overrides */
-    overrides?: Record<string, string>;
+    overrides?: Record<string, string | Record<string, string>>;
     /** @see https://bun.com/docs/install/patch */
     patchedDependencies?: Record<string, string>;
     /** @see https://bun.com/docs/install/lifecycle#trusteddependencies */

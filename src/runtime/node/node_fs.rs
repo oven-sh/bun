@@ -347,8 +347,8 @@ pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
 pub(crate) fn refuse_embedded_write(path: &[u8]) -> Option<sys::Error> {
     let truncates = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
     refuse_open_for_write(path, truncates).or_else(|| {
-        let is_refused = !has_folder_on_disk(path)
-            && (is_embedded_source_file(path) || is_embedded_folder(path));
+        let is_refused = (is_embedded_source_file(path) || is_embedded_folder(path))
+            && !has_folder_on_disk(path);
         is_refused.then(|| sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path))
     })
 }
@@ -384,6 +384,16 @@ pub(crate) fn read_descriptor(fd: FD, buffer: BorrowedCursor<'_, u8>) -> Maybe<u
     return bun_standalone_graph::read_descriptor(fd, || sys::read_buf(fd, buffer));
     #[cfg(windows)]
     sys::read_buf(fd, buffer)
+}
+
+/// As `pread()`, of what may be open of an embedded file.
+#[cfg(not(windows))]
+pub(crate) fn pread_descriptor(
+    fd: FD,
+    buffer: BorrowedCursor<'_, u8>,
+    position: i64,
+) -> Maybe<usize> {
+    bun_standalone_graph::read_descriptor(fd, || sys::pread_buf(fd, buffer, position))
 }
 
 /// In front of each call of `node:fs` and behind each that a thread of the pool has made.
@@ -2528,7 +2538,8 @@ mod _async_tasks {
     }
 } // mod _async_tasks
 pub(crate) use _async_tasks::{
-    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsReturn, ShellAsyncCpTask, async_,
+    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsCompletion, FsReturn,
+    ShellAsyncCpTask, async_,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -4638,7 +4649,6 @@ impl NodeFS {
                 broke = true;
                 break 'toplevel;
             }
-            *wrote += amt as u64;
             remain = remain.saturating_sub(amt as u64);
 
             let mut slice = read.filled();
@@ -4657,6 +4667,7 @@ impl NodeFS {
                     broke = true;
                     break 'toplevel;
                 }
+                *wrote += written as u64;
                 slice = &slice[written..];
             }
         }
@@ -4678,7 +4689,6 @@ impl NodeFS {
                 if amt == 0 {
                     break;
                 }
-                *wrote += amt as u64;
 
                 let mut slice = read.filled();
                 while !slice.is_empty() {
@@ -4692,6 +4702,7 @@ impl NodeFS {
                             });
                         }
                     };
+                    *wrote += written as u64;
                     slice = &slice[written..];
                     if written == 0 {
                         break 'outer;
@@ -4717,6 +4728,7 @@ impl NodeFS {
         stat_size: usize,
         wrote: &mut u64,
     ) -> Maybe<ret::CopyFile> {
+        let mut remain = stat_size;
         loop {
             let amt = match sys::sendfile(src_fd, dest_fd, i32::MAX as usize - 1) {
                 Err(_) => {
@@ -4727,7 +4739,9 @@ impl NodeFS {
                 Ok(amount) => amount,
             };
             *wrote += amt as u64;
-            if amt == 0 {
+            remain = remain.saturating_sub(amt);
+            // A size of 0 may be unknown, as in /proc.
+            if amt == 0 || (remain == 0 && stat_size > 0) {
                 break;
             }
         }
@@ -4811,7 +4825,7 @@ impl NodeFS {
         let dest = sys::open(dest, sys::O::CREAT | sys::O::WRONLY | exclusive, mode)?;
         let dest = sys::File::from_fd(dest);
         sys::ftruncate(dest.fd(), 0)?;
-        let _ = sys::fchmod(dest.fd(), mode);
+        set_mode_of_copy(dest.fd(), mode);
         Ok(())
     }
 
@@ -4889,7 +4903,7 @@ impl NodeFS {
                         Ok(result) => sys::File::from_fd(result),
                         Err(err) => return Err(err.with_path(args.dest.slice())),
                     };
-                    let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                    let mut out = CopyDest::new(dest_file, &stat_);
 
                     return Self::copy_file_using_read_write_loop(
                         src,
@@ -4993,7 +5007,7 @@ impl NodeFS {
                 match sys::get_errno(rc) {
                     E::SUCCESS => {
                         if rc == 0 {
-                            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+                            set_mode_of_copy(dest_fd, stat_.st_mode as Mode);
                             return Ok(());
                         }
                     }
@@ -5022,7 +5036,7 @@ impl NodeFS {
                 let _ = sys::unlink(dest);
                 return Err(err);
             }
-            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+            set_mode_of_copy(dest_fd, stat_.st_mode as Mode);
             return Ok(());
         }
 
@@ -5054,21 +5068,29 @@ impl NodeFS {
                 flags |= sys::O::EXCL;
             }
 
+            let replaces_file = args.mode.is_force_clone() && sys::exists(dest.as_bytes());
             let dest_file = sys::File::from_fd(sys::open(dest, flags, stat_.st_mode as Mode)?);
             let dest_fd = dest_file.fd();
 
             let mut size: usize = stat_.st_size.max(0) as usize;
+            let may_clone = args.mode.asks_for_clone() || sys::copy_file::is_worth_cloning(&stat_);
 
             // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
             if args.mode.is_force_clone() {
+                let replaced = sys::fstat(dest_fd)?;
+                if (replaced.st_dev, replaced.st_ino) == (stat_.st_dev, stat_.st_ino) {
+                    return Ok(());
+                }
                 if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
-                    sys::linux::ioctl_ficlone(dest_fd, src_fd),
+                    clone_over(dest_fd, src_fd, replaced.st_size, stat_.st_size)?,
                     sys::Tag::ioctl_ficlone,
                     dest,
                 ) {
                     drop(dest_file);
-                    // This is racey, but it's the best we can do
-                    let _ = sys::unlink(dest);
+                    if !replaces_file {
+                        // This is racey, but it's the best we can do
+                        let _ = sys::unlink(dest);
+                    }
                     return err;
                 }
                 let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
@@ -5076,22 +5098,24 @@ impl NodeFS {
             }
 
             // If we know it's a regular file and ioctl_ficlone is available, attempt to use it.
-            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+            if sys::S::ISREG(stat_.st_mode as u32)
+                && may_clone
+                && sys::copy_file::can_use_ioctl_ficlone()
+            {
+                cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                // If this fails for any reason, we say it's disabled
-                // We don't want to add the system call overhead of running this function on a lot of files that don't support it
-                sys::copy_file::disable_ioctl_ficlone();
+                turn_cloning_off_unless_file_is_refused(rc);
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
+            if !may_clone || !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
                     src,
                     dest,
@@ -6490,8 +6514,7 @@ impl NodeFS {
         let initial_cap = (temporary_read_buffer_before_stat_call.len() as u64)
             .max(size)
             .saturating_add(16)
-            .min(max_size)
-            .min(1024 * 1024 * 1024 * 8) as usize;
+            .min(max_size) as usize;
         if buf.try_reserve_exact(initial_cap).is_err() {
             return Err(with_path_like(
                 sys::Error::from_code(E::ENOMEM, sys::Tag::read),
@@ -6595,7 +6618,7 @@ impl NodeFS {
                 let path = p.slice_z(pathbuf);
                 // O_TRUNC is dropped on purpose: keeping the existing blocks
                 // allocated makes rewriting a large file cheaper, and the resize
-                // below sets the final size. O_APPEND writes at EOF, so it keeps it.
+                // below cuts a longer one. O_APPEND writes at EOF, so it keeps it.
                 let mut flags = args.flag.as_int();
                 if (flags & sys::O::APPEND) == 0 {
                     flags &= !sys::O::TRUNC;
@@ -6618,6 +6641,17 @@ impl NodeFS {
 
         let mut buf = args.data.slice();
         let mut written: usize = 0;
+
+        // https://github.com/oven-sh/bun/issues/2931
+        // https://github.com/oven-sh/bun/issues/10222
+        // Resize only when the flags asked to truncate (the open above dropped
+        // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
+        // descriptor it was handed.
+        let truncates = (args.flag.as_int() & sys::O::TRUNC) != 0
+            && matches!(args.file, PathOrFileDescriptor::Path(_));
+        if truncates {
+            sys::cut_to_length(file.fd(), buf.len() as u64);
+        }
 
         // Attempt to pre-allocate large files
         // Worthwhile after 6 MB at least on ext4 linux
@@ -6675,17 +6709,8 @@ impl NodeFS {
             }
         }
 
-        // https://github.com/oven-sh/bun/issues/2931
-        // https://github.com/oven-sh/bun/issues/10222
-        // Resize only when the flags asked to truncate (the open above dropped
-        // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
-        // descriptor it was handed.
-        if (args.flag.as_int() & sys::O::TRUNC) != 0
-            && matches!(args.file, PathOrFileDescriptor::Path(_))
-        {
-            // If this errors, we silently ignore it.
-            // Not all files are seekable (and thus, not all files can be truncated).
-            let _ = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
+        if truncates && !buf.is_empty() {
+            sys::cut_to_length(file.fd(), written as u64);
         }
 
         if let Some(err) = write_err {
@@ -6852,10 +6877,15 @@ impl NodeFS {
                 };
 
                 // Linux appends " (deleted)" to the path of a file that has been unlinked. A name can end like that too.
+                // Another file may have the name by now, if this one was replaced by rename().
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                if buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0 {
-                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::realpath));
-                }
+                let is_replaced = buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let buf: &[u8] = if is_replaced {
+                    sys::realpath(path, &mut outbuf)?
+                } else {
+                    buf
+                };
                 buf
             };
 
@@ -7574,7 +7604,7 @@ impl NodeFS {
 
                 let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
                 let dest_fd = dest_file.fd();
-                let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                let mut out = CopyDest::new(dest_file, &stat_);
 
                 return Self::copy_file_using_read_write_loop(
                     src,
@@ -7659,21 +7689,26 @@ impl NodeFS {
             let dest_fd = dest_file.fd();
 
             let mut size: usize = stat_.st_size.max(0) as usize;
+            let may_clone = mode.asks_for_clone() || sys::copy_file::is_worth_cloning(&stat_);
 
-            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+            if sys::S::ISREG(stat_.st_mode as u32)
+                && may_clone
+                && sys::copy_file::can_use_ioctl_ficlone()
+            {
+                cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                sys::copy_file::disable_ioctl_ficlone();
+                turn_cloning_off_unless_file_is_refused(rc);
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
+            if !may_clone || !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
                     src,
                     dest,
@@ -7821,7 +7856,7 @@ impl NodeFS {
                 }
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let size: usize = stat_.st_size.max(0) as usize;
 
@@ -8460,25 +8495,86 @@ fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
 }
 
+/// Before `FICLONE`, which leaves what a longer destination has behind the end of the source, and is refused where the
+/// source ends inside a block. A file that is copied onto itself keeps its size.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cut_to_source(dest: FD, source_size: i64) -> Maybe<()> {
+    if sys::fstat(dest)?.st_size > source_size {
+        sys::ftruncate(dest, source_size)?;
+    }
+    Ok(())
+}
+
+/// `FICLONE` without another way to copy. A longer destination is cut only where its length is in the way, so it stays as it was on a
+/// file system that can't clone. Returns what the system call does.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clone_over(dest: FD, src: FD, dest_size: i64, source_size: i64) -> Maybe<isize> {
+    let result = sys::linux::ioctl_ficlone(dest, src);
+    if dest_size <= source_size || !matches!(sys::get_errno(result), E::SUCCESS | E::EINVAL) {
+        return Ok(result);
+    }
+    sys::ftruncate(dest, source_size)?;
+    match result {
+        0 => Ok(0),
+        _ => Ok(sys::linux::ioctl_ficlone(dest, src)),
+    }
+}
+
+/// Most file systems have no `FICLONE`, and are asked once. `EINVAL` is about the two files, for example when they are the
+/// same one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn turn_cloning_off_unless_file_is_refused(result: isize) {
+    if sys::get_errno(result) != E::EINVAL {
+        sys::copy_file::disable_ioctl_ficlone();
+    }
+}
+
 #[cfg(unix)]
 fn is_device(mode: Mode) -> bool {
     sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
 }
 
-/// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.
+#[cfg(unix)]
+fn size_of_regular_file(file: FD) -> Option<u64> {
+    (sys::fstat(file).ok())
+        .filter(|stat| sys::is_regular_file(stat.st_mode as Mode))
+        .map(|stat| stat.st_size.max(0) as u64)
+}
+
+/// A terminal, a pipe or a device keeps its own mode.
+#[cfg(unix)]
+fn set_mode_of_copy(dest: FD, mode: Mode) {
+    if size_of_regular_file(dest).is_some() {
+        let _ = sys::fchmod(dest, mode);
+    }
+}
+
+/// A copy's destination, opened without `O_TRUNC`: cut to the size of the source before the copy, and to what was written if that ends
+/// early. Gets the mode of the source, if it is a regular file.
 #[cfg(unix)]
 struct CopyDest {
     file: sys::File,
+    is_regular: bool,
     mode: Mode,
+    /// 0 if it may be unknown, as in /proc.
+    source_size: u64,
     wrote: u64,
 }
 
 #[cfg(unix)]
 impl CopyDest {
-    fn new(file: sys::File, mode: Mode) -> Self {
+    fn new(file: sys::File, source: &sys::Stat) -> Self {
+        let source_size = source.st_size.max(0) as u64;
+        let size = size_of_regular_file(file.fd());
+        // See `sys::cut_to_length`.
+        if source_size > 0 && size.is_some_and(|size| size > source_size) {
+            let _ = sys::ftruncate(file.fd(), source.st_size);
+        }
         Self {
             file,
-            mode,
+            is_regular: size.is_some(),
+            mode: source.st_mode as Mode,
+            source_size,
             wrote: 0,
         }
     }
@@ -8487,8 +8583,14 @@ impl CopyDest {
 #[cfg(unix)]
 impl Drop for CopyDest {
     fn drop(&mut self) {
-        let _ = sys::ftruncate(self.file.fd(), (self.wrote & ((1u64 << 63) - 1)) as i64);
-        let _ = sys::fchmod(self.file.fd(), self.mode);
+        if !self.is_regular {
+            return;
+        }
+        let dest = self.file.fd();
+        if self.source_size == 0 || self.wrote < self.source_size {
+            sys::cut_to_length(dest, self.wrote);
+        }
+        let _ = sys::fchmod(dest, self.mode);
     }
 }
 

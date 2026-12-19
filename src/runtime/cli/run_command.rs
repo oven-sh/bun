@@ -1831,18 +1831,15 @@ impl RunCommand {
     /// fake `node` shim that points back at the running `bun` binary.
     pub(crate) fn bun_node_file_utf8() -> crate::Result<&'static ZStr> {
         #[cfg(not(windows))]
-        {
-            Ok(bun_install::RunCommand::bun_node_dir())
-        }
+        let mut node = Path::from(bun_install::RunCommand::bun_node_dir());
         #[cfg(windows)]
-        {
-            let shim_dir = bun_install::RunCommand::windows_node_shim_dir()
-                .ok_or(crate::Error::FailedToGetTempPath)?;
-            let mut node = Path::from(shim_dir);
-            node.push(b"node.exe");
-            let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
-            Ok(ZStr::from_slice_with_nul(stored))
-        }
+        let mut node = Path::from(
+            bun_install::RunCommand::windows_node_shim_dir()
+                .ok_or(crate::Error::FailedToGetTempPath)?,
+        );
+        node.push(const_format::concatcp!("node", std::env::consts::EXE_SUFFIX).as_bytes());
+        let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
+        Ok(ZStr::from_slice_with_nul(stored))
     }
 
     /// Creates

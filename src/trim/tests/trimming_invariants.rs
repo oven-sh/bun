@@ -611,6 +611,8 @@ fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
     let program_features = Feature::all_entered_from(EnteredFrom::Program);
     let outside_language = [Feature::WebAssembly, Feature::Inspector, Feature::Profilers];
     let only_when_named = bun_trim::features_retained_by_name();
+    let mut whole_runtime = program_features;
+    whole_runtime.insert(Feature::PackageFiles);
     match cause {
         LoadsModuleByName => FeatureSet::from_features(&[Feature::DataFileLoaders]),
         LoadsCodeByName => {
@@ -636,11 +638,11 @@ fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
             })
             .collect(),
         ReportMissing => {
-            let mut features = program_features;
+            let mut features = whole_runtime;
             features.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
             features
         }
-        _ => program_features,
+        _ => whole_runtime,
     }
 }
 

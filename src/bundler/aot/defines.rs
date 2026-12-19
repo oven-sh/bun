@@ -257,7 +257,7 @@ mod tests {
     ) -> FoldOptions<'s> {
         let (options, log) = fold_configured(
             |options, scratch| {
-                options.define = create_table(entries, dropped, scratch);
+                options.define = create_table(entries, dropped, scratch).into();
                 options.drop = dropped.iter().map(|item| Box::from(*item)).collect();
             },
             arena,
@@ -407,7 +407,7 @@ mod tests {
                 let call = Expr::init(E::Call::default(), Loc::EMPTY);
                 let unusable = bun_js_parser::DefineData::init_constant(call.data);
                 table.insert(&[b"config", b"BAD"], unusable);
-                options.define = table;
+                options.define = table.into();
             },
             session.arena(),
             &atoms,

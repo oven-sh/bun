@@ -9,7 +9,7 @@ use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
-use crate::options::Loader;
+use crate::options::{Format, Loader};
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
 use bun_core::perf;
 
@@ -47,10 +47,12 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
     let safe_walks = find_safe_walks(this, &plan, chunks, &walks);
     walks.extend(safe_walks);
     let order = WalkOrder::collect(this, chunks.len(), walks);
+    let files_after_await = find_files_after_await(this, &order);
 
     struct Ctx<'a, 'f> {
         c: &'f LinkerContext<'f, 'a>,
         chunk_of_file: &'f [u32],
+        files_after_await: Option<&'f AutoBitSet>,
         order: &'f WalkOrder,
         edges: Option<&'f FileEdges>,
     }
@@ -61,6 +63,7 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
     let ctx = Ctx {
         c: this,
         chunk_of_file: &chunk_of_file,
+        files_after_await: files_after_await.as_ref(),
         order: &order,
         edges: plan.edges.as_ref(),
     };
@@ -76,6 +79,7 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
                 chunk,
                 u32::try_from(index).expect("int cast"),
                 ctx.chunk_of_file,
+                ctx.files_after_await,
                 ctx.order,
                 ctx.edges,
                 chunks_len,
@@ -83,6 +87,29 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
         },
         chunks,
     );
+}
+
+/// The files of which something runs after a top-level `await` in their chunk. `None` if there is no such `await`.
+fn find_files_after_await(c: &LinkerContext, order: &WalkOrder) -> Option<AutoBitSet> {
+    let flags = c.graph.meta.items_flags();
+    if !c.graph.code_splitting
+        || c.options.output_format != Format::Esm
+        || !flags.iter().any(|it| it.is_async_or_has_async_dependency)
+    {
+        return None;
+    }
+    let mut files = bun_core::handle_oom(AutoBitSet::init_empty(c.graph.files.len()));
+    for runs in &order.runs_of_chunk {
+        // Imports come first in a file, so the `await` is in the last run.
+        let is_before_await = |run: &&PartRun| {
+            run.end != u32::MAX
+                || !flags[run.source_index as usize].is_async_or_has_async_dependency
+        };
+        for run in runs.iter().skip_while(is_before_await) {
+            files.set(run.source_index as usize);
+        }
+    }
+    Some(files)
 }
 
 fn run_walks<'a>(
@@ -122,6 +149,7 @@ pub(crate) fn find_imported_parts_in_js_order(
     chunk: &mut Chunk,
     chunk_index: u32,
     chunk_of_file: &[u32],
+    files_after_await: Option<&AutoBitSet>,
     order: &WalkOrder,
     edges: Option<&FileEdges>,
     chunks_len: usize,
@@ -172,18 +200,19 @@ pub(crate) fn find_imported_parts_in_js_order(
     parts_in_chunk_order.extend_from_slice(&namespace_objects);
     parts_in_chunk_order.extend_from_slice(&part_ranges);
 
-    let reached_chunks = if let Some(edges) = edges {
+    let (reached_chunks, awaited_chunks) = if let Some(edges) = edges {
         reached_chunks_in_order(
             this,
             chunk,
             chunk_index,
             chunk_of_file,
+            files_after_await,
             order,
             edges,
             chunks_len,
         )?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     match &mut chunk.content {
@@ -191,6 +220,7 @@ pub(crate) fn find_imported_parts_in_js_order(
             js.files_in_chunk_order = files.into_boxed_slice();
             js.parts_in_chunk_in_order = parts_in_chunk_order.into_boxed_slice();
             js.reached_chunks_in_order = reached_chunks.into_boxed_slice();
+            js.awaited_chunks = awaited_chunks.into_boxed_slice();
         }
         // Caller only invokes this for `.javascript` chunks (see
         // `find_all_imported_parts_in_js_order`).
@@ -267,7 +297,7 @@ impl WalkPlan {
         };
 
         if code_splitting {
-            // A file is in the chunk that has its entry bits as key, also when it prints nothing there.
+            // A file is in the chunk that has its key, also when it prints nothing there.
             // A copied CSS stub is not: see `css_stubs_copied_into`.
             let file_entry_bits = c.graph.files.items_entry_bits();
             let css = &c.parse_graph().css_asts;
@@ -275,7 +305,7 @@ impl WalkPlan {
             for (chunk_index, chunk) in chunks.iter().enumerate() {
                 if matches!(chunk.content, chunk::Content::Javascript(_)) {
                     chunk_of_key.put(
-                        chunk.entry_bits().bytes(entry_points.len()),
+                        &Chunk::key(chunk.entry_bits(), entry_points.len(), chunk.await_class),
                         chunk_index as u32,
                     );
                 }
@@ -286,8 +316,11 @@ impl WalkPlan {
                 if c.graph.files_live.is_set(file)
                     && css[file].is_none()
                     && !c.is_copied_css_stub(source_index.get())
-                    && let Some(&chunk_index) =
-                        chunk_of_key.get(file_entry_bits[file].bytes(entry_points.len()))
+                    && let Some(&chunk_index) = chunk_of_key.get(&*Chunk::key(
+                        &file_entry_bits[file],
+                        entry_points.len(),
+                        c.graph.await_class(source_index.get()),
+                    ))
                 {
                     plan.chunk_of_file[file] = chunk_index;
                     if *source_index != Index::RUNTIME {
@@ -1490,15 +1523,17 @@ impl ChunkLayout<'_, '_> {
 }
 
 /// Ranks the other chunks for this chunk's `import` statements; it does not order files.
+/// Also returns the `awaited_chunks` among them.
 fn reached_chunks_in_order(
     c: &LinkerContext,
     chunk: &Chunk,
     chunk_index: u32,
     chunk_of_file: &[u32],
+    files_after_await: Option<&AutoBitSet>,
     order: &WalkOrder,
     edges: &FileEdges,
     chunks_len: usize,
-) -> Result<Vec<u32>, bun_alloc::AllocError> {
+) -> Result<(Vec<u32>, Vec<u32>), bun_alloc::AllocError> {
     #[derive(Copy, Clone)]
     enum Frame {
         Enter(IndexInt),
@@ -1517,6 +1552,8 @@ fn reached_chunks_in_order(
     }
 
     let mut reached: Vec<u32> = Vec::new();
+    let mut awaited: Vec<u32> = Vec::new();
+    let mut awaited_set = AutoBitSet::init_empty(chunks_len)?;
     let mut reached_set = AutoBitSet::init_empty(chunks_len)?;
     let mut visited = AutoBitSet::init_empty(c.graph.files.len())?;
     let mut stack: Vec<Frame> = Vec::new();
@@ -1535,6 +1572,15 @@ fn reached_chunks_in_order(
                         reached_set.set(other as usize);
                         reached.push(other);
                     }
+                    if other != u32::MAX
+                        && other != chunk_index
+                        && files_after_await
+                            .is_some_and(|files| files.is_set(source_index as usize))
+                        && !awaited_set.is_set(other as usize)
+                    {
+                        awaited_set.set(other as usize);
+                        awaited.push(other);
+                    }
                     continue;
                 }
                 Frame::Enter(source_index) => source_index,
@@ -1547,7 +1593,8 @@ fn reached_chunks_in_order(
             }
             visited.set(source_index as usize);
 
-            let is_file_in_chunk = entry_bits.eql(&file_entry_bits[source_index as usize]);
+            let is_file_in_chunk = entry_bits.eql(&file_entry_bits[source_index as usize])
+                && chunk.await_class == c.graph.await_class(source_index);
             let mark = stack.len();
             edges.for_each_import(source_index, is_file_in_chunk, |other| {
                 stack.push(Frame::Enter(other));
@@ -1558,5 +1605,5 @@ fn reached_chunks_in_order(
             stack[mark..].reverse();
         }
     }
-    Ok(reached)
+    Ok((reached, awaited))
 }

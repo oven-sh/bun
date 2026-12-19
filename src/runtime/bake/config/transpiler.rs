@@ -101,6 +101,8 @@ impl Framework {
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
         out.options.env.disable_default_env_files = mode == Mode::Development;
+        out.options.env.is_for_served_page = renderer == Graph::Client;
+        out.options.env.later_define_keys = bundler_options.define.keys.iter().cloned().collect();
         out.options.env.node_env = match mode {
             Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
             Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,
@@ -118,8 +120,9 @@ impl Framework {
         }
         out.configure_defines()?;
 
+        let define = std::sync::Arc::make_mut(&mut out.options.define);
         add_import_meta_defines(
-            &mut out.options.define,
+            define,
             mode,
             match renderer {
                 Graph::Client => Side::Client,
@@ -139,12 +142,7 @@ impl Framework {
                 .iter()
                 .zip(bundler_options.define.values.iter())
             {
-                insert_define(
-                    &mut out.options.define,
-                    k,
-                    parse_define_expr(v, log, arena)?,
-                    log,
-                );
+                insert_define(define, k, parse_define_expr(v, log, arena)?, log);
             }
         }
 

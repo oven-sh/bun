@@ -148,6 +148,8 @@ JSModuleGraph* moduleGraphForFunction(JSC::JSObject* function);
 JSC::JSObject* currentModuleGraphFrame(Zig::GlobalObject*);
 
 // ── What a graph's require() and import() use ────────────────────────────────────────
+// The identifier of the graph's context; 0 for null.
+uint32_t contextIdentifierOf(JSModuleGraph*);
 // `graph` null: the global object's.
 JSC::JSMap* requireMapOf(Zig::GlobalObject*, JSModuleGraph*);
 Zig::BunPlugin::OnLoad::KeysOfFileURLs& keysOfFileURLsOf(Zig::GlobalObject*, JSModuleGraph*);

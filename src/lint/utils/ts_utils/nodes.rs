@@ -165,6 +165,49 @@ pub fn is_assignee(e: Expr<'_>) -> bool {
     }
 }
 
+/// True if nothing sees the value of `e` when it's falsy, so it makes no difference whether that is `false` or `undefined`.
+pub fn is_only_tested(e: Expr<'_>) -> bool {
+    let mut node = e;
+    loop {
+        node = match node.parent() {
+            Node::Expr(parent) => match parent.kind() {
+                ExprKind::Unary {
+                    op: UnOp::Not | UnOp::Void,
+                    ..
+                } => return true,
+                ExprKind::Cond { test, .. } if test == node => return true,
+                ExprKind::Cond { .. } => parent,
+                ExprKind::Binary {
+                    op: BinOp::Or | BinOp::Comma,
+                    left,
+                    ..
+                } if left == node => return true,
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or | BinOp::Comma,
+                    ..
+                } => parent,
+                ExprKind::Binary {
+                    op: BinOp::Nullish,
+                    right,
+                    ..
+                } if right == node => parent,
+                _ => return false,
+            },
+            Node::Stmt(parent) => {
+                return matches!(
+                    parent.kind(),
+                    StmtKind::Expr(_)
+                        | StmtKind::If { .. }
+                        | StmtKind::While { .. }
+                        | StmtKind::DoWhile { .. }
+                        | StmtKind::For { .. }
+                );
+            }
+            _ => return false,
+        };
+    }
+}
+
 /// typescript-eslint's `isConditionalTest`: true if only `e`'s truthiness matters. It's the test of an `if`, a loop or
 /// a conditional expression, possibly through `&&`, `||`, `??`, `!`, a branch of a conditional expression or the last
 /// operand of a comma.

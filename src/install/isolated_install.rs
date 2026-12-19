@@ -40,6 +40,7 @@ use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
 use bun_paths::{self as paths, Path};
 use bun_semver as semver;
+use bun_sha_hmac::SHA256;
 use bun_sys::{self as sys, Fd};
 use bun_wyhash::{Wyhash, Wyhash11};
 
@@ -77,10 +78,11 @@ struct Edge {
     dep_id: DependencyID,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 struct EarlyDedupeKey {
     pkg_id: PackageID,
-    ctx_hash: u64,
+    /// What each name in the package's `leaking_peers` resolves to.
+    peers: Vec<OptionalPackageID>,
 }
 
 struct DedupeInfo {
@@ -502,6 +504,8 @@ fn build_store(
     let peer_ctx = store::node::TransitivePeerOrderedArraySetCtx {
         string_buf,
         pkg_names,
+        pkg_resolutions,
+        dependencies,
     };
     let dependencies_ctx = store::entry::DependenciesOrderedArraySetCtx {
         string_buf,
@@ -628,9 +632,9 @@ fn build_store(
         }
     }
 
-    // Two would-be nodes with the same (pkg_id, ctx_hash) will end up with the
-    // same `peers` set and therefore become the same entry in the second pass.
-    // ctx_hash is 0 when the package has no leaking peers (or is a workspace).
+    // Two would-be nodes with the same key will end up with the same `peers` set
+    // and therefore become the same entry in the second pass. The key has no peers
+    // when the package has no leaking peers (or is a workspace).
     let mut early_dedupe: HashMap<EarlyDedupeKey, store::node::Id> = HashMap::default();
 
     let mut root_declares_workspace = IdSet::<PackageID>::init_empty(lockfile.packages.len())?;
@@ -741,63 +745,49 @@ fn build_store(
                     && root_declares_workspace.is_set(node_pkg_id));
 
             'dont_dedupe: {
-                let ctx_hash: u64 = if entry_dep.version.tag() == VersionTag::Workspace
-                    || peer_name_count == 0
-                {
-                    0
-                } else {
-                    'ctx: {
-                        let leaks = leaking_peers.at(node_pkg_id.get());
-                        if leaks.count() == 0 {
-                            break 'ctx 0;
-                        }
-
-                        let peer_names = peer_name_idx.keys();
-                        let mut hasher = Wyhash11::init(0);
-                        let mut it = leaks.iterator::<true, true>();
-                        while let Some(bit) = it.next() {
-                            let peer_name_hash = peer_names[bit];
-                            let resolved: OptionalPackageID = 'resolved: {
-                                for curr_id in
-                                    store::node::ancestors(node_parent_ids, edge.parent_id)
-                                {
-                                    for ids in dependencies_named(
-                                        &first_named,
-                                        node_dependencies,
-                                        curr_id,
-                                        peer_name_hash,
-                                    ) {
-                                        if dependencies[ids.dep_id].name_hash == peer_name_hash
-                                            && !is_contained_folder(ids.dep_id)
-                                        {
-                                            break 'resolved ids.pkg_id.into();
-                                        }
-                                    }
-                                    for ids in &node_peers[curr_id].list {
-                                        if !ids.auto_installed
-                                            && dependencies[ids.dep_id].name_hash == peer_name_hash
-                                        {
-                                            break 'resolved ids.pkg_id.into();
-                                        }
+                let mut peers: Vec<OptionalPackageID> = Vec::new();
+                if entry_dep.version.tag() != VersionTag::Workspace && peer_name_count > 0 {
+                    let peer_names = peer_name_idx.keys();
+                    let leaks = leaking_peers.at(node_pkg_id.get());
+                    let mut it = leaks.iterator::<true, true>();
+                    while let Some(bit) = it.next() {
+                        let peer_name_hash = peer_names[bit];
+                        let resolved: OptionalPackageID = 'resolved: {
+                            for curr_id in store::node::ancestors(node_parent_ids, edge.parent_id) {
+                                for ids in dependencies_named(
+                                    &first_named,
+                                    node_dependencies,
+                                    curr_id,
+                                    peer_name_hash,
+                                ) {
+                                    if dependencies[ids.dep_id].name_hash == peer_name_hash
+                                        && !is_contained_folder(ids.dep_id)
+                                    {
+                                        break 'resolved ids.pkg_id.into();
                                     }
                                 }
-                                break 'resolved OptionalPackageID::NONE;
-                            };
-                            // `NONE` is part of the key: an
-                            // unresolved peer auto-installs the declarer's own
-                            // `resolutions[peer_dep_id]`, which is position-
-                            // independent, so two positions that both leave
-                            // the name unresolved expand identically.
-                            hasher.update(bun_core::bytes_of(&peer_name_hash));
-                            hasher.update(bun_core::bytes_of(&resolved));
-                        }
-                        break 'ctx hasher.final_();
+                                for ids in &node_peers[curr_id].list {
+                                    if !ids.auto_installed
+                                        && dependencies[ids.dep_id].name_hash == peer_name_hash
+                                    {
+                                        break 'resolved ids.pkg_id.into();
+                                    }
+                                }
+                            }
+                            break 'resolved OptionalPackageID::NONE;
+                        };
+                        // `NONE` is part of the key: an
+                        // unresolved peer auto-installs the declarer's own
+                        // `resolutions[peer_dep_id]`, which is position-
+                        // independent, so two positions that both leave
+                        // the name unresolved expand identically.
+                        peers.push(resolved);
                     }
-                };
+                }
 
                 let dedupe_entry = early_dedupe.entry(EarlyDedupeKey {
                     pkg_id: node_pkg_id,
-                    ctx_hash,
+                    peers,
                 });
                 if let MapEntry::Occupied(existing) = &dedupe_entry {
                     let dedupe_node_id = *existing.get();
@@ -1244,7 +1234,7 @@ fn build_store(
             // nothing matched - create a new entry
         }
 
-        let new_entry_peer_hash: store::entry::PeerHash = 'peer_hash: {
+        let mut new_entry_peer_hash: store::entry::PeerHash = 'peer_hash: {
             let peers = &node_peers[entry.node_id];
             // Read it once, here, because the integrity of a package that has none is recorded
             // while tasks run.
@@ -1261,6 +1251,23 @@ fn build_store(
                         store::entry::PeerHash::from(u64::from_be_bytes(*head))
                     });
             }
+            if !peers.slice().iter().all(|&peer| peer_ctx.is_plain(peer)) {
+                let mut hasher = SHA256::init();
+                let mut add = |bytes: &[u8]| {
+                    hasher.update(&(bytes.len() as u64).to_le_bytes());
+                    hasher.update(bytes);
+                };
+                add(pinned);
+                for &peer in peers.slice() {
+                    add(peer_ctx.pkg_name(peer));
+                    add(peer_ctx.dep_name(peer));
+                    add(peer_ctx.resolution(peer).as_bytes());
+                }
+                let mut digest = [0; SHA256::DIGEST];
+                hasher.r#final(&mut digest);
+                let head = core::array::from_fn(|i| digest[i]);
+                break 'peer_hash store::entry::PeerHash::from(u64::from_be_bytes(head));
+            }
             let mut hasher = Wyhash11::init(0);
             hasher.update(pinned);
             for peer_ids in peers.slice() {
@@ -1276,6 +1283,17 @@ fn build_store(
             }
             break 'peer_hash store::entry::PeerHash::from(hasher.final_());
         };
+        // Each set of peers gets a folder of its own.
+        if let MapEntry::Occupied(existing) = &dedupe_entry {
+            let (peers, peer_hashes) =
+                (&node_peers[entry.node_id], store_entries.items_peer_hash());
+            while existing.get().iter().any(|info| {
+                peer_hashes[info.entry_id] == new_entry_peer_hash
+                    && !info.peers.eql(peers, &peer_ctx)
+            }) {
+                new_entry_peer_hash = new_entry_peer_hash.next();
+            }
+        }
 
         let new_entry_is_workspace =
             dep_id.is_some_and(|id| dependencies[id].version.tag() == VersionTag::Workspace);

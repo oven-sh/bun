@@ -501,10 +501,18 @@ struct us_socket_t {
   };
   /* Timer-sweep ticks this socket has spent parked in the low-priority queue since us_socket_timeout() armed its timeout. Fits in the same gap. */
   unsigned char low_prio_ticks;
+#ifdef _WIN32
+  /* Something was sent since input was last read. See us_internal_reset_would_drop_output. Fits in the same gap. */
+  unsigned char sent_since_input;
+#endif
   /* Staggered dial: 1 + the position in connect_state->addrinfo_head of the address this attempt dials,
    * 0 for none or a position that does not fit. Fits in the same gap. */
   unsigned char address_number;
 
+#ifdef _WIN32
+  /* All that send() has taken, TLS records as they are. See us_socket_has_undelivered_output. */
+  uint64_t bytes_sent;
+#endif
   struct us_socket_group_t *group;
   /* NULL for plain TCP. Direct BoringSSL `SSL*`; set by us_internal_ssl_attach
    * in adopt_tls / connect-with-ssl_ctx / accept-with-ssl_ctx. */
@@ -535,6 +543,9 @@ static inline void us_internal_socket_release_addrinfo(struct us_socket_t *s, in
         s->connect_addrinfo_req = NULL;
     }
 }
+
+/* Whether a reset could take from the peer what this socket has sent. */
+int us_internal_reset_would_drop_output(struct us_socket_t *s);
 
 /* Whether a raw write can send: the fd is open and no FIN went out. */
 static inline int us_internal_socket_can_raw_write(struct us_socket_t *s) {

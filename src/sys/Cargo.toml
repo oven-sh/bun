@@ -24,5 +24,9 @@ bun_paths.workspace = true
 bun_wyhash.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# `SIMDUTFResult` for src/paths/native_test_shims.rs.
+bun_simdutf_sys.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 bun_windows_sys.workspace = true

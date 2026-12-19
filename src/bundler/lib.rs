@@ -223,6 +223,9 @@ pub mod linker_context {
     #[path = "findAllImportedPartsInJSOrder.rs"]
     pub mod find_all_imported_parts_in_js_order;
 
+    #[path = "findAwaitedChunks.rs"]
+    pub(crate) mod find_awaited_chunks;
+
     #[path = "findImportedCSSFilesInJSOrder.rs"]
     pub(crate) mod find_imported_css_files_in_js_order;
 

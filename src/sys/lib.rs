@@ -6143,10 +6143,39 @@ pub fn get_fcntl_flags(_fd: Fd) -> Maybe<FcntlInt> {
 pub fn set_nonblocking(fd: Fd) -> Maybe<()> {
     update_nonblocking(fd, true)
 }
+/// 1 for a standard stream that was blocking until Bun needed it otherwise. Other processes share the pipe, and the flag belongs to the pipe, so
+/// `bun_restore_stdio` takes it away at the exit, as Node.js does.
+#[cfg(unix)]
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static bun_stdio_made_nonblocking: [core::sync::atomic::AtomicI32; 3] =
+    [const { core::sync::atomic::AtomicI32::new(0) }; 3];
+
+#[cfg(unix)]
+fn note_stdio_made_nonblocking(stdio: Fd, by_bun: bool) {
+    let noted = usize::try_from(stdio.native())
+        .ok()
+        .and_then(|index| bun_stdio_made_nonblocking.get(index));
+    if let Some(noted) = noted {
+        noted.store(by_bun.into(), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `duplicate` is one of `original`, which may be a standard stream. It is blocking by now.
+#[cfg(unix)]
+pub fn set_duplicate_nonblocking(original: Fd, duplicate: Fd) -> Maybe<()> {
+    set_nonblocking(duplicate)?;
+    note_stdio_made_nonblocking(original, true);
+    Ok(())
+}
+
 /// GETFL → toggle O_NONBLOCK → SETFL (only if changed).
 pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
     #[cfg(unix)]
     {
+        if !nonblocking {
+            note_stdio_made_nonblocking(fd, false);
+        }
         let cur = get_fcntl_flags(fd)? as i32;
         let new = if nonblocking {
             cur | O::NONBLOCK
@@ -6251,6 +6280,19 @@ pub fn write_nowait(fd: Fd, buf: &[u8]) -> Maybe<Option<usize>> {
             e => return Err(Error::from_code_int(e, Tag::write).with_fd(fd)),
         }
     }
+}
+
+/// For a file that was opened without `O_TRUNC` and is written from its start: nothing of what it held stays behind `length`.
+///
+/// Before `length` bytes are written: if somebody else cuts the file meanwhile, this can make it longer, and the bytes take the place of
+/// the zeros. Afterwards only if fewer were written. Not every file can be resized, so an error is ignored.
+pub fn cut_to_length(fd: Fd, length: u64) {
+    // Most files are not longer, and a new one is not to be filled with zeros first. XFS keeps the caller waiting until what was written
+    // just before is on the disk. Where nothing is written the call is made anyway: it sets the time of the change, as `O_TRUNC` does.
+    if length > 0 && get_file_size(fd).is_ok_and(|size| size <= length) {
+        return;
+    }
+    let _ = ftruncate(fd, (length & i64::MAX as u64) as i64);
 }
 
 /// `fallocate(fd, 0, offset, len)` on Linux, result discarded; no-op elsewhere.

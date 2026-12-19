@@ -326,6 +326,12 @@ console.log(["Blob", "Request", "Response", "Glob", "Timeout"].filter(name => !n
     // Not among the parts: to read the class counts as loading code by name, which keeps much of what the others do without.
     "makes-a-graph.ts": `console.log(typeof Bun.ModuleGraph, Bun.ModuleGraph.current);
 try { using graph = new Bun.ModuleGraph(); console.log(graph.run(() => "made")); } catch (error: any) { console.log(error.code); }`,
+    "enum.ts": `enum Letter { A = 1 }
+namespace Inner { export const two: number = 2; }
+console.log(Letter, <number>Inner.two satisfies number);`,
+    "bundles.ts": `const { outputs } = await Bun.build({ entrypoints: ["./enum.ts"] });
+const text = await outputs[0]!.text();
+console.log(text.includes('["A"] = 1'), text.includes("number"));`,
     "spawns.ts": `console.log(Bun.spawnSync([process.argv[2]!]).exitCode);`,
     "fetches.ts": `const response = await fetch(process.argv[2]!, { protocol: "http3", tls: { rejectUnauthorized: false } });
 console.log(await response.text());`,
@@ -476,6 +482,12 @@ try { ${call.replace("imported", "imported" + index)}; console.log("returned"); 
         stderr: "",
         exitCode: 0,
       });
+    }),
+  );
+
+  test.serial("without interpreter Bun.build() bundles TypeScript", () =>
+    withBuild("bundles.ts", { remove: ["interpreter"] }, "aot", async built => {
+      expect(await run([built.executable], folder)).toEqual({ stdout: "true false\n", stderr: "", exitCode: 0 });
     }),
   );
 

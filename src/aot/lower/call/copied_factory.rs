@@ -48,17 +48,29 @@ impl FileLowering<'_, '_, '_, '_> {
         })
     }
 
+    /// A factory whose calls all enter copies is only named, and so is a copy that its call does not enter.
     pub(in crate::lower) fn define_missing_factories(&mut self) {
         let hir = self.hir;
+        if hir.copied_factories.is_empty() {
+            return;
+        }
         for copied in &hir.copied_factories[..] {
-            let key = self.key_of_factory(copied.factory);
-            if self.fragment.is_function_named(key) && !self.fragment.is_function_defined(key) {
-                let name = self.find_factory_name(copied.factory);
-                let header =
-                    function::create_header_of_missing_function(self, copied.factory, name);
-                let function = self.add_header_of_missing_function(key, header);
-                self.lower_left_out_function(function);
+            self.define_if_missing(copied.factory);
+        }
+        for function in (0..hir.fns.len() as u32).map(FnId) {
+            if hir.is_in_copied_factory(hir[function].start) {
+                self.define_if_missing(function);
             }
+        }
+    }
+
+    fn define_if_missing(&mut self, function: FnId) {
+        let key = self.key_of_factory(function);
+        if self.fragment.is_function_named(key) && !self.fragment.is_function_defined(key) {
+            let name = self.find_factory_name(function);
+            let header = function::create_header_of_missing_function(self, function, name);
+            let missing = self.add_header_of_missing_function(key, header);
+            self.lower_left_out_function(missing);
         }
     }
 

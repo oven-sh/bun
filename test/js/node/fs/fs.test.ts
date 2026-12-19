@@ -18,6 +18,7 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
+import { once } from "node:events";
 import fs, {
   closeSync,
   constants,
@@ -1164,6 +1165,28 @@ it("Dirent has the expected fields", () => {
   expect(dirs[0].parentPath).toBe(dir);
 });
 
+it("promises.open() doesn't use a FinalizationRegistry that the program has put in place", async () => {
+  using dir = tempDir("file-handle", { "file": "text" });
+  const script = `
+    const fs = require("fs");
+    globalThis.FinalizationRegistry = globalThis.WeakRef = function () {
+      throw new Error("replaced");
+    };
+    (async () => {
+      const handle = await fs.promises.open("file");
+      console.log(await handle.readFile("utf8"));
+      await handle.close();
+      const controller = new AbortController();
+      const aborted = require("util").aborted(controller.signal, {});
+      controller.abort();
+      await aborted;
+    })().catch(error => console.log(error.message));
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("text\n");
+  expect(await proc.exited).toBe(0);
+});
+
 it("promises.readdir on a large folder", async () => {
   const huge = tmpdirSync();
   for (let i = 0; i < 128; i++) {
@@ -1779,6 +1802,148 @@ it("readdirSync on import.meta.dir with trailing slash", () => {
 it("readdirSync works on empty directories", () => {
   const path = tmpdirSync();
   expect(readdirSync(path).length).toBe(0);
+});
+
+describe("a WriteStream writes the chunks that wait together", () => {
+  const chunks = Array.from({ length: 5000 }, (_, i) => `line ${i}\n`);
+
+  it.each([
+    ["from the start", undefined],
+    ["at a position", 3],
+  ])("%s", async (_, start) => {
+    using dir = tempDir("write-stream", { "file": "ab|" });
+    const path = join(String(dir), "file");
+    const writev = spyOn(fs, "writev");
+    const write = spyOn(fs, "write");
+    try {
+      const stream = createWriteStream(path, { start, flags: start === undefined ? "w" : "r+" });
+      for (const chunk of chunks) stream.write(chunk);
+      await new Promise<void>(resolve => stream.end(resolve));
+      expect(stream.bytesWritten).toBe(chunks.join("").length);
+      expect(writev.mock.calls.length + write.mock.calls.length).toBeLessThan(5);
+    } finally {
+      writev.mockRestore();
+      write.mockRestore();
+    }
+    expect(readFileSync(path, "utf8")).toBe((start === undefined ? "" : "ab|") + chunks.join(""));
+  });
+
+  it("goes on behind what was written if that was only a part", async () => {
+    using dir = tempDir("write-stream", { "file": "" });
+    const path = join(String(dir), "file");
+    const { open, close, write } = fs;
+    const positions: (number | null | undefined)[] = [];
+    const stream = createWriteStream(path, {
+      start: 0,
+      fs: {
+        open,
+        close,
+        write,
+        writev(fd, buffers, position, callback) {
+          positions.push(position);
+          const all = Buffer.concat(buffers as Buffer[]);
+          write(fd, all, 0, Math.min(all.length, 7), position, (error, written) => callback(error, written, buffers));
+        },
+      },
+    });
+    for (const chunk of ["a", "bcde", "fghi", "jklmnop"]) stream.write(chunk);
+    await new Promise<void>(resolve => stream.end(resolve));
+    expect(readFileSync(path, "utf8")).toBe("abcdefghijklmnop");
+    expect(positions).toEqual([0, 7, 14]);
+  });
+
+  describe("but not if the program has replaced _write()", () => {
+    type Write = fs.WriteStream["_write"];
+    const upperCase = (write: Write): Write =>
+      function (this: fs.WriteStream, chunk, encoding, callback) {
+        write.call(this, Buffer.from(String(chunk).toUpperCase()), encoding, callback);
+      };
+
+    async function textOf(makeStream: (path: string) => fs.WriteStream) {
+      using dir = tempDir("write-stream", { "file": "" });
+      const path = join(String(dir), "file");
+      const stream = makeStream(path);
+      const written: string[] = [];
+      for (const chunk of ["a", "b", "c"]) stream.write(chunk, () => written.push(chunk));
+      await new Promise<void>(resolve => stream.end(resolve));
+      expect(written).toEqual(["a", "b", "c"]);
+      return readFileSync(path, "utf8");
+    }
+
+    it("in a subclass", async () => {
+      class UpperCase extends fs.WriteStream {}
+      UpperCase.prototype._write = upperCase(fs.WriteStream.prototype._write);
+      expect(await textOf(path => new UpperCase(path))).toBe("ABC");
+    });
+
+    it("on a stream", async () => {
+      const makeStream = (path: string) => {
+        const stream = createWriteStream(path);
+        stream._write = upperCase(stream._write);
+        return stream;
+      };
+      expect(await textOf(makeStream)).toBe("ABC");
+    });
+
+    it("on the prototype, when the stream is there already", async () => {
+      const { _write } = fs.WriteStream.prototype;
+      const makeStream = (path: string) => {
+        const stream = createWriteStream(path);
+        fs.WriteStream.prototype._write = upperCase(_write);
+        return stream;
+      };
+      try {
+        expect(await textOf(makeStream)).toBe("ABC");
+      } finally {
+        fs.WriteStream.prototype._write = _write;
+      }
+    });
+
+    it("unless it has replaced _writev() too, which gets them together", async () => {
+      const sizes: number[] = [];
+      class Both extends fs.WriteStream {
+        _writev(chunks: { chunk: any; encoding: BufferEncoding }[], callback: (error?: Error | null) => void) {
+          sizes.push(chunks.length);
+          super._writev!(chunks, callback);
+        }
+      }
+      Both.prototype._write = upperCase(fs.WriteStream.prototype._write);
+      expect(await textOf(path => new Both(path))).toBe("abc");
+      expect(sizes).toEqual([3]);
+    });
+
+    it("stops at the first chunk that fails", async () => {
+      using dir = tempDir("write-stream", { "file": "" });
+      const path = join(String(dir), "file");
+      const stream = createWriteStream(path);
+      const { _write } = stream;
+      const seen: string[] = [];
+      stream._write = function (chunk, encoding, callback) {
+        seen.push(String(chunk));
+        if (String(chunk) === "b") callback(new Error("no b"));
+        else _write.call(this, chunk, encoding, callback);
+      };
+      const failed = once(stream, "error");
+      for (const chunk of ["a", "b", "c"]) stream.write(chunk);
+      expect((await failed)[0].message).toBe("no b");
+      expect(seen).toEqual(["a", "b"]);
+      expect(readFileSync(path, "utf8")).toBe("a");
+    });
+  });
+
+  it.skipIf(!isLinux)("and a failure is one of write()", async () => {
+    for (const start of [undefined, 0]) {
+      const stream = createWriteStream("/dev/full", { start });
+      const failed = once(stream, "error");
+      for (const chunk of ["a", "b", "c"]) stream.write(chunk);
+      const [{ code, syscall, message }] = await failed;
+      expect({ code, syscall, message }).toEqual({
+        code: "ENOSPC",
+        syscall: "write",
+        message: "ENOSPC: no space left on device, write",
+      });
+    }
+  });
 });
 
 it("readdirSync works on directories with under 32 files", () => {
@@ -3334,6 +3499,33 @@ async function resolveWithEveryVariant(root: string, paths: string[]) {
 const forEveryVariant = (expected: string[]) =>
   Object.fromEntries(Object.keys(realpathVariants).map(variant => [variant, expected]));
 
+// Windows doesn't let rename() replace a file that realpath() has open.
+it.skipIf(isWindows)("realpath finds a file that is being replaced", async () => {
+  using dir = tempDir("realpath", { "file": "" });
+  const root = realpathSync(String(dir));
+  const file = join(root, "file");
+  let ended = false;
+  const replace = async () => {
+    while (!ended) {
+      await promises.writeFile(join(root, "next"), "");
+      await promises.rename(join(root, "next"), file);
+    }
+  };
+  const replaced = replace();
+  const results = new Set<string>();
+  try {
+    for (let i = 0; i < 1000; i++) {
+      for (const realpath of Object.values(realpathVariants)) {
+        results.add(await Promise.try(realpath, file).catch(error => error.code));
+      }
+    }
+  } finally {
+    ended = true;
+    await replaced;
+  }
+  expect([...results]).toEqual([file]);
+});
+
 // FreeBSD's realpath still opens the path.
 it.if(isPosix && !isFreeBSD)("realpath does not open what its path leads to", async () => {
   using dir = tempDir("realpath", { "file": "", "dir/inside": "" });
@@ -4367,7 +4559,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works (512 chunk)", async () => {
+  it("works (512 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 512,
     });
@@ -4388,7 +4580,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works with larger highWaterMark (1024 chunk)", async () => {
+  it("works with larger highWaterMark (1024 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 1024,
     });
@@ -7829,6 +8021,23 @@ it("async fs.write copies only the bytes it writes out of a WebAssembly.Memory o
     fs.closeSync(fd);
     expect(fs.readFileSync(path)).toEqual(Buffer.alloc(100, 0x41));
     expect(copied).toBeLessThan(size / 2);
+  }
+});
+
+it("async fs.writev writes all of a resizable ArrayBuffer that shrinks after the call, and fs.readv fills one", async () => {
+  using dir = tempDir("fs-writev-resizable", {});
+  const create = () => new Uint8Array(new ArrayBuffer(200_000, { maxByteLength: 300_000 }));
+  const fd = fs.openSync(join(String(dir), "out"), "w+");
+  try {
+    const source = [create().fill(1), create().fill(2)];
+    const written = promisify(fs.writev)(fd, source, 0);
+    for (const { buffer } of source) buffer.resize(0);
+    expect((await written).bytesWritten).toBe(400_000);
+    const target = [create(), create()];
+    expect((await promisify(fs.readv)(fd, target, 0)).bytesRead).toBe(400_000);
+    expect(target.map((view, i) => view.every(byte => byte === i + 1))).toEqual([true, true]);
+  } finally {
+    fs.closeSync(fd);
   }
 });
 

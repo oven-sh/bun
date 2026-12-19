@@ -129,7 +129,14 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
   ],
   "ahead-of-time/internal/streams/readable.ts": [
-    ["if (IS_COMPILED_AHEAD_OF_TIME) {", arm("several-chunks-flow-at-once.cjs")],
+    [
+      'if (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(stream, "read", Readable)) {',
+      arm("several-chunks-flow-at-once.cjs"),
+    ],
+    [
+      "const state: ReadableState = IS_COMPILED_AHEAD_OF_TIME ? stateOf(stream) : stream._readableState;",
+      arm("a-loop-of-once-takes-every-chunk-of-a-native-stream.cjs"),
+    ],
     [
       "if (!(IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable)) && !(this instanceof Readable)) {",
       "parallel/streams-ask-what-plain-bun-asks/what-a-readable-asks-of-its-state-its-chunks-and-itself.mjs",

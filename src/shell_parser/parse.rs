@@ -838,6 +838,7 @@ impl<'bump> Parser<'bump> {
                 _ => return Ok(left),
             };
             let _ = self.advance();
+            self.skip_newlines();
 
             let right = self.parse_pipeline()?;
 
@@ -861,6 +862,7 @@ impl<'bump> Parser<'bump> {
             pipeline_items.push(item);
 
             while self.r#match(TokenTag::Pipe) {
+                self.skip_newlines();
                 expr = self.parse_compound_cmd()?;
                 let item = match expr.as_pipeline_item() {
                     Some(i) => i,
@@ -1317,6 +1319,8 @@ impl<'bump> Parser<'bump> {
         let _ = self.advance();
         let redirect_file = if let Token::JSObjRef(obj_ref) = self.peek() {
             let _ = self.advance();
+            // As behind a word: `$(cat < ${response})`.
+            let _ = self.r#match(TokenTag::Delimit);
             Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)))
         } else {
             match self.parse_atom()? {
@@ -2004,6 +2008,8 @@ const SPECIAL_JS_CHAR: u8 = 8;
 const MAX_SUBSHELL_DEPTH: u32 = 128;
 pub const LEX_JS_OBJREF_PREFIX: &[u8] = b"\x08__bun_";
 pub const LEX_JS_STRING_PREFIX: &[u8] = b"\x08__bunstr_";
+/// A JS object that is only one behind `<`. The path of its file, as a string, comes right after it and counts everywhere else.
+pub const LEX_JS_INPUT_PREFIX: &[u8] = b"\x08__buninput_";
 pub const LEX_JS_REF_TERMINATOR: u8 = SPECIAL_JS_CHAR;
 
 #[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -2287,8 +2293,21 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                         self.handle_js_string_ref(bunstr);
                         continue;
                     }
+                } else if self.looks_like_js_input_ref() {
+                    if let Some(tok) = self.eat_js_obj_ref(LEX_JS_INPUT_PREFIX) {
+                        if self.is_behind_input_redirect() {
+                            let _ = self.eat();
+                            let path = self.eat_js_string_ref();
+                            if self.is_at_end_of_word() {
+                                self.tokens.push(tok);
+                            } else if let Some(path) = path {
+                                self.handle_js_string_ref(path);
+                            }
+                        }
+                        continue;
+                    }
                 } else if self.looks_like_js_obj_ref() {
-                    if let Some(tok) = self.eat_js_obj_ref() {
+                    if let Some(tok) = self.eat_js_obj_ref(LEX_JS_OBJREF_PREFIX) {
                         if self.chars.state == CharState::Double {
                             self.add_error(b"JS object reference not allowed in double quotes");
                             return Ok(());
@@ -2744,8 +2763,15 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             fell_through = true;
                         }
                         // 3. Word breakers
-                        c if c == u32::from(b' ') => {
-                            const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b' ' as usize));
+                        c if c == u32::from(b' ')
+                            || c == u32::from(b'\t')
+                            || (c == u32::from(b'\r') && self.is_at_end_of_line()) =>
+                        {
+                            const _: () = assert!(
+                                SPECIAL_CHARS_TABLE.is_set(b' ' as usize)
+                                    && SPECIAL_CHARS_TABLE.is_set(b'\t' as usize)
+                                    && SPECIAL_CHARS_TABLE.is_set(b'\r' as usize)
+                            );
                             if self.chars.state == CharState::Normal {
                                 self.break_word(AddDelimiter::AfterWord);
                                 fell_through = true;
@@ -2763,8 +2789,13 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 // cases that break 'escaped fall through to appendCharToStrPool below.
             }
             // Treat newline preceded by backslash as whitespace
-            else if char == u32::from(b'\n') {
+            else if char == u32::from(b'\n')
+                || (char == u32::from(b'\r') && self.is_at_end_of_line())
+            {
                 debug_assert!(input.escaped);
+                if char == u32::from(b'\r') {
+                    let _ = self.eat();
+                }
                 if self.chars.state != CharState::Double {
                     self.break_word(AddDelimiter::AfterWord);
                 }
@@ -3103,6 +3134,25 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         bytes[..LEX_JS_OBJREF_PREFIX.len() - 1] == LEX_JS_OBJREF_PREFIX[1..]
     }
 
+    fn looks_like_js_input_ref(&mut self) -> bool {
+        (self.chars.src_bytes_at_cursor()).starts_with(&LEX_JS_INPUT_PREFIX[1..])
+    }
+
+    fn is_at_end_of_word(&mut self) -> bool {
+        const END: &[u8] = b" \t\r\n;|&<>()`";
+        self.peek().is_none_or(|next| {
+            !next.escaped
+                && u8::try_from(next.char).is_ok_and(|char| strings::contains_char(END, char))
+        })
+    }
+
+    /// Nothing but blanks has come since an unquoted `<`.
+    fn is_behind_input_redirect(&self) -> bool {
+        self.chars.state == CharState::Normal
+            && self.word_start == self.j
+            && matches!(self.tokens.last(), Some(Token::Redirect(flags)) if flags.stdin())
+    }
+
     fn looks_like_js_string_ref(&mut self) -> bool {
         let bytes = self.chars.src_bytes_at_cursor();
         if LEX_JS_STRING_PREFIX.len() > bytes.len() {
@@ -3247,12 +3297,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         true
     }
 
-    fn eat_js_obj_ref(&mut self) -> Option<Token> {
-        if let Some(idx) = self.eat_js_substitution_idx(
-            LEX_JS_OBJREF_PREFIX,
-            "JS object ref",
-            Self::validate_js_obj_ref_idx,
-        ) {
+    fn eat_js_obj_ref(&mut self, prefix: &'static [u8]) -> Option<Token> {
+        if let Some(idx) =
+            self.eat_js_substitution_idx(prefix, "JS object ref", Self::validate_js_obj_ref_idx)
+        {
             return Some(Token::JSObjRef(u32::try_from(idx).expect("int cast")));
         }
         None
@@ -3342,15 +3390,19 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         self.chars.peek()
     }
 
+    /// Windows ends a line with a carriage return and a newline.
+    fn is_at_end_of_line(&mut self) -> bool {
+        (self.peek()).is_none_or(|next| !next.escaped && next.char == u32::from(b'\n'))
+    }
+
+    /// Up to the newline, which ends the command in front of the comment.
     fn eat_comment(&mut self) {
-        while let Some(peeked) = self.eat() {
-            if peeked.escaped {
-                continue;
-            }
-            if peeked.char == u32::from(b'\n') {
-                break;
-            }
+        // A backslash is like any other character in it, as in single quotes.
+        let state = core::mem::replace(&mut self.chars.state, CharState::Single);
+        while (self.peek()).is_some_and(|next| next.char != u32::from(b'\n')) {
+            let _ = self.eat();
         }
+        self.chars.state = state;
     }
 }
 

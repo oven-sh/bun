@@ -518,17 +518,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.next();
         // `parseTypeParameterOfInferType`
         let (name, pos) = self.identifier();
-        // `tryParseConstraintOfInferType`
         let constraint = match self.token() {
-            T::Extends => self.try_parse(|p| {
-                p.next();
-                let saved = p.enter_context(ctx::DISALLOW_CONDITIONAL_TYPES, 0);
-                let constraint = p.ty();
-                p.context = saved;
-                let is_constraint =
-                    p.has_context(ctx::DISALLOW_CONDITIONAL_TYPES) || p.token() != T::Question;
-                is_constraint.then_some(constraint)
-            }),
+            T::Extends => self.constraint_of_infer_type(),
             _ => None,
         };
         let id = TypeParamId(self.f.type_params.len() as u32);
@@ -547,6 +538,40 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             oxc::infer_type(&mut self.f.diagnostics, (start, self.lx.full_start));
         }
         self.finish_type(TypeNodeKind::Infer(param), start)
+    }
+
+    /// `tryParseConstraintOfInferType`, at the `extends`.
+    fn constraint_of_infer_type(&mut self) -> Option<TypeNodeId> {
+        // What turns out to belong to a conditional type is reparsed as part of it, including every `infer` in it. So a
+        // long attempt that failed is cached and not retried. Otherwise each level of nesting takes twice as long as the
+        // level inside it.
+        let at = (self.pos(), self.context, self.lists);
+        if !self.not_infer_constraints.is_empty() {
+            // Outside speculation, nothing before the current token is read again, so drop those entries.
+            if self.speculations == 0 {
+                let read = self.not_infer_constraints.partition_point(|it| it.0 < at.0);
+                self.not_infer_constraints.drain(..read);
+            }
+            if self.not_infer_constraints.binary_search(&at).is_ok() {
+                return None;
+            }
+        }
+        let mut end = at.0;
+        let constraint = self.try_parse(|p| {
+            p.next();
+            let saved = p.enter_context(ctx::DISALLOW_CONDITIONAL_TYPES, 0);
+            let constraint = p.ty();
+            p.context = saved;
+            end = p.pos();
+            let is_constraint =
+                p.has_context(ctx::DISALLOW_CONDITIONAL_TYPES) || p.token() != T::Question;
+            is_constraint.then_some(constraint)
+        });
+        if constraint.is_none() && !self.has_failed() && end.saturating_sub(at.0) > 64 {
+            let insert_at = self.not_infer_constraints.partition_point(|it| *it < at);
+            self.not_infer_constraints.insert(insert_at, at);
+        }
+        constraint
     }
 
     /// `parsePostfixTypeOrHigher`
@@ -1391,13 +1416,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.finish_type(TypeNodeKind::Heritage { expr, args }, start)
     }
 
+    /// Parses an expression where `bun run` reads a type. See `Lexer::is_in_type`.
+    #[inline(never)]
+    fn expression_in_type<R>(&mut self, parse: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.lx.is_in_type, true);
+        let expression = parse(self);
+        self.lx.is_in_type = saved;
+        expression
+    }
+
     /// `parseExpressionWithTypeArguments`, for an expression that isn't an entity name. The checker reports it.
     #[cold]
     #[inline(never)]
     fn heritage_expression(&mut self, is_checked: bool) -> TypeNodeId {
         let start = self.pos();
         let saved = self.enter_context(0, ctx::TYPE);
-        let mut expr = self.left_hand_side_expression();
+        let mut expr = self.expression_in_type(Self::left_hand_side_expression);
         self.context = saved;
         let mut args = IdList::EMPTY;
         if expr.idx() + 1 == self.f.exprs.len()
@@ -2395,7 +2429,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             // `parsePropertyOrMethodSignature`
             let name_token = self.token();
-            let (key, name_kind, name_pos) = self.property_name();
+            let (key, name_kind, name_pos) = match name_token {
+                T::OpenBracket => self.expression_in_type(Self::property_name),
+                _ => self.property_name(),
+            };
             let is_default = member.flags.contains(Flags::DEFAULT);
             let mut key = declared_key(key, name_token, is_default);
             // `getDeclarationName`: a private name outside a class declares nothing.

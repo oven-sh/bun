@@ -1195,6 +1195,109 @@ console.log("survived", require("./late.js"));`,
     },
   );
 
+  test("a module without a require of its own has the one of Module.prototype", async () => {
+    using dir = tempDir("module-without-own-require", {
+      "main.cjs": `
+        const Module = require("node:module");
+        const path = require("node:path");
+        const made = new Module(path.join(__dirname, "made.cjs"));
+        console.log(made.require === Module.prototype.require, made.require("node:path") === path);
+        made.require = () => "stored";
+        console.log(made.require(), Object.hasOwn(made, "require"), require("node:path") === path);
+        delete module.require;
+        console.log(module.require === Module.prototype.require, module.require("node:path") === path);
+      `,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+      stdout: "true true\nstored true true\ntrue true",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  test("Module._load loads what require() of the parent loads", async () => {
+    using dir = tempDir("module-load", {
+      "folder/dep.cjs": `module.exports = { name: "dep" };`,
+      "folder/parent.cjs": `module.exports = module;`,
+      "main.cjs": `
+        const Module = require("node:module");
+        const path = require("node:path");
+        const parent = require("./folder/parent.cjs");
+        const file = path.join(__dirname, "folder", "dep.cjs");
+
+        const loaded = Module._load("./dep.cjs", parent);
+        console.log(loaded.name, require.cache[file].parent === parent, parent.children[0] === require.cache[file]);
+        console.log(Module._load(file) === loaded, Module._load(file, null, false) === loaded, require(file) === loaded);
+        console.log(Module._load("path", module) === path, Module._load("node:path", module) === path);
+        try {
+          Module._load("./dep.cjs", module);
+        } catch (error) {
+          console.log(error.code);
+        }
+        for (const parent of [[], [null], [module]]) {
+          try {
+            Module._load("/not/there", ...parent);
+          } catch ({ code, message, requireStack }) {
+            console.log(code, message.split("\\n").length, requireStack.map(file => file === __filename).join());
+          }
+        }
+
+        const original = Module.prototype.require;
+        const requested = [];
+        Module.prototype.require = function (name) {
+          requested.push(name);
+          return Module._load(name, this, false);
+        };
+        console.log(require("./folder/dep.cjs") === loaded, requested.join());
+        Module.prototype.require = original;
+      `,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+      stdout: [
+        "dep true true",
+        "true true true",
+        "true true",
+        "MODULE_NOT_FOUND",
+        "MODULE_NOT_FOUND 1 ",
+        "MODULE_NOT_FOUND 1 ",
+        "MODULE_NOT_FOUND 3 true",
+        "true ./folder/dep.cjs",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  test("Module._load without a parent finds a file that is new in a folder it has read", async () => {
+    using dir = tempDir("module-load-new-file", {
+      "folder/early.js": `module.exports = "early";`,
+      "main.cjs": `
+        const { writeFileSync } = require("node:fs");
+        const Module = require("node:module");
+        const path = require("node:path");
+        const file = name => path.join(__dirname, "folder", name);
+
+        console.log(Module._load(file("early.js"), null));
+        for (const [name, request, ...parent] of [
+          ["a.js", "a.js", null],
+          ["b.js", "b.js"],
+          ["c.js", "c", null],
+        ]) {
+          writeFileSync(file(name), \`module.exports = "\${name}";\`);
+          console.log(Module._load(file(request), ...parent));
+        }
+      `,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+      stdout: ["early", "a.js", "b.js", "c.js"].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
   // Node's Module.prototype.require is `Module._load(id, this, false)`, so `this` is only used as the parent.
   test("Module.prototype.require accepts a `this` that isn't a module", async () => {
     using dir = tempDir("module-prototype-require-this", {
@@ -1683,5 +1786,174 @@ console.log("survived", require("./late.js"));`,
     expect(stdout.trim()).toBe('{"a":1}');
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
+  });
+
+  // https://github.com/oven-sh/bun/issues/5630
+  describe.concurrent("Module._initPaths()", () => {
+    const helpers = `
+      const Module = require("node:module");
+      const path = require("node:path");
+      const folder = name => path.join(__dirname, "..", name);
+      const attempt = run => { try { return run(); } catch (error) { return error.code; } };
+      const find = name => attempt(() => require(name));
+      const initPaths = (...names) => {
+        process.env.NODE_PATH = names.map(folder).join(path.delimiter);
+        Module._initPaths();
+      };
+    `;
+    // The process starts with NODE_PATH=start.
+    async function runProgram(source, files = {}, args = ["main.cjs"]) {
+      using dir = tempDir("module-init-paths", {
+        "start/in-start/index.js": `module.exports = "start";`,
+        "start/in-all/index.js": `module.exports = "all, of start";`,
+        "start/only-imported/index.js": `module.exports = "start";`,
+        "a/in-a/index.js": `module.exports = "a";`,
+        "a/in-all/index.js": `module.exports = "all, of a";`,
+        "a/installed/index.js": `module.exports = "installed, of a";`,
+        "a/@scope/pkg/index.js": `module.exports = "@scope";`,
+        "b/in-b/index.js": `module.exports = "b";`,
+        "b/in-all/index.js": `module.exports = "all, of b";`,
+        "app/package.json": `{ "name": "app" }`,
+        "app/node_modules/installed/index.js": `module.exports = "installed";`,
+        "app/main.cjs": helpers + source,
+        ...files,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        env: { ...bunEnv, NODE_PATH: path.join(String(dir), "start") },
+        cwd: path.join(String(dir), "app"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    async function answersOf(source, files) {
+      const { stdout, stderr, exitCode } = await runProgram(source, files);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return JSON.parse(stdout);
+    }
+
+    test("require() finds a package that it missed before the call", async () => {
+      const source = `
+        const before = [find("in-a"), find("@scope/pkg")];
+        process.env.NODE_PATH = folder("a");
+        const withoutCall = find("in-a");
+        Module._initPaths();
+        const after = [find("in-a"), find("@scope/pkg"), find("in-a/index.js"), find("./in-a"), find("in-none")];
+        console.log(JSON.stringify({ before, withoutCall, after }));
+      `;
+      expect(await answersOf(source)).toEqual({
+        before: ["MODULE_NOT_FOUND", "MODULE_NOT_FOUND"],
+        withoutCall: "MODULE_NOT_FOUND",
+        after: ["a", "@scope", "a", "MODULE_NOT_FOUND", "MODULE_NOT_FOUND"],
+      });
+    });
+
+    test("every way to require a module uses the directories", async () => {
+      const source = `
+        initPaths("a");
+        const nameOf = file => path.relative(folder("a"), file).replaceAll(path.sep, "/");
+        console.log(JSON.stringify([
+          module.require("in-a"),
+          Module.prototype.require.call(module, "in-a"),
+          Module.createRequire(__filename)("in-a"),
+          nameOf(require.resolve("in-a")),
+          nameOf(require.resolve("in-a", { paths: [__dirname] })),
+          nameOf(Module._resolveFilename("in-a", module)),
+        ]));
+      `;
+      const file = "in-a/index.js";
+      expect(await answersOf(source)).toEqual(["a", "a", "a", file, file, file]);
+    });
+
+    test("node_modules comes first, then the directories in their order", async () => {
+      const source = `
+        initPaths("a", "b");
+        const first = [find("installed"), find("in-all"), find("in-b")];
+        initPaths("b", "a");
+        console.log(JSON.stringify([first, [find("in-all/index.js"), find("in-a")]]));
+      `;
+      expect(await answersOf(source)).toEqual([
+        ["installed", "all, of a", "b"],
+        ["all, of b", "a"],
+      ]);
+    });
+
+    test("a call replaces what the call before it gave", async () => {
+      const source = `
+        initPaths("a");
+        const first = [find("in-a"), find("in-start")];
+        delete process.env.NODE_PATH;
+        Module._initPaths();
+        const folders = Module.globalPaths.filter(it => it.startsWith(path.dirname(__dirname)));
+        console.log(JSON.stringify([first, attempt(() => require.resolve("@scope/pkg")), find("in-start"), folders]));
+      `;
+      // Node.js finds "in-start" again because it remembers what a name led to. Bun keeps the directories of the start for that.
+      expect(await answersOf(source)).toEqual([["a", "start"], "MODULE_NOT_FOUND", "start", []]);
+    });
+
+    test("import keeps the directories of the start", async () => {
+      const source = `
+        initPaths("a");
+        const imported = name => import(name).then(it => it.default, error => error.code);
+        Promise.all([imported("in-a"), imported("only-imported")]).then(it => console.log(JSON.stringify(it)));
+      `;
+      expect(await answersOf(source)).toEqual(["ERR_MODULE_NOT_FOUND", "start"]);
+    });
+
+    test("a relative directory starts at the working directory", async () => {
+      const source = `
+        process.env.NODE_PATH = ["", "src", path.join("..", "a")].join(path.delimiter);
+        Module._initPaths();
+        console.log(JSON.stringify([find("lib/logger"), find("in-a"), Module.globalPaths.slice(0, 2)]));
+      `;
+      const files = { "app/src/lib/logger.js": `module.exports = "logger";` };
+      expect(await answersOf(source, files)).toEqual(["logger", "a", ["src", path.join("..", "a")]]);
+    });
+
+    test("a Worker and its parent have directories of their own", async () => {
+      const source = `
+        const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+        if (isMainThread) {
+          const ask = folders => new Promise((resolve, reject) => {
+            const worker = new Worker(__filename, { workerData: folders }).on("message", resolve).on("error", reject);
+            worker.postMessage("go");
+          });
+          (async () => {
+            const worker = await ask(["a"]);
+            const parent = find("in-a");
+            initPaths("b");
+            console.log(JSON.stringify({ worker, parent, silentWorker: await ask([]), later: find("in-b") }));
+          })();
+        } else {
+          parentPort.once("message", () => {
+            if (workerData.length) initPaths(...workerData);
+            parentPort.postMessage([find("in-a"), find("in-start")]);
+          });
+        }
+      `;
+      expect(await answersOf(source)).toEqual({
+        worker: ["a", "start"],
+        parent: "MODULE_NOT_FOUND",
+        silentWorker: ["MODULE_NOT_FOUND", "start"],
+        later: "b",
+      });
+    });
+
+    test.each(["--isolate", "--isolate=modules"])("bun test %s: the next file starts without them", async flag => {
+      const files = {
+        "app/1.test.js": `${helpers}
+          test("calls it", () => {
+            initPaths("a");
+            expect(find("in-a")).toBe("a");
+          });`,
+        "app/2.test.js": `${helpers}
+          test("doesn't", () => expect(find("in-a")).toBe("MODULE_NOT_FOUND"));`,
+      };
+      const { stderr, exitCode } = await runProgram("", files, ["test", flag, "./1.test.js", "./2.test.js"]);
+      expect(stderr).toContain(" 2 pass\n");
+      expect(exitCode).toBe(0);
+    });
   });
 });

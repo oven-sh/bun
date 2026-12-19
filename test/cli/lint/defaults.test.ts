@@ -1351,6 +1351,327 @@ export function Timer({ ms, cb }) {
     expect(reportsOf(dangerous)).toEqual([]);
   });
 
+  // ESLint's or oxlint's --fix applies all of these.
+  test("--fix skips fixes that would change what a program does", async () => {
+    const config = {
+      "bunfig.toml":
+        '[lint.rules]\n"no-var" = "warn"\n"prefer-const" = "warn"\n"n/no-exports-assign" = "error"\n"unicorn/no-typeof-undefined" = ["error", { checkGlobalVariables = true }]\n',
+      "make-array.ts": "export function Array(x: number, y: number) {\n  return x + y;\n}\n",
+    };
+    const kept = {
+      "callback.ts":
+        "[1, 2].forEach(keep);\nvar last;\nfunction keep(n: number) {\n  last = n;\n}\nconsole.log(last);\nexport {};\n",
+      "through-another.ts":
+        "first();\nvar count = 1;\nfunction first() {\n  second();\n}\nfunction second() {\n  count = 2;\n}\nconsole.log(count);\nexport {};\n",
+      "own-initializer.ts":
+        "var size = measure();\nfunction measure() {\n  return size === undefined ? 1 : 2;\n}\nconsole.log(size);\nexport {};\n",
+      "pattern.ts":
+        "let { size, place: { left, top } } = { size: 3, place: { left: 1, top: 2 } }, step = 4;\nstep += size;\nconsole.log(left, top, step);\nexport {};\n",
+      "through-type.ts":
+        "let total = 1;\n(total satisfies number) = 2;\nlet count = 3;\n(count as unknown as number) += 4;\nconsole.log(total, count);\nexport {};\n",
+      "loop.ts": 'for (var item of [typeof item, "last"]) console.log(item);\nexport {};\n',
+      "no-semicolons.ts":
+        "const list = () => [5, 6, 7]\nconst first = list()\nArray(1, 2).forEach(n => console.log(n, first))\nexport {}\n",
+      "own-array.ts": 'import { Array } from "./make-array";\nconsole.log(Array(1, 2));\n',
+      "undeclared.ts":
+        'declare const BUILD: string;\nconsole.log(typeof BUILD === "undefined", typeof (missing) === "undefined", typeof missing === "undefined");\nexport {};\n',
+      "exports.cjs": "exports = { a: 1 };\n",
+      "getter-of-a-function.cjs":
+        'Object.defineProperty(exports, "read", { get: () => read });\nvar size = require("./handed-out.cjs");\nfunction read() {\n  return size;\n}\n',
+      "called-while-loading.cjs":
+        'exports.read = read;\nconst other = require("./handed-out.cjs");\nvar size = 1;\nfunction read() {\n  return size;\n}\nconsole.log(other);\n',
+      "getter.ts":
+        "const box = {\n  get size() {\n    return size;\n  },\n};\nconst early = box.size;\nvar size = 1;\nconsole.log(early, size);\nexport {};\n",
+      "conversion.ts":
+        'const label = { toString: () => text };\nconst early = "" + label;\nvar text = "a";\nconsole.log(early, text);\nexport {};\n',
+    };
+    const fixed = {
+      "handed-out.cjs": "exports.read = read;\nvar size = 1;\nfunction read() {\n  return size;\n}\n",
+      "getter-of-a-later-function.cjs":
+        'Object.defineProperty(exports, "read", { get: () => read });\nvar size = require("./handed-out.cjs");\nconst read = () => size;\n',
+      "method.ts":
+        "var api = {\n  start() {\n    return helper();\n  },\n};\nfunction helper() {\n  return api;\n}\nconsole.log(api.start());\nexport {};\n",
+      "called-after.ts":
+        "var total = 0;\n[1, 2].forEach(add);\nfunction add(n: number) {\n  total += n;\n}\nconsole.log(total);\nexport {};\n",
+      "array.ts": "console.log(Array(1, 2));\nexport {};\n",
+      "declared.ts": 'const value = process.env.NAME;\nconsole.log(typeof value === "undefined");\nexport {};\n',
+    };
+    const files = { ...config, ...kept, ...fixed };
+    const [safe, dangerous] = await Promise.all([lint(files, ["--fix"]), lint(files, ["--fix-dangerously"])]);
+    const afterFix = {
+      "handed-out.cjs": fixed["handed-out.cjs"].replace("var", "const"),
+      "getter-of-a-later-function.cjs": fixed["getter-of-a-later-function.cjs"].replace("var", "const"),
+      "method.ts": fixed["method.ts"].replace("var", "const"),
+      "called-after.ts": fixed["called-after.ts"].replace("var", "let"),
+      "array.ts": fixed["array.ts"].replace("Array(1, 2)", "[1, 2]"),
+      "declared.ts": fixed["declared.ts"].replace('typeof value === "undefined"', "value === undefined"),
+    };
+    expect(safe.texts).toEqual({ ...config, ...kept, ...afterFix });
+    const rules = /(no-var|prefer-const|no-array-constructor|no-exports-assign|no-typeof-undefined)$/;
+    expect(safe.reports.filter(it => rules.test(it)).sort()).toEqual([
+      "callback.ts:2:1 warning no-var",
+      "called-while-loading.cjs:3:1 warning no-var",
+      "conversion.ts:3:1 warning no-var",
+      "exports.cjs:1:1 error n/no-exports-assign",
+      "getter-of-a-function.cjs:2:1 warning no-var",
+      "getter.ts:7:1 warning no-var",
+      "loop.ts:1:6 warning no-var",
+      "no-semicolons.ts:3:1 warning @typescript-eslint/no-array-constructor",
+      "own-array.ts:2:13 warning @typescript-eslint/no-array-constructor",
+      "own-initializer.ts:1:1 warning no-var",
+      "pattern.ts:1:22 warning prefer-const",
+      "pattern.ts:1:28 warning prefer-const",
+      "pattern.ts:1:7 warning prefer-const",
+      "through-another.ts:2:1 warning no-var",
+      "through-type.ts:1:5 warning prefer-const",
+      "through-type.ts:3:5 warning prefer-const",
+      "undeclared.ts:2:13 error unicorn/no-typeof-undefined",
+      "undeclared.ts:2:43 error unicorn/no-typeof-undefined",
+      "undeclared.ts:2:77 error unicorn/no-typeof-undefined",
+    ]);
+    expect(dangerous.texts).toMatchObject({
+      ...afterFix,
+      "callback.ts": kept["callback.ts"].replace("var", "let"),
+      "own-array.ts": "console.log([1, 2]);\n",
+      "exports.cjs": "module.exports = { a: 1 };\n",
+      "undeclared.ts":
+        "declare const BUILD: string;\nconsole.log(BUILD === undefined, (missing) === undefined, missing === undefined);\nexport {};\n",
+    });
+  });
+
+  // typescript-eslint doesn't check the type of what its fix leaves.
+  test("--fix skips fixes that would leave a new type error", async () => {
+    const config = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "esnext", "module": "esnext", "lib": ["esnext", "dom"], "types": [] } }`,
+      "bunfig.toml": `[lint.rules]
+"typescript/no-unnecessary-type-assertion" = "error"
+"typescript/non-nullable-type-assertion-style" = "error"
+"typescript/prefer-regexp-exec" = "error"
+"typescript/prefer-reduce-type-parameter" = "error"
+`,
+      "trace.d.ts": "declare function trace(...values: unknown[]): void;\n",
+    };
+    const kept = {
+      "parameter.ts": `type Factory = () => { create: (info: { name: string }) => string };
+export const modules: { load: unknown }[] = [{ load: (() => ({ create: info => info.name })) as Factory }];
+`,
+      "narrowed.ts": `type Some<T> = { tag: "some"; value: T };
+type Option<T> = { tag: "none" } | Some<T>;
+declare function some<T>(value: T): Option<T>;
+export function last(list: number[]) {
+  let found: Option<number> = { tag: "none" };
+  let sum = 0;
+  for (const it of list) {
+    found = some(it) as Some<number>;
+    sum += found.value;
+  }
+  return [found, sum];
+}
+`,
+      "key.ts": `const bits = { small: 128, large: 256 };
+type Size = keyof typeof bits;
+export const bitsOf = <T extends Size | "none">(size: T) => (size !== "none" ? bits[size as Size] : 0);
+`,
+      "literal.ts": `const key = "~client";
+type Client = { [key]: typeof key; run(): void };
+declare const base: { run(): void };
+export const client: Client = Object.assign({ [key]: key as typeof key }, base);
+`,
+      "call.ts": `type Handler = { run(): void };
+declare function find<T>(name: string): T | undefined;
+const handler = find("a") as Handler;
+handler.run();
+`,
+      "predicate.ts": `export const names = (lines: string[]) =>
+  lines.map(it => it.match(/a(.)/)).filter((it): it is RegExpMatchArray => it !== null).map(it => it[1]);
+`,
+      "default.ts": `declare const name: string | undefined;
+export function sizeOf(text: string | undefined = name!) {
+  return text.length;
+}
+`,
+      "variable.ts": `declare const name: string | undefined;
+const text: string | undefined = name!;
+export const size = text.length;
+`,
+      "global.ts": `export let calls = 0;
+if (!!trace) calls++;
+trace(calls);
+`,
+    };
+    const fixed = {
+      "same.ts": [
+        "declare const a: string;\nexport const b = a as string;\nexport const c: string[] = Object.keys({}) as string[];\n",
+        "declare const a: string;\nexport const b = a;\nexport const c: string[] = Object.keys({});\n",
+      ],
+      "argument.ts": [
+        "declare const a: string;\ndeclare function f(value: string | number): void;\nf(a as any);\nf(a as string | number);\nexport {};\n",
+        "declare const a: string;\ndeclare function f(value: string | number): void;\nf(a);\nf(a);\nexport {};\n",
+      ],
+      "optional.ts": [
+        "declare const a: string | undefined;\ndeclare function f(value?: string): void;\nf(a!);\nexport {};\n",
+        "declare const a: string | undefined;\ndeclare function f(value?: string): void;\nf(a);\nexport {};\n",
+      ],
+      "nullable.ts": [
+        "declare const a: string | undefined;\nexport const b = a as string;\n",
+        "declare const a: string | undefined;\nexport const b = a!;\n",
+      ],
+      "match.ts": [
+        "declare const a: string;\nconst found = a.match(/b(.)/);\nif (found) console.log(found[1]);\nif (a.match(/c/)) console.log(a);\nexport {};\n",
+        "declare const a: string;\nconst found = /b(.)/.exec(a);\nif (found) console.log(found[1]);\nif (/c/.exec(a)) console.log(a);\nexport {};\n",
+      ],
+      "reduce.ts": [
+        "export const a = [1, 2].reduce((list, it) => [...list, it * 2], [] as number[]);\n",
+        "export const a = [1, 2].reduce<number[]>((list, it) => [...list, it * 2], []);\n",
+      ],
+    };
+    const before = Object.fromEntries(Object.entries(fixed).map(([name, [text]]) => [name, text]));
+    const after = Object.fromEntries(Object.entries(fixed).map(([name, [, text]]) => [name, text]));
+    const files = { ...config, ...kept, ...before };
+    const { texts, reports } = await lint(files, ["--fix", "--type-check"]);
+    expect(texts).toEqual({ ...config, ...kept, ...after });
+    expect(reports.sort()).toEqual([
+      "call.ts:3:17 error @typescript-eslint/non-nullable-type-assertion-style",
+      "default.ts:2:51 error @typescript-eslint/no-unnecessary-type-assertion",
+      "global.ts:2:5 warning no-extra-boolean-cast",
+      "key.ts:3:85 error @typescript-eslint/no-unnecessary-type-assertion",
+      "literal.ts:4:54 error @typescript-eslint/no-unnecessary-type-assertion",
+      "narrowed.ts:8:13 error @typescript-eslint/no-unnecessary-type-assertion",
+      "parameter.ts:2:54 error @typescript-eslint/no-unnecessary-type-assertion",
+      "predicate.ts:2:22 error @typescript-eslint/prefer-regexp-exec",
+      "variable.ts:2:34 error @typescript-eslint/no-unnecessary-type-assertion",
+    ]);
+  });
+
+  // `list[1]` has the type of the elements, without `undefined`, and a function of the type `() => void` can return a value.
+  test("--fix keeps the results of a program", async () => {
+    const rules = [
+      "no-confusing-void-expression",
+      "no-meaningless-void-operator",
+      "no-unnecessary-boolean-literal-compare",
+      "no-unnecessary-template-expression",
+      "prefer-includes",
+      "prefer-optional-chain",
+      "prefer-regexp-exec",
+      "prefer-string-starts-ends-with",
+      "promise-function-async",
+    ];
+    const config = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "esnext", "module": "esnext", "lib": ["esnext", "dom"], "types": [] } }`,
+      "bunfig.toml": `[lint.rules]\n${rules.map(rule => `"typescript/${rule}" = "error"\n`).join("")}`,
+    };
+    const declarations = `type Task = { done: boolean; name: string; next?: Task; parent: Task | null };
+declare const tasks: Task[], task: Task, names: string[], maybe: Task | undefined, unknown: any;
+declare const callback: () => void, ready: Promise<number>;
+declare function use(...values: unknown[]): void;
+declare function log(text: string): void;
+declare const flags: Map<string, boolean>;
+`;
+    const kept = [
+      'const flag = flags.get("a")!;\nuse(flag !== false);',
+      "const [first] = names;\nuse(`${first}`, `${task.done ? names[0] : names[1]}`, `${task.name && names[1]}`);",
+      "export const flush = async () => await callback();",
+      "use(tasks[1]?.done !== false, tasks[1]?.done === true);",
+      "use(tasks[1]?.name.match(/undefined/), tasks[1]?.name.match(/^a/) === null);",
+      "use(`${tasks[1]?.name}`, `${names[1]}`, `${tasks[1]?.name ?? unknown}`);",
+      'use(tasks[1]?.name[0] === "a", tasks[1]?.name.indexOf("a") === 0, tasks[1]?.name.slice(0, 1) === "a");',
+      "use(/^a/.test(names[1]), /a/.test(tasks[1]?.name), /a/.test(names[1]));",
+      "use(maybe !== undefined && maybe.next, task.parent && task.parent.next, unknown && unknown.next);",
+      "use(maybe && maybe.next !== undefined, (maybe !== undefined && maybe.next) ?? 1);",
+      "use(ready.then(() => callback()), void callback(), names.map(() => callback()));",
+      "export const save = async () => callback();",
+      "export const close = () => {\n  return callback();\n};",
+      "export const load = (url: string) => fetch(url);",
+    ];
+    const fixed = [
+      ["if (tasks[1]?.done === true) use(task.done !== false);", "if (tasks[1]?.done) use(task.done);"],
+      ["use(task.name.match(/a/), tasks[1]?.done !== true);", "use(/a/.exec(task.name), !(tasks[1]?.done));"],
+      ['use(`${task.name}`, `${tasks[1]?.name ?? "b"}`);', 'use(task.name, tasks[1]?.name ?? "b");'],
+      [
+        'use(task.name[0] === "a", tasks[1]?.name[0] !== "a");',
+        'use(task.name.startsWith("a"), !tasks[1]?.name.startsWith("a"));',
+      ],
+      [
+        'if (tasks[1]?.name[0] === "a") use(/b/.test(task.name));',
+        `if (tasks[1]?.name.startsWith("a")) use(task.name.includes('b'));`,
+      ],
+      ["use(maybe && maybe.next, !maybe || !maybe.next);", "use(maybe?.next, !maybe?.next);"],
+      ["if (maybe !== undefined && maybe.next) use(1);", "if (maybe?.next) use(1);"],
+      ["use((task.parent && task.parent.next) || 1);", "use((task.parent?.next) || 1);"],
+      ["names.forEach(() => callback());", "names.forEach(() => { callback(); });"],
+      ["use(ready.then(() => log(task.name)));", "use(ready.then(() => { log(task.name); }));"],
+      ["void callback();", "callback();"],
+      ["export const wait = () => ready;", "export const wait = async () => ready;"],
+    ];
+    const file = (lines: string[]) => declarations + lines.join("\n") + "\nexport {};\n";
+    const files = { ...config, "kept.ts": file(kept), "fixed.ts": file(fixed.map(it => it[0])) };
+    const { texts } = await lint(files, ["--fix"]);
+    expect(texts).toEqual({ ...files, "fixed.ts": file(fixed.map(it => it[1])) });
+  });
+
+  const compare = "typescript/no-unnecessary-boolean-literal-compare";
+  test.each([
+    ["bun lint", { "bunfig.toml": `[lint.rules]\n"${compare}" = "error"\n` }, "!(list[1]?.done)", "(list[1]?.done)"],
+    [
+      "oxlint",
+      { ".oxlintrc.json": JSON.stringify({ rules: { [compare]: "error" } }) },
+      "!list[1]?.done",
+      "list[1]?.done",
+    ],
+  ])(
+    "--fix of a negated comparison with a value that can be missing, configured for %s",
+    async (_, config, not, tested) => {
+      const file = (lines: string[]) =>
+        `declare const list: { done: boolean }[];\ndeclare function use(...values: unknown[]): void;\n${lines.join("\n")}\nexport {};\n`;
+      const kept = [
+        "const a = !(list[1]?.done !== true);",
+        "use(a);",
+        "use(!(list[1]?.done !== true), !(list[1]?.done === false), !(list[1]?.done !== false));",
+        "if (!(list[1]?.done === false)) use(1);",
+      ];
+      const fixed = [
+        ["if (!(list[1]?.done !== true)) use(1);", "if (list[1]?.done) use(1);"],
+        ["use(!(list[1]?.done === true));", `use(${not});`],
+        ["use(!!(list[1]?.done === true));", `use(!${not});`],
+        ["use(!!(list[1]?.done !== true));", `use(${not});`],
+        ["use(!(list[1]?.done !== true) ? 1 : 2);", `use(${tested} ? 1 : 2);`],
+      ];
+      const files = {
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "lib": ["esnext"], "types": [] } }`,
+        ...config,
+        "kept.ts": file(kept),
+        "fixed.ts": file(fixed.map(it => it[0])),
+      };
+      const { texts } = await lint(files, ["--fix", "--type-aware"]);
+      expect(texts).toEqual({ ...files, "fixed.ts": file(fixed.map(it => it[1])) });
+    },
+  );
+
+  // The type check reports these declarations, and the rules run anyway.
+  test("--fix of variables and parameters that are declared with themselves", async () => {
+    const declarations = `declare const name: string;
+var title: string = name || title;
+var first: string = name || second;
+var second: string = name || first;
+`;
+    const files = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": false, "lib": ["esnext"], "types": [] } }`,
+      "bunfig.toml": `[lint.rules]
+"eslint/no-var" = "off"
+"typescript/no-unnecessary-boolean-literal-compare" = "error"
+"typescript/no-unnecessary-template-expression" = "error"
+`,
+      "a.ts": declarations + "export const texts = [`${title}`, `${first}`];\n",
+      "b.ts": "export function f(done: boolean = done) {\n  return done === true;\n}\n",
+    };
+    const { texts } = await lint(files, ["--fix"]);
+    expect(texts).toEqual({
+      ...files,
+      "a.ts": declarations + "export const texts = [title, first];\n",
+      "b.ts": "export function f(done: boolean = done) {\n  return done;\n}\n",
+    });
+  });
+
   test("skips suggestions that would change working code or break the type check", async () => {
     const files = {
       "tsconfig.json": `{ "compilerOptions": { "strict": true, "lib": ["esnext", "dom"], "types": [] } }`,
@@ -2153,6 +2474,176 @@ module.exports = (function () {
   });
 });
 
+describe.concurrent("import/no-duplicates and imports of one file that one import can't replace", () => {
+  const bunfig = (options = "") => ({ "bunfig.toml": `[lint.rules]\n"import/no-duplicates" = ["error"${options}]\n` });
+  const eslint = (...options: object[]) => ({
+    "eslint.config.mjs": `export default [{
+      files: ["**/*.ts"],
+      plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+      settings: { "import/resolver": { typescript: true } },
+      rules: { "import/no-duplicates": ${JSON.stringify(["error", ...options])} },
+    }];\n`,
+  });
+  const modules = {
+    "m.ts": "export const a = () => 1, b = () => 2;\nexport type T = number;\nexport class K {}\nexport default a;\n",
+    "f.json": '{ "y": 1, "z": 2 }\n',
+  };
+  const macro = 'with { type: "macro" }';
+  const different = {
+    "macro.ts": [`import { a } from "./m" ${macro};`, 'import { b } from "./m";'],
+    "side-effect.ts": ['import "./m";', `import { b } from "./m" ${macro};`],
+    "json.ts": ['import x from "./f.json" with { type: "text" };', 'import y from "./f.json" with { type: "json" };'],
+    "query.ts": ['import { a } from "./m?raw";', 'import { b } from "./m";'],
+    "queries.ts": ['import { a } from "./m?one";', 'import { b } from "./m?two";'],
+  };
+  const inline = { "inline.ts": [`import { a } from "./m" ${macro};`, 'import { type T, b } from "./m";'] };
+  const both = (files: Record<string, string[]>) =>
+    Object.fromEntries(
+      Object.entries(files).flatMap(([name, [first, second]]) => [
+        [name, `${first}\n${second}\n`],
+        [`reversed-${name}`, `${second}\n${first}\n`],
+      ]),
+    );
+  const duplicates = (reports: string[]) => reports.filter(it => it.endsWith(" import/no-duplicates")).length;
+
+  test.each([
+    ["without a config", bunfig(), different, 0],
+    ["without a config, with prefer-inline", bunfig(", { prefer-inline = true }"), { ...different, ...inline }, 0],
+    ["with an ESLint config", eslint(), different, 2],
+    ["with an ESLint config, with prefer-inline", eslint({ "prefer-inline": true }), { ...different, ...inline }, 2],
+  ])("%s, --fix doesn't merge them", async (_, config, code, reportsPerFile) => {
+    const texts = both(code);
+    const files = { ...config, ...modules, ...texts };
+    const fixed = await lint(files, ["--fix", ...Object.keys(texts)]);
+    expect(fixed.texts).toEqual(files);
+    expect(duplicates(fixed.reports)).toBe(reportsPerFile * Object.keys(texts).length);
+  });
+
+  // `import "./m"` loads the module. `import { type T } from "./m"` doesn't, and neither does `import { K } from "./m"` if
+  // nothing uses `K` as a value.
+  const types = {
+    "module-and-type.ts": ['import "./m";', 'import type { T } from "./m";'],
+    "module-and-inline-type.ts": ['import "./m";', 'import { type T } from "./m";'],
+    "module-and-class.ts": ['import "./m";', 'import { K } from "./m";', "export type L = K;"],
+    "module-and-typeof.ts": ['import "./m";', 'import { a } from "./m";', "export type L = typeof a;"],
+    "module-and-unused.ts": ['import "./m";', 'import { a } from "./m";'],
+    "type-default-and-value.ts": ['import type D from "./m";', 'import { a } from "./m";', "a();"],
+    "type-default-and-type.ts": ['import type D from "./m";', 'import type { T } from "./m";'],
+    "type-default-and-braces.ts": ['import type D from "./m";', 'import type {} from "./m";'],
+  };
+  const typesWithVerbatim = {
+    "type-after-inline-type.ts": ['import { type T } from "./m";', 'import type { K } from "./m";'],
+  };
+  test.each([
+    ["without a config", bunfig(), { ...types, ...typesWithVerbatim }],
+    ["without a config, with prefer-inline", bunfig(", { prefer-inline = true }"), types],
+    ["with an ESLint config", eslint(), { ...types, ...typesWithVerbatim }],
+    ["with an ESLint config, with prefer-inline", eslint({ "prefer-inline": true }), types],
+    [
+      "with an .oxlintrc.json, with prefer-inline",
+      {
+        ".oxlintrc.json": JSON.stringify({
+          plugins: ["import"],
+          rules: { "import/no-duplicates": ["error", { "prefer-inline": true }] },
+        }),
+      },
+      types,
+    ],
+  ])("%s, --fix keeps what loads the module", async (_, config, code) => {
+    const texts = Object.fromEntries(
+      Object.entries(code).flatMap(([name, [first, second, ...rest]]) => [
+        [name, [first, second, ...rest, ""].join("\n")],
+        ...(name in typesWithVerbatim ? [] : [[`reversed-${name}`, [second, first, ...rest, ""].join("\n")]]),
+      ]),
+    );
+    const files = { ...config, ...modules, ...texts };
+    expect((await lint(files, ["--fix", ...Object.keys(texts)])).texts).toEqual(files);
+  });
+
+  test.each([
+    ["without prefer-inline", bunfig()],
+    ["with prefer-inline", bunfig(", { prefer-inline = true }")],
+  ])("%s, --fix keeps the order in which modules are loaded", async (_, config) => {
+    const second = ['import { type T, a } from "./m";', "a();"];
+    const before = {
+      "type.ts": ['import type { K } from "./m";', 'import "./setup";', ...second],
+      "inline-type.ts": ['import { type K } from "./m";', 'export * from "./setup";', ...second],
+      "unused.ts": ['import { b, type K } from "./m";', 'export { s } from "./setup";', ...second],
+      // These load no other module in between, or load `./m` first.
+      "type-between.ts": ['import { type K } from "./m";', 'import type { S } from "./setup";', ...second],
+      "value.ts": ['import { b, type K } from "./m";', "b();", 'import "./setup";', ...second],
+    };
+    const after = {
+      ...before,
+      "type-between.ts": ['import { type K , type T, a } from "./m";', 'import type { S } from "./setup";', "a();"],
+      "value.ts": ['import { b, type K , type T, a } from "./m";', "b();", 'import "./setup";', "a();"],
+    };
+    const files = { ...config, ...modules, "setup.ts": "export const s = 1;\nexport type S = number;\n" };
+    const textsOf = (code: Record<string, string[]>) =>
+      Object.fromEntries(Object.entries(code).map(([name, lines]) => [name, lines.join("\n") + "\n"]));
+    const { texts } = await lint({ ...files, ...textsOf(before) }, ["--fix", ...Object.keys(before)]);
+    expect(texts).toEqual({ ...files, ...textsOf(after) });
+  });
+
+  test.each([
+    ["without prefer-inline", bunfig()],
+    ["with prefer-inline", bunfig(", { prefer-inline = true }")],
+  ])("%s, --fix merges types with values", async (_, config) => {
+    const merged = {
+      "types.ts": [
+        'import type { K } from "./m";\nimport type { T } from "./m";\n',
+        'import type { K , T } from "./m";\n',
+      ],
+      "inline.ts": [
+        'import type { K } from "./m";\nimport { type T } from "./m";\n',
+        'import { type K , type T } from "./m";\n',
+      ],
+      "value.ts": [
+        'import type { K as L } from "./m";\nimport { type T, a } from "./m";\na();\n',
+        'import { type K as L , type T, a } from "./m";\na();\n',
+      ],
+      "module.ts": ['import "./m";\nimport { a } from "./m";\na();\n', 'import { a } from "./m";\na();\n'],
+    };
+    const before = Object.fromEntries(Object.entries(merged).map(([name, [text]]) => [name, text]));
+    const after = Object.fromEntries(Object.entries(merged).map(([name, [, text]]) => [name, text]));
+    const { texts } = await lint({ ...config, ...modules, ...before }, ["--fix", ...Object.keys(merged)]);
+    expect(texts).toEqual({ ...config, ...modules, ...after });
+  });
+
+  test.each([
+    ["without a config", bunfig()],
+    ["with an ESLint config", eslint()],
+  ])("%s, --fix merges those with the same", async (_, config) => {
+    const same = {
+      "macro.ts": [
+        `import { a } from "./m" ${macro};\nimport { b } from "./m" ${macro};\n`,
+        `import { a , b } from "./m" ${macro};\n`,
+      ],
+      "query.ts": [
+        'import { a } from "./m?one";\nimport { b } from "./m?one";\n',
+        'import { a , b } from "./m?one";\n',
+      ],
+      "order.ts": [
+        'import { y } from "./f.json" with { type: "json", k: "v" };\nimport { z } from "./f.json" with { k: "v", type: "json" };\n',
+        'import { y , z } from "./f.json" with { type: "json", k: "v" };\n',
+      ],
+      "assert.ts": [
+        'import { y } from "./f.json" with { type: "json" };\nimport { z } from "./f.json" assert { type: "json" };\n',
+        'import { y , z } from "./f.json" with { type: "json" };\n',
+      ],
+      // The first and the third are merged.
+      "three.ts": [
+        `import { a } from "./m";\nimport { b } from "./m" ${macro};\nimport { b as c } from "./m";\na();\n`,
+        `import { a , b as c } from "./m";\nimport { b } from "./m" ${macro};\na();\n`,
+      ],
+    };
+    const before = Object.fromEntries(Object.entries(same).map(([name, [text]]) => [name, text]));
+    const after = Object.fromEntries(Object.entries(same).map(([name, [, text]]) => [name, text]));
+    const { texts } = await lint({ ...config, ...modules, ...before }, ["--fix", ...Object.keys(same)]);
+    expect(texts).toEqual({ ...config, ...modules, ...after });
+  });
+});
+
 describe.concurrent("import/no-duplicates and modules that share a declaration file", () => {
   const rules = { "import/no-duplicates": "error" };
   const bunfig = { "bunfig.toml": '[lint.rules]\n"import/no-duplicates" = "error"\n' };
@@ -2239,6 +2730,76 @@ describe.concurrent("import/no-duplicates and modules that share a declaration f
       "same.ts": sameFixed,
     });
   });
+});
+
+// Before version 10.15, ESLint's own fix left out the `type`, and then the program didn't start.
+test.concurrent("--fix with no-useless-rename keeps the type of an import or export", async () => {
+  const renamed = {
+    "import.ts": [
+      'import { type User as User, id as id } from "./types";\nexport const user: User = { id };\n',
+      'import { type User, id } from "./types";\nexport const user: User = { id };\n',
+    ],
+    "import-string.ts": [
+      'import { type "User" as User } from "./types";\nexport const user: User = { id: 1 };\n',
+      'import { type User } from "./types";\nexport const user: User = { id: 1 };\n',
+    ],
+    "import-as.ts": [
+      'import { type as as as } from "./types";\nexport const one: as = 1;\n',
+      'import { type as } from "./types";\nexport const one: as = 1;\n',
+    ],
+    "export.ts": [
+      'import type { User } from "./types";\nexport { type User as User };\n',
+      'import type { User } from "./types";\nexport { type User };\n',
+    ],
+    "export-from.ts": [
+      'export { type User as User, id as id } from "./types";\n',
+      'export { type User, id } from "./types";\n',
+    ],
+    "export-string.ts": [
+      'export { type "User" as User } from "./types";\n',
+      'export { type "User" } from "./types";\n',
+    ],
+    "export-as.ts": ['export { type as as as } from "./types";\n', 'export { type as } from "./types";\n'],
+    "export-type.ts": ['export type { User as User } from "./types";\n', 'export type { User } from "./types";\n'],
+    "comment.ts": [
+      'export { type /* a */ User as User } from "./types";\n',
+      'export { type /* a */ User as User } from "./types";\n',
+    ],
+  };
+  const before = Object.fromEntries(Object.entries(renamed).map(([name, [text]]) => [name, text]));
+  const after = Object.fromEntries(Object.entries(renamed).map(([name, [, text]]) => [name, text]));
+  const files = {
+    "bunfig.toml": `[lint.rules]\n"no-useless-rename" = "error"\n`,
+    "types.ts": "export type User = { id: number };\ntype One = 1;\nexport type { One as as };\nexport const id = 1;\n",
+    "main.ts": `${Object.keys(renamed)
+      .map((name, i) => `import * as m${i} from "./${name}";`)
+      .join("\n")}\nconsole.log(${Object.keys(renamed).map((_, i) => `Object.keys(m${i}).join()`)});\n`,
+  };
+  const { texts } = await lint({ ...files, ...before }, ["--fix", ...Object.keys(renamed)]);
+  expect(texts).toEqual({ ...files, ...after });
+
+  using dir = tempDir("bun-lint-no-useless-rename", texts);
+  await using proc = spawn({ cmd: [bunExe(), "main.ts"], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "user user one  id    \n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("no-unnecessary-type-assertion follows a curried function to its result", async () => {
+  const curry = `type Curry<Args extends unknown[], Result> = Args extends [infer First, ...infer Rest]
+  ? (argument: First) => Curry<Rest, Result>
+  : Result;
+`;
+  const { reports } = await lint(
+    {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "esnext", "module": "esnext", "types": [] } }`,
+      "bunfig.toml": `[lint.rules]\n"typescript/no-unnecessary-type-assertion" = "error"\n"typescript/no-explicit-any" = "off"\n`,
+      "string.ts": `${curry}declare const f: Curry<[1, 2, 3, 4, 5], string>;\nexport const value: unknown = f as unknown;\n`,
+      // An assertion on a type that contains `any` isn't reported.
+      "any.ts": `${curry}declare const f: Curry<[1, 2, 3, 4, 5], any>;\nexport const value: unknown = f as unknown;\n`,
+    },
+    [],
+  );
+  expect(reports).toEqual(["string.ts:5:31 error @typescript-eslint/no-unnecessary-type-assertion"]);
 });
 
 // Each rule's original linter applies all of these fixes with --fix.

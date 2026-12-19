@@ -55,6 +55,35 @@ describe.concurrent("bun build --dts", () => {
     expect(readFileSync(join(String(dir), "package.json"), "utf8")).toBe(project["package.json"]);
   });
 
+  test.each([
+    ["export const f = () => 1, g = 2;\nf.x = 1;", ["function f(): number", "namespace f", "const g = 2"]],
+    ["export const g = 2, f = () => 1;\nf.x = 1;", ["function f(): number", "namespace f", "const g = 2"]],
+    [
+      "export const f = () => 1, g = () => 2, h = 3, i = () => 4;\ng.y = 1;\nf.x = 1;",
+      ["function f(): number", "namespace f", "function g(): number", "namespace g", "const h = 3, i: () => number"],
+    ],
+  ])("declares every variable of %j, where a function has properties", async (source, declared) => {
+    using dir = tempDir("build-dts-properties", { ...project, "src/index.ts": source });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    const declarations = readFileSync(join(String(dir), "out", "index.d.ts"), "utf8");
+    expect(declarations.match(/(?<=^export declare ).*?(?= \{$|;$)/gm)).toEqual(declared);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["export const f = () => 1;", "/** Says hello. */\nexport declare function f(): number;\n"],
+    ["export const f = () => 1, g = 2;", "/** Says hello. */\nexport declare function f(): number;\n"],
+    ["export const g = 2, f = () => 1;", "/** Says hello. */\nexport declare const g = 2;\n"],
+  ])("keeps the comment before %j with its first variable", async (source, declared) => {
+    const text = `/** Says hello. */\n${source}\nf.x = 1;`;
+    using dir = tempDir("build-dts-comment", { ...project, "src/index.ts": text });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    const declarations = readFileSync(join(String(dir), "out", "index.d.ts"), "utf8");
+    expect(declarations).toContain(declared);
+    expect(declarations.split("Says hello.")).toHaveLength(2);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(isWindows)("an output name with backslashes does not escape outdir", async () => {
     const outside = { "outside.js": "outside\n//# debugId=1\n", "outside.js.map": "{}" };
     const name = String.raw`x\..\..\..\outside.json`;

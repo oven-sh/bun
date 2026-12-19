@@ -6,13 +6,14 @@ use bun_lint::types::tsutils::{
     is_type_reference, union_constituents,
 };
 use bun_lint::types::utils::{
-    get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
+    can_replace_assertion, get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
     get_declaration, is_nullable_type, is_type_flag_set,
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
 use bun_lint::utils::ast_utils::{
-    TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
-    is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon, semicolon_in_place_of_type,
+    UNARY_PRECEDENCE, get_binary_operator_precedence, get_precedence,
+    is_member_expression, is_start_of_expression_statement, joins_token_before, needs_preceding_semicolon,
+    semicolon_in_place_of_type,
 };
 use bun_lint::utils::estree_compat::get_node_by_range_index;
 use bun_lint::utils::ts_utils::{
@@ -261,16 +262,22 @@ fn get_type_arguments<'a>(ty: Type<'a>) -> impl ExactSizeIterator<Item = Type<'a
     }
 }
 
+/// How many instantiations of one declaration [`type_contains`] follows into each other. TypeScript's comparisons follow as
+/// many of a conditional type, which can also have a few levels and then end. They end after 3 of any other type.
+const MAX_DEPTH: usize = 10;
+
 /// The types [`type_contains`] has visited.
 #[derive(Default)]
 struct Visited<'a> {
     seen: IdSet<Type<'a>>,
+    /// The types around the one being examined, the outermost first.
+    stack: SmallVec<[Type<'a>; 8]>,
     /// The declarations of the signatures currently being examined. Only used for tsgolint.
     active_signatures: SmallVec<[TsNode<'a>; 8]>,
 }
 
-/// `None` if the type is infinite. Upstream runs out of stack, which ends the walk. Continuing with the rest of each
-/// level instead would take exponential time.
+/// `None` if the type is infinite: it contains larger and larger instantiations of one declaration. Upstream runs out of
+/// stack, which ends the walk. Continuing with the rest of each level instead would take exponential time.
 fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mut Visited<'a>) -> Option<bool> {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
         return None;
@@ -281,6 +288,17 @@ fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mu
     if predicate(ty) {
         return Some(true);
     }
+    if ty.is_deeply_nested_in(&visited.stack, MAX_DEPTH) {
+        return None;
+    }
+    visited.stack.push(ty);
+    let is_found = part_contains(ty, predicate, visited)?;
+    visited.stack.pop();
+    Some(is_found)
+}
+
+/// [`type_contains`] for what `ty` consists of.
+fn part_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mut Visited<'a>) -> Option<bool> {
     if ty.is_union_or_intersection() {
         for part in ty.types() {
             if type_contains(part, predicate, visited)? {
@@ -1121,12 +1139,6 @@ fn parentheses_are_needed(node: Expr, operand: Expr) -> bool {
         || ends_with_type(operand) && matches!(node.parent(), Node::Expr(it) if it.tag() == ExprTag::Binary)
 }
 
-/// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
-fn joins_token_before<'a>(node: Expr<'a>, first: impl Into<TokenOrText<'a>>) -> bool {
-    let before = node.file().token_before(node);
-    before.is_some_and(|it| it.end() == node.span().start && !can_tokens_be_adjacent(it, first))
-}
-
 /// What to write before the operand of `node` to put it in parentheses.
 fn opening_parenthesis(node: Expr) -> &'static str {
     let needs_semicolon = || needs_preceding_semicolon(node) || follows_assertion(node);
@@ -1249,7 +1261,9 @@ impl NoUnnecessaryTypeAssertion {
             if !cx.language().is_oxlint() && is_generic_call_with_inferred_type_arguments(expression) {
                 cx.report(node, CONTEXTUALLY_INFERRED_TYPE_ARGUMENTS);
             } else {
-                cx.report(node, UNNECESSARY_ASSERTION).fix(|fixer| fix_assertion(fixer, assertion));
+                let is_safe = || can_replace_assertion(node, expression);
+                let report = cx.report(node, UNNECESSARY_ASSERTION);
+                report.fix_where_safe(is_safe, |fixer| fix_assertion(fixer, assertion));
             }
             return;
         }
@@ -1282,14 +1296,17 @@ impl NoUnnecessaryTypeAssertion {
                 && (cast_is_any || !generics_mismatch(uncast_type, contextual_type))
                 && (contextual_type_is_any || uncast_type.is_assignable_to(contextual_type));
             if is_contextually_unnecessary {
-                cx.report(node, CONTEXTUALLY_UNNECESSARY).fix(|fixer| fix_assertion(fixer, assertion));
+                let is_safe = || can_replace_assertion(node, expression);
+                let report = cx.report(node, CONTEXTUALLY_UNNECESSARY);
+                report.fix_where_safe(is_safe, |fixer| fix_assertion(fixer, assertion));
                 return;
             }
         }
 
         if let Some(message) = is_double_assertion_unnecessary(assertion, contextual_type) {
-            cx.report(node, message).fix(|fixer| {
-                let original_expr = get_original_expression(assertion);
+            let original_expr = get_original_expression(assertion);
+            let is_safe = || can_replace_assertion(node, original_expr);
+            cx.report(node, message).fix_where_safe(is_safe, |fixer| {
                 let text = original_expr.text();
                 let is_body_of_arrow_function = matches!(
                     node.parent(),
@@ -1391,7 +1408,9 @@ impl NoUnnecessaryTypeAssertion {
             .into_iter()
             .all(|flag| !is_type_flag_set(constrained_type, flag) || is_type_flag_set(contextual_type, flag));
         if is_valid {
-            cx.report(node, CONTEXTUALLY_UNNECESSARY).fix(|fixer| fix_non_null_assertion(fixer, outermost));
+            let is_safe = || can_replace_assertion(node, expression);
+            let report = cx.report(node, CONTEXTUALLY_UNNECESSARY);
+            report.fix_where_safe(is_safe, |fixer| fix_non_null_assertion(fixer, outermost));
         }
     }
 }

@@ -441,12 +441,12 @@ static OnLoadResult handleOnLoadResult(Zig::GlobalObject* globalObject, JSC::JSV
 }
 
 // Returns empty when require() should return the module namespace object instead.
-static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JSC::JSObject* object, bool wasModuleMock)
+static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JSC::JSObject* object, JSC::JSObject* moduleMock)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (auto* mockedCommonJSModule = wasModuleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
+    if (auto* mockedCommonJSModule = moduleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
         RELEASE_AND_RETURN(scope, mockedCommonJSModule->exportsObject());
 
     auto esModuleValue = object->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
@@ -454,10 +454,14 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
     if (esModuleValue && esModuleValue.toBoolean(globalObject)) {
         auto defaultValue = object->getIfPropertyExists(globalObject, vm.propertyNames->defaultKeyword);
         RETURN_IF_EXCEPTION(scope, {});
-        if (defaultValue && !defaultValue.isUndefined())
-            return defaultValue;
+        if (defaultValue && !defaultValue.isUndefined()) {
+            bool isOfOriginal = moduleMock && Bun::hasDefaultOfOriginal(globalObject, moduleMock, defaultValue);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!isOfOriginal)
+                return defaultValue;
+        }
     }
-    return wasModuleMock ? object : JSValue();
+    return moduleMock ? object : JSValue();
 }
 
 template<bool allowPromise>
@@ -541,7 +545,7 @@ static JSValue handleVirtualModuleResult(
         JSC::JSObject* object = onLoadResult.value.object.getObject();
         JSC::JSObject* exportsObject = wasModuleMock ? Bun::resultOfModuleMock(object) : object;
         if (commonJSModule && exportsObject) {
-            JSValue exports = commonJSExportsOfObjectModule(globalObject, exportsObject, wasModuleMock);
+            JSValue exports = commonJSExportsOfObjectModule(globalObject, exportsObject, wasModuleMock ? object : nullptr);
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});
             }
@@ -687,7 +691,7 @@ BuiltinModule fetchBuiltinModuleWithoutResolution(
                 JSC::throwException(globalObject, scope, createAsyncModuleRequiredError(globalObject, specifier->toWTFString(BunString::ZeroCopy)));
                 return {};
             }
-            JSValue exports = commonJSExportsOfObjectModule(globalObject, result, true);
+            JSValue exports = commonJSExportsOfObjectModule(globalObject, result, moduleMock.getObject());
             RETURN_IF_EXCEPTION(scope, {});
             return { Kind::Exports, exports };
         }
@@ -734,6 +738,18 @@ BuiltinModule fetchBuiltinModuleWithoutResolution(
         }
     }
     return {};
+}
+
+JSValue loadedBuiltinModule(Zig::GlobalObject* globalObject, const BunString& specifier)
+{
+    ErrorableResolvedSource res;
+    if (!Bun__resolveAndFetchBuiltinModule(&specifier, &res))
+        return {};
+    auto tag = res.result.value.tag;
+    if (!(tag & SyntheticModuleType::InternalModuleRegistryFlag))
+        return {};
+    constexpr auto mask = (SyntheticModuleType::InternalModuleRegistryFlag - 1);
+    return globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(tag & mask)).get();
 }
 
 JSValue resolveAndFetchBuiltinModule(
@@ -1254,7 +1270,7 @@ struct HeldCommonJSFile {
     bool ignoreESModuleAnnotation;
 };
 
-extern "C" bool Bun__waitsForOtherImports(void* bunVM, const BunString* key);
+extern "C" bool Bun__waitsForOtherImports(void* bunVM, uint32_t graph, const BunString* key);
 extern "C" void Bun__holdCommonJSFile(void* bunVM, HeldCommonJSFile*);
 
 extern "C" void Bun__HeldCommonJSFile__destroy(HeldCommonJSFile* file)
@@ -1277,9 +1293,9 @@ extern "C" void Bun__HeldCommonJSFile__handToLoader(HeldCommonJSFile* file)
     promise->fulfill(vm, JSSourceCode::create(vm, WTF::move(source.value())));
 }
 
-static bool waitsForOtherImports(Zig::GlobalObject* globalObject, const BunString& key)
+static bool waitsForOtherImports(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, const BunString& key)
 {
-    return !globalObject->hasOverriddenModuleWrapper && !globalObject->onLoadPlugins.hasVirtualModules() && !Bun::hasCompiledModules() && Bun__waitsForOtherImports(globalObject->bunVM(), &key);
+    return !globalObject->hasOverriddenModuleWrapper && !globalObject->onLoadPlugins.hasVirtualModules() && !Bun::hasCompiledModules() && Bun__waitsForOtherImports(globalObject->bunVM(), Bun::contextIdentifierOf(graph), &key);
 }
 
 static JSC::JSPromise* holdCommonJSFile(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, JSString* key, Ref<JSC::SourceProvider>&& provider, bool ignoreESModuleAnnotation)
@@ -1478,7 +1494,7 @@ static JSValue fetchESMSourceCode(
             // when one is active in this global — fall through to re-transpile.
             if (!globalObject->hasOverriddenModuleWrapper) {
                 if constexpr (allowPromise) {
-                    if (waitsForOtherImports(globalObject, *specifier))
+                    if (waitsForOtherImports(globalObject, graph, *specifier))
                         RELEASE_AND_RETURN(scope, holdCommonJSFile(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule));
                 }
                 auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule);
@@ -1515,7 +1531,7 @@ static JSValue fetchESMSourceCode(
     if (res->success && res->result.value.isCommonJSModule) {
         auto provider = commonJSProviderOfPluginContents(globalObject, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value);
         if constexpr (allowPromise) {
-            if (waitsForOtherImports(globalObject, *specifier)) {
+            if (waitsForOtherImports(globalObject, graph, *specifier)) {
                 bool ignoreESModuleAnnotation = res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule;
                 if (!provider) {
                     provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Program);
@@ -1664,6 +1680,7 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
         JSCell* owner = graph ? static_cast<JSCell*>(graph) : globalObject;
         WTF::String key = asString(pendingModule->internalField(0).get())->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        matches.pathNamespace = BunPlugin::OnLoad::namespaceOf(vm, key);
         JSValue settled = pendingModule->internalField(PendingVirtualModuleResult::OnLoadPromise).get();
         auto kept = answers.find(key);
         if (kept != answers.end() && kept->value.askedByRequire && kept->value.timesCleared == globalObject->onLoadPlugins.timesCleared) {

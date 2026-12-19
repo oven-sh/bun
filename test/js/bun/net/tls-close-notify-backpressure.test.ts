@@ -509,7 +509,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
 // The client's request is in the server's receive buffer before the server writes and closes. The server does not get back
 // to its loop before the client has read all that there is, so a close that has to wait finds the request unread too.
-test.skipIf(isWindows).each([
+test.each([
   ["close", "TLSv1.2", 4],
   ["close", "TLSv1.3", 4],
   ["close", "no TLS", 4],
@@ -591,6 +591,179 @@ test.skipIf(isWindows).each([
     expect({ ...(await result.promise), read }).toEqual({ received: written, error: null, read: 0 });
   },
 );
+
+// The kernel may show nothing on its way for an instant, and a reset may take what the client hasn't read yet. One close in many hits that.
+describe.each(["close", "end"] as const)("%s() behind a write over an unread request, many times,", how => {
+  test.each([
+    ["no TLS", 100],
+    ["no TLS", 64 * 1024],
+    ["no TLS", 384 * 1024],
+    ["no TLS", 4 * 1024 * 1024],
+    ["TLSv1.2", 100],
+    ["TLSv1.2", 384 * 1024],
+  ] as const)(
+    "loses nothing (%s, %d bytes)",
+    async (version, bytes) => {
+      const message = Buffer.alloc(bytes, "x");
+      let opened = Promise.withResolvers<Socket>();
+      const socketHandler = {
+        // What the client sends stays in the kernel.
+        [version === "no TLS" ? "open" : "handshake"](socket: Socket) {
+          socket.pause();
+          opened.resolve(socket);
+        },
+        data() {},
+      };
+      using server = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        ...(version === "no TLS" ? {} : { tls: { key: certs.key, cert: certs.cert } as any }),
+        socket: socketHandler,
+      });
+      const options = { port: server.port, host: "127.0.0.1" };
+      // How many closes ended how. A red one shows all of them.
+      const complete: Record<string, number> = {};
+      const lost: Record<string, number> = {};
+      for (let i = 0; i < 200; i++) {
+        opened = Promise.withResolvers();
+        const client =
+          version === "no TLS"
+            ? net.connect(options)
+            : tls.connect({ ...options, rejectUnauthorized: false, minVersion: version, maxVersion: version });
+        client.pause();
+        let received = 0;
+        const ended = new Promise<string>(resolve => {
+          client.on("error", error => resolve((error as NodeJS.ErrnoException).code!));
+          client.on("close", () => resolve("closed"));
+        });
+        client.on("data", chunk => void (received += chunk.length));
+        client.pause();
+        await once(client, version === "no TLS" ? "connect" : "secureConnect");
+        const socket = await opened.promise;
+        await new Promise(resolve => client.write("late", resolve));
+        // Input that arrives after the close resets the connection on every system. macOS may deliver "late" only after the
+        // client's write is done, but before what the server sends behind it.
+        const echoed = once(client, "data");
+        socket.write("1");
+        client.resume();
+        await echoed;
+        client.pause();
+        received = 0;
+        const written = socket.write(message);
+        socket[how]();
+        client.resume();
+        const end = await ended;
+        const [counts, result] =
+          received === written ? [complete, end] : [lost, `${end} after ${received} of ${written} bytes`];
+        counts[result] = (counts[result] ?? 0) + 1;
+        client.destroy();
+      }
+      expect({ lost, complete }).toEqual({ lost: {}, complete });
+    },
+    // 200 handshakes in a debug build.
+    60_000,
+  );
+});
+
+// The server has answered and closes while the request still comes in.
+test("a TLS client that goes on sending hears of the close", async () => {
+  const answer = Buffer.alloc(100, "a");
+  const opened = Promise.withResolvers<Socket>();
+  using server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    tls: { key: certs.key, cert: certs.cert } as any,
+    socket: {
+      handshake(socket) {
+        socket.pause();
+        opened.resolve(socket);
+      },
+      data() {},
+    },
+  });
+  const client = tls.connect({ port: server.port, host: "127.0.0.1", rejectUnauthorized: false, allowHalfOpen: true });
+  try {
+    const chunk = Buffer.alloc(64 * 1024, "r");
+    const send = () => {
+      while (!client.destroyed && client.write(chunk));
+    };
+    let received = 0;
+    const heard = new Promise<string>(resolve => {
+      client.on("data", data => void (received += data.length));
+      client.on("end", () => resolve("end"));
+      client.on("error", error => resolve((error as NodeJS.ErrnoException).code!));
+    });
+    client.on("drain", send);
+    await once(client, "secureConnect");
+    send();
+    const socket = await opened.promise;
+    expect(socket.write(answer)).toBe(answer.length);
+    socket.close();
+    const how = await heard;
+    expect(["end", "ECONNRESET", "ECONNABORTED", "EPIPE"]).toContain(how);
+    // A failed write drops what the client hasn't read yet.
+    if (how === "end") expect(received).toBe(answer.length);
+  } finally {
+    client.destroy();
+  }
+});
+
+// The client has read since it sent its request, so a reset takes nothing away, and nothing else stops the server at once.
+test.each(["TLSv1.2", "TLSv1.3"] as const)("a client that stops a download resets it (%s)", async version => {
+  const closed = Promise.withResolvers<string>();
+  const server = tls.createServer({ key: certs.key, cert: certs.cert, allowHalfOpen: true }, socket => {
+    const chunk = Buffer.alloc(64 * 1024, "d");
+    const send = () => {
+      while (!socket.destroyed && socket.write(chunk));
+    };
+    socket.on("drain", send);
+    socket.on("error", error => closed.resolve((error as NodeJS.ErrnoException).code!));
+    socket.on("close", () => closed.resolve("close"));
+    socket.once("data", send);
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const options = { host: "127.0.0.1", rejectUnauthorized: false, minVersion: version, maxVersion: version };
+    const client = tls.connect({ ...options, port: (server.address() as AddressInfo).port });
+    client.write("request");
+    let received = 0;
+    await new Promise<void>(resolve => {
+      client.on("data", data => {
+        received += data.length;
+        if (received > 1024 * 1024) resolve();
+      });
+    });
+    client.destroy();
+    expect(["ECONNRESET", "ECONNABORTED", "EPIPE"]).toContain(await closed.promise);
+  } finally {
+    server.close();
+  }
+});
+
+// As in Node.js. The client doesn't read, so neither the alert nor a FIN tells it anything.
+test("a client whose garbage fails the handshake hears of the close from a reset", async () => {
+  const failed = Promise.withResolvers<Error>();
+  const server = tls.createServer({ key: certs.key, cert: certs.cert });
+  server.on("tlsClientError", failed.resolve);
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const garbage = Buffer.alloc(1024 * 1024, "*");
+  const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1", () => client.write(garbage));
+  setImmediate(() => client.write(garbage));
+  try {
+    const { promise: error, resolve, reject } = Promise.withResolvers<NodeJS.ErrnoException>();
+    // The first event counts: the close that follows an error changes nothing.
+    client.once("error", resolve);
+    for (const event of ["end", "close"] as const) {
+      client.once(event, () => reject(new Error(`the client got "${event}" without an error`)));
+    }
+    server.once("close", () => reject(new Error('the server got "close" before the client got an error')));
+    expect(["ECONNRESET", "ECONNABORTED", "EPIPE"]).toContain((await error).code!);
+    expect((await failed.promise).message).toContain("WRONG_VERSION_NUMBER");
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
 
 test.each([
   [["close"], "peer closes too"],

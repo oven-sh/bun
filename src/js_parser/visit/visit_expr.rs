@@ -4,7 +4,7 @@ use bun_collections::VecExt;
 use bstr::BStr;
 use bun_core::strings;
 
-use super::visit_define::end_substituted_optional_chain;
+use super::visit_define::{allow_missing_import_meta_env, end_substituted_optional_chain};
 use crate::defines::{DefineData, DefineExpr, DefineFlags};
 use crate::lexer as js_lexer;
 use crate::lower::defer_requires::function_called_in_place;
@@ -30,7 +30,7 @@ use js_ast::OpCode as Op;
 // The 25+ per-variant `e_*` helpers are private; only `visit_expr` /
 // `visit_expr_as` are surfaced.
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     // PERF(port:noalias): `e: &mut Expr` is lowered to a `noalias` LLVM param, so reads
     // through `e` can be cached in registers across child recursion. The by-value
     // `Expr -> Expr` shape moved 24B in + 24B out per frame; the in-place form moves 8B
@@ -480,7 +480,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let host = self.host.as_deref_mut().filter(|_| !no_macros);
         let (loc, message): (_, &[u8]) = match host {
             None => (loc_if_disabled, b"Macros are disabled"),
-            Some(_) if path.is_dependency() => (
+            // Once it may call one, the file may call more.
+            Some(_) if self.macro_call_count == 0 && is_in_dependency(path) => (
                 caller.loc,
                 b"For security reasons, macros cannot be run from node_modules.",
             ),
@@ -608,7 +609,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *kind = E::CallKind::AsPrinted;
         }
         // tsc calls a member of a namespace on the namespace
-        if TYPESCRIPT && was_name {
+        if self.options.ts && was_name {
             let is_member = match callee.data {
                 Data::EImportIdentifier(id) => {
                     let symbol = &self.symbols[id.ref_.inner_index() as usize];
@@ -767,6 +768,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
@@ -1226,6 +1230,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
 
         // 'require.resolve' -> .e_require_resolve_call_target
         if matches!(e_.target.data, Data::ERequireCallTarget) && e_.name == b"resolve" {
@@ -2421,4 +2428,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             e_.class_name = None;
         }
     }
+}
+
+/// Whether a file is a dependency's by its path, or by where that leads to on the disk.
+#[cold]
+fn is_in_dependency(path: &bun_paths::fs::Path<'_>) -> bool {
+    if path.is_dependency() {
+        return true;
+    }
+    // What has another namespace or a relative name is not from the disk.
+    if !path.is_file() || !bun_paths::is_absolute(path.text) {
+        return false;
+    }
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    let written = bun_core::ZBox::from_bytes(path.text);
+    // It can have been opened without the ".." in it.
+    let normalized = bun_paths::Path::resolve(&[path.text]);
+    for path in [&*written, &*normalized] {
+        if let Ok(real) = bun_sys::realpath(path, &mut buffer) {
+            return bun_paths::fs::Path::init(real).is_dependency();
+        }
+    }
+    // What a plugin or `files` has need not be on the disk, so its name decides. A name in one of these folders means
+    // something for as long as a descriptor is open.
+    cfg!(unix)
+        && [&b"/proc"[..], b"/dev"]
+            .iter()
+            .any(|folder| bun_paths::strip_prefix(&normalized, folder).is_some())
+        && !bun_sys::exists_z(&written)
 }

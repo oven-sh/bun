@@ -47,16 +47,15 @@ use bun_sema::program::{
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
     AOT_CONDITION, CaseSensitivity, Host, ModuleDetection, Options, ParseOptions, ProjectFile,
-    ProjectFiles, ancestors, contains_path, displayed_path, get_relative_path_from_directory,
-    inside, is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
-    join, output_declaration_file_name, parent_directory, remove_file_extension,
-    run_with_current_helpers, to_path, to_path_in, typescript_path,
+    ProjectFiles, WorkUntil, ancestors, contains_path, displayed_path,
+    get_relative_path_from_directory, inside, is_declaration_file_name, is_javascript,
+    is_javascript_file, is_relative, is_same_path, join, output_declaration_file_name,
+    parent_directory, run_with_current_helpers, to_path, to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema::verify::{content_mapper_option_span, verify_project_references};
-use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -345,6 +344,60 @@ pub(crate) fn for_each_with_share(
     region.panic.resume();
 }
 
+/// `Host::work_with_spare_threads` for a program that has a share. The calling thread runs that program.
+pub(crate) fn work_with_share(
+    caches: &ThreadCaches,
+    shares: &Arc<Shares>,
+    needed: &(dyn Fn() -> usize + Sync),
+    work: &(dyn Fn(WorkUntil) -> bool + Sync),
+) {
+    if runs_regions_inline() || is_pool_thread() {
+        work(WorkUntil::Done);
+        return;
+    }
+    let own = shares.helpers_of_this_thread();
+    // A run is all that a spare thread does between joining and leaving.
+    let run = |_: usize| {
+        work(WorkUntil::NothingToDo);
+    };
+    let region = Region::new(caches, usize::MAX, 1, &run);
+    let joinable = Arc::new(JoinableRegion {
+        region: std::ptr::from_ref(&region).cast::<Region<'static>>(),
+        state: AtomicU32::new(0),
+        helpers: Helpers::Spare {
+            shares: Arc::clone(shares),
+            borrowed: AtomicUsize::new(0),
+        },
+    });
+    let work_here = |until: WorkUntil| {
+        let mut is_any_left = false;
+        bun_core::current_work::ensure_build_signal_stack();
+        let has_returned = region.panic.catch(|| is_any_left = work(until));
+        has_returned && is_any_left
+    };
+    region_pool().each_while(
+        (),
+        |(), (), _| {
+            let _lent = caches.lend();
+            work_here(WorkUntil::Done);
+        },
+        &vec![(); own],
+        || {
+            let _lent = caches.lend();
+            loop {
+                if shares.has_spare_threads() {
+                    joinable.borrow_up_to(needed().saturating_sub(own + 1));
+                }
+                if !work_here(WorkUntil::NextStep) {
+                    break;
+                }
+            }
+        },
+    );
+    joinable.close_and_wait_for_helpers();
+    region.panic.resume();
+}
+
 /// How a request's threads are divided among its programs while several of them run at the same time. Each program runs
 /// on its own thread, which loads and checks it, and has a fixed number of other threads to help.
 pub(crate) struct Shares {
@@ -414,9 +467,13 @@ impl Shares {
         self.spare.fetch_sub(threads as isize, Ordering::Relaxed);
     }
 
+    fn has_spare_threads(&self) -> bool {
+        self.spare.load(Ordering::Relaxed) > 0
+    }
+
     /// Returns how many it got, at most `wanted`. The borrower lends each one again when it's done with it.
     fn borrow(&self, wanted: usize) -> usize {
-        if wanted == 0 || self.spare.load(Ordering::Relaxed) <= 0 {
+        if wanted == 0 || !self.has_spare_threads() {
             return 0;
         }
         let mut borrowed = 0;
@@ -451,6 +508,66 @@ impl Drop for RunsHere<'_> {
         let thread = std::thread::current().id();
         self.0.state.lock().helpers.retain(|it| it.0 != thread);
     }
+}
+
+/// The threads of the pool need the output to be set up.
+#[cfg(test)]
+fn set_up_output() {
+    static OUTPUT: std::sync::Once = std::sync::Once::new();
+    OUTPUT.call_once(bun_core::output::stdio::init);
+}
+
+#[cfg(test)]
+fn wait_until(is_true: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !is_true() {
+        assert!(began.elapsed().as_secs() < 60, "it's still false");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn threads_that_become_spare_join_work_that_has_begun() {
+    set_up_output();
+    let (caches, shares) = (ThreadCaches::default(), Arc::new(Shares::new(2, 2)));
+    shares.take(0, 1);
+    let steps = AtomicUsize::new(0);
+    let has_joined = AtomicBool::new(false);
+    work_with_share(&caches, &shares, &|| 2, &|until| {
+        match until {
+            WorkUntil::NothingToDo => has_joined.store(true, Ordering::SeqCst),
+            _ if steps.fetch_add(1, Ordering::SeqCst) == 0 => {
+                assert!(!shares.has_spare_threads());
+                // The other program gets its share and ends.
+                shares.take(1, 1);
+                shares.give_back(1);
+            }
+            _ => wait_until(|| has_joined.load(Ordering::SeqCst)),
+        }
+        !has_joined.load(Ordering::SeqCst)
+    });
+    assert!(has_joined.load(Ordering::SeqCst));
+    wait_until(|| shares.spare.load(Ordering::SeqCst) == 1);
+}
+
+/// The calling thread's stack would overflow if it nested deeper each time.
+#[test]
+fn spare_threads_join_and_leave_thousands_of_times() {
+    const TIMES: usize = 20_000;
+    set_up_output();
+    let (caches, shares) = (ThreadCaches::default(), Arc::new(Shares::new(4, 1)));
+    shares.take(0, 1);
+    let times = AtomicUsize::new(0);
+    work_with_share(&caches, &shares, &|| 4, &|until| {
+        if until == WorkUntil::NothingToDo {
+            times.fetch_add(1, Ordering::SeqCst);
+        } else {
+            std::thread::yield_now();
+        }
+        times.load(Ordering::SeqCst) < TIMES
+    });
+    assert!(times.load(Ordering::SeqCst) >= TIMES);
+    wait_until(|| shares.spare.load(Ordering::SeqCst) == 3);
 }
 
 static DEDICATED_POOL: OnceLock<bun_threading::ThreadPool> = OnceLock::new();
@@ -1021,6 +1138,11 @@ enum Helpers {
         asked: AtomicUsize,
         most: usize,
     },
+    /// Each one works on one run, leaves, and is lent to `shares` again.
+    Spare {
+        shares: Arc<Shares>,
+        borrowed: AtomicUsize,
+    },
 }
 
 // SAFETY: `region` is only read, by `help`, and a `Region` is shared between threads by design.
@@ -1036,6 +1158,7 @@ impl JoinableRegion {
     fn ask(self: &Arc<JoinableRegion>, region: &Region<'_>, own: usize) {
         match &self.helpers {
             Helpers::Idle { left } => self.ask_idle_threads(region, left, own),
+            Helpers::Spare { .. } => {}
             Helpers::Fitted { .. } if own != 0 => {}
             Helpers::Fitted { fitted, began, .. } => {
                 let for_time = began.elapsed().as_millis() as usize;
@@ -1091,6 +1214,16 @@ impl JoinableRegion {
         self.schedule_helpers(wanted.min(left));
     }
 
+    /// Borrows spare threads until `threads` are borrowed. Only the thread that started the region calls this.
+    fn borrow_up_to(self: &Arc<JoinableRegion>, threads: usize) {
+        let Helpers::Spare { shares, borrowed } = &self.helpers else {
+            return;
+        };
+        let more = shares.borrow(threads.saturating_sub(borrowed.load(Ordering::Relaxed)));
+        borrowed.fetch_add(more, Ordering::Relaxed);
+        self.schedule_helpers(more);
+    }
+
     fn schedule_helpers(self: &Arc<JoinableRegion>, helpers: usize) {
         use bun_threading::thread_pool::{Batch, Task};
         #[repr(C)]
@@ -1102,6 +1235,10 @@ impl JoinableRegion {
         impl bun_threading::OwnedTask for Helper {
             fn run(self: Box<Self>) {
                 self.region.help();
+                if let Helpers::Spare { shares, borrowed } = &self.region.helpers {
+                    borrowed.fetch_sub(1, Ordering::Relaxed);
+                    shares.lend(1);
+                }
             }
         }
         if helpers == 0 {
@@ -1129,9 +1266,14 @@ impl JoinableRegion {
         }
         // SAFETY: `state` counts this thread.
         let region = unsafe { &*self.region };
-        region.work_off_asking(&|own| self.ask(region, own));
-        self.state
-            .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
+        if let Helpers::Spare { .. } = self.helpers {
+            let _lent = region.caches.lend();
+            region.works_on_next_run();
+        } else {
+            region.work_off_asking(&|own| self.ask(region, own));
+            self.state
+                .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
+        }
         let before = self
             .state
             .fetch_sub(JoinableRegion::ONE_HELPER, Ordering::Release);
@@ -5107,9 +5249,8 @@ fn text_may_declare_a_global(
     options: ParseOptions,
     imports: &dyn Fn(&[u8]),
 ) -> bool {
-    let has = |word: &[u8]| strings::contains(text, word);
     // `/// <reference lib="webworker" />`
-    if has(b"<reference ") {
+    if may_have_reference(text) {
         return true;
     }
     // `declare global`, and `declare module "x"`, which in a module adds to the module x.
@@ -5133,6 +5274,22 @@ fn text_may_declare_a_global(
         }
     }
     options.module_detection != ModuleDetection::Force && is_script(host, path, text, options)
+}
+
+/// True if `text` may have a `/// <reference`. Its name is in any case, and any white space follows it.
+fn may_have_reference(text: &[u8]) -> bool {
+    const NAME: &[u8] = b"<reference";
+    let mut rest = text;
+    while let Some(at) = strings::index_of(rest, b"///") {
+        rest = &rest[at + 3..];
+        if let Some((name, [after, ..])) = rest.trim_ascii_start().split_at_checked(NAME.len())
+            && name.eq_ignore_ascii_case(NAME)
+            && after.is_ascii_whitespace()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True if neither an `import` nor an `export` makes the file a module, nor a `require` if it's JavaScript.
@@ -5271,271 +5428,6 @@ fn ends_with_declare(text: &[u8]) -> bool {
             None => return false,
         }
     }
-}
-
-/// Calls `visit` with each string that stands behind `from`, `import` or `require`, in any form. Judged by the text: a false
-/// positive only costs a parse.
-fn for_each_imported_name(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
-    for word in [&b"from"[..], b"import", b"require"] {
-        let mut from = 0;
-        while let Some(found) = strings::index_of(&text[from..], word) {
-            from += found + word.len();
-            let rest = skip_trivia(&text[from..]);
-            let rest = rest.strip_prefix(b"(").map_or(rest, skip_trivia);
-            if let [quote @ (b'"' | b'\'' | b'`'), name @ ..] = rest
-                && let Some(end) = strings::index_of_char_usize(name, *quote)
-            {
-                visit(&name[..end]);
-            }
-        }
-    }
-}
-
-/// The path of `name`, which is relative, as seen from the folder `directory`.
-fn path_from_folder(directory: &[u8], name: &[u8]) -> Vec<u8> {
-    let joined = [directory, b"/", name].concat();
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for part in strings::split(&joined, b"/") {
-        match part {
-            b"." => {}
-            b".." if parts.last().is_some_and(|last| !last.is_empty()) => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    parts.join(&b'/')
-}
-
-/// The one of `listed` that an import of `path`, a path without its resolution, may find.
-fn find_listed_file(listed: &FxHashMap<&[u8], usize>, path: &[u8]) -> Option<usize> {
-    const ENDINGS: [&[u8]; 16] = [
-        b"",
-        b".ts",
-        b".tsx",
-        b".d.ts",
-        b".mts",
-        b".cts",
-        b".js",
-        b".jsx",
-        b".mjs",
-        b".cjs",
-        b".json",
-        b"/index.ts",
-        b"/index.tsx",
-        b"/index.d.ts",
-        b"/index.js",
-        b"/index.jsx",
-    ];
-    const WRITTEN_AS_JAVASCRIPT: [(&[u8], &[&[u8]]); 4] = [
-        (b".js", &[b".ts", b".tsx", b".d.ts"]),
-        (b".jsx", &[b".tsx"]),
-        (b".mjs", &[b".mts", b".d.mts"]),
-        (b".cjs", &[b".cts", b".d.cts"]),
-    ];
-    let find =
-        |path: &[u8], ending: &&[u8]| listed.get([path, *ending].concat().as_slice()).copied();
-    ENDINGS
-        .iter()
-        .find_map(|ending| find(path, ending))
-        .or_else(|| {
-            WRITTEN_AS_JAVASCRIPT.iter().find_map(|(written, endings)| {
-                let stem = path.strip_suffix(*written)?;
-                endings.iter().find_map(|ending| find(stem, ending))
-            })
-        })
-}
-
-/// Calls `visit` with each relative name behind `declare module`. Judged by the text, as `text_may_declare_a_global` does.
-fn for_each_augmented_file(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
-    let mut from = 0;
-    while let Some(found) = strings::index_of(&text[from..], b"module") {
-        let is_declared = ends_with_declare(&text[..from + found]);
-        from += found + b"module".len();
-        if is_declared
-            && let [quote @ (b'"' | b'\''), name @ ..] = skip_trivia(&text[from..])
-            && let Some(end) = strings::index_of_char_usize(name, *quote)
-            && is_relative(&name[..end])
-        {
-            visit(&name[..end]);
-        }
-    }
-}
-
-/// True if a line of `text` starts with an import of `name`, outside of every comment and template.
-fn starts_line_with_import_of(text: &[u8], name: &[u8]) -> bool {
-    let mut from = 0;
-    while let Some(found) = strings::index_of(&text[from..], name) {
-        let at = from + found;
-        from = at + name.len();
-        let line = strings::last_index_of_char(&text[..at], b'\n').map_or(0, |it| it + 1);
-        let [before @ .., quote @ (b'"' | b'\'')] = &text[line..at] else {
-            continue;
-        };
-        let before = before.trim_ascii_end();
-        let is_import = [&b"import"[..], b"export", b"}"]
-            .iter()
-            .any(|it| strip_word(before, it).is_some())
-            && (before.ends_with(b"from") || before.ends_with(b"import"));
-        if !is_import || text.get(from) != Some(quote) {
-            continue;
-        }
-        let above = &text[..line];
-        let is_outside_comments = strings::count(above, b"/*") == strings::count(above, b"*/");
-        if is_outside_comments && strings::count_char(above, b'`') % 2 == 0 {
-            return true;
-        }
-    }
-    false
-}
-
-/// For each name in `named`, the first of its files that imports it. A text may hold the name in a comment.
-fn find_first_importers(
-    host: &dyn Host,
-    files: &[Vec<u8>],
-    options: ParseOptions,
-    mut named: Vec<(Vec<u8>, usize)>,
-) -> FxHashSet<usize> {
-    named.shared_sort_unstable();
-    named.dedup();
-    let mut first = FxHashSet::default();
-    let mut left: Vec<&[(Vec<u8>, usize)]> = named.chunk_by(|a, b| a.0 == b.0).collect();
-    while !left.is_empty() {
-        let mut to_parse: Vec<usize> = left.iter().map(|it| it[0].1).collect();
-        to_parse.sort_numbers();
-        to_parse.dedup();
-        let imported: Vec<Guarded<FxHashSet<Vec<u8>>>> =
-            to_parse.iter().map(|_| Guarded::default()).collect();
-        host.parallel(to_parse.len(), &|at| {
-            let path = &files[to_parse[at]][..];
-            let text = host.read(path).unwrap_or_default();
-            let names = left.iter().filter(|it| it[0].1 == to_parse[at]);
-            let names = names.map(|it| &it[0].0[..]);
-            if names
-                .clone()
-                .all(|name| starts_line_with_import_of(&text, name))
-            {
-                *imported[at].lock() = names.map(<[u8]>::to_vec).collect();
-                return;
-            }
-            let session = Session::new();
-            let atoms = Interner::new_in(&session);
-            let hir = host.parse(session.arena(), path, &text, &atoms, options);
-            let uses = hir.specifier_uses.iter();
-            *imported[at].lock() = uses.map(|it| atoms.bytes(it.spec).to_vec()).collect();
-        });
-        left.retain_mut(|of_name| {
-            let rest: &[(Vec<u8>, usize)] = of_name;
-            let (name, file) = &rest[0];
-            let at = to_parse.partition_point(|it| it < file);
-            let is_imported = imported[at].lock().contains(name);
-            if is_imported {
-                first.insert(*file);
-            }
-            *of_name = &rest[1..];
-            !is_imported && !of_name.is_empty()
-        });
-    }
-    first
-}
-
-/// The files of `files` that a program that starts elsewhere can't see unless it names them: modules that declare nothing for
-/// other files and bring in nothing that could. A file of `files` that one imports is judged by itself. A file beyond them may
-/// declare anything, and of the files that name a package the first brings the package in. A file that another adds to by
-/// `declare module` is seen with it: nothing else loads it. `is_wanted`: a file that counts whatever it holds. So a check of a few files of a large project reads each of the others once and loads only the few that
-/// matter.
-fn find_files_others_cannot_see(
-    host: &dyn Host,
-    files: &[Vec<u8>],
-    options: ParseOptions,
-    is_wanted: &(dyn Fn(&[u8]) -> bool + Sync),
-) -> FxHashSet<Vec<u8>> {
-    let listed: FxHashMap<&[u8], usize> = (files.iter().enumerate())
-        .map(|(at, it)| (it.as_slice(), at))
-        .collect();
-    let may_be_seen: Vec<AtomicBool> = files.iter().map(|_| AtomicBool::new(false)).collect();
-    let packages: Guarded<Vec<(Vec<u8>, usize)>> = Guarded::new(Vec::new());
-    host.parallel(files.len(), &|at| {
-        let file = &files[at][..];
-        let text = (!file.ends_with(b".json"))
-            .then(|| host.read(file))
-            .flatten();
-        if let Some(text) = &text {
-            for_each_augmented_file(text, &mut |name| {
-                let path = path_from_folder(parent_directory(file), name);
-                if let Some(augmented) = find_listed_file(&listed, &path) {
-                    may_be_seen[augmented].store(true, Ordering::Relaxed);
-                }
-            });
-        }
-        let is_seen = is_wanted(file)
-            || is_declaration_file_name(file)
-            || text.is_some_and(|text| {
-                let mut leads_beyond = false;
-                let mut named: Vec<(Vec<u8>, usize)> = Vec::new();
-                for_each_imported_name(&text, &mut |name| {
-                    if !is_relative(name) {
-                        named.push((name.to_vec(), at));
-                    } else if !leads_beyond {
-                        let path = path_from_folder(parent_directory(file), name);
-                        leads_beyond = find_listed_file(&listed, &path).is_none();
-                    }
-                });
-                if !named.is_empty() {
-                    packages.lock().append(&mut named);
-                }
-                leads_beyond || text_may_declare_a_global(host, file, &text, options, &|_| {})
-            });
-        if is_seen {
-            may_be_seen[at].store(true, Ordering::Relaxed);
-        }
-    });
-    // One file per name is enough to bring the package in, so the first counts.
-    let packages = std::mem::take(&mut *packages.lock());
-    for at in find_first_importers(host, files, options, packages) {
-        may_be_seen[at].store(true, Ordering::Relaxed);
-    }
-    let unseen = files.iter().zip(&may_be_seen);
-    let unseen = unseen.filter(|(_, it)| !it.load(Ordering::Relaxed));
-    unseen.map(|(file, _)| file.clone()).collect()
-}
-
-/// False if the errors about where the program's files are, or about what they're compiled to, may depend on a root file that
-/// isn't read.
-fn can_skip_unnamed_roots(
-    project: &config::Project,
-    request: &Request,
-    case_sensitivity: CaseSensitivity,
-) -> bool {
-    let options = &project.options;
-    if !options.reports_files_outside_its_roots() {
-        return true;
-    }
-    // To read a file that's parsed for another project anyway costs less than to look through them all.
-    if request.build || request.plan_options.shares_every_file {
-        return false;
-    }
-    // TS5011 names the directory that all source files have in common.
-    if options.root_dir.is_empty() && !options.composite {
-        return false;
-    }
-    let root = match &options.root_dir[..] {
-        [] => parent_directory(&options.config_path),
-        root => root,
-    };
-    // TS5055 and TS5056: an output that's an input too, and two with the same name.
-    let output_directories = [&options.out_dir, &options.declaration_dir];
-    let writes_apart = |file: &[u8]| {
-        let mut directories = output_directories.iter().filter(|it| !it.is_empty());
-        (!is_javascript(file) || !options.out_dir.is_empty())
-            && !directories.any(|it| contains_path(it, file, case_sensitivity))
-    };
-    let mut outputs: FxHashSet<Vec<u8>> = FxHashSet::default();
-    let sources = project.files.iter();
-    let mut sources = sources.filter(|file| !is_declaration_file_name(file));
-    sources.all(|file| {
-        let output = to_path(remove_file_extension(file), case_sensitivity);
-        contains_path(root, file, case_sensitivity)
-            && (options.no_emit || writes_apart(file) && outputs.insert(output.into_owned()))
-    })
 }
 
 /// `check_project`. `named`: of all loaded files, only these files (sorted) and the files they refer to are checked.
@@ -5686,18 +5578,6 @@ fn check_named_files(
         && project.written.include.is_none()
         && project.written.files.is_none();
     let included = project.files.len();
-    if !request.plan_options.only_globals
-        && !request.plan_options.reports_only_requested_paths
-        && can_skip_unnamed_roots(&project, request, host.case_sensitivity())
-        && let Some(named) = named
-    {
-        let options = project.options.for_parsing();
-        let case_sensitivity = host.case_sensitivity();
-        project.options.roots_read_when_named =
-            find_files_others_cannot_see(host, &project.files, options, &|file| {
-                is_among(named, &to_path(file, case_sensitivity))
-            });
-    }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
     let is_true = |name: &[u8]| raw_options.contains(&(name.to_vec(), Json::Bool(true)));
     project.options.keeps_comments = request.after_file.is_some();
@@ -5720,14 +5600,7 @@ fn check_named_files(
             room_slot.files_found(session.allocated_bytes() + until_it_is_loaded);
         }
     };
-    // The error that a file isn't under `rootDir` lists the files that refer to it.
-    let options_for_every_root = (!project.options.roots_read_when_named.is_empty()
-        && project.options.reports_files_outside_its_roots())
-    .then(|| Options {
-        roots_read_when_named: FxHashSet::default(),
-        ..project.options.clone()
-    });
-    let mut files = Files::load(
+    let files = Files::load(
         session,
         run,
         host,
@@ -5735,11 +5608,6 @@ fn check_named_files(
         &project.files,
         &files_are_found,
     );
-    if let Some(options) = options_for_every_root
-        && files.has_files_outside_its_roots()
-    {
-        files = Files::load(session, run, host, options, &project.files, &|_| ());
-    }
     host.loaded();
     if is_outdated.is_some_and(|is_outdated| is_outdated()) {
         return report;

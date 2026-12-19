@@ -22,12 +22,17 @@ function inMap(keys) {
   keys.forEach((key, n) => n % 6 || map.set(key, n));
   return keys.every((key, n) => map.get(("あ" + key).slice(1)) === (n % 6 === 3 ? undefined : n));
 }
+/** The clock would also count the time in which other tests run. */
+function cpuTime() {
+  const { user, system } = process.cpuUsage();
+  return user + system;
+}
 function timeOf(use, keys) {
   let least = Infinity;
   for (let n = 0; n < 3; n++) {
-    const start = performance.now();
+    const start = cpuTime();
     if (!use(keys)) console.log("wrong");
-    least = Math.min(least, performance.now() - start);
+    least = Math.min(least, cpuTime() - start);
   }
   return least;
 }

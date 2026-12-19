@@ -2899,41 +2899,6 @@ describe.concurrent("Web APIs", () => {
     `((it, ...args) => (it.${method}("a", ...args), it))(new FormData(), ${args})`;
 
   test.each([
-    `(body, init) => new Response(body, init)`,
-    `(body, init) => new Request("http://a/", { method: "POST", body, ...init })`,
-  ])("as node, a string body implies a Content-Type in %s", async make => {
-    const text = "text/plain;charset=UTF-8";
-    await asNode(
-      `(make => JSON.stringify([
-        make("a"),
-        make(""),
-        make("é", { headers: { a: "b" } }).clone(),
-        make("a", { headers: { "content-type": "a/b" } }),
-        make(make("a").body, { duplex: "half" }),
-        make(new Uint8Array(1)),
-        make(null),
-      ].map(it => it.headers.get("content-type"))))(${make})`,
-      JSON.stringify([text, text, text, "a/b", null, null, null]),
-    );
-  });
-
-  test("as node, a status without a body implies no Content-Type", async () => {
-    await asNode(
-      `[200, 204, 205, 304].map(status => new Response("", { status }).headers.has("content-type"))`,
-      "true,false,false,false",
-    );
-  });
-
-  test("as node, a Request that is copied with a string body keeps its Content-Type", async () => {
-    await asNode(
-      `[new URLSearchParams("a=1"), new FormData(), new Blob(["a"], { type: "a/b" }), new Blob(["a"])]
-        .map(body => new Request(new Request("http://a/", { method: "POST", body }), { body: "a" }))
-        .map(it => it.headers.get("content-type").split(";")[0])`,
-      "application/x-www-form-urlencoded,multipart/form-data,a/b,text/plain",
-    );
-  });
-
-  test.each([
     [`${withEntry("append", "new Blob()")}.get("a").name`, "undefined", "blob"],
     [`/filename="(.*)"/.exec(await new Response(${withEntry("set", "new Blob()")}).text())[1]`, "", "blob"],
     [`${withEntry("append", `new File([], "")`)}.get("a").name`, "", ""],

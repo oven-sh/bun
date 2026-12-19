@@ -1,27 +1,14 @@
 //! What `fetch` does differently when the executable was started as `node`.
 
 use super::request_init::InitSources;
-use bun_core::StringView;
 use bun_http::{Headers, ProxySettings};
 use bun_http_types::ETag::HeaderEntryColumns as _;
 use bun_jsc::{
-    BuiltinName, HTTPHeaderName, HeadersRef, JSGlobalObject, JSPropertyIterator,
-    JSPropertyIteratorOptions, JSType, JSValue, JsResult,
+    BuiltinName, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSType, JSValue,
+    JsResult,
 };
 
 pub(crate) use bun_core::node_module_flags::pretends_to_be_node as is_on;
-
-const TYPE_OF_STRING_BODY: &[u8] = b"text/plain;charset=UTF-8";
-
-/// For `new Request()` and `new Response()`: <https://fetch.spec.whatwg.org/#concept-bodyinit-extract>
-#[inline(never)]
-pub(crate) fn put_type_of_string_body(
-    headers: &HeadersRef,
-    global: &JSGlobalObject,
-) -> JsResult<()> {
-    let value = StringView::ascii(TYPE_OF_STRING_BODY);
-    headers.put_default(HTTPHeaderName::ContentType, &value, global)
-}
 
 /// What `src/js/thirdparty/undici.ts` makes of a dispatcher.
 pub(crate) struct Route {
@@ -115,7 +102,7 @@ pub(crate) fn add_default_headers(
         }
     };
     if body_is_string {
-        add(b"content-type", TYPE_OF_STRING_BODY);
+        add(b"content-type", b"text/plain;charset=UTF-8");
     }
     add(b"accept", b"*/*");
     add(b"accept-language", b"*");

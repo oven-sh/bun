@@ -590,7 +590,6 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - Workers are stopped and joined at exit.
 - A file without module syntax is CommonJS. `require()` refuses an ES module graph with top-level `await`.
 - `fetch()` sends Node's default headers and follows the dispatchers of `undici`. It reads `HTTP_PROXY` and `HTTPS_PROXY` as it does in `bun`.
-- A `Request` or `Response` with a string body has a default `Content-Type` in its `headers`.
 - `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.
 - `node:quic` needs `--experimental-quic`.
 - Except on Windows, the default locale of `Intl` and `toLocaleString()` comes from `LC_ALL`, `LC_MESSAGES` or `LANG`. Under `bun`, and for Turkish and Azerbaijani, it is `en-US`.

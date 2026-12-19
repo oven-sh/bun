@@ -10,7 +10,6 @@ use crate::api::AnyRequestContext;
 use crate::generated_bindgen::response::js_Request as js;
 use crate::webcore::BlobExt as _;
 use crate::webcore::body::{self, BodyHiveHandle, BodyMixin, Value as BodyValue};
-use crate::webcore::fetch::node_mode;
 use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, FetchHeaders, ReadableStream, Response};
@@ -947,7 +946,6 @@ impl Request {
             input: input.map(request_init::Input::Object),
         };
 
-        let mut implies_text = false;
         let body = sources.object_member(|object| {
             let copy = match Pristine::of(&object) {
                 Pristine::Request(request) => copy_body(&*request, cx)?,
@@ -967,7 +965,6 @@ impl Request {
             {
                 return Err(global.throw_type_error(format_args!("keepalive")));
             }
-            implies_text = node_mode::is_on() && value.is_string();
             BodyValue::from_js(global, value).map(Some)
         })?;
 
@@ -1003,13 +1000,7 @@ impl Request {
 
         // `Some(None)`: an empty list, which still replaces the headers of `input`.
         let headers = sources.object_member(|object| match Pristine::of(&object) {
-            Pristine::Request(request) => {
-                // The type of its own body is not in a list until something asks for one.
-                if implies_text {
-                    request.ensure_fetch_headers(global)?;
-                }
-                Ok(Some(request.clone_headers()))
-            }
+            Pristine::Request(request) => Ok(Some(request.clone_headers())),
             Pristine::Response(response) => Ok(Some(response.clone_init_headers())),
             Pristine::No => match object.fast_get(global, bun_jsc::BuiltinName::Headers)? {
                 Some(value) => HeadersInit::copy_from_js(global, value).map(Some),
@@ -1064,10 +1055,7 @@ impl Request {
 
         let body = body.unwrap_or(BodyValue::Null);
         let mut headers = headers.flatten();
-        if implies_text {
-            let headers = headers.get_or_insert_with(HeadersRef::create_empty);
-            node_mode::put_type_of_string_body(headers, global)?;
-        } else if let Some(headers) = &mut headers {
+        if let Some(headers) = &mut headers {
             body.put_content_type_default(headers, global)?;
         }
 

@@ -5,7 +5,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{AbortSignal, GlobalRef, HasJsRef as _};
 use bun_ptr::RefPtr;
 
-use crate::server::{HTTPStatusText, RangeRequest};
+use crate::server::RangeRequest;
 use crate::webcore::jsc::{
     BuiltinName, HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult, StringJsc as _,
 };
@@ -18,7 +18,6 @@ use super::{FetchHeaders, ReadableStream};
 
 use super::blob::store::Data as StoreData;
 use super::blob::{Blob, BodyFacts};
-use super::fetch::node_mode;
 use super::fetch::request_init::HeadersInit;
 use bun_ptr::weak_ptr::WeakPtrData;
 
@@ -898,7 +897,6 @@ impl Response {
         mut init: Init,
         init_value: JSValue,
     ) -> JsResult<RefPtr<Response>> {
-        let implies_text = node_mode::is_on() && body.is_string();
         let body: Body = 'brk: {
             if body.is_undefined_or_null() {
                 break 'brk Body::new(BodyValue::Null);
@@ -930,11 +928,6 @@ impl Response {
             init: JsCell::new(init),
             ..Default::default()
         });
-        // Node.js refuses a body here. The type of a 304 would replace the one that a cache has stored.
-        if implies_text && !HTTPStatusText::is_null_body(response.status_code()) {
-            let headers = response.get_or_create_headers(global_this)?;
-            node_mode::put_type_of_string_body(headers, global_this)?;
-        }
         response.calculate_estimated_byte_size();
         Ok(response)
     }

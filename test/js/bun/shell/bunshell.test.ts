@@ -2355,6 +2355,15 @@ describe("deno_task", () => {
         .stdout("[]\n")
         .fileEquals("out.txt", "hi\n")
         .runAsTest("is the redirect of a command after it");
+      TestBuilder.command`V=$(exit 3) > out.txt`
+        .ensureTempDir()
+        .exitCode(3)
+        .fileEquals("out.txt", "")
+        .runAsTest("leaves the exit code of the assignment");
+      TestBuilder.command`V=$(exit 3) > $(echo out.txt)`
+        .ensureTempDir()
+        .fileEquals("out.txt", "")
+        .runAsTest("with a later command substitution");
       TestBuilder.command`A=1 2>&1 echo hi; ls`
         .quiet()
         .ensureTempDir()

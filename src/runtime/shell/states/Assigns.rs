@@ -2,7 +2,7 @@
 //! no effect on the environment of the shell, so we can skip them.
 
 use crate::shell::ast;
-use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId};
+use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId, StateKind};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
 use crate::shell::yield_::Yield;
@@ -20,7 +20,7 @@ pub(crate) struct Assigns<'a> {
     pub(crate) state: AssignsState,
     pub ctx: AssignCtx,
     /// Exit code of the last `$(...)` in the values, else 0.
-    cmd_subst_exit: ExitCode,
+    pub(crate) cmd_subst_exit: ExitCode,
 }
 
 #[derive(Default)]
@@ -77,10 +77,11 @@ impl<'a> Assigns<'a> {
                 AssignsState::Done => {
                     let me = interp.as_assigns(this);
                     let parent = me.base.parent;
-                    let exit = match me.ctx {
-                        AssignCtx::Shell => me.cmd_subst_exit,
-                        // The command's own status counts.
-                        AssignCtx::Cmd => 0,
+                    let exit = if matches!(interp.node(parent).kind(), StateKind::Cmd) {
+                        // The command goes on, and has a status of its own.
+                        0
+                    } else {
+                        me.cmd_subst_exit
                     };
                     return interp.child_done(parent, this, exit);
                 }

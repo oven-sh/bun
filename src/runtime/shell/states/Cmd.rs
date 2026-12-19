@@ -214,7 +214,8 @@ impl<'a> Cmd<'a> {
                         let me = interp.as_cmd_mut(this);
                         if args.is_empty() {
                             // Only the redirect is left to do.
-                            me.args.push(b"true".to_vec());
+                            let exit = me.exit_code.take().unwrap_or(0);
+                            me.args = vec![b"exit".to_vec(), exit.to_string().into_bytes()];
                         }
                         me.state = CmdState::Exec;
                         continue;
@@ -290,10 +291,19 @@ impl<'a> Cmd<'a> {
             me.state = CmdState::Done;
             return Yield::Next(this);
         }
+        // With no command name, the status is that of the last `$(...)`.
+        let is_nameless = interp.as_cmd(this).node.name_and_args.is_empty();
+        if is_nameless && matches!(child_kind, StateKind::Assign) {
+            let exit = interp.as_assigns(child).cmd_subst_exit;
+            interp.as_cmd_mut(this).exit_code = Some(exit);
+        }
         // Collect output from Expansion children before freeing them; then
         // advance the state machine.
         if matches!(child_kind, StateKind::Expansion) {
             let out = Expansion::take_out(interp, child);
+            if is_nameless && out.cmd_subst_exit.is_some() {
+                interp.as_cmd_mut(this).exit_code = out.cmd_subst_exit;
+            }
             match interp.as_cmd_mut(this).state {
                 CmdState::ExpandingArgs { ref mut idx } => {
                     *idx += 1;

@@ -926,6 +926,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!("--conditions <STR>...            Pass custom conditions to resolve"),
         parse_param!(
+            "--plugin <STR>...                Load a bundler plugin from a module that default-exports it. Can be repeated"
+        ),
+        parse_param!(
             "--app                            (EXPERIMENTAL) Build a web app for production using Bun Bake."
         ),
         parse_param!(
@@ -2592,6 +2595,18 @@ fn parse_build_command_options(
     ctx.positionals.drain(..before);
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
+    let plugins = args.options(b"--plugin");
+    if !plugins.is_empty() {
+        let refused = [
+            ("--no-bundle", args.flag(b"--no-bundle")),
+            ("--app", args.flag(b"--app")),
+        ];
+        if let Some((flag, _)) = refused.iter().find(|(_, is_set)| *is_set) {
+            Output::err_generic("--plugin cannot be used with {}", (flag,));
+            Global::exit(1);
+        }
+        ctx.bundler_options.plugins = slice_to_owned(plugins);
+    }
     if library {
         if cmd == CommandTag::CompileCommand {
             Output::err_generic(

@@ -3266,6 +3266,12 @@ pub struct FileIn<S: Storage> {
     /// Each comment that begins with [`IGNORE_COMMENT_MARKER`], in order: where the marker starts and where the comment
     /// ends. They are kept where `comments` is dropped. The type checker doesn't read them.
     pub ignore_comments: S::Few<(u32, u32)>,
+    /// While a file that is compiled is parsed: the start and end of each string, template piece, regular expression and JSX
+    /// text, of each comment that begins with `<!--` or `-->`, and of each `<` that begins the type arguments of an
+    /// expression and each `await` and `yield` that is an operator. And where the first token behind the type of an `as` or
+    /// `satisfies` starts, as an empty range. Sorted.
+    /// See `bun_sema_parser::parse_for_compile_with_literals`.
+    pub literals: S::Few<(u32, u32)>,
     /// Every `//` and `/* */` comment, in order. Not a `#!` line. The HTML-like comments of a script (`<!--`, `-->`)
     /// are only included if the parser was asked to attach comments.
     pub comments: S::Nodes<Comment>,
@@ -4168,6 +4174,7 @@ macro_rules! file_in_storage {
             references: $few!($this.references),
             comment_directives: $few!($this.comment_directives),
             ignore_comments: $few!($this.ignore_comments),
+            literals: $few!($this.literals),
             comments: $long!($this.comments),
             mentioned: $long!($this.mentioned),
             with_bodies: $few!($this.with_bodies),
@@ -4324,6 +4331,7 @@ impl FileBuilder {
             references,
             comment_directives,
             ignore_comments,
+            literals,
             comments,
             mentioned,
             with_bodies,
@@ -4435,6 +4443,7 @@ impl FileBuilder {
         references.clear();
         comment_directives.clear();
         ignore_comments.clear();
+        literals.clear();
         comments.clear();
         mentioned.clear();
         with_bodies.clear();

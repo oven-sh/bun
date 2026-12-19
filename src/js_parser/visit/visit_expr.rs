@@ -4,7 +4,7 @@ use bun_collections::VecExt;
 use bstr::BStr;
 use bun_core::strings;
 
-use super::visit_define::end_substituted_optional_chain;
+use super::visit_define::{allow_missing_import_meta_env, end_substituted_optional_chain};
 use crate::defines::{DefineData, DefineExpr, DefineFlags};
 use crate::lexer as js_lexer;
 use crate::lower::defer_requires::function_called_in_place;
@@ -776,6 +776,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
@@ -1233,6 +1236,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
 
         // 'require.resolve' -> .e_require_resolve_call_target
         if matches!(e_.target.data, Data::ERequireCallTarget) && e_.name == b"resolve" {

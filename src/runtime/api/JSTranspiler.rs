@@ -619,6 +619,31 @@ impl jsc::JobContext for TransformTask {
     }
 }
 
+impl Drop for TransformTask {
+    fn drop(&mut self) {
+        // `ManuallyDrop` doesn't free these, and the copy owns them (see `copy_of_transpiler`).
+        self.transpiler.resolver.debug_logs = None;
+        self.transpiler.resolver.esm_failure = None;
+    }
+}
+
+/// A bitwise copy, for `TransformTask::run`, which replaces its `resolver.log` before anything reads it. The wrapper owns what
+/// it points to, except for what the resolver stores when it resolves a macro: the copy starts without any.
+fn copy_of_transpiler(
+    original: &JSTranspiler,
+) -> core::mem::ManuallyDrop<Transpiler::Transpiler<'static>> {
+    // SAFETY: `ManuallyDrop` keeps the copy from freeing what the wrapper owns.
+    let mut copy =
+        core::mem::ManuallyDrop::new(unsafe { core::ptr::read(original.transpiler.as_ptr()) });
+    let resolver = &mut copy.resolver;
+    // SAFETY: both are fields of the copy. An assignment would free the wrapper's.
+    unsafe {
+        core::ptr::write(&raw mut resolver.debug_logs, None);
+        core::ptr::write(&raw mut resolver.esm_failure, None);
+    }
+    copy
+}
+
 impl TransformTask {
     // `pub const new = bun.TrivialNew(@This())` → Box::new
 
@@ -647,11 +672,7 @@ impl TransformTask {
             err: None,
             loader,
             replace_exports: config.replace_exports.clone(),
-            // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
-            // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
-            transpiler: core::mem::ManuallyDrop::new(unsafe {
-                core::ptr::read(transpiler.transpiler.as_ptr())
-            }),
+            transpiler: copy_of_transpiler(transpiler),
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();

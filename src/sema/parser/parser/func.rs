@@ -845,11 +845,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `isParenthesizedArrowFunctionExpressionWorker`
     fn is_parenthesized_arrow_function(&mut self) -> Tristate {
+        // JavaScript can call a function named `async`, where TypeScript reports a mistake in an arrow function.
+        let mut can_be_call = false;
         if self.token() == T::Async {
             self.next();
             if self.newline_before() || !matches!(self.token(), T::OpenParen | T::LessThan) {
                 return Tristate::False;
             }
+            can_be_call = self.options.compiles && self.is_ecmascript;
         }
         let first = self.token();
         self.next();
@@ -860,13 +863,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::CloseParen => {
                     self.next();
                     return match self.token() {
-                        T::EqualsGreaterThan | T::Colon | T::OpenBrace => Tristate::True,
+                        T::EqualsGreaterThan => Tristate::True,
+                        // `a ? async() : b`
+                        T::Colon if can_be_call => Tristate::Unknown,
+                        T::Colon | T::OpenBrace if !can_be_call => Tristate::True,
                         _ => Tristate::False,
                     };
                 }
                 // "If encounter '([' or '({', this could be the start of a binding pattern."
                 T::OpenBracket | T::OpenBrace => return Tristate::Unknown,
                 // "Simple case: '(...'"
+                T::DotDotDot if can_be_call => return Tristate::Unknown,
                 T::DotDotDot => return Tristate::True,
                 _ => {}
             }
@@ -916,6 +923,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             if !self.options.language.has_jsx() || self.is_flow() {
                 return Tristate::Unknown;
+            }
+            // `async<a, b>(c)`
+            if can_be_call {
+                return Tristate::False;
             }
             // "JSX overrides"
             self.eat(T::Const);

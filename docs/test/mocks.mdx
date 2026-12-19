@@ -190,6 +190,8 @@ test("spyon", () => {
 });
 ```
 
+A spy on an exported function replaces the export in the file that declares it, even if you pass the namespace of a file that re-exports it. It reaches every file that imports the function and calls inside the declaring file, so spy on the namespace of that file to make this clear.
+
 ### Advanced Spy Usage
 
 ```ts title="test.ts" icon="/icons/typescript.svg"

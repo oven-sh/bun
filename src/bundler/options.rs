@@ -834,24 +834,49 @@ pub(crate) fn defines_from_transform_options(
         };
         insert_define(&mut define, key, data, log);
     }
-    fn env_key(name: &[u8]) -> Vec<&[u8]> {
-        let mut parts: Vec<&[u8]> = vec![b"process", b"env"];
-        parts.extend(strings::split(name, b"."));
-        parts
+    const PROCESS_ENV: &[&[u8]] = &[b"process", b"env"];
+    const IMPORT_META_ENV: &[&[u8]] = &[b"import", b"meta", b"env"];
+    /// The variable "A.B" is read as `process.env["A.B"]` and as `process.env.A.B`.
+    fn env_keys<'n>(object: &[&'n [u8]], name: &'n [u8]) -> [Vec<&'n [u8]>; 2] {
+        [vec![name], strings::split(name, b".").collect()].map(|path| [object, &path].concat())
     }
-    if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+    let is_for_served_page = framework_env.is_some_and(|env| env.is_for_served_page);
+    define.allows_missing_import_meta_env = is_for_served_page;
+    let mut project_keys: Vec<defines::Parts> = Vec::new();
+    if let Some(env) = framework_env
+        && env.node_env != ForceNodeEnv::Unspecified
+    {
+        let keys = (maybe_input_define.into_iter())
+            .flat_map(|input| input.keys.iter())
+            .chain(env.later_define_keys.iter());
+        project_keys.extend(keys.filter_map(|key| defines::parse_global_name(key)));
         // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
         env_defines.retain(|&(name, _)| {
-            define.get(&env_key(name)).is_none()
-                && define.get(&[b"process", b"env", name]).is_none()
+            !env_keys(PROCESS_ENV, name).iter().any(|key| {
+                define.get(key).is_some()
+                    || (project_keys.iter()).any(|own| defines::are_parts_equal(own, key))
+            })
         });
     }
+    // Of `import.meta.env`, a define for all of `process.env` or `import.meta.env` keeps out every variable.
+    let is_in_project_define = |key: &Vec<&[u8]>| {
+        (project_keys.iter()).any(|own| {
+            (key.get(..own.len())).is_some_and(|start| defines::are_parts_equal(own, start))
+        })
+    };
     for &(name, value) in &env_defines {
         let data = DefineData {
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
-        define.insert(&env_key(name), data);
+        let process_keys = env_keys(PROCESS_ENV, name);
+        if is_for_served_page {
+            let import_meta_keys = env_keys(IMPORT_META_ENV, name);
+            if !(process_keys.iter().chain(&import_meta_keys)).any(is_in_project_define) {
+                define.insert(&import_meta_keys[0], data.clone());
+            }
+        }
+        define.insert(&process_keys[1], data);
         define.inlined_variables.push(name.into());
     }
     for key in drop.iter().filter(|key| !key.is_empty()) {
@@ -2070,6 +2095,12 @@ pub struct Env {
 
     /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
     pub node_env: ForceNodeEnv,
+
+    /// `Bun.serve` builds this for a browser, so `import.meta.env` has what `process.env` has.
+    pub is_for_served_page: bool,
+
+    /// The keys of the defines of the project that are added after `load_defines`.
+    pub later_define_keys: Box<[Box<[u8]>]>,
 }
 
 impl Default for Env {
@@ -2080,6 +2111,8 @@ impl Default for Env {
             files: Box::default(),
             disable_default_env_files: false,
             node_env: ForceNodeEnv::Unspecified,
+            is_for_served_page: false,
+            later_define_keys: Box::default(),
         }
     }
 }

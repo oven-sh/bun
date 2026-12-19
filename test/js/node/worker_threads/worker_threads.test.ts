@@ -688,6 +688,55 @@ test.concurrent.each(["bun", "node"])("the console of a worker has the inspector
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined undefined undefined\n", stderr: "", exitCode: 0 });
 });
 
+describe.each(["bun", "node"])("node:console is the console of a worker as %s", argv0 => {
+  test.concurrent.each([
+    [
+      "in a preload, an import and require()",
+      ["--require=./preload.cjs"],
+      `import imported, { log } from "node:console";
+       import { createRequire } from "node:module";
+       log(imported === console, createRequire(import.meta.url)("console") === console);`,
+      "preload true\ntrue true\n",
+    ],
+    [
+      "after the global was replaced",
+      [],
+      `const original = console;
+       globalThis.console = {};
+       original.log(process.getBuiltinModule("console") === original);`,
+      "true\n",
+    ],
+    [
+      "with the members that only Bun has",
+      [],
+      `import imported, { log, write, takeHeapSnapshot, record, recordEnd, screenshot } from "node:console";
+       log([write, takeHeapSnapshot, record, recordEnd, screenshot, imported[Symbol.asyncIterator]].every(Boolean));
+       const bytes = Uint8Array.of(97, 98, 99);
+       const written = imported.write("é", new DataView(bytes.buffer, 1, 1), bytes.buffer);
+       bytes.fill(0);
+       log(written);`,
+      "true\nébabc6\n",
+    ],
+  ])("%s", async (_, execArgv, source, captured) => {
+    using dir = tempDir("worker-console", {
+      "preload.cjs": `require("console").log("preload", require("console") === console);`,
+      "worker.mjs": source,
+      "index.mjs": `import { Worker } from "node:worker_threads";
+        const { stdout } = new Worker("./worker.mjs", { stdout: true, execArgv: ${JSON.stringify(execArgv)} });
+        console.log(JSON.stringify((await Array.fromAsync(stdout)).join("")));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.mjs"],
+      argv0,
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: JSON.stringify(captured) + "\n", stderr: "", exitCode: 0 });
+  });
+});
+
 // A synchronous worker exit leaves no loop turns for the reader's ack to release
 // the parked writev, so everything buffered behind it must be flushed from the
 // worker's process 'exit' (node's flushSync).

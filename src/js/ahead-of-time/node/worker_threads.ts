@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c1b4b9c26d68f02c67ec7c291324cc82a288fb4502d9498e960042925432e42f.
+// Written against that file with the SHA-256 4501df66db6ea13b261fc6c2496d1eb09371220f382f98c06e75c08ee14ffb57.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -192,12 +192,22 @@ function setupWorkerStdio(stdio) {
   void process.stdin;
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
-  const { Console, profile, profileEnd, timeStamp } = require("node:console");
+  const { Console, profile, profileEnd, timeStamp, takeHeapSnapshot, record, recordEnd, screenshot } = console as any;
   const namespace: any = new Console(stdoutStream, stderrStream);
   namespace.profile = profile;
   namespace.profileEnd = profileEnd;
   // The console of a test run has none.
   if (timeStamp) namespace.timeStamp = timeStamp;
+  namespace.takeHeapSnapshot = takeHeapSnapshot;
+  namespace.record = record;
+  namespace.recordEnd = recordEnd;
+  namespace.screenshot = screenshot;
+  namespace[Symbol.asyncIterator] = console[Symbol.asyncIterator];
+  namespace.write = function write(...chunks: (string | ArrayBufferView | ArrayBuffer)[]) {
+    const bytes = Buffer.concat(chunks.map(toBytes));
+    stdoutStream.write(bytes);
+    return bytes.length;
+  };
   namespace.Console = Console;
   if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
     // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.
@@ -211,6 +221,13 @@ function setupWorkerStdio(stdio) {
     }
   }
   (globalThis as unknown as { console: unknown }).console = namespace;
+  // It exports the global that it finds, which user code can replace.
+  require("node:console");
+}
+
+function toBytes(chunk: string | ArrayBufferView | ArrayBuffer): Uint8Array {
+  if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  return Buffer.from(chunk as string);
 }
 
 // In a compiled program, StructuredCloneBinding.cpp marks no object for internal/worker/transfer_hooks.

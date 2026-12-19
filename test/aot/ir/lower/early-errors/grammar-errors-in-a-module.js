@@ -19,8 +19,8 @@ var public = 1;
 class static {}
 const arrow = package => 1;
 const shorthand = ({ public }) => {};
-package;
-package: 1;
+yield;
+yield: 1;
 for ({ yield } of [{}]);
 var variable; delete ((variable));
 class AwaitVariable { static { var { await } = {}; } }

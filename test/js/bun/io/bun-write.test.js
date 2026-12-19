@@ -381,6 +381,89 @@ const IS_UV_FS_COPYFILE_DISABLED =
       ]);
     });
 
+    it("slices of one descriptor that are read at the same time get their own bytes", async () => {
+      using dir = tempDir("bun-write-slices-of-descriptor", {});
+      const source = join(String(dir), "source");
+      const bytes = makeBytes(4_000_000);
+      fs.writeFileSync(source, bytes);
+      const fd = fs.openSync(source, "r");
+      try {
+        const file = Bun.file(fd);
+        const readers = [
+          slice => slice.bytes(),
+          slice => new Response(slice).bytes(),
+          slice => new Response(slice.stream()).bytes(),
+          async slice => Buffer.concat(await Array.fromAsync(slice.stream())),
+          async (slice, name) => {
+            await Bun.write(join(String(dir), name), slice);
+            return fs.readFileSync(join(String(dir), name));
+          },
+        ];
+        for (let round = 0; round < 5; round++) {
+          const ranges = Array.from({ length: 15 }, (_, i) => [1 + i * 240_007, 1 + i * 240_007 + 400_000]);
+          const read = await Promise.all(
+            ranges.map((range, i) => readers[i % readers.length](file.slice(...range), `target-${i}`)),
+          );
+          expect(read.map((got, i) => bytes.subarray(...ranges[i]).equals(got))).toEqual(ranges.map(() => true));
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
+    it("a slice ends where the program said, also if the file grows", async () => {
+      using dir = tempDir("bun-write-slice-grows", {});
+      const source = join(String(dir), "source");
+      const bytes = makeBytes(3_000_000);
+      const read = [];
+      for (const end of [undefined, 2_500_000]) {
+        fs.writeFileSync(source, bytes.subarray(0, 1000));
+        const reads = Array.from({ length: 20 }, () => Bun.file(source).slice(100, end).bytes());
+        fs.appendFileSync(source, bytes.subarray(1000));
+        for (const got of await Promise.all(reads)) read.push(bytes.subarray(100, 100 + got.length).equals(got));
+        expect(await Bun.file(source).slice(100, end).bytes()).toEqual(new Uint8Array(bytes.subarray(100, end)));
+      }
+      expect(read).toEqual(read.map(() => true));
+    });
+
+    it("a slice of a descriptor can be streamed twice", async () => {
+      using dir = tempDir("bun-write-slice-streamed-twice", { source: "0123456789" });
+      const fd = fs.openSync(join(String(dir), "source"), "r");
+      try {
+        const slices = [Bun.file(fd).slice(2, 5), Bun.file(fd).slice(0, 3)];
+        const read = [];
+        for (const slice of [...slices, ...slices])
+          read.push(Buffer.concat(await Array.fromAsync(slice.stream())).toString());
+        expect(read).toEqual(["234", "012", "234", "012"]);
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
+    it.skipIf(isWindows)("a slice leaves its descriptor behind the bytes it has read", async () => {
+      using dir = tempDir("bun-write-slice-position", { source: "0123456789" });
+      const fd = fs.openSync(join(String(dir), "source"), "r");
+      try {
+        const position = () => fs.readFileSync(fd, "utf8");
+        expect(await Bun.file(fd).slice(2, 5).text()).toBe("234");
+        expect(position()).toBe("56789");
+        await Bun.write(join(String(dir), "target"), Bun.file(fd).slice(4, 8));
+        expect(position()).toBe("89");
+        const slice = Bun.file(fd).slice(2, 8);
+        fs.truncateSync(join(String(dir), "source"), 5);
+        expect(await Bun.write(join(String(dir), "target"), slice)).toBe(3);
+        fs.appendFileSync(join(String(dir), "source"), "abc");
+        expect(position()).toBe("abc");
+        expect(await Bun.file(fd).slice(1, 1).text()).toBe("");
+        expect(await Bun.file(fd).slice(100, 200).text()).toBe("");
+        expect(position()).toBe("");
+        fs.appendFileSync(join(String(dir), "source"), Buffer.alloc(92, "d"));
+        expect(position()).toBe("");
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
     it("a negative index of Bun.file().slice() counts from the end of the file", async () => {
       using dir = tempDir("bun-file-negative-slice", { "digits": "0123456789" });
       const digits = join(String(dir), "digits");
@@ -609,6 +692,27 @@ const IS_UV_FS_COPYFILE_DISABLED =
         expect(bytes.toString("utf8", 0, fs.readSync(fd, bytes))).toBe("first\n" + contents);
       } finally {
         fs.closeSync(fd);
+      }
+    });
+
+    it.skipIf(!isLinux)("a FIFO to a FIFO, twice with one Bun.file() that knows what it is", async () => {
+      using dir = tempDir("bun-write-fifo-to-fifo", {});
+      const [from, to] = ["from", "to"].map(name => join(String(dir), name));
+      mkfifo(from);
+      mkfifo(to);
+      const reader = fs.openSync(to, "r+");
+      try {
+        const target = Bun.file(to);
+        expect(await target.exists()).toBe(true);
+        for (const text of ["first", "second"]) {
+          const written = fs.promises.writeFile(from, text);
+          expect(await Bun.write(target, Bun.file(from))).toBe(text.length);
+          await written;
+          const bytes = Buffer.alloc(100);
+          expect(bytes.toString("utf8", 0, fs.readSync(reader, bytes))).toBe(text);
+        }
+      } finally {
+        fs.closeSync(reader);
       }
     });
 
@@ -2676,6 +2780,97 @@ describe.skipIf(!isLinux).concurrent("Bun.write() to a pipe that is full", () =>
       console.log(await write);
     `;
     expect(await bunRun(["--cwd", String(dir), "-e", script], { UV_THREADPOOL_SIZE: "2" })).toSpawn("1");
+  });
+});
+
+// Bun writes less than 256 KB on the JS thread, and leaves the rest to another one when the pipe is full.
+describe.skipIf(isWindows).concurrent("Bun.write() of more than a pipe holds", () => {
+  const script = `Array.from({ length: 9000 }, (_, i) => i + " \u00e9 \u6f22\u5b57 \u{1f600}\\n").join("")`;
+  const text = Array.from({ length: 9000 }, (_, i) => i + " \u00e9 \u6f22\u5b57 \u{1f600}\n").join("");
+  const expected = Buffer.from(text);
+
+  /** What arrives until `write` is settled, and how much had arrived when the pipe first had no writer. */
+  async function arrivesDuring(write, reader) {
+    const chunks = [];
+    const page = Buffer.alloc(5000);
+    let arrived = 0;
+    let end;
+    for (let isLast = false; ; await Bun.sleep(1)) {
+      try {
+        for (let n; (n = fs.readSync(reader, page)); arrived += n) chunks.push(Buffer.from(page.subarray(0, n)));
+        end ??= arrived;
+      } catch (error) {
+        if (error.code !== "EAGAIN") throw error;
+      }
+      if (isLast) return { bytes: Buffer.concat(chunks), end: end ?? arrived };
+      isLast = Bun.peek.status(write) !== "pending";
+    }
+  }
+
+  it("has more than fits, and little enough", () => {
+    using dir = tempDir("bun-write-pipe", {});
+    using fifo = openFifo(String(dir));
+    expect(expected.length).toBeGreaterThan(2 * fill(fifo.writer));
+    expect(expected.length).toBeLessThan(256 * 1024);
+  });
+
+  describe.each([
+    ["a string", text],
+    ["bytes", new Uint8Array(expected)],
+  ])("%s", (_, data) => {
+    it.each([
+      ["a path", fifo => Bun.write(fifo.path, data)],
+      ["Bun.file(path)", fifo => Bun.write(Bun.file(fifo.path), data)],
+      ["Bun.file(path).write()", fifo => Bun.file(fifo.path).write(data)],
+    ])("to %s", async (_, start) => {
+      using dir = tempDir("bun-write-pipe", {});
+      using fifo = openFifo(String(dir));
+      fifo.close(fifo.writer);
+      const write = start(fifo);
+      const { bytes, end } = await arrivesDuring(write, fifo.reader);
+      expect(await write).toBe(expected.length);
+      expect(bytes.equals(expected)).toBe(true);
+      expect(end).toBe(expected.length);
+    });
+
+    it("to a descriptor", async () => {
+      using dir = tempDir("bun-write-pipe", {});
+      using fifo = openFifo(String(dir));
+      const write = Bun.write(Bun.file(fifo.writer), data);
+      const { bytes } = await arrivesDuring(write, fifo.reader);
+      expect(await write).toBe(expected.length);
+      expect(bytes.equals(expected)).toBe(true);
+    });
+  });
+
+  it("to a path, of bytes that change after the call", async () => {
+    using dir = tempDir("bun-write-pipe", {});
+    using fifo = openFifo(String(dir));
+    const data = new Uint8Array(expected);
+    const write = Bun.write(fifo.path, data);
+    data.fill(0);
+    const { bytes } = await arrivesDuring(write, fifo.reader);
+    expect(await write).toBe(expected.length);
+    expect(bytes.equals(expected)).toBe(true);
+  });
+
+  // Bun makes an ordinary pipe non-blocking when the program uses `process.stdout`, and opens a path that way itself.
+  it.each([
+    ["Bun.stdout, after process.stdout.isTTY", `process.stdout.isTTY; const to = Bun.stdout;`],
+    ["Bun.stdout, after Bun.stdout.writer()", `Bun.stdout.writer(); const to = Bun.stdout;`],
+    ["/dev/stdout", `const to = "/dev/stdout";`],
+  ])("to %s, an ordinary pipe", async (_, to) => {
+    const write = `${to} const data = ${script}; process.stderr.write(String(await Bun.write(to, data)));`;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `"$BUN" -e "$WRITE" | { sleep 0.5; cat; }`],
+      env: { ...bunEnv, BUN: bunExe(), WRITE: write },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [bytes, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe(String(expected.length));
+    expect(expected.equals(bytes)).toBe(true);
+    expect(exitCode).toBe(0);
   });
 });
 

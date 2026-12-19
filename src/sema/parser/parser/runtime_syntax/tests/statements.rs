@@ -423,3 +423,23 @@ fn return_in_with_in_static_block() {
         assert_eq!(static_block_return_errors(text), errors, "{text}");
     }
 }
+
+#[test]
+fn let_and_static_as_names_at_the_end_of_a_line() {
+    for (text, statements) in [
+        ("let\nif (a) b", 3),
+        ("let\nreturn_", 1),
+        ("let\nfunction f() {}", 2),
+        ("let\nclass A {}", 2),
+        ("let\nvar a", 2),
+        ("let\nfor (;;) a", 3),
+        ("static\nvar a", 2),
+        ("static\nlet a", 2),
+        ("static\nfunction f() {}", 2),
+        ("static\nasync function f() {}", 2),
+        ("public\nstatic\nclass A {}", 3),
+    ] {
+        let (file, _) = parsed(text, compiled_javascript());
+        assert_eq!(file.stmts.len(), statements, "{text}");
+    }
+}

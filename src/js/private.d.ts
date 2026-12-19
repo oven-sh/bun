@@ -105,6 +105,8 @@ declare module "bun" {
     > {
       cmd: string[];
       stdio: NodeStdio;
+      // An entry is pushed for each stdio slot above stderr: what the child wrote to a pipe, undefined for any other.
+      $spawnSyncOutput?: (Buffer | undefined)[];
     }
   }
   function spawn(options: Spawn.NodeSpawnOptions): Subprocess;

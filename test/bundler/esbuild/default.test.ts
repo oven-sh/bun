@@ -2460,15 +2460,104 @@ describe.concurrent("bundler", () => {
       run: { stdout: "a#b\n1 2 2 3 string 5 6" },
     });
   }
-  const notIgnored = ["./a.js?raw", "./a.js?url", "./a.js?worker", "./b.wasm?init", "./b.wasm?inline", "fs?a"];
+  for (const backend of ["api", "cli"] as const) {
+    itBundled(`default/RawSuffixIsTheTextModule${backend === "cli" ? "CLI" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import svg from './icon.svg?raw'
+          import withParameter from './icon.svg?raw&v=2'
+          import afterParameter from './icon.svg?v=2&raw'
+          import attribute from './icon.svg' with { type: 'text' }
+          import both from './icon.svg?raw' with { type: 'text' }
+          import code from './code.js?raw'
+          import page from './page.html?raw'
+          import asFile from './icon.svg?raw' with { type: 'file' }
+          import note from './notes.txt'
+          import rawNote from './notes.txt?raw'
+          import { again } from './again.js'
+          let guarded
+          try { guarded = require('./icon.svg?raw') } catch {}
+          console.log(JSON.stringify([
+            svg, withParameter, afterParameter, attribute, both, again, guarded,
+            (await import('./icon.svg?raw')).default, await import('./icon.svg?raw').then(it => it.default, () => {}),
+            code, page, note, rawNote,
+          ]), asFile.endsWith('.svg?raw'))
+        `,
+        "/again.js": `export { default as again } from './icon.svg?raw'`,
+        "/icon.svg": `<svg id="once"/>`,
+        "/code.js": `throw 1`,
+        "/page.html": `<p>`,
+        "/notes.txt": `one note`,
+      },
+      backend,
+      outdir: "/out",
+      onAfterBundle(api) {
+        // Every spelling of the text is one module.
+        const output = api.readFile("/out/entry.js");
+        expect([output.split(`id="once"`).length - 1, output.split(`one note`).length - 1]).toEqual([1, 1]);
+      },
+      run: {
+        stdout:
+          JSON.stringify([...Array(9).fill(`<svg id="once"/>`), "throw 1", "<p>", "one note", "one note"]) + " true",
+      },
+    });
+  }
+  const notIgnored = [
+    "./a.js?url",
+    "./a.js?worker",
+    "./a.js?raw&worker",
+    "./b.wasm?init",
+    "./b.wasm?inline",
+    "./c.css?inline",
+    "fs?a",
+  ];
   itBundled("default/SuffixesThatAreNotIgnored", {
     files: {
       "/entry.js": notIgnored.map(path => `import "${path}"`).join("\n"),
       "/a.js": ``,
       "/b.wasm": ``,
+      "/c.css": ``,
     },
     target: "node",
     bundleErrors: { "/entry.js": notIgnored.map(path => `Could not resolve: "${path}"`) },
+  });
+  itBundled("default/RawSuffixWithATypeThatNamesNoLoader", {
+    files: {
+      "/entry.js": `import a from './notes.txt?raw' with { type: 'bogus' }`,
+      "/notes.txt": ``,
+    },
+    bundleErrors: { "/entry.js": [`Could not resolve: "./notes.txt?raw"`] },
+  });
+  // The import of a copied file stays in the output, where nothing reads the suffix.
+  itBundled("default/RawSuffixOnACopiedFile", {
+    files: {
+      "/entry.js": /* js */ `
+        import a from './icon.svg?raw'
+        import('./icon.svg?raw')
+        require('./icon.svg?raw')
+        import b from './icon.svg'
+        // The file is found, so this is an error too, as for a file with a syntax error.
+        try { require('./icon.svg?raw') } catch {}
+      `,
+      "/icon.svg": ``,
+    },
+    loader: { ".svg": "copy" },
+    outdir: "/out",
+    bundleErrors: {
+      "/entry.js": Array(4).fill(
+        `Cannot import "./icon.svg?raw" as text because the file is loaded with the "copy" loader`,
+      ),
+    },
+  });
+  // A page runs its script, so `?raw` there cannot ask for the text of the file.
+  itBundled("default/RawSuffixOnTheScriptOfAPage", {
+    files: {
+      "/index.html": `<script type="module" src="./main.ts?raw"></script>`,
+      "/main.ts": `console.log("main")`,
+    },
+    entryPoints: ["/index.html"],
+    outdir: "/out",
+    bundleErrors: { "/index.html": [`Could not resolve: "./main.ts?raw"`] },
   });
   itBundled("default/ImportAbsPathAsFile", {
     files: {

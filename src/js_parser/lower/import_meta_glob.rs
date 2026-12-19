@@ -490,7 +490,7 @@ impl<'a> Arguments<'a, '_> {
         is_bundling: bool,
         resolve_dir: Option<&[u8]>,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
-        // Vite's `?raw` and `?url` map to loaders, and the bundler doesn't resolve a path that has one.
+        // Vite's `?raw` and `?url` map to loaders. In a bundle the `type` alone names the module.
         let import_type = match options.query {
             b"?raw" => Some(b"text".as_slice()),
             b"?url" => Some(b"file".as_slice()),

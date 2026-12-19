@@ -479,10 +479,10 @@ describe("other loaders do not crash", () => {
 describe("?raw", () => {
   for (const [name, fn] of [
     ["bun run", testBunRun],
-    // ["bun build", testBunBuild], // TODO: bun.build doesn't support query params at all yet
+    ["bun build", testBunBuild],
     ["bun run await import", testBunRunAwaitImport],
     ["require", testBunRunRequire],
-    // ["bun build require", testBunBuildRequire], // TODO: bun.build doesn't support query params at all yet
+    ["bun build require", testBunBuildRequire],
   ] as const) {
     test(name, async () => {
       const filename = "abcd.js";
@@ -490,7 +490,9 @@ describe("?raw", () => {
       await using question_raw = tempDir("import-attributes", {
         [filename]: code,
       });
-      expect(await fn(question_raw, null, filename + "?raw")).toEqual({ default: code });
+      // In a bundle, `require()` of a text file gives the text, with or without the suffix.
+      const expected = fn === testBunBuildRequire ? code : { default: code };
+      expect(await fn(question_raw, null, filename + "?raw")).toEqual(expected);
     });
   }
 });

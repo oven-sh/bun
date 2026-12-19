@@ -837,7 +837,9 @@ test.concurrent("bun bake applies build.config.define of the plugins of bunfig.t
     `,
     "app/client.ts": `console.log("values:", [FROM_BUNFIG, FROM_CONFIG]);`,
     "app/pages/index.html": `<!doctype html><html><head><script type="module" src="../client.ts"></script></head><body></body></html>`,
+    "app/pages/rendered.tsx": `export default function Rendered() { return <h1>{"rendered: " + FROM_CONFIG}</h1>; }`,
   });
+  linkReact(String(dir));
 
   await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
   const url = await getServerUrl(proc);
@@ -845,6 +847,8 @@ test.concurrent("bun bake applies build.config.define of the plugins of bunfig.t
   const html = await (await fetch(url)).text();
   const script = await (await fetch(new URL(html.match(/<script[^>]*src="([^"]+)"/)![1], url))).text();
   expect(script.match(/"values:".*?\]/)?.[0]).toBe(`"values:", ["bunfig", "config after bunfig"]`);
+  // The code that renders a page on the server gets the same defines as the code for the browser.
+  expect(await get(url, "/rendered")).toContain("<h1>rendered: config after bunfig</h1>");
 });
 
 test.concurrent.each([

@@ -830,31 +830,38 @@ impl Drop for ServePlugins {
 /// `entries` is the `[key, value, ...]` array of `loadAndResolvePluginsForServe`. An entry that is
 /// not a define fails the load, so that the HTML routes and the dev server report it alike.
 fn read_plugin_define(global: &JSGlobalObject, entries: JSValue) -> JsResult<PluginDefine> {
-    use bun_jsc::LogJsc as _;
+    use bun_bundler::defines::{Define, insert_define, parse_define_expr};
 
     let mut define = Vec::new();
+    let mut errors = Vec::<u8>::new();
+    let mut parsed = Define::default();
+    let arena = bun_alloc::Arena::new();
     let mut iter = entries.array_iterator(global)?;
     while let (Some(key), Some(value)) = (iter.next()?, iter.next()?) {
-        define.push((
-            key.to_bun_string(global)?.to_owned_slice().into_boxed_slice(),
-            value.to_bun_string(global)?.to_owned_slice().into_boxed_slice(),
-        ));
-    }
+        let key = key.to_bun_string(global)?.to_owned_slice();
+        let value = value.to_bun_string(global)?.to_owned_slice();
 
-    let log = bun_ast::Log::init();
-    let parsed = bake::config::insert_user_defines(
-        &mut bun_bundler::defines::Define::default(),
-        define.iter().map(|(key, value)| (&**key, &**value)),
-        &log,
-        &bun_alloc::Arena::new(),
-    );
-    if log.has_errors() {
-        return Err(global.throw_value(log.to_js(
-            global,
-            format_args!("build.config.define of a plugin is not valid"),
-        )?));
+        let log = bun_ast::Log::init();
+        match parse_define_expr(&value, &log, &arena) {
+            Ok(data) => insert_define(&mut parsed, &key, data, &log),
+            Err(_) if log.has_errors() => {}
+            Err(err) => log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{err}")),
+        }
+        for msg in log.msgs.take() {
+            let _ = write!(
+                errors,
+                "{}build.config.define[{}] = {}: {}",
+                if errors.is_empty() { "" } else { "\n" },
+                bun_fmt::quote(&key),
+                bun_fmt::quote(&value),
+                BStr::new(&msg.data.text),
+            );
+        }
+        define.push((key.into_boxed_slice(), value.into_boxed_slice()));
     }
-    parsed.map_err(|err| global.throw_error(err, "Failed to parse build.config.define"))?;
+    if !errors.is_empty() {
+        return Err(global.throw_type_error(format_args!("{}", BStr::new(&errors))));
+    }
     Ok(define.into_boxed_slice())
 }
 

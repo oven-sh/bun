@@ -238,24 +238,22 @@ impl DevServer {
     }
 
     /// Overlays what the plugins of the server set in `build.config.define` on the defines of
-    /// every graph. The bundler's workers copy the tables, so this runs before the first bundle.
+    /// every graph, as `ServerConfig` does for `[serve.static] define`. The workers of a bundle
+    /// take the tables when it starts, so this runs before the first bundle.
     pub(super) fn apply_plugin_define(&mut self) {
+        use bun_bundler::defines::{insert_define, parse_define_expr};
+
         debug_assert!(self.current_bundle.is_none());
         let Some(server) = self.server else { return };
         let define = server.plugin_define();
-        if define.is_empty() {
-            return;
-        }
         for transpiler in self.transpilers_mut() {
             let (log, arena) = (transpiler.log(), transpiler.arena);
-            let added = crate::bake::config::insert_user_defines(
-                &mut transpiler.options.define,
-                define.iter().map(|(key, value)| (&**key, &**value)),
-                log,
-                arena,
-            );
-            // `ServePlugins` rejected the load for what does not parse.
-            debug_assert!(added.is_ok());
+            for (key, value) in define {
+                // `ServePlugins` failed the load of the plugins for what does not parse.
+                if let Ok(data) = parse_define_expr(value, log, arena) {
+                    insert_define(&mut transpiler.options.define, key, data, log);
+                }
+            }
         }
     }
 

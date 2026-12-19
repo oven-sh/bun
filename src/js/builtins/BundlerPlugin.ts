@@ -47,7 +47,7 @@ export function loadAndResolvePluginsForServe(
   runSetupFn: typeof runSetupFunction,
   initialConfig: $Node.BundlerPlugin.Config | undefined,
 ) {
-  // From `[serve.static] define` of bunfig.toml, with no prototype.
+  // `initialConfig` has what bunfig.toml sets of `build.config`: `[serve.static] define`, with no prototype.
   const initialDefine = initialConfig?.define;
   // The server reads only `define` back, once every `setup()` has finished.
   let config: $Node.BundlerPlugin.Config = {
@@ -111,16 +111,18 @@ export function loadAndResolvePluginsForServe(
       for (const warning of messages) console.warn(warning);
     }
 
-    // The same checks as for the `define` of `Bun.build`. The result is `[key, value, ...]` of what
-    // the plugins added or changed, so that native code reads no property of a user object.
+    // The result is `[key, value, ...]` of what the plugins added or changed, so that native code
+    // reads no property of a user object. It parses the values, as for the `define` of `Bun.build`.
     const define = config.define;
-    if (!define) return;
-    if (!$isObject(define)) throw new TypeError("define must be an object");
+    if (define === undefined) return;
+    if (!$isObject(define)) throw new TypeError("build.config.define must be an object");
     let changed: string[] | undefined;
     for (const key of Object.keys(define)) {
       if (key === "") continue;
       const value = define[key];
-      if (typeof value !== "string") throw new TypeError(`define "${key}" must be a JSON string`);
+      if (typeof value !== "string") {
+        throw new TypeError(`build.config.define["${key}"] must be a JSON string`);
+      }
       if (initialDefine && initialDefine[key] === value) continue;
       changed ??= [];
       $arrayPush(changed, key);

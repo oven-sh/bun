@@ -2550,23 +2550,27 @@ describe.each(["true", "{ hmr: false }", "false"])(
   development => {
     const page = (title: string) =>
       `<!DOCTYPE html><html><head><title>${title}</title><script type="module" src="./app.ts"></script></head><body></body></html>`;
-    const fixture = (scenarios: string) =>
+    const bunfigDefine = [
+      `[serve.static.define]`,
+      `KEPT = '"bunfig"'`,
+      `HOST_WINS = '"bunfig"'`,
+      `OVERRIDDEN = '"bunfig"'`,
+      `"SEEDÉ" = '"ü日本"'`,
+    ];
+    const fixture = (scenarios: string, values: string, define = bunfigDefine) =>
       tempDir("bun-serve-html-plugin-define", {
         "bunfig.toml": [
           `[define]`,
           `TOP_LEVEL = '"top"'`,
           `[serve.static]`,
           `plugins = ["./first.ts", "./second.ts"]`,
-          `[serve.static.define]`,
-          `KEPT = '"bunfig"'`,
-          `HOST_WINS = '"bunfig"'`,
-          `OVERRIDDEN = '"bunfig"'`,
+          ...define,
         ].join("\n"),
         "first.ts": `export default { name: "first", setup: build => globalThis.setups.first?.(build) };`,
         "second.ts": `export default { name: "second", setup: build => globalThis.setups.second?.(build) };`,
         "index.html": page("index"),
         "other.html": page("other"),
-        "app.ts": `console.log("values:", [KEPT, HOST_WINS, OVERRIDDEN, ADDED, TOP_LEVEL, process.env.NODE_ENV]);`,
+        "app.ts": `console.log("values:", [${values}]);`,
         "serve.ts": /*ts*/ `
           import index from "./index.html";
           import other from "./other.html";
@@ -2595,8 +2599,34 @@ describe.each(["true", "{ hmr: false }", "false"])(
       });
     const nodeEnv = development === "false" ? "production" : "development";
 
+    test.concurrent("applies what a plugin adds with no [serve.static] define", async () => {
+      using dir = fixture(
+        /*ts*/ `
+          let initial = "not set";
+          const pages = await serve({
+            first(build) {
+              initial = build.config.define;
+              build.config.define = { ...build.config.define, __MY_FLAG__: "false", EMPTY: "", "": '"no name"', café: '"ü日本"' };
+            },
+          });
+          // Every name in the script is a define. JSON leaves out an undefined "initial".
+          console.log(JSON.stringify({ initial, values: [pages.index, pages.other].map(text => (0, eval)(text.slice('"values:",'.length))) }));
+        `,
+        `__MY_FLAG__, EMPTY, café`,
+        [],
+      );
+      const { stdout, stderr, exitCode } = await runServeFixture(dir);
+
+      const values = [false, "", "ü日本"];
+      expect({ stdout: stdout && JSON.parse(stdout.split("\n").at(-1)!), exitCode }, stderr).toEqual({
+        stdout: { values: [values, values] },
+        exitCode: 0,
+      });
+    });
+
     test.concurrent("overlays [serve.static] define for every page of the server", async () => {
-      using dir = fixture(/*ts*/ `
+      using dir = fixture(
+        /*ts*/ `
         let initial;
         const unchanged = { first: build => { initial = build.config.define; } };
         const changed = {
@@ -2614,7 +2644,9 @@ describe.each(["true", "{ hmr: false }", "false"])(
         const added = { second: build => { build.config.define.ADDED = '"added"'; } };
         const results = [await serve(unchanged), await serve(changed), await serve(unchanged), await serve(added)];
         console.log(JSON.stringify({ initial, results }));
-      `);
+      `,
+        `KEPT, HOST_WINS, OVERRIDDEN, ADDED, TOP_LEVEL, process.env.NODE_ENV`,
+      );
       const { stdout, stderr, exitCode } = await runServeFixture(dir);
 
       const calls = { first: 1, second: 1 };
@@ -2624,7 +2656,7 @@ describe.each(["true", "{ hmr: false }", "false"])(
       const added = unchanged.replace("ADDED", `"added"`);
       expect({ stdout: stdout && JSON.parse(stdout.split("\n").at(-1)!), exitCode }, stderr).toEqual({
         stdout: {
-          initial: { KEPT: '"bunfig"', HOST_WINS: '"bunfig"', OVERRIDDEN: '"bunfig"' },
+          initial: { KEPT: '"bunfig"', HOST_WINS: '"bunfig"', OVERRIDDEN: '"bunfig"', SEEDÉ: '"ü日本"' },
           results: [
             { index: unchanged, other: unchanged, calls },
             { index: changed, other: changed, calls },
@@ -2637,9 +2669,10 @@ describe.each(["true", "{ hmr: false }", "false"])(
     });
 
     test.concurrent("fails the load of the plugins for what is not a define", async () => {
-      using dir = fixture(/*ts*/ `
+      using dir = fixture(
+        /*ts*/ `
         const results = [];
-        for (const define of [{ ADDED: 1 }, "ADDED", { ADDED: "{{" }, { "not-a-name": "1" }]) {
+        for (const define of [{ NOT_TEXT: 1 }, null, { NOT_JSON: "{{", "not-a-name": "1" }]) {
           const { index, other } = await serve({
             async second(build) {
               await new Promise(resolve => setImmediate(resolve));
@@ -2649,16 +2682,20 @@ describe.each(["true", "{ hmr: false }", "false"])(
           results.push([index, other]);
         }
         console.log(JSON.stringify(results));
-      `);
+      `,
+        `KEPT`,
+      );
       const { stdout, stderr, exitCode } = await runServeFixture(dir);
 
       expect(stderr).toContain("Failed to load plugins for Bun.serve:");
-      expect(stderr).toContain(`define "ADDED" must be a JSON string`);
-      expect(stderr).toContain(`define must be an object`);
-      expect(stderr).toContain(`Expected string but found "{"`);
-      expect(stderr).toContain(`define key "not-a-name" must be an identifier`);
+      expect(stderr).toContain(`TypeError: build.config.define["NOT_TEXT"] must be a JSON string`);
+      expect(stderr).toContain(`TypeError: build.config.define must be an object`);
+      expect(stderr).toContain(`build.config.define["NOT_JSON"] = "{{": Expected string but found "{"`);
+      expect(stderr).toContain(
+        `build.config.define["not-a-name"] = "1": define key "not-a-name" must be an identifier`,
+      );
       expect({ stdout: stdout.split("\n").at(-1), exitCode }, stderr).toEqual({
-        stdout: JSON.stringify(Array(4).fill([500, 500])),
+        stdout: JSON.stringify(Array(3).fill([500, 500])),
         exitCode: 0,
       });
     });

@@ -12,7 +12,6 @@ mod transpiler;
 
 pub(crate) use bundler::{BuildConfigSubset, SplitBundlerOptions};
 pub(crate) use framework::{FileSystemRouterType, Framework, ReactFastRefresh, ServerComponents};
-pub(crate) use transpiler::insert_user_defines;
 
 /// export default { app: ... };
 const API_NAME: &str = "app";

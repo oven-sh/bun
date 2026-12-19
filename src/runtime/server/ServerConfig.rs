@@ -693,6 +693,11 @@ impl ServerConfig {
         self.bake = None;
     }
 
+    /// A reload replaces `onBodyError` with the one `from_js` checked for `new_config`. The caller has rooted it in the server's slot.
+    pub(crate) fn take_on_body_error_from(&mut self, new_config: &ServerConfig) {
+        self.on_body_error = new_config.on_body_error;
+    }
+
     pub(crate) fn from_js(
         global: &JSGlobalObject,
         arg: JSValue,

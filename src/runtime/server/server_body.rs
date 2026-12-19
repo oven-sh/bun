@@ -1457,7 +1457,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 Self::js_gc_on_body_error_set,
             );
             self.config
-                .with_mut(|config| config.on_body_error = new_config.on_body_error);
+                .with_mut(|config| config.take_on_body_error_from(new_config));
         }
 
         if let Some(ws) = new_config.websocket.take() {

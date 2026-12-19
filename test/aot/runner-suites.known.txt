@@ -156,6 +156,13 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an ear
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the second mock reaches what vi.importActual() returned: "import \"./utils\";", vi.mock
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > undoing the second mock runs a getter that makes more mocks
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > vi.doUnmock() brings back what vi.doMock() set aside: expect(() => mock.module("./utils", () => { throw new Error("fails"); })).toThrow("fails");
+# With --aot, require() of a mock still returns its default, also where that is the default of the module itself.
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > also behind a second mock, vi.resetModules(), and a module that was loaded before
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.doMock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.mock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of mock.module()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of vi.doMock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of vi.mock()
 test/js/bun/test/vitest-flavor.test.ts: [test] globals = "vitest" > is part of the transpiler cache key
 test/js/bun/test/import-meta-env.test.ts: import.meta.env > in other realms
 # These ask about the transpiler cache, which a compiled run doesn't use: they say nothing about compiled code.

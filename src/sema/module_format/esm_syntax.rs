@@ -25,6 +25,7 @@ pub(crate) fn file_esm_syntax(hir: &File<'_>) -> EsmSyntax {
     let is_import_meta = |(id, expr): (u32, &Expr)| {
         matches!(expr.kind, ExprKind::ImportMeta)
             && !(hir.expr_flags(ExprId(id))).contains(ExprFlags::WRITTEN_FOR_DEFINE)
+            && !hir.is_in_jsdoc(expr.pos)
     };
     if strongest == EsmSyntax::None && (0..).zip(hir.exprs.iter()).any(is_import_meta) {
         return EsmSyntax::ImportOrImportMeta;

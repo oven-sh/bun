@@ -386,6 +386,16 @@ pub(crate) fn read_descriptor(fd: FD, buffer: BorrowedCursor<'_, u8>) -> Maybe<u
     sys::read_buf(fd, buffer)
 }
 
+/// As `pread()`, of what may be open of an embedded file.
+#[cfg(not(windows))]
+pub(crate) fn pread_descriptor(
+    fd: FD,
+    buffer: BorrowedCursor<'_, u8>,
+    position: i64,
+) -> Maybe<usize> {
+    bun_standalone_graph::read_descriptor(fd, || sys::pread_buf(fd, buffer, position))
+}
+
 /// In front of each call of `node:fs` and behind each that a thread of the pool has made.
 #[inline]
 pub(crate) fn move_waiting_descriptors() {

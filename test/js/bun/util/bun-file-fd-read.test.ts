@@ -1,6 +1,16 @@
 import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, existsSync, constants as fsConstants, openSync, readSync, renameSync, writeSync } from "fs";
+import {
+  closeSync,
+  existsSync,
+  constants as fsConstants,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  writeSync,
+} from "fs";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { constants } from "os";
 import { join } from "path";
@@ -249,19 +259,47 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     return { fd, master, [Symbol.dispose]: () => closeSync(fd) };
   }
 
+  // close() of the master wakes the reader before the hangup, and read() fails with EIO until then.
+  // So the reader is stopped until close() has returned.
   test("ends the read that waits", async () => {
-    const results = new Set<string>();
-    for (let i = 0; i < 20; i++) {
-      using terminal = openTerminal();
-      writeSync(terminal.master, "typed\n");
-      const text = Bun.file(terminal.fd).text();
-      await untilWatched(terminal.fd);
-      closeSync(terminal.master);
-      results.add(await text.catch(error => `rejected: ${error.code}`));
-    }
-    // What read() returns in the moment between close() and the hangup.
-    results.delete("rejected: EIO");
-    expect([...results]).toEqual(["typed\n"]);
+    using terminal = openTerminal();
+    writeSync(terminal.master, "typed\n");
+    const script = `
+      import { untilWatched } from ${JSON.stringify(join(import.meta.dir, "..", "io", "fifo-helpers.ts"))};
+      import { dlopen } from "bun:ffi";
+      const { poll } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        poll: { args: ["ptr", "u64", "i32"], returns: "i32" },
+      }).symbols;
+      const POLLIN = 1;
+      const hasInput = timeout => poll(new Int32Array([0, POLLIN]), 1, timeout) === 1;
+      while (!hasInput(-1));
+      const text = Bun.file(0).text();
+      // The hangup drops the input that nobody has read.
+      while (hasInput(0)) await Bun.sleep(1);
+      await untilWatched(0);
+      process.kill(process.pid, "SIGSTOP");
+      console.log(JSON.stringify(await text));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdin: terminal.fd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const threads = `/proc/${proc.pid}/task`;
+    const isStopped = (thread: string) => {
+      try {
+        return readFileSync(`${threads}/${thread}/stat`, "utf8").includes(") T ");
+      } catch {
+        return true; // It has exited.
+      }
+    };
+    while (proc.exitCode === null && !readdirSync(threads).every(isStopped)) await Bun.sleep(1);
+    closeSync(terminal.master);
+    proc.kill("SIGCONT");
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: '"typed\\n"\n', stderr: "", exitCode: 0 });
   });
 });
 

@@ -2546,6 +2546,7 @@ pub mod bv2_impl {
                 root_dir: Some(&self.transpiler.options.root_dir),
                 linkage_of: &linkage_of,
                 declared_exports: &mut self.graph.declared_exports,
+                library: self.transpiler.options.library,
             };
             if type_check(checked, self.transpiler.log()) {
                 return Ok(());

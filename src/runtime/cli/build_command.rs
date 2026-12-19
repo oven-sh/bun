@@ -251,6 +251,7 @@ impl BuildCommand {
                         .then_some(bun_sema::check::Linkage::External)
                 },
                 declared_exports: &mut Vec::new(),
+                library: TypedFilesPlan::library(typed_files),
             };
             if !type_check(checked, log) {
                 log.print(Output::error_writer())?;

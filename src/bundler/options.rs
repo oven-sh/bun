@@ -1157,6 +1157,8 @@ pub struct TypeChecked<'a, 'i> {
     pub linkage_of: &'i (dyn Fn(&[u8]) -> Option<bun_sema::check::Linkage> + Sync),
     /// For the check to fill, if it emits declaration files.
     pub declared_exports: &'i mut Vec<DeclaredExports>,
+    /// `library`. Only a build that writes `.aot.ts` files reads what the checker knows about each module.
+    pub library: Library,
 }
 
 /// The values that `import` gets from the declaration file of an entry point. The linker names them in its output

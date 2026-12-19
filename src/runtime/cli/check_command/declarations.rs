@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bstr::BStr;
-use bun_bundler::options::{DeclaredExports, TypeChecked};
+use bun_bundler::options::{DeclaredExports, Library, TypeChecked};
 use bun_core::fmt::format_json_string_utf8;
 use bun_paths::Path;
 use bun_sema::check::aot::DiagnosticClass;
@@ -174,6 +174,7 @@ fn emit_declarations(
         root_dir,
         linkage_of,
         declared_exports,
+        library,
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
     let mut script_kinds: Vec<(Vec<u8>, ScriptKind)> = Vec::new();
@@ -251,7 +252,10 @@ fn emit_declarations(
     // A task of the checker can run again: the last time counts.
     let emitted: Guarded<BTreeMap<Vec<u8>, Emitted>> = Guarded::new(BTreeMap::new());
     let described = DescribedFiles::new(BTreeMap::new());
-    let check = |project: Option<&[u8]>, roots: &[Vec<u8>], types: Option<&NotedModuleTypes>| {
+    // The `.aot.ts` files are written from what the checker knows about each module. No other build asks for it.
+    let module_types = (library == Library::TypedFiles).then(NotedModuleTypes::default);
+    // `is_of_entry_points`: and not of a package that only their types lead to.
+    let check = |project: Option<&[u8]>, roots: &[Vec<u8>], is_of_entry_points: bool| {
         // Their project can be another one, with other options.
         let finished: BTreeSet<Vec<u8>> = emitted.lock().keys().cloned().collect();
         let emit = |checker: &mut Checker<'_, '_>, file: FileId| {
@@ -259,7 +263,7 @@ fn emit_declarations(
             if finished.contains(source) {
                 return;
             }
-            if let Some(module_types) = types {
+            if let Some(module_types) = module_types.as_ref().filter(|_| is_of_entry_points) {
                 module_types.note(checker, file);
             }
             let context = (&entry_points[..], &outdir, &described);
@@ -333,7 +337,9 @@ fn emit_declarations(
                     !is_javascript(&path) || needed.contains(&path)
                 }
                 // The options of another package can be others.
-                (_, path) => types.is_some() || package_around(&path) == package_around(&roots[0]),
+                (_, path) => {
+                    is_of_entry_points || package_around(&path) == package_around(&roots[0])
+                }
             });
         report.incomplete.retain(|it| !finished.contains(&it.path));
         report
@@ -345,9 +351,8 @@ fn emit_declarations(
         .map(|it| it.as_written.clone())
         .chain(hand_written)
         .collect();
-    let module_types = NotedModuleTypes::default();
     if !roots.is_empty() {
-        let report = check(tsconfig, &roots, Some(&module_types));
+        let report = check(tsconfig, &roots, true);
         add_to_log(&report, log);
         if !report.is_ok() {
             return false;
@@ -361,7 +366,7 @@ fn emit_declarations(
         let Some((project, roots)) = unchecked else {
             break;
         };
-        let report = check(project.as_deref(), &roots, None);
+        let report = check(project.as_deref(), &roots, false);
         if !report.is_ok() {
             add_to_log(&report, log);
             return false;
@@ -369,13 +374,15 @@ fn emit_declarations(
     }
 
     let emitted = std::mem::take(&mut *emitted.lock());
-    let mut module_types = module_types.take();
-    for module in &mut module_types {
-        if let Some(emitted) = emitted.get(&module.path[..]) {
-            module.emitted_declarations = emitted.text[..].into();
+    if let Some(module_types) = &module_types {
+        let mut module_types = module_types.take();
+        for module in &mut module_types {
+            if let Some(emitted) = emitted.get(&module.path[..]) {
+                module.emitted_declarations = emitted.text[..].into();
+            }
         }
+        *MODULE_TYPES.lock() = module_types;
     }
-    *MODULE_TYPES.lock() = module_types;
     let mut files: Vec<DeclarationFile> = Vec::with_capacity(emitted.len());
     for (path, Emitted { mut file, .. }) in emitted {
         file.is_in_bundle = bundled.contains(&file.source[..]);

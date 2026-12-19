@@ -300,7 +300,9 @@ impl JSBundleCompletionTask {
             use crate::cli::{check_command, compile_command};
             let emitted = check_command::take_declaration_files();
             let Ok(build) = &mut self.result else {
-                drop(check_command::take_module_types());
+                if matches!(declarations.typed_files, TypedFilesPlan::Written) {
+                    drop(check_command::take_module_types());
+                }
                 return;
             };
             let output_files = &mut build.output_files;
@@ -329,9 +331,6 @@ impl JSBundleCompletionTask {
                 writes_package_json: false,
             };
             (declarations.typed_files).finish(&request, &self.log, output_files);
-            if !matches!(declarations.typed_files, TypedFilesPlan::Written) {
-                drop(check_command::take_module_types());
-            }
             if config.outdir.is_empty() {
                 return;
             }

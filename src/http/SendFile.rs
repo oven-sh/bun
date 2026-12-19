@@ -21,11 +21,8 @@ impl SendFile {
         if cfg!(windows) || !feature_flags::STREAMING_FILE_UPLOADS_FOR_HTTP_CLIENT {
             return false;
         }
-        let is_https_1 = url.is_https()
-            && match forced_protocol {
-                None => !crate::offers_h2_by_default(),
-                Some(protocol) => protocol == Protocol::Http1_1,
-            };
+        let is_https_1 =
+            url.is_https() && !matches!(forced_protocol, Some(Protocol::Http2 | Protocol::Http3));
         (url.is_http() || is_https_1) && url.href.len() > 0
     }
 

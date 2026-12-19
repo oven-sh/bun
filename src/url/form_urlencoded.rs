@@ -1,10 +1,12 @@
 //! <https://url.spec.whatwg.org/#application/x-www-form-urlencoded>
 #![forbid(unsafe_code)]
 
+use core::mem::MaybeUninit;
+
 use bun_alloc::AllocError;
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings::{self, ByteSet, CodeUnits};
-use bun_core::vec::BorrowedCursor;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
 
 use crate::uri_component::{PercentEncoding, take_escaped_byte};
@@ -148,18 +150,47 @@ static FORM: PercentEncoding = PercentEncoding::keeping(&[
 
 type Pairs = [(WTFString, WTFString)];
 
+/// Up to so many code units, with the separators, are encoded on the stack and not measured first.
+const MAX_SHORT_LENGTH: usize = 256;
+/// A code unit is at most three bytes of UTF-8.
+const MAX_ENCODED_UNIT_LENGTH: usize = 3 * "%XX".len();
+type ShortBuffer = [MaybeUninit<u8>; MAX_SHORT_LENGTH * MAX_ENCODED_UNIT_LENGTH];
+
+#[inline]
+fn serialize_short<'b>(pairs: &Pairs, buffer: &'b mut ShortBuffer) -> Option<&'b [u8]> {
+    pairs
+        .iter()
+        .try_fold(MAX_SHORT_LENGTH, |room, (name, value)| {
+            room.checked_sub(name.length() as usize + value.length() as usize + "=&".len())
+        })?;
+    let mut buffer = BorrowedBuf::from(&mut buffer[..]);
+    write(pairs, buffer.unfilled());
+    Some(buffer.into_filled())
+}
+
 pub fn serialize(pairs: &Pairs) -> Result<WTFString, AllocError> {
-    let length = serialized_length(pairs);
+    let mut buffer = [MaybeUninit::uninit(); _];
+    let short = serialize_short(pairs, &mut buffer);
+    let length = short.map_or_else(|| serialized_length(pairs), <[u8]>::len);
     if length > String::max_length() {
         return Err(AllocError);
     }
-    WTFString::try_latin1_with(length, |to| write(pairs, to))
+    match short {
+        Some(short) => WTFString::try_from_latin1(short),
+        None => WTFString::try_latin1_with(length, |to| write(pairs, to)),
+    }
 }
 
 pub fn serialize_to_vec(pairs: &Pairs) -> Result<Vec<u8>, AllocError> {
-    let mut bytes = Vec::new();
-    (bytes.try_reserve_exact(serialized_length(pairs))).map_err(|_| AllocError)?;
-    bun_core::vec::append_with(&mut bytes, usize::MAX, |to| write(pairs, to));
+    let (mut buffer, mut bytes) = ([MaybeUninit::uninit(); _], Vec::new());
+    let short = serialize_short(pairs, &mut buffer);
+    let length = short.map_or_else(|| serialized_length(pairs), <[u8]>::len);
+    bytes.try_reserve_exact(length).map_err(|_| AllocError)?;
+    if let Some(short) = short {
+        bytes.extend_from_slice(short);
+    } else {
+        bun_core::vec::append_with(&mut bytes, usize::MAX, |to| write(pairs, to));
+    }
     Ok(bytes)
 }
 

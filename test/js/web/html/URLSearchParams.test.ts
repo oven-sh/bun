@@ -604,6 +604,16 @@ it("encodes at any distance between escapes", () => {
   expect(actual).toEqual(expected);
 });
 
+it.each(["a", "#", "\xff", "\u6771", "\u{1f600}"])("serializes about 256 code units of %j", async character => {
+  for (let length = 250; length <= 260; length++) {
+    const value = Array(Math.floor(length / character.length))
+      .fill(character)
+      .join("");
+    const [params, expected] = [new URLSearchParams([["", value]]), "=" + encodeURIComponent(value)];
+    expect([params.toString(), await new Response(params).text()]).toEqual([expected, expected]);
+  }
+});
+
 describe("new URLSearchParams(searchParams)", () => {
   it("makes a copy that is linked to neither the original nor its URL", () => {
     const url = new URL("http://example.com/?old=1");

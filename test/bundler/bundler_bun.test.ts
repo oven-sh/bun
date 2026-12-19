@@ -275,6 +275,29 @@ error: Hello World`,
         },
       },
     });
+    for (const target of ["bun", "node"] as const) {
+      itBundled(`bun/BareImportOfUnknownBuiltinIsKept-${target}-${format}`, {
+        target,
+        format,
+        files: {
+          "/entry.js": /* js */ `
+            import "node:typo";
+            import "node:fs/typo";
+            import "bun:typo";
+
+            import "node:fs";
+            import "node:test";
+            import "bun:fs";
+            import "bun:sqlite";
+            import { isSea } from "node:sea";
+            import { unused } from "bun:unused";
+          `,
+        },
+        onAfterBundle(api) {
+          expect(api.readFile("/out.js").match(/".*?"/g)).toEqual([`"node:typo"`, `"node:fs/typo"`, `"bun:typo"`]);
+        },
+      });
+    }
     // "bun:fs" is not a module, but it has always loaded "fs", and programs import it.
     itBundled(`bun/BunPrefixedBuiltinLoadsTheBuiltin-${format}`, {
       target: "bun",

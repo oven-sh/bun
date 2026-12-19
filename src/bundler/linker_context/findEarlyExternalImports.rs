@@ -111,7 +111,7 @@ pub(crate) fn find_early_external_imports(
                     for &index in part.import_record_indices.iter() {
                         let record = &all_records[id][index as usize];
                         let other = record.source_index;
-                        if runs_external_module(record) {
+                        if runs_external_module(record) && loaders[id] != Loader::Html {
                             let position = position_of_path.get(record.path.text);
                             stack.extend(position.map(|&it| Frame::External(it, is_required)));
                         } else if other.is_valid()

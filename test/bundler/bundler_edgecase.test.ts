@@ -4621,6 +4621,19 @@ describe("bundler", () => {
       run: { file: "/out/entry.js", stdout: "env\ndb" },
     });
   }
+  itBundled("edgecase/ExternalImportOrderWithScriptTag", {
+    files: {
+      "/index.html": `<script src="https://example.com/db.js"></script><script type="module" src="./app.js"></script>`,
+      "/app.js": `import "https://example.com/env.js"; import "https://example.com/db.js"; import("./lazy.js");`,
+      "/lazy.js": `import "https://example.com/env.js";`,
+    },
+    outdir: "/out",
+    onAfterBundle(api) {
+      const script = api.readFile("/out/index.html").match(/src="\.\/([^"]+)"/)![1];
+      const imports = api.readFile(`/out/${script}`).matchAll(/^import.*\/(\w+)\.js"/gm);
+      expect(Array.from(imports, it => it[1])).toEqual(["env", "env", "db"]);
+    },
+  });
   itBundled("edgecase/ExternalImportOrderWithBytecode", {
     files: { "/entry.js": `import "env"; import "db"; import("./lazy.js");`, "/lazy.js": `import "db";` },
     external: ["env", "db"],

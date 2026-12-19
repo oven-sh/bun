@@ -74,6 +74,22 @@ describe.concurrent.skipIf(!hasTier)("guards", () => {
     expect(actual).toEqual(expected);
   });
 
+  test.each(["", " --no-function-source"])("a right fact about a function passes its guard%s", async flag => {
+    using directory = tempDir("bun-static-guards", {
+      "main.mjs": `const all = [x => x.n + 1, x => x.n * 2];
+        function lend(n) { return all[n & 1]({ n }); }
+        function pick(n) { return n & 1 ? x => x.n + 1 : x => x.n * 2; }
+        function use(n) { const f = pick(n); return f({ n }); }
+        let sum = 0;
+        for (let n = process.argv.length; n < 2000; n++) sum += lend(n) + use(n);
+        console.log(sum);
+        export {};`,
+    });
+    const { run, build } = inDirectory(`${directory}`);
+    await build("--without trust" + flag);
+    expect(await run("./main")).toEqual(await run(bunExe(), "main.mjs"));
+  });
+
   test("the same facts mislead a build with trust", async () => {
     using directory = tempDir("bun-static-guards", { "main.mjs": SOURCE });
     const { run, build } = inDirectory(`${directory}`);

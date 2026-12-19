@@ -387,7 +387,8 @@ export class Linker {
     };
     const kindOf = (d: Description) =>
       functionKinds.getOrInsertComputed(bodyOf(d), body => newKind(body, d.constructs));
-    const [hasIds, hasSource] = [record || DOUBTS, !this.front.options.noFunctionSource];
+    // A profile, a doubt and a guard know a function by its id.
+    const [hasIds, hasSource] = [record || DOUBTS || !this.front.trusts, !this.front.options.noFunctionSource];
     function infoOf(d: Linked) {
       if (addresses[d.info!]) return addresses[d.info!];
       const words = [0, d.captures, d.to, kindOf(d), 0];

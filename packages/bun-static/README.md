@@ -577,7 +577,8 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - `concat` may ask a proxy among the prototypes of an item with `has`. `for in` over a typed array lists the elements of its prototypes.
 - In sloppy code, `delete a?.b` is true even if it fails, `f.caller` is null, and an `arguments` object from the build no longer follows its parameters. A name that it assigns without a declaration may be missing from the global object's keys, and strict code can assign to it too.
 - A `finally` block is compiled once for each way out, so dozens of them inside each other do not build.
-- Strings of up to 8 KB that extend the same string share none of it, so half a million can fill the heap. [Other loops](DEVELOPING.md#fences) take quadratic time or memory, such as a queue by `splice(0, 1)`.
+- Strings of up to 8 KB that extend the same string share none of it, so half a million can fill the heap. [Other loops](DEVELOPING.md#fences) take quadratic time or memory.
+- The name of a property that was sliced from a longer string keeps all of that alive. With inference, so does a part of a `URL`, and a finished generator keeps the last value that it yielded.
 - A string that keeps doubling is copied each time, and takes up to 1.8 GB before it throws. An array whose `length` is set to as much as 2^27 takes 8 bytes for each hole. Either can fill the heap where Bun needs next to nothing.
 - Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` skips it.
 - One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. A program does not start under a `ulimit -v` of 4 GB. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, numbers that were chosen to collide make a `Map` or a `Set` take quadratic time.
@@ -653,5 +654,6 @@ Known bugs:
 - A literal pattern that is nested tens of thousands deep may fail the build, and in parts so may a chain of more than 8,000 operators.
 - Bun runs a program's first `process.nextTick` before pending promise jobs unless streams were loaded earlier. The tier differs if the same job first uses a standard stream, or if only dead TypeScript code uses an import that loads them.
 - Base64 of a large buffer, and hashing a large buffer of the engine, take about twice as long as in AOT.
+- **`process.env.NODE_ENV` is read at run time,** where `bun compile` makes it `"production"`. So unless it is set, packages run in their development mode, which may show stack traces to clients.
 - The image is read from `/proc/self/exe`, or else from the path that was executed. So an executable that cannot read itself does not run, nor one that the `ld.so` of a glibc before 2.36 starts.
 - Needless refusals: copying into `process.env`.

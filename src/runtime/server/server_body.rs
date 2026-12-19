@@ -652,8 +652,8 @@ impl ServePlugins {
         // The plugins see `[serve.static] define` as the initial `build.config.define`, if the
         // builds of `server` have it: an HTML route does, and so does every dev server but that of an `app`.
         let cli_args = global.bun_vm().transpiler.get().options.cli_args();
-        let has_serve_static_define = (server.config().bake.as_ref())
-            .is_none_or(|bake| bake.has_serve_static_define);
+        let has_serve_static_define =
+            (server.config().bake.as_ref()).is_none_or(|bake| bake.has_serve_static_define);
         let initial_config = match &cli_args.serve_define {
             Some(define) if has_serve_static_define && !define.keys.is_empty() => {
                 let define_js = JSValue::create_empty_object_with_null_prototype(global);

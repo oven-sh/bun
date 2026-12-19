@@ -79,6 +79,8 @@ pub(in crate::report) struct Recipient {
     pub module_of_operation: Option<ModuleId>,
     pub is_behind_relay: bool,
     file_of_import: Option<FileId>,
+    /// What returned the value of a cast, if the object can be one of the program's.
+    method: Option<Atom>,
     /// The name that is called, and the index of the argument.
     argument: Option<(Atom, u32)>,
 }
@@ -91,6 +93,7 @@ impl Recipient {
             module_of_operation: None,
             is_behind_relay: false,
             file_of_import: None,
+            method: None,
             argument: None,
         }
     }
@@ -150,6 +153,16 @@ fn names_in_type(hir: &File<'_>, written: TypeNodeId) -> NamesInType {
 impl Tree<'_, '_> {
     fn is_own_class(&self, name: ExprId) -> bool {
         (self.symbol_of(name)).is_some_and(|it| self.bound.binding_kind(it) == BindingKind::Class)
+    }
+
+    /// The file of the import that is called, or the method that can be one of the program's.
+    fn origin_of_callee(&self, site: CallId, links: &Links<'_>) -> (Option<FileId>, Option<Atom>) {
+        let to = self.recipient_of_arguments(site, links);
+        let method = match (to.map(|it| it.kind), self.kind(self.callee(site))) {
+            (Some(HandoverKind::Call), ExprKind::Dot { name, .. }) => Some(name),
+            _ => None,
+        };
+        (to.and_then(|it| it.file_of_import), method)
     }
 
     fn recipient_of_arguments(&self, site: CallId, links: &Links<'_>) -> Option<Recipient> {
@@ -385,16 +398,41 @@ impl Tree<'_, '_> {
 }
 
 impl Tracer<'_, '_, '_> {
-    fn may_be_from_outside(&mut self, value: ExprId) -> bool {
+    /// The call or the global that `value` comes from, if that may be data from outside. A function of
+    /// the program isn't: its results get their types in the function.
+    fn outside_source(&mut self, value: ExprId) -> Option<ExprId> {
         let tree = self.tree;
-        match self.trace(value, 0).source {
-            Source::Made(it) => matches!(
-                tree.kind(it),
-                ExprKind::Call(site) if tree.function_at(tree.callee(site)).is_none()
-            ),
-            Source::Global(_) => true,
-            _ => false,
+        let mut pending = SmallVec::<[ExprId; 4]>::from_slice(&[value]);
+        for _ in 0..MAX_DEFINITIONS {
+            let made = match self.trace(pending.pop()?, 0).source {
+                Source::Global(it) if tree.identifier(it) == b"undefined" => continue,
+                Source::Global(it) => return Some(it),
+                Source::Made(it) => it,
+                _ => continue,
+            };
+            let ExprKind::Call(site) = tree.kind(made) else {
+                continue;
+            };
+            let callee = tree.callee(site);
+            let Some((object, method)) = tree.named_member(callee) else {
+                match tree.function_at(callee) {
+                    Some(_) => continue,
+                    None => return Some(made),
+                }
+            };
+            let argument = tree.argument(site, 0);
+            match (tree.global(object), method, argument) {
+                _ if matches!(tree.kind(object), ExprKind::This) => {}
+                (b"Object", b"freeze", Some(object)) => pending.push(object),
+                (b"", b"flatMap" | b"map", Some(callback)) => match tree.function_at(callback) {
+                    Some(function) => pending.extend(tree.results_of(function)),
+                    None => return Some(made),
+                },
+                (b"", method, _) if is_method_of_collection(method) => pending.push(object),
+                _ => return Some(made),
+            }
         }
+        None
     }
 
     pub(super) fn find_handovers(&mut self, links: &Links<'_>) -> Handovers {
@@ -415,10 +453,21 @@ impl Tracer<'_, '_, '_> {
         }
         for (value, written) in tree.typed_values() {
             let names = names_in_type(hir, written);
-            if !names.is_empty() && self.may_be_from_outside(value) {
+            if !names.is_empty()
+                && let Some(source) = self.outside_source(value)
+            {
                 let at = hir[written].pos;
+                let (file_of_import, method) = match tree.kind(source) {
+                    ExprKind::Call(site) => tree.origin_of_callee(site, links),
+                    _ => (None, None),
+                };
+                let to = Recipient {
+                    file_of_import,
+                    method,
+                    ..Recipient::at(at, HandoverKind::Cast)
+                };
                 let subjects = names.into_iter().map(Subject::TypeNamedAt).collect();
-                add(at, Recipient::at(at, HandoverKind::Cast), subjects);
+                add(at, to, subjects);
             }
         }
         let (mut sources, mut departures) = (Vec::new(), tree.departures(links));
@@ -518,6 +567,15 @@ impl Outline {
             let fields = members.iter().map(|it| (name, hir[it].name_pos));
             self.fields_of_types.extend(fields);
         }
+        let mut seen = FxHashSet::default();
+        let declared = (hir.interfaces.iter().map(|it| (it.name, it.name_pos)))
+            .chain(hir.aliases.iter().map(|it| (it.name, it.name_pos)));
+        let written = hir.types.iter().filter_map(|it| match it.kind {
+            TypeNodeKind::Ref { name, .. } => name.iter().next_back().map(|it| hir[it]),
+            _ => None,
+        });
+        let names = declared.chain(written.map(|it| (it.text, it.pos())));
+        self.names_of_types = (names.filter(|it| seen.insert(it.0)).map(|it| it.1)).collect();
         let members = hir.members.iter().filter_map(|it| match it.key {
             PropKey::Name(name) | PropKey::Private(name) if it.func.is_none() => {
                 Some((name, it.ty))
@@ -543,15 +601,12 @@ impl Outline {
                 && tree.function_at(tree.callee(site)).is_none()
                 && !tree.is_own_class(tree.callee(site))
             {
-                let to = tree.recipient_of_arguments(site, links);
+                let (file_of_import, method) = tree.origin_of_callee(site, links);
                 let at = last_token(hir, tree.callee(site));
                 self.foreign_calls.push(ForeignCall {
                     at,
-                    file_of_import: to.and_then(|it| it.file_of_import),
-                    method: match (to.map(|it| it.kind), tree.kind(tree.callee(site))) {
-                        (Some(HandoverKind::Call), ExprKind::Dot { name, .. }) => Some(name),
-                        _ => None,
-                    },
+                    file_of_import,
+                    method,
                 });
                 if tree.changes_shape_of_argument(site) {
                     self.calls_that_change_shapes.push(at);
@@ -584,12 +639,13 @@ impl Outline {
         own_files: &FxHashSet<FileId>,
         own_names: &FxHashSet<Atom>,
     ) {
-        let is_foreign = |file: Option<FileId>| !file.is_some_and(|it| own_files.contains(&it));
-        self.handovers.retain(|it| is_foreign(it.to.file_of_import));
+        let is_foreign = |file: Option<FileId>, method: Option<Atom>| {
+            !file.is_some_and(|it| own_files.contains(&it))
+                && !method.is_some_and(|it| own_names.contains(&it))
+        };
+        (self.handovers).retain(|it| is_foreign(it.to.file_of_import, it.to.method));
         self.handovers.shrink_to_fit();
-        self.foreign_calls.retain(|it| {
-            is_foreign(it.file_of_import) && !it.method.is_some_and(|it| own_names.contains(&it))
-        });
+        (self.foreign_calls).retain(|it| is_foreign(it.file_of_import, it.method));
         self.foreign_calls.shrink_to_fit();
     }
 
@@ -615,6 +671,11 @@ impl Outline {
     /// Where the names of an interface or of a type alias, and of one of its fields, are.
     pub(in crate::report) fn fields_of_types(&self) -> &[(u32, u32)] {
         &self.fields_of_types
+    }
+
+    /// Where the file names a type, once for each name.
+    pub(in crate::report) fn names_of_types(&self) -> &[u32] {
+        &self.names_of_types
     }
 
     /// One for each declaration.

@@ -443,6 +443,9 @@ fn handover_has_a_place_a_kind_and_a_subject() {
         ("const a = JSON.parse(b) as ^^A<string>", Cast),
         ("const a = JSON.parse(b) as ^c.^A", Cast),
         ("function g(): ^Promise<^A> { return b.json() }", Cast),
+        ("const a: ^^A[] = JSON.parse(b).filter(Boolean)", Cast),
+        ("const a: ^^A[] = b.map(c => JSON.parse(c))", Cast),
+        ("import { b } from 'b'; const a: ^^A = b()", Cast),
         ("const a = new ^A(), b = f(); b(^a)", Call),
         ("const a = [new ^A()], b = f(); b(^a[0])", Call),
         ("const a = new ^A(), b = f(); b({ c: ^a })", Call),
@@ -505,6 +508,12 @@ fn handover_has_a_place_a_kind_and_a_subject() {
         "const a = [new A()]; a.map(b => b)",
         "function b() {} const a = b() as A",
         "const a = JSON.parse(b) as any",
+        "function b(c): A | undefined { if (c) return undefined; return { d: c } }",
+        "class B { c(): A { return this.d() } d() { return { e: 1 } } }",
+        "function b(c: A[]): A | undefined { return c.find(d => d.e) }",
+        "function b(c: string[]): A[] { return c.map(d => ({ e: d })) }",
+        "const a: A = Object.freeze({ b: 1 })",
+        "class B { c() { return { d: 1 } } } function e(f: B): A { return f.c() }",
     ];
     for text in without {
         assert!(outline_of(text, &[]).handovers.is_empty(), "{text}");

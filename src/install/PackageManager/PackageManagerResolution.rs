@@ -30,9 +30,7 @@ impl PackageManager {
                     return None;
                 }
 
-                let manifest = self
-                    .manifests
-                    .by_name_hash_in_memory(package_name, name_hash)?;
+                let manifest = self.manifests.newest_in_memory(package_name, name_hash)?;
 
                 if let Some(latest_version) = manifest
                     .find_by_dist_tag_with_filter(

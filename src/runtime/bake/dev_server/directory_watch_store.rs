@@ -85,6 +85,7 @@ impl DevServer {
     pub(crate) fn track_resolution_failure(
         &mut self,
         import_source: &[u8],
+        import_source_key_loader: Option<bun_ast::Loader>,
         specifier: &[u8],
         kind: ImportKind,
         resolved_in: Graph,
@@ -105,6 +106,7 @@ impl DevServer {
                 if bun_resolver::is_package_path(specifier) {
                     return self.track_missing_package(
                         import_source,
+                        import_source_key_loader,
                         specifier,
                         kind,
                         resolved_in,
@@ -132,7 +134,8 @@ impl DevServer {
         let dir = bun_paths::without_trailing_sep(dirname_or_root(&joined));
 
         let _g = self.graph_safety_lock.guard();
-        let source_file = self.file_with_failed_import(import_source, renderer);
+        let source_file =
+            self.file_with_failed_import(import_source, import_source_key_loader, renderer);
         let specifier = if specifier.starts_with(b".") || bun_paths::is_absolute(specifier) {
             Box::from(specifier)
         } else {
@@ -148,13 +151,15 @@ impl DevServer {
     fn track_missing_package(
         &mut self,
         import_source: &[u8],
+        import_source_key_loader: Option<bun_ast::Loader>,
         specifier: &[u8],
         kind: ImportKind,
         resolved_in: Graph,
         renderer: Graph,
     ) {
         let _g = self.graph_safety_lock.guard();
-        let source_file = self.file_with_failed_import(import_source, renderer);
+        let source_file =
+            self.file_with_failed_import(import_source, import_source_key_loader, renderer);
         for folder in bun_paths::ancestors(dirname_or_root(import_source)) {
             let folder = bun_paths::without_trailing_sep(folder);
             let modules = Path::resolve(&[folder, b"node_modules"]);
@@ -181,13 +186,21 @@ impl DevServer {
         }
     }
 
-    fn file_with_failed_import(&mut self, path: &[u8], renderer: Graph) -> AnyFileIndex {
+    /// The row of the module that has the import: a `Dep` names it by index.
+    fn file_with_failed_import(
+        &mut self,
+        path: &[u8],
+        key_loader: Option<bun_ast::Loader>,
+        renderer: Graph,
+    ) -> AnyFileIndex {
         match renderer {
             Graph::Client => {
-                AnyFileIndex::Client((self.graphs.client).insert_empty(path, FileKind::Unknown))
+                let index = (self.graphs.client).insert_empty(path, key_loader, FileKind::Unknown);
+                AnyFileIndex::Client(index)
             }
             Graph::Server | Graph::Ssr => {
-                AnyFileIndex::Server((self.graphs.server).insert_empty(path, FileKind::Unknown))
+                let index = (self.graphs.server).insert_empty(path, key_loader, FileKind::Unknown);
+                AnyFileIndex::Server(index)
             }
         }
     }

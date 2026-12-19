@@ -6511,6 +6511,7 @@ pub mod bv2_impl {
                                         // Tell DevServer about the resolution failure.
                                         dev.track_resolution_failure(
                                             source.path.text,
+                                            self.key_loader_of(source.index.get()),
                                             &_resolver::path_of_specifier(
                                                 path_on_disk,
                                                 import_record.kind,
@@ -6777,7 +6778,8 @@ pub mod bv2_impl {
                             // A cached JSON or text module is also an `Asset`, but it has no asset URL.
                             if loader == Loader::Html
                                 && entry.kind == bake_types::CacheKind::Asset
-                                && let Some(hash) = dev_server.asset_hash(path.text)
+                                && let Some(hash) =
+                                    dev_server.asset_hash(path.text, record_key_loader)
                             {
                                 // Overload `path.text` to point to the final URL
                                 // This information cannot be queried while printing because a lock wouldn't get held.
@@ -7622,6 +7624,7 @@ pub mod bv2_impl {
                                 &this.graph.input_files.items_source()[result_source_index];
                             dev.put_or_overwrite_asset(
                                 &source.path,
+                                this.graph.input_files.items_key_loader()[result_source_index],
                                 // SAFETY: when shouldCopyForBundling is true, the
                                 // contents are allocated by bun.default_allocator
                                 &source.contents,

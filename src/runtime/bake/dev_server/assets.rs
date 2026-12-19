@@ -1,11 +1,13 @@
 //! `DevServer.Assets` — content-addressable store on `/_bun/asset/{hash}.ext`.
 
-use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap};
+use bun_ast::Loader;
+use bun_collections::{ArrayHashMap, MapEntry};
 use bun_core::{fmt as bun_fmt, scoped_log};
 use bun_http::MimeType::MimeType;
 use bun_ptr::RefPtr;
 
 use super::memory_cost::{memory_cost_array_hash_map, memory_cost_array_list};
+use super::module_table::{Entry, ModuleTable};
 use super::{ASSET_PREFIX, DevServer, FileKind, Magic};
 use crate::server::StaticRoute;
 use crate::server::static_route::InitFromBytesOptions;
@@ -17,9 +19,8 @@ pub(crate) type EntryIndex = bun_core::GenericIndex<u32, AssetsMarker>;
 
 #[derive(Default)]
 pub(crate) struct Assets {
-    /// Keys are absolute paths. `StringArrayHashMap` stores owned `Box<[u8]>`
-    /// keys.
-    pub(crate) path_map: StringArrayHashMap<EntryIndex>,
+    /// The asset of a module: two modules of one path can each have one.
+    pub(crate) path_map: ModuleTable<EntryIndex>,
     /// Content-addressable store. Multiple paths can point to the same content
     /// hash, tracked by `refs`.
     pub(crate) files: ArrayHashMap<u64, RefPtr<StaticRoute>>,
@@ -30,10 +31,18 @@ pub(crate) struct Assets {
 }
 
 impl Assets {
-    pub(crate) fn get_hash(&self, path: &[u8]) -> Option<u64> {
+    pub(crate) fn get_hash(&self, path: &[u8], key_loader: Option<Loader>) -> Option<u64> {
         self.path_map
-            .get(path)
+            .get(path, key_loader)
             .map(|idx| self.files.keys()[idx.get_usize()])
+    }
+}
+
+/// The asset id of a css root. A stylesheet without a key loader keeps the hash of its path.
+pub(crate) fn css_asset_id(path: &[u8], key_loader: Option<Loader>) -> u64 {
+    match key_loader {
+        None => bun_wyhash::hash(path),
+        Some(loader) => bun_wyhash::hash_with_seed(1 + loader as u64, path),
     }
 }
 
@@ -46,6 +55,7 @@ impl DevServer {
     pub(crate) fn replace_asset_path(
         &mut self,
         abs_path: &[u8],
+        key_loader: Option<Loader>,
         contents: AnyBlob,
         mime_type: &MimeType,
         content_hash: u64,
@@ -71,16 +81,16 @@ impl DevServer {
 
         debug_assert!(server.is_some());
 
-        // `gop` holds key/value ptrs into `path_map` and cannot stay live
-        // across calls that take `&mut Assets`. Capture `index` /
-        // `found_existing` and re-derive the value slot at the end instead.
-        let gop = assets.path_map.get_or_put(abs_path);
-        let path_index = gop.index;
-        let found_existing = gop.found_existing;
-        let existing_entry = if found_existing {
-            Some(*gop.value_ptr)
-        } else {
-            None
+        // The entry borrows `path_map` and cannot stay live across calls that
+        // take `&mut Assets`. A new slot gets its value at the end.
+        let entry = assets.path_map.entry(abs_path, key_loader);
+        let path_index = entry.index();
+        let existing_entry = match entry {
+            Entry::Occupied(entry) => Some(*entry.into_mut()),
+            Entry::Vacant(entry) => {
+                entry.insert(EntryIndex::default());
+                None
+            }
         };
 
         if let Some(entry_index) = existing_entry {
@@ -107,7 +117,9 @@ impl DevServer {
             }
         } else {
             // Registers the file in the client graph.
-            let _ = graphs.client.insert_empty(abs_path, FileKind::Unknown);
+            let _ = graphs
+                .client
+                .insert_empty(abs_path, key_loader, FileKind::Unknown);
         }
 
         assets.reindex_if_needed();
@@ -162,11 +174,11 @@ impl Assets {
         debug_assert_eq!(self.files.count(), self.refs.len());
     }
 
-    pub(crate) fn unref_by_path(&mut self, path: &[u8]) {
-        let Some(entry) = self.path_map.fetch_swap_remove(path) else {
+    pub(crate) fn unref_by_path(&mut self, path: &[u8], key_loader: Option<Loader>) {
+        let Some(entry) = self.path_map.swap_remove(path, key_loader) else {
             return;
         };
-        self.unref_by_index(entry.value, 1);
+        self.unref_by_index(entry, 1);
     }
 
     /// `Assets.reindexIfNeeded`.
@@ -186,8 +198,7 @@ impl Assets {
     /// `Assets.memoryCost`.
     pub(crate) fn memory_cost(&self) -> usize {
         let mut cost: usize = 0;
-        // `StringArrayHashMap` derefs to its inner `ArrayHashMap<Box<[u8]>, V, _>`.
-        cost += memory_cost_array_hash_map(&self.path_map);
+        cost += self.path_map.memory_cost();
         for blob in self.files.values() {
             cost += blob.memory_cost();
         }

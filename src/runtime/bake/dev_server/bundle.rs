@@ -255,12 +255,14 @@ impl DevServer {
     pub(crate) fn put_or_overwrite_asset(
         &mut self,
         path: &bun_bundler::bun_fs::Path<'_>,
+        key_loader: Option<Loader>,
         contents: crate::webcore::blob::Any,
         content_hash: u64,
     ) {
         let _g = self.graph_safety_lock.guard();
         self.replace_asset_path(
             path.text,
+            key_loader,
             contents,
             &MimeType::by_extension(path.name().ext_without_leading_dot()),
             content_hash,

@@ -373,6 +373,7 @@ impl DevServer {
             // Bundles the route again once its html file exists, like a failed import.
             self.track_resolution_failure(
                 abs_path,
+                key_loader,
                 paths::basename(abs_path),
                 bun_ast::ImportKind::EntryPointBuild,
                 bake::Graph::Client,

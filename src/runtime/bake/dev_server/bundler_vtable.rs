@@ -30,13 +30,21 @@ bun_bundler::link_impl_DevServerHandle! {
             );
             Ok(())
         },
-        put_or_overwrite_asset(path, contents, content_hash) => {
+        put_or_overwrite_asset(path, key_loader, contents, content_hash) => {
             let blob = crate::webcore::blob::Any::from_owned_slice(contents.to_vec());
-            (*this).put_or_overwrite_asset(path, blob, content_hash);
+            (*this).put_or_overwrite_asset(path, key_loader, blob, content_hash);
             Ok(())
         },
-        track_resolution_failure(import_source, specifier, kind, resolved_in, renderer, loader) => {
-            (*this).track_resolution_failure(import_source, specifier, kind, resolved_in, renderer, loader);
+        track_resolution_failure(import_source, import_source_key_loader, specifier, kind, resolved_in, renderer, loader) => {
+            (*this).track_resolution_failure(
+                import_source,
+                import_source_key_loader,
+                specifier,
+                kind,
+                resolved_in,
+                renderer,
+                loader,
+            );
             Ok(())
         },
         is_file_cached(abs_path, key_loader, side) => {
@@ -52,7 +60,7 @@ bun_bundler::link_impl_DevServerHandle! {
                 }
             })
         },
-        asset_hash(abs_path) => (*this).graphs.assets.get_hash(abs_path),
+        asset_hash(abs_path, key_loader) => (*this).graphs.assets.get_hash(abs_path, key_loader),
         finish_async_bundle(bv2) => {
             let current_bundle = (*this).current_bundle.as_mut().expect("infallible: bundle active");
             let start_data = core::mem::take(&mut current_bundle.start_data);

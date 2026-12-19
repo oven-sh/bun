@@ -145,16 +145,7 @@ impl HotReloadEvent {
             return;
         }
 
-        if let Some(map) = &dev.has_tailwind_plugin_hack {
-            for abs_path in map.keys() {
-                let Some(file) = dev.graphs.client.bundled_files.get(abs_path) else {
-                    continue;
-                };
-                if file.file_kind() == FileKind::Css {
-                    entry_points.append_css(abs_path);
-                }
-            }
-        }
+        dev.append_tailwind_entry_points(entry_points);
     }
 
     fn reset(&mut self) {

@@ -2536,13 +2536,15 @@ describe.concurrent("bundler", () => {
         import('./icon.svg?raw')
         require('./icon.svg?raw')
         import b from './icon.svg'
+        // The file is found, so this is an error too, as for a file with a syntax error.
+        try { require('./icon.svg?raw') } catch {}
       `,
       "/icon.svg": ``,
     },
     loader: { ".svg": "copy" },
     outdir: "/out",
     bundleErrors: {
-      "/entry.js": Array(3).fill(
+      "/entry.js": Array(4).fill(
         `Cannot import "./icon.svg?raw" as text because the file is loaded with the "copy" loader`,
       ),
     },

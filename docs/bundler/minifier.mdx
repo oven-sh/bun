@@ -916,6 +916,7 @@ new Object(null)
 new Object({a: 1})
 new Array()
 new Array(x, y)
+new Array(n)
 ```
 
 ```js Output
@@ -924,6 +925,19 @@ new Array(x, y)
 {a:1}
 []
 [x,y]
+Array(n)
+```
+
+A constructor call in tail position, such as the value of a `return`, keeps its `new`, so Bun doesn't make it a tail call. Calls that fold into a literal still fold.
+
+```ts Input
+return new Array(n);
+return new Array(x, y);
+```
+
+```js Output
+return new Array(n);
+return [x,y];
 ```
 
 ### Single property object inlining

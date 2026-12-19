@@ -716,7 +716,7 @@ function setupSharedModuleState() {
   return sharedModuleState;
 }
 
-// In place of Module._load, which require() does not look up.
+// In place of Module._load, which require() only looks up as `node`.
 function cjsMockModuleLoad(request, parent) {
   if (this.mockMap.size === 0 || typeof request !== "string" || request === "") {
     return;

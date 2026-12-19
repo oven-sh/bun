@@ -592,6 +592,7 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - `fetch()` sends Node's default headers and follows the dispatchers of `undici`. It reads `HTTP_PROXY` and `HTTPS_PROXY` as it does in `bun`.
 - `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.
 - `node:quic` needs `--experimental-quic`.
+- `require(id)` calls a replaced `Module._load`. Unlike in Node.js, the entry point and an `import` of CommonJS do not.
 - Except on Windows, the default locale of `Intl` and `toLocaleString()` comes from `LC_ALL`, `LC_MESSAGES` or `LANG`. Under `bun`, and for Turkish and Azerbaijani, it is `en-US`.
 - Except on macOS, `Intl` replaces a language code that is an alias, such as `cmn` for `zh` or `tl` for `fil`. Unlike in Node.js, this also applies to the default locale from the environment.
 - `console` is Node's: it formats with `util.inspect()` and writes through `process.stdout` and `process.stderr`.

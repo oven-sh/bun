@@ -1406,7 +1406,7 @@ public:
         return moduleConstructor;
     }
 
-private:
+protected:
     JSModuleConstructor(JSC::VM& vm, JSC::Structure* structure)
         : Base(vm, structure, jsFunctionNodeModuleModuleCall,
               jsFunctionNodeModuleModuleConstructor)
@@ -1426,6 +1426,61 @@ private:
 const JSC::ClassInfo JSModuleConstructor::s_info = {
     "Module"_s, &Base::s_info, &nodeModuleObjectTable, nullptr,
     CREATE_METHOD_TABLE(JSModuleConstructor)
+};
+
+// Notices a store to `_load`. A setter would miss Object.defineProperty(), which sinon and shimmer use.
+// A class of its own, as a compiled program cannot lock an object that overrides these.
+class JSModuleConstructorAsNode final : public JSModuleConstructor {
+    using Base = JSModuleConstructor;
+
+public:
+    DECLARE_INFO;
+    static constexpr unsigned StructureFlags = Base::StructureFlags | OverridesPut;
+
+    static JSModuleConstructor* create(JSC::VM& vm, Zig::GlobalObject* globalObject)
+    {
+        STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(JSModuleConstructorAsNode, JSC::InternalFunction);
+        auto* structure = Bun::createClassStructure(vm, globalObject, globalObject->functionPrototype(), JSC::TypeInfo(JSC::InternalFunctionType, StructureFlags), info());
+        auto* moduleConstructor = new (NotNull, JSC::allocateCell<JSModuleConstructorAsNode>(vm)) JSModuleConstructorAsNode(vm, structure);
+        moduleConstructor->finishCreation(vm);
+        return moduleConstructor;
+    }
+
+    static bool put(JSCell* cell, JSGlobalObject* globalObject, PropertyName name, JSValue value, PutPropertySlot& slot)
+    {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        willStore(asObject(cell), name);
+        RETURN_IF_EXCEPTION(scope, false);
+        RELEASE_AND_RETURN(scope, Base::put(cell, globalObject, name, value, slot));
+    }
+
+    static bool defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName name, const PropertyDescriptor& descriptor, bool shouldThrow)
+    {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        willStore(object, name);
+        RETURN_IF_EXCEPTION(scope, false);
+        RELEASE_AND_RETURN(scope, Base::defineOwnProperty(object, globalObject, name, descriptor, shouldThrow));
+    }
+
+private:
+    JSModuleConstructorAsNode(JSC::VM& vm, JSC::Structure* structure)
+        : Base(vm, structure)
+    {
+    }
+
+    static void willStore(JSObject* module, PropertyName name)
+    {
+        if (name != "_load"_s)
+            return;
+        MarkedArgumentBuffer arguments;
+        arguments.append(module);
+        callInternalModuleExport(module->globalObject(), InternalModuleRegistry::InternalModulesRequireModule, "willReplaceLoad"_s, arguments);
+    }
+};
+
+const JSC::ClassInfo JSModuleConstructorAsNode::s_info = {
+    "Module"_s, &Base::s_info, nullptr, nullptr,
+    CREATE_METHOD_TABLE(JSModuleConstructorAsNode)
 };
 
 static JSC::Structure* createNodeModuleSourceMapEntryStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
@@ -1509,7 +1564,8 @@ void addNodeModuleConstructorProperties(JSC::VM& vm,
 {
     globalObject->m_nodeModuleConstructor.initLater(
         [](const Zig::GlobalObject::Initializer<JSObject>& init) {
-            JSObject* moduleConstructor = JSModuleConstructor::create(
+            auto create = Bun__pretendsToBeNode && !init.vm.hasCompiledCode() ? JSModuleConstructorAsNode::create : JSModuleConstructor::create;
+            JSObject* moduleConstructor = create(
                 init.vm, static_cast<Zig::GlobalObject*>(init.owner));
             init.set(moduleConstructor);
             if (init.vm.hasCompiledCode()) [[unlikely]]

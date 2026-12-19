@@ -1,19 +1,20 @@
-// What runs around each require(): the `module.require` tracing channel, and the timer of NODE_DEBUG=module_timer and of the trace category.
+// What runs around each require(): a replaced Module._load, the `module.require` tracing channel, and the timer of NODE_DEBUG=module_timer and of the trace category.
 type Require = (this: JSCommonJSModule, id: string, options: unknown, trace: unknown) => unknown;
 type Channel = { traceSync(fn: Require, context: object, thisArg: unknown, ...args: unknown[]): unknown };
 
 const originalRequire = $cpp("NodeDiagnosticsChannel.cpp", "createOriginalRequireFunction") as Require;
 const kTraceCategory = "node,node.module_timer";
 
+let load = originalRequire;
 let channel: Channel | undefined;
 let isTimerLogEnabled = false;
 let trace: $BunModules["internal/trace_events"]["trace"] | undefined;
 const startTimes = new Map<string, number>();
 
 function requireThroughChannel(parent: JSCommonJSModule, id: string, options: unknown) {
-  if (channel === undefined) return originalRequire.$call(parent, id, options, traceRequire);
+  if (channel === undefined) return load.$call(parent, id, options, traceRequire);
   const context = { __proto__: null, parentFilename: parent?.filename, id };
-  return channel.traceSync(originalRequire, context, parent, id, options, traceRequire);
+  return channel.traceSync(load, context, parent, id, options, traceRequire);
 }
 
 function traceRequire(parent: JSCommonJSModule, id: string, options: unknown) {
@@ -47,11 +48,16 @@ function logTime(label: string) {
 }
 
 function updateRequireTracer() {
-  const isNeeded = channel !== undefined || isTimerLogEnabled || trace !== undefined;
+  const isNeeded = load !== originalRequire || channel !== undefined || isTimerLogEnabled || trace !== undefined;
   $putByIdDirectPrivate($requireMap, "traceRequire", isNeeded ? traceRequire : undefined);
 }
 
 export default {
+  originalRequire,
+  setLoad(value: Require) {
+    load = value;
+    updateRequireTracer();
+  },
   setChannel(value: Channel | undefined) {
     channel = value;
     updateRequireTracer();

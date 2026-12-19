@@ -2866,3 +2866,26 @@ test.concurrent.each([
   const result = await bunRun([...flags, path.join(String(dir), "main.cjs")], { NODE_OPTIONS });
   expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
 });
+
+test.concurrent.each(["assign", "define", "proxy", "mock"])(
+  "as node, require() calls a replaced Module._load (%s)",
+  async kind => {
+    using dir = tempDir("replaced-load", {
+      "outer.cjs": `module.exports = require("./inner.cjs");`,
+      "inner.cjs": `module.exports = "inner";`,
+      "other.cjs": "",
+      "text.cjs": "not code",
+      "node_modules/.keep": "",
+    });
+    const fixture = path.join(import.meta.dir, "replaced-load-fixture.cjs");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", "--experimental-test-module-mocks", fixture, kind],
+      argv0: "node",
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  },
+);

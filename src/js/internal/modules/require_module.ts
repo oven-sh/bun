@@ -240,9 +240,25 @@ function warnAboutInvalidMain(pjsonPath: string, main: string) {
   );
 }
 
+/** Set once require() calls Module._load. */
+let requireBehindLoad: Function | undefined;
+/** From the first store on, each require() reads Module._load: an inline cache can hide the later stores. */
+function willReplaceLoad(Module: { _load(request: string, parent: unknown, isMain: boolean): unknown }) {
+  if (requireBehindLoad) return;
+  const { originalRequire, setLoad } = require("internal/modules/require_trace");
+  setLoad(function wrapModuleLoad(id, options, tracer) {
+    // Module._load() has no place for Bun's require(id, { type }).
+    if ($isObject(options)) return originalRequire.$call(this, id, options, tracer);
+    return Module._load(id, this, false);
+  });
+  requireBehindLoad = originalRequire;
+}
+
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/modules/cjs/loader.js#L1341-L1365
 const relativeResolveCache = new Map<unknown, Record<string, string | null>>();
 function load(requireFrom: Function, request: string, parent) {
+  // Without the cache below, which would hide a require() from mocks, hooks and plugins.
+  if (requireBehindLoad) return requireBehindLoad.$call(parent, request, undefined, $requireMap.$traceRequire);
   if (!parent) return requireFrom.$call(parent, request);
   const parentPath = parent.path;
   let directoryCache = relativeResolveCache.$get(parentPath);
@@ -270,6 +286,7 @@ function load(requireFrom: Function, request: string, parent) {
 
 export default {
   load,
+  willReplaceLoad,
   throwIfInvalidCommonJS,
   throwAsyncModule,
   throwIfInESMPackage,

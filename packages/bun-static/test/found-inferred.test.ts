@@ -41,6 +41,21 @@ for (const list of ["changes", "stays-closed"])
       if (list === "stays-closed") expect(report).not.toContain("dynamic");
     });
 
+slow("a variable of using is constant", async () => {
+  const file = join(directory, "using.mjs");
+  await Bun.write(
+    file,
+    `async function main() {
+      using a = { [Symbol.dispose]() {} };
+      await using b = null;
+      function first() { a = 0; }
+      function second() { b++; }
+      for (const f of [first, second]) try { f(); } catch (error) { console.log(error.name); }
+    }
+    main();`,
+  );
+  await agrees(file, "--without", "bundler");
+});
 slow("the top of a marked file has no this", async () => {
   const file = join(directory, "marked.js");
   await Bun.write(file, "// @bun\nconsole.log(typeof this, process.argv.length);");

@@ -450,7 +450,8 @@ export function resolve(program: Node, prelude: boolean, open = false, topLevel?
         for (const d of n.declarations) {
           const loop = n.parent.left === n ? n.parent : null;
           const ready = loop ? loop.right.end : d.end;
-          for (const v of bind(d.id, n.kind === "var" ? scope.fn.scope : scope, n.kind, ready)) {
+          const kind = n.kind.endsWith("using") ? "const" : n.kind;
+          for (const v of bind(d.id, kind === "var" ? scope.fn.scope : scope, kind, ready)) {
             for (const node of v.kind === "param" ? boundNames(d.id) : [])
               if (node.v === v) redeclarations.push({ node, scope });
             if (isFunction(d.init) && d.id.v === v) v.value = d.init;

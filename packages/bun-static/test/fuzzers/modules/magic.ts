@@ -90,7 +90,7 @@ const CODE = [
   "$& $1 $' $$",
   'new Worker("./missing.js")',
   'new URL("./missing", import.meta.url)',
-  "process.env.NODE_ENV",
+  "process.env.BUN_ENV",
   "\u2028",
   "\r\n",
   "\0",

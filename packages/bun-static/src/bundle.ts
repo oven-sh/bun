@@ -18,8 +18,10 @@ import {
 import {
   assignsFields,
   define,
+  isTarget,
   isUnfinished,
   loaderOf,
+  MODE,
   NeedsBundler,
   transpile,
   withoutInjected,
@@ -30,7 +32,7 @@ import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
 import { declaresReserved, showsLoader } from "./modules/signs";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
-import { statementsOf } from "./parse";
+import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
 import { cutsOf, findInCode, hasInCode, matchesInCode } from "./skim";
 import { applyEdits, ODD_NAMES, resolveAlone, respell, saysUseStrict, WITH, type Edit } from "./sloppy";
@@ -730,6 +732,20 @@ async function combine(entry: string, options: FlattenOptions) {
   return choose(made).catch(error => (made && error instanceof SyntaxError ? choose() : Promise.reject(error)));
 }
 
+/** An unset NODE_ENV reads as "production". The environment stays as it is, so that no child inherits that. */
+function withDefaultMode(source: string, origins: Origins) {
+  if (!source.includes(MODE)) return source;
+  // Positions come from comparing the two texts, which fails between edits that look alike.
+  origins.text = origins.text.replaceAll(`process.env.${MODE}`, '(process.env.NODE_ENV ?? "production")');
+  const [hasMode, edits] = [mentions(source, RegExp(MODE, "g")), [] as Edit[]];
+  function visit(n: Node) {
+    if (n.property?.name !== MODE) for (const c of children(n).filter(hasMode)) visit(Object.assign(c, { parent: n }));
+    else if (!isTarget(n)) edits.push([n.start, n.end, `(${source.slice(n.start, n.end)} ?? "production")`]);
+  }
+  statementsOf(source, 0, source.lastIndexOf(MODE)).forEach(visit);
+  return applyEdits(source, edits).replaceAll(MODE, "NODE_ENV");
+}
+
 /** `made` has what the closed attempt got from the bundler. */
 export async function flatten(
   entry: string,
@@ -760,7 +776,8 @@ export async function flatten(
     .flatMap(([name, input]) => (/\.m?jsx?$/.test(name) ? input.imports : []))
     .flatMap(({ path, kind }) => (kind === "import-statement" ? `module("${path}")` : []));
   const mark = !isCommonJS && LOADS_STREAMS.test(imports.concat(written).join("")) ? `\n${IMPORTS_STREAMS}\n` : "";
-  return { source: imports.join("") + parts.join("") + source.slice(at) + mark, ...files };
+  const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
+  return { source: withDefaultMode(flat, files.origins), ...files };
 }
 
 /** The declarations that stand for an import. */

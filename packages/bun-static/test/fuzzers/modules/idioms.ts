@@ -9,7 +9,7 @@ const lines = (text: string) => text.trim().split(/\s*(?:\n| ¦ )\s*/);
 const OF_BOTH = lines(`
   require("./data.json") ¦ require("./lib/a.cjs") ¦ require("./lib/a.cjs").f() ¦ require("./lib/" + name + ".cjs").v ¦ require("path").sep
   require(name ? "./lib/a.cjs" : "./lib/b.cjs").v ¦ require.resolve("./lib/a.cjs") ¦ typeof require ¦ require("./package.json").version
-  import("./lib/c.mjs") ¦ import("./lib/" + name + ".cjs") ¦ import("os") ¦ process.env.NODE_ENV ¦ process.argv[1] ¦ path.sep ¦ path.join("a", name)
+  import("./lib/c.mjs") ¦ import("./lib/" + name + ".cjs") ¦ import("os") ¦ process.env.BUN_ENV ¦ process.argv[1] ¦ path.sep ¦ path.join("a", name)
   __dirname ¦ __filename ¦ path.join(__dirname, "data.json") ¦ fs.readFileSync(path.join(__dirname, "data.json"), "utf8").length
   __dirname + "/data.json" ¦ fs.existsSync(path.resolve(__dirname, "lib", "a.cjs")) ¦ eval("name") ¦ eval("1 + " + name.length)`);
 const OF_SCRIPTS = lines(`

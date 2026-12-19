@@ -34,9 +34,11 @@ const OWN_MAKER = /\bcreateRequire(\([^()]*\) \{|(:| =) (\(|function\b|async\b))
 /** The program has something that only the bundler can do. */
 export class NeedsBundler extends Error {}
 
+/** Marks what `bun compile` would replace, until `withDefaultMode`. A read keeps its length there. */
+export const MODE = "NODE_ENV__or_as_production";
 // Bun would otherwise fill these in from the environment of the build.
 export const define = {
-  "process.env.NODE_ENV": "process.env.NODE_ENV",
+  "process.env.NODE_ENV": `process.env.${MODE}`,
   "process.env.BUN_ENV": "process.env.BUN_ENV",
   "import.meta.env": "process.env",
 };

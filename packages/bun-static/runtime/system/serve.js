@@ -224,7 +224,7 @@ class Server {
     return { ...this.#address };
   }
   get development() {
-    return process.env.NODE_ENV !== "production";
+    return (process.env.NODE_ENV ?? "production") !== "production";
   }
   get hostname() {
     return this.#address.address;

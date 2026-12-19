@@ -656,6 +656,6 @@ Known bugs:
 - A literal pattern that is nested tens of thousands deep may fail the build, and in parts so may a chain of more than 8,000 operators.
 - Bun runs a program's first `process.nextTick` before pending promise jobs unless streams were loaded earlier. The tier differs if the same job first uses a standard stream, or if only dead TypeScript code uses an import that loads them.
 - Base64 of a large buffer, and hashing a large buffer of the engine, take about twice as long as in AOT.
-- **`process.env.NODE_ENV` is read at run time,** where `bun compile` makes it `"production"`. So unless it is set, packages run in their development mode, which may show stack traces to clients.
+- **`process.env.NODE_ENV` is `"production"` unless it is set at run time.** `bun compile` ignores such a value. In both, the variable itself stays unset for children, for code from disk and for other ways to read it. Unlike there, it also does in a worker and in another module that is forked. With `--no-bundle`, the bundler has already chosen.
 - The image is read from `/proc/self/exe`, or else from the path that was executed. So an executable that cannot read itself does not run, nor one that the `ld.so` of a glibc before 2.36 starts.
 - Needless refusals: copying into `process.env`.

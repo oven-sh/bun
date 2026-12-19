@@ -1220,3 +1220,82 @@ it("process.nextTick and AsyncLocalStorage.enterWith don't conflict", async () =
   expect(call1).toBe(true);
   expect(call2).toBe(true);
 });
+
+it("a burst of ticks runs in order, and lets its memory go as it runs", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const { heapStats } = require("bun:jsc");
+      const size = () => (Bun.gc(true), heapStats().heapSize);
+      const count = 100_000;
+      let ran = 0, late = 0, inOrder = true, whenMostRan = 0;
+      process.nextTick(async () => {
+        const before = size();
+        for (let i = 0; i < count; i++)
+          process.nextTick(() => {
+            inOrder &&= ran++ === i;
+            if (i % 10 === 0) process.nextTick(() => void (inOrder &&= ran === count, late++));
+            if (i === count * 0.9) whenMostRan = size();
+          });
+        const waiting = size() - before;
+        await new Promise(resolve => setImmediate(resolve));
+        const after = size() - before;
+        console.log(JSON.stringify({ ran, late, inOrder, most: (whenMostRan - before) / waiting < 0.5, after: after / waiting < 0.1 }));
+      });
+      `,
+    ],
+    env: bunEnv,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout)).toEqual({ ran: 100_000, late: 10_000, inOrder: true, most: true, after: true });
+  expect(exitCode).toBe(0);
+});
+
+it("ticks run in order at each size at which more room is made for them", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const wrong = [];
+      const sizes = [4095, 4096, 4097, 4098, 4351, 4352, 4353, 4354, 4608, 4609, 8192, 8193, 12_289];
+      async function burst(size) {
+        const ran = [];
+        for (let i = 0; i < size; i++) process.nextTick((a, b) => ran.push(a === i && b === -i ? i : "wrong"), i, -i);
+        await new Promise(resolve => setImmediate(resolve));
+        if (ran.length !== size || !ran.every((value, i) => value === i)) wrong.push(size);
+      }
+      for (const size of sizes) await burst(size);
+      for (const size of sizes.reverse()) await burst(size);
+
+      // The stack is full where the room has to be made.
+      let queued = 0, ran = 0, threw = 0;
+      const tick = i => void (i === ran ? ran++ : wrong.push("after a full stack: " + i));
+      for (; queued < 4096; queued++) process.nextTick(tick, queued);
+      (function dive() {
+        try {
+          dive();
+        } catch {}
+        if (queued >= 6000) return;
+        try {
+          process.nextTick(tick, queued);
+          queued++;
+        } catch {
+          threw++;
+        }
+      })();
+      for (; queued < 6000; queued++) process.nextTick(tick, queued);
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(JSON.stringify({ wrong, queued, ran, threw: threw > 0 }));
+      `,
+    ],
+    env: bunEnv,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout)).toEqual({ wrong: [], queued: 6000, ran: 6000, threw: true });
+  expect(exitCode).toBe(0);
+});

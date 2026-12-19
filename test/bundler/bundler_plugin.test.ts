@@ -770,6 +770,59 @@ describe("bundler", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "in resolveDir only there\n", stderr: "", exitCode: 0 });
   });
+  test.concurrent.skipIf(!!unsupported).each([
+    ["a relative key", `"src/a.ts"`, `resolve(key)`],
+    ["an absolute key that is not normalized", `process.cwd() + "/src/../src/a.ts"`, `resolve(key)`],
+    // On Windows, onLoad gets the key with forward slashes.
+    ["a key that onResolve returns as written", `process.cwd().split(sep).join("/") + "/./src/a.ts"`, `key`],
+  ])("an in-memory file with %s gets its pluginData (aot)", async (_, key, answer) => {
+    using dir = tempDir("plugin-data-files", {
+      "entry.js": `import "alias";`,
+      "build.js": `
+        import { resolve, sep } from "node:path";
+        const key = ${key};
+        await Bun.build({
+          entrypoints: ["./entry.js"],
+          files: { [key]: "" },
+          compile: { outfile: "./app", aot: true },
+          plugins: [{
+            name: "alias",
+            setup(build) {
+              build.onResolve({ filter: /^alias$/ }, () => ({ path: ${answer}, pluginData: "data" }));
+              build.onLoad({ filter: /a\\.ts$/ }, args => void console.log(args.pluginData));
+            },
+          }],
+        });
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("data");
+  });
+  test.concurrent.skipIf(!!unsupported)("an in-memory file keeps its own pluginData after chdir() (aot)", async () => {
+    using dir = tempDir("plugin-data-files-chdir", {
+      "entry.js": `import "twin";`,
+      "sub/src/a.ts": `import "alias";`,
+      "build.js": `
+        const at = path => require("path").join(import.meta.dir, path);
+        await Bun.build({
+          entrypoints: [at("entry.js")],
+          files: { "src/a.ts": "" },
+          compile: { outfile: at("app"), aot: true },
+          plugins: [{
+            name: "alias",
+            setup(build) {
+              build.onResolve({ filter: /^twin$/ }, () => ({ path: at("sub/src/a.ts"), pluginData: "twin" }));
+              build.onResolve({ filter: /^alias$/ }, () => {
+                process.chdir(at("sub"));
+                return { path: at("src/a.ts"), pluginData: "own" };
+              });
+              build.onLoad({ filter: /a\\.ts$/ }, args => void console.log(args.pluginData));
+            },
+          }],
+        });
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("twin\nown");
+  });
   test.each([
     ["is not a string", 1, 'onLoad plugins must return an object with "resolveDir" as a string'],
     ["has a null byte", "lib\0other", 'onLoad plugins must return a "resolveDir" without null bytes'],
@@ -2419,6 +2472,35 @@ describe("bundler", () => {
           "routes.js": `import page from "./index.html"; console.log(page)`,
           "index.html": `<script src="./client.js"></script>`,
           "client.js": ``,
+        };
+        await build({ ...files, ...app }, setup, { target: "bun" });
+        expect(await answer!).toBe("other.js");
+      });
+
+      test("a queued call stays with its side when another import of its file is answered", async () => {
+        const [siblingStarted, called, clientStarted] = [0, 1, 2].map(() => Promise.withResolvers<void>());
+        let answer: Promise<string>;
+        const setup = (build: Bun.PluginBuilder, resolveDir: string) => {
+          let importer: string;
+          answer = siblingStarted.promise.then(async () =>
+            path.basename((await build.resolve("pkg", { kind, importer, resolveDir })).path),
+          );
+          build.onResolve({ filter: /^alias$/ }, async args => {
+            if (importer) clientStarted.resolve();
+            importer = args.importer;
+            await answer;
+            return { external: true };
+          });
+          build.onResolve({ filter: /sibling/ }, () => (siblingStarted.resolve(), called.promise));
+          build.onResolve({ filter: /^pkg$/ }, () => (called.resolve(), clientStarted.promise));
+          build.onLoad({ filter: /routes\.js$/ }, () => called.promise);
+        };
+        const app = {
+          "entry.js": `import "./shared.js"; import "./routes.js"`,
+          "shared.js": `import "alias"; import "./sibling.js"`,
+          "sibling.js": ``,
+          "routes.js": `import page from "./index.html"; console.log(page)`,
+          "index.html": `<script src="./shared.js"></script>`,
         };
         await build({ ...files, ...app }, setup, { target: "bun" });
         expect(await answer!).toBe("other.js");

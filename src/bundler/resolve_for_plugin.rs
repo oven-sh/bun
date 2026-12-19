@@ -10,6 +10,13 @@ use crate::resolve_import::{DISABLED_URL, can_ignore_suffix, split_file_url, spl
 use crate::transpiler::resolver_bundle_options_subset;
 
 impl BundleV2<'_> {
+    /// Whether the framework has the source of this module built in, as the dev server has for
+    /// "react-refresh/runtime/index.js" when that package is not installed.
+    pub fn has_framework_code(&self, path: &[u8]) -> bool {
+        let module = (self.framework.as_ref()).and_then(|it| it.built_in_modules.get(path));
+        matches!(module, Some(crate::bake_types::BuiltInModule::Code(_)))
+    }
+
     /// Runs on the plugins' thread while the bundle thread works, so like a parse worker it only reads options, and has its own resolver.
     #[optimize(size)]
     pub fn resolve_for_plugin(

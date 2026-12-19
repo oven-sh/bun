@@ -314,6 +314,204 @@ devTest("a saved file gets the pluginData that goes with its attributes", {
     await dev.fetch("/").equals("default");
   },
 });
+// A file is one module for each loader that a `type` names, as in Bun.build. `onLoad` runs once for each of them.
+{
+  const countLoads = `
+    const loads = (globalThis.loads = {});
+    export const countLoads = {
+      name: "count-loads",
+      setup(build) {
+        build.onLoad({ filter: /\\.(data|toml)$/ }, args => {
+          const file = require("node:path").basename(args.path);
+          // "own.toml" is one module with and without its own type. Its onLoad gets the attributes of either import.
+          const key = file === "own.toml" ? file + " " + args.side : [file, args.side, args.with.type].join(" ");
+          loads[key] = (loads[key] ?? 0) + 1;
+        });
+      },
+    };
+  `;
+  devTest("onLoad runs once for each type of a file, with the attributes of that import", {
+    framework: minimalFramework,
+    pluginFile: `
+      ${countLoads}
+      export default [countLoads];
+    `,
+    files: {
+      "settings.data": `name = "one"`,
+      "own.toml": `name = "own"`,
+      "routes/index.ts": `
+        import raw from "../settings.data" with { type: "text" };
+        import parsed from "../settings.data" with { type: "toml" };
+        import own from "../own.toml";
+        import typed from "../own.toml" with { type: "toml" };
+        export default () => Response.json({ raw, parsed, own, same: own === typed, loads: globalThis.loads });
+      `,
+    },
+    async test(dev) {
+      expect(await dev.fetch("/").json()).toEqual({
+        raw: `name = "one"`,
+        parsed: { name: "one" },
+        own: { name: "own" },
+        same: true,
+        loads: { "settings.data server text": 1, "settings.data server toml": 1, "own.toml server": 1 },
+      });
+
+      // Each module of the saved file is loaded again with its own attributes.
+      await dev.write("settings.data", `name = "two"`);
+      expect(await dev.fetch("/").json()).toEqual({
+        raw: `name = "two"`,
+        parsed: { name: "two" },
+        own: { name: "own" },
+        same: true,
+        loads: { "settings.data server text": 2, "settings.data server toml": 2, "own.toml server": 1 },
+      });
+    },
+  });
+  devTest("onLoad runs once for each type of a file that a page's scripts import", {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./plugin.ts"]
+      `,
+      "plugin.ts": `
+        ${countLoads}
+        export default countLoads;
+      `,
+      "bun.app.ts": `
+        import html from "./index.html";
+        export default {
+          static: { "/": html },
+          fetch(req) {
+            if (new URL(req.url).pathname === "/loads") return Response.json(globalThis.loads);
+            return new Response("Not Found", { status: 404 });
+          },
+        };
+      `,
+      "index.html": emptyHtmlFile({ scripts: ["a.ts", "b.ts"] }),
+      "settings.data": `name = "one"`,
+      "own.toml": `name = "own"`,
+      "a.ts": `
+        import raw from "./settings.data" with { type: "text" };
+        import own from "./own.toml";
+        console.log("a: " + JSON.stringify(raw) + " " + JSON.stringify(own));
+      `,
+      "b.ts": `
+        import parsed from "./settings.data" with { type: "toml" };
+        import raw from "./settings.data" with { type: "text" };
+        import own from "./own.toml" with { type: "toml" };
+        console.log("b: " + JSON.stringify(parsed) + " " + JSON.stringify(raw) + " " + JSON.stringify(own));
+      `,
+    },
+    htmlFiles: [],
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(
+        `a: "name = \\"one\\"" {"name":"own"}`,
+        `b: {"name":"one"} "name = \\"one\\"" {"name":"own"}`,
+      );
+      expect(await dev.fetch("/loads").json()).toEqual({
+        "settings.data client text": 1,
+        "settings.data client toml": 1,
+        "own.toml client": 1,
+      });
+
+      await c.expectReload(async () => {
+        await dev.write("settings.data", `name = "two"`);
+      });
+      await c.expectMessage(
+        `a: "name = \\"two\\"" {"name":"own"}`,
+        `b: {"name":"two"} "name = \\"two\\"" {"name":"own"}`,
+      );
+      expect(await dev.fetch("/loads").json()).toEqual({
+        "settings.data client text": 2,
+        "settings.data client toml": 2,
+        "own.toml client": 1,
+      });
+    },
+  });
+  devTest("onLoad gives each type of a file its own contents", {
+    framework: minimalFramework,
+    pluginFile: `
+      export default [
+        {
+          name: 'a',
+          setup(build) {
+            build.onLoad({ filter: /data\\.txt$/ }, async args => {
+              const text = (await Bun.file(args.path).text()).trim();
+              return { contents: JSON.stringify([args.with.type ?? 'no type', text]), loader: 'json' };
+            });
+          },
+        }
+      ];
+    `,
+    files: {
+      "data.txt": `one`,
+      "routes/index.ts": `
+        import plain from '../data.txt';
+        import same from '../data.txt' with { type: 'text' };
+        import json from '../data.txt' with { type: 'json' };
+        import toml from '../data.txt' with { type: 'toml' };
+        export default () => Response.json([plain, same, json, toml]);
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals([
+        ["no type", "one"],
+        ["no type", "one"],
+        ["json", "one"],
+        ["toml", "one"],
+      ]);
+      await dev.write("data.txt", `two`);
+      await dev.fetch("/").equals([
+        ["no type", "two"],
+        ["no type", "two"],
+        ["json", "two"],
+        ["toml", "two"],
+      ]);
+    },
+  });
+  devTest("onLoad gives the stylesheet and the text module of a file their own contents", {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./css-plugin.ts"]
+      `,
+      "css-plugin.ts": `
+        export default {
+          name: "css-plugin",
+          setup(build) {
+            build.onLoad({ filter: /x\\.css$/ }, async args => {
+              const source = await Bun.file(args.path).text();
+              return args.with.type === "text"
+                ? { contents: "text of " + source, loader: "text" }
+                : { contents: source.replace("box", "from-plugin"), loader: "css" };
+            });
+          },
+        };
+      `,
+      "index.html": emptyHtmlFile({ styles: ["x.css"], scripts: ["app.ts"] }),
+      "x.css": `.box { color: red; }`,
+      "app.ts": `
+        import text from "./x.css" with { type: "text" };
+        console.log(text);
+      `,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("text of .box { color: red; }");
+      await c.style(".from-plugin").color.expect.toBe("red");
+      await c.style(".box").notFound();
+
+      // A save loads both modules again, each with the attributes of its import.
+      await c.expectReload(async () => {
+        await dev.write("x.css", `.box { color: blue; }`);
+      });
+      await c.expectMessage("text of .box { color: blue; }");
+      await c.style(".from-plugin").color.expect.toBe("#00f");
+      await c.style(".box").notFound();
+    },
+  });
+}
 devTest("resolve() finds a package in a node_modules folder that is new", {
   framework: minimalFramework,
   pluginFile: `

@@ -944,6 +944,465 @@ devTest("css import before create project relative", {
     await dev.fetch("/").expect.toContain("HELLO");
   },
 });
+// The stylesheet "x.css" and `"x.css" with { type: "text" }` are two modules. The script logs the error if the read of `text` throws.
+const logText = (label: string) => `
+  let value;
+  try {
+    value = text;
+  } catch (e) {
+    value = "throws " + e.name;
+  }
+  console.log(${label} + ": " + value);
+`;
+devTest("a stylesheet that a script imports as text", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: ["x.css"], scripts: ["app.ts"] }),
+    "x.css": `.box { color: red; }`,
+    "app.ts": `
+      import text from "./x.css" with { type: "text" };
+      const load = 1;
+      ${logText(`"load " + load`)}
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("load 1: .box { color: red; }");
+    await c.style(".box").color.expect.toBe("red");
+
+    // Only the importer is bundled again. It finds the text module in the dev server's cache.
+    await c.expectReload(async () => {
+      await dev.patch("app.ts", { find: "load = 1", replace: "load = 2" });
+    });
+    await c.expectMessage("load 2: .box { color: red; }");
+    await c.style(".box").color.expect.toBe("red");
+
+    // Both modules of the file are bundled again.
+    await c.expectReload(async () => {
+      await dev.write("x.css", `.box { color: blue; }`);
+    });
+    await c.expectMessage("load 2: .box { color: blue; }");
+    await c.style(".box").color.expect.toBe("#00f");
+
+    await using c2 = await dev.client("/");
+    await c2.expectMessage("load 2: .box { color: blue; }");
+    await c2.style(".box").color.expect.toBe("#00f");
+  },
+});
+devTest("a file that is imported as text becomes a stylesheet when a module imports it", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "x.css": `.box { color: red; }`,
+    "other.ts": `export const other = "no stylesheet";`,
+    "app.ts": `
+      import text from "./x.css" with { type: "text" };
+      import { other } from "./other.ts";
+      ${logText("other")}
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("no stylesheet: .box { color: red; }");
+    await c.style(".box").notFound();
+
+    await c.expectReload(async () => {
+      await dev.write("other.ts", `import "./x.css";\nexport const other = "stylesheet";`);
+    });
+    await c.expectMessage("stylesheet: .box { color: red; }");
+    await c.style(".box").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.write("other.ts", `export const other = "no stylesheet again";`);
+    });
+    await c.expectMessage("no stylesheet again: .box { color: red; }");
+    await c.style(".box").notFound();
+  },
+});
+devTest("a stylesheet that a script imports as a file", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: ["x.css"], scripts: ["app.ts"] }),
+    "x.css": `.box { color: red; }`,
+    "app.ts": `
+      import text from "./x.css" with { type: "file" };
+      ${logText(`"url"`)}
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    // The url serves the file as it is on disk. The page's stylesheet is the bundled css.
+    const expectFile = async (contents: string) => {
+      const message = await c.getStringMessage();
+      expect(message).toMatch(/^url: \/_bun\/asset\/[0-9a-f]{16}\.css$/);
+      expect(await dev.fetch(message.slice("url: ".length)).text()).toBe(contents);
+    };
+    await expectFile(".box { color: red; }");
+    await c.style(".box").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.write("x.css", `.box { color: blue; }`);
+    });
+    await expectFile(".box { color: blue; }");
+    await c.style(".box").color.expect.toBe("#00f");
+  },
+});
+// A stylesheet that fails gives up its asset. The text module of the same file is not the stylesheet.
+devTest("a stylesheet keeps its asset when the text module of its file fails", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "no-text",
+        setup(build) {
+          build.onLoad({ filter: /x\\.css$/ }, async args => {
+            if (args.with.type !== "text") return;
+            if ((await Bun.file(args.path).text()).includes("no-text")) return { errors: [{ text: "no text" }] };
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ styles: ["x.css"], scripts: ["app.ts"] }),
+    "x.css": `.box { color: red; }`,
+    "app.ts": `
+      import text from "./x.css" with { type: "text" };
+      ${logText(`"text"`)}
+    `,
+  },
+  async test(dev) {
+    let href: string;
+    {
+      await using c = await dev.client("/");
+      await c.expectMessage("text: .box { color: red; }");
+      href = await c.js<string>`document.querySelector("link[rel=stylesheet]").getAttribute("href")`;
+    }
+    await dev.fetch(href).expect.toContain("color: red");
+
+    await dev.write("x.css", `.no-text { color: blue; }`, { errors: null });
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.fetch(href).expect.toContain(".no-text");
+
+    await dev.write("x.css", `.box { color: green; }`);
+    await using c = await dev.client("/");
+    await c.expectMessage("text: .box { color: green; }");
+    await c.style(".box").color.expect.toBe("green");
+  },
+});
+devTest("one script imports a stylesheet and another script imports it as text", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["a.ts", "b.ts"] }),
+    "x.css": `.box { color: red; }`,
+    "a.ts": `
+      import "./x.css";
+      console.log("a");
+    `,
+    "b.ts": `
+      import text from "./x.css" with { type: "text" };
+      ${logText(`"b"`)}
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a", "b: .box { color: red; }");
+    await c.style(".box").color.expect.toBe("red");
+  },
+});
+// An import statement with another `with { type }` than the first one of its specifier is not merged into that one.
+for (const first of ["stylesheet", "text"]) {
+  const stylesheetImport = `import "./x.css";`;
+  const textImport = `import text from "./x.css" with { type: "text" };`;
+  devTest(`one module imports a stylesheet and its text, with the ${first} import first`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+      "x.css": `.box { color: red; }`,
+      "app.ts": `
+        ${first === "stylesheet" ? stylesheetImport : textImport}
+        ${first === "stylesheet" ? textImport : stylesheetImport}
+        const load = 1;
+        ${logText(`"load " + load`)}
+      `,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("load 1: .box { color: red; }");
+      await c.style(".box").color.expect.toBe("red");
+
+      // Only the importer is bundled again. It finds both modules of the file in the dev server's cache.
+      await c.expectReload(async () => {
+        await dev.patch("app.ts", { find: "load = 1", replace: "load = 2" });
+      });
+      await c.expectMessage("load 2: .box { color: red; }");
+      await c.style(".box").color.expect.toBe("red");
+
+      // Both modules of the file are bundled again.
+      await c.expectReload(async () => {
+        await dev.write("x.css", `.box { color: blue; }`);
+      });
+      await c.expectMessage("load 2: .box { color: blue; }");
+      await c.style(".box").color.expect.toBe("#00f");
+    },
+  });
+}
+devTest("a route imports a stylesheet and its text", {
+  framework: minimalFramework,
+  files: {
+    "x.css": `.box { color: red; }`,
+    "routes/index.ts": `
+      import "../x.css";
+      import text from "../x.css" with { type: "text" };
+      export default (req, meta) => Response.json({ styles: meta.styles.length, text });
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals({ styles: 1, text: ".box { color: red; }" });
+    await dev.write("x.css", `.box { color: blue; }`);
+    await dev.fetch("/").equals({ styles: 1, text: ".box { color: blue; }" });
+  },
+});
+// An `@import` adds an importer to the stylesheet of a file without a bundle of that stylesheet on its own.
+devTest("a stylesheet that a script imports as text follows each save when a second stylesheet starts to @import it", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: ["main.css"], scripts: ["app.ts"] }),
+    "main.css": `.main { color: green; }`,
+    "x.css": `.box { color: red; }`,
+    "app.ts": `
+      import "./x.css";
+      console.log("stylesheet");
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("stylesheet");
+    await c.style(".box").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.write(
+        "app.ts",
+        `
+          import text from "./x.css" with { type: "text" };
+          ${logText(`"text"`)}
+        `,
+      );
+    });
+    await c.expectMessage("text: .box { color: red; }");
+    await c.style(".box").notFound();
+
+    await dev.write("main.css", `@import "./x.css";\n.main { color: green; }`);
+    await c.style(".box").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.write("x.css", `.box { color: blue; }`);
+    });
+    await c.expectMessage("text: .box { color: blue; }");
+    await c.style(".box").color.expect.toBe("#00f");
+  },
+});
+// The text of a stylesheet is not a stylesheet of the route.
+devTest("a client component imports as text a stylesheet that a second route imports", {
+  framework: minimalFramework,
+  files: {
+    "x.css": `.box { color: red; }`,
+    "Widget.ts": `
+      "use client";
+      import "./x.css";
+      export const widget = "stylesheet";
+    `,
+    "routes/index.ts": `
+      import "../Widget.ts";
+      export default function (req, meta) {
+        return Response.json(meta.styles);
+      }
+    `,
+    "routes/other.ts": `
+      import "../x.css";
+      export default function (req, meta) {
+        return Response.json(meta.styles);
+      }
+    `,
+  },
+  async test(dev) {
+    const styles = (await dev.fetch("/").json()) as string[];
+    expect(styles).toHaveLength(1);
+
+    await dev.write(
+      "Widget.ts",
+      `
+        "use client";
+        import text from "./x.css" with { type: "text" };
+        export const widget = text;
+      `,
+    );
+    await dev.fetch("/").equals([]);
+
+    await dev.fetch("/other").equals(styles);
+    await dev.write("x.css", `.box { color: blue; }`);
+    await dev.fetch(styles[0]).equals("/* x.css */\n.box {\n  color: #00f;\n}");
+  },
+});
+// The css parser rejects the content that the text module takes. The stylesheet leaves with its last import, and so does its error.
+devTest("the error of a stylesheet that an import names with a type leaves the overlay with that import", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "x.txt": `.box { color: red; }}`,
+    "app.ts": `
+      import text from "./x.txt";
+      import "./x.txt" with { type: "css" };
+      ${logText(`"both"`)}
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", { errors: ["x.txt:1:22: error: Unexpected end of input"] });
+
+    await c.expectReload(async () => {
+      await dev.write(
+        "app.ts",
+        `
+          import text from "./x.txt";
+          ${logText(`"text"`)}
+        `,
+      );
+    });
+    await c.expectMessage("text: .box { color: red; }}");
+    await c.style(".box").notFound();
+  },
+});
+// The observer page imports nothing of the stylesheet. It never reloads, so a build error stays in its overlay.
+const observerPage = {
+  "observer.html": emptyHtmlFile({ scripts: ["observer.ts"] }),
+  "observer.ts": `console.log("observer");`,
+};
+for (const [file, stylesheetWith, textWith] of [
+  ["x.css", ``, ` with { type: "text" }`],
+  ["x.txt", ` with { type: "css" }`, ``],
+] as const) {
+  devTest(`a save does not bundle the stylesheet of ${file} when only the text of the file is still imported`, {
+    files: {
+      ...observerPage,
+      "index.html": emptyHtmlFile({ scripts: ["a.ts", "b.ts"] }),
+      [file]: `.box { color: red; }`,
+      "a.ts": `
+        import "./${file}"${stylesheetWith};
+        console.log("a: stylesheet");
+      `,
+      "b.ts": `
+        import text from "./${file}"${textWith};
+        ${logText(`"b"`)}
+      `,
+    },
+    async test(dev) {
+      await using observer = await dev.client("/observer");
+      await observer.expectMessage("observer");
+      await using c = await dev.client("/index");
+      await c.expectMessage("a: stylesheet", "b: .box { color: red; }");
+      await c.style(".box").color.expect.toBe("red");
+
+      await c.expectReload(async () => {
+        await dev.write("a.ts", `console.log("a: no stylesheet");`);
+      });
+      await c.expectMessage("a: no stylesheet", "b: .box { color: red; }");
+      await c.style(".box").notFound();
+
+      // A css parser rejects this content. The save bundles the text module only, so there is no error.
+      await c.expectReload(async () => {
+        await dev.write(file, `.box { color: blue; }}`);
+      });
+      await c.expectMessage("a: no stylesheet", "b: .box { color: blue; }}");
+      await c.style(".box").notFound();
+      await c.expectReload(async () => {
+        await dev.write(file, `.box { color: green; }`);
+      });
+      await c.expectMessage("a: no stylesheet", "b: .box { color: green; }");
+
+      // The stylesheet comes back from the file as it is now.
+      await c.expectReload(async () => {
+        await dev.write("a.ts", `import "./${file}"${stylesheetWith};\nconsole.log("a: stylesheet again");`);
+      });
+      await c.expectMessage("a: stylesheet again", "b: .box { color: green; }");
+      await c.style(".box").color.expect.toBe("green");
+    },
+  });
+}
+// With a plugin that has "tailwind" in its name, each hot update also bundles every stylesheet whose css has the word "tailwind".
+const tailwindPlugin = {
+  "bunfig.toml": `
+    [serve.static]
+    plugins = ["./tailwind-plugin.ts"]
+  `,
+  "tailwind-plugin.ts": `
+    export default {
+      name: "tailwind-plugin",
+      setup() {},
+    };
+  `,
+};
+devTest("a hot update bundles the stylesheet of a file that looks like a Tailwind file, and not its text", {
+  files: {
+    ...tailwindPlugin,
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "styles.css": `.tailwind { color: red; }`,
+    "app.ts": `
+      import "./styles.css";
+      import text from "./styles.css" with { type: "text" };
+      const load = 1;
+      ${logText(`"load " + load`)}
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("load 1: .tailwind { color: red; }");
+    await c.style(".tailwind").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.patch("app.ts", { find: "load = 1", replace: "load = 2" });
+    });
+    await c.expectMessage("load 2: .tailwind { color: red; }");
+    await c.style(".tailwind").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.write("styles.css", `.tailwind { color: blue; }`);
+    });
+    await c.expectMessage("load 2: .tailwind { color: blue; }");
+    await c.style(".tailwind").color.expect.toBe("#00f");
+  },
+});
+devTest("a hot update does not bundle a Tailwind-looking stylesheet whose import with a type is gone", {
+  files: {
+    ...tailwindPlugin,
+    ...observerPage,
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "styles.txt": `.tailwind { color: red; }`,
+    "app.ts": `
+      import "./styles.txt" with { type: "css" };
+      import text from "./styles.txt";
+      ${logText(`"both"`)}
+    `,
+  },
+  async test(dev) {
+    await using observer = await dev.client("/observer");
+    await observer.expectMessage("observer");
+    await using c = await dev.client("/index");
+    await c.expectMessage("both: .tailwind { color: red; }");
+    await c.style(".tailwind").color.expect.toBe("red");
+
+    await c.expectReload(async () => {
+      await dev.write(
+        "app.ts",
+        `
+          import text from "./styles.txt";
+          ${logText(`"text"`)}
+        `,
+      );
+    });
+    await c.expectMessage("text: .tailwind { color: red; }");
+    await c.style(".tailwind").notFound();
+
+    // A css parser rejects this content. The save bundles the text module only, so there is no error.
+    await c.expectReload(async () => {
+      await dev.write("styles.txt", `.tailwind { color: blue; }}`);
+    });
+    await c.expectMessage("text: .tailwind { color: blue; }}");
+  },
+});
 
 function extractCssUrl(backgroundImage: string): string {
   const url = backgroundImage.match(/url\((['"])(.*?)\1\)/);

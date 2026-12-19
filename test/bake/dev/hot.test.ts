@@ -385,6 +385,169 @@ devTest("an accepted asset that the page refers to reloads the page", {
     await dev.fetch(await c.js<string>`document.querySelector("img").src`).expect.toBe("SECOND");
   },
 });
+// A specifier names one module of a file for each loader that the importer's imports of it ask for.
+for (const [title, file, withFirst, withSecond] of [
+  ["two types", "settings.data", ` with { type: "toml" }`, ` with { type: "text" }`],
+  ["no type and a type", "settings.toml", ``, ` with { type: "text" }`],
+  ["a type and no type", "settings.toml", ` with { type: "text" }`, ``],
+] as const) {
+  const parsedFirst = withFirst !== ` with { type: "text" }`;
+  devTest(`import.meta.hot.accept of a specifier that the importer imports with ${title}`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import ${parsedFirst ? "parsed" : "raw"} from "./${file}"${withFirst};
+        import ${parsedFirst ? "raw" : "parsed"} from "./${file}"${withSecond};
+        console.log("ran: " + raw + " / " + parsed.name);
+        import.meta.hot.accept("./${file}", next => {
+          console.log("accepted " + typeof next.default + ": " + raw + " / " + parsed.name);
+        });
+      `,
+      [file]: `name = "one"`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(`ran: name = "one" / one`);
+
+      // "index.ts" does not run again. The callback runs for each module, after both imports are bound.
+      await dev.write(file, `name = "two"`);
+      await c.expectMessageInAnyOrder(`accepted string: name = "two" / two`, `accepted object: name = "two" / two`);
+
+      await dev.write(file, `name = "three"`);
+      await c.expectMessageInAnyOrder(
+        `accepted string: name = "three" / three`,
+        `accepted object: name = "three" / three`,
+      );
+    },
+  });
+}
+devTest("import.meta.hot.accept of a list with a specifier that names two modules", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import raw from "./settings.data" with { type: "text" };
+      import parsed from "./settings.data" with { type: "toml" };
+      import { name } from "./name.ts";
+      console.log("ran: " + [raw, parsed.name, name]);
+      import.meta.hot.accept(["./name.ts", "./settings.data"], ([a, b]) => {
+        console.log("accepted " + [a?.name, typeof b?.default, raw, parsed.name, name]);
+      });
+    `,
+    "settings.data": `name = "one"`,
+    "name.ts": `export const name = "Alice";`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`ran: name = "one",one,Alice`);
+
+    await dev.write("settings.data", `name = "two"`);
+    await c.expectMessageInAnyOrder(
+      `accepted ,string,name = "two",two,Alice`,
+      `accepted ,object,name = "two",two,Alice`,
+    );
+
+    await dev.write("name.ts", `export const name = "Bob";`);
+    await c.expectMessage(`accepted Bob,undefined,name = "two",two,Bob`);
+  },
+});
+devTest("import.meta.hot.accept of a file that the importer also imports as an asset", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import text from "./note.txt";
+      import url from "./note.txt" with { type: "file" };
+      console.log("ran: " + text + " " + (text !== url));
+      import.meta.hot.accept("./note.txt", next => {
+        console.log(next.default === url ? "accepted the asset" : "accepted the text: " + next.default);
+      });
+    `,
+    "note.txt": "one",
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran: one true");
+
+    await dev.write("note.txt", "two");
+    await c.expectMessageInAnyOrder("accepted the asset", "accepted the text: two");
+  },
+});
+// The callback gets the updated module at the index of every specifier that names it.
+devTest("import.meta.hot.accept with two specifiers of one module", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { count } from "./counter.ts";
+      import { count as again } from "./counter";
+      import { name } from "./name.ts";
+      console.log("Initial: " + count + " " + again + " " + name);
+
+      import.meta.hot.accept(["./counter.ts", "./name.ts", "./counter"], (newModules) => {
+        console.log("Updated: " + newModules.map(mod => mod?.count ?? mod?.name) + "; " + count + " " + again);
+      });
+    `,
+    "counter.ts": `
+      export const count = 1;
+    `,
+    "name.ts": `
+      export const name = "Alice";
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("Initial: 1 1 Alice");
+
+    await dev.write(
+      "counter.ts",
+      `
+        export const count = 2;
+      `,
+    );
+    await c.expectMessage("Updated: 2,,2; 2 2");
+  },
+});
+// `with { type: "js" }` names the loader that "value.js" has anyway: the three statements import one module.
+devTest("a hot update reaches every import statement of a module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import { value as plain } from "./value.js";
+      import { value as typed } from "./value.js" with { type: "js" };
+      import { value as other } from "././value.js";
+      console.log("ran: " + [plain, typed, other]);
+      import.meta.hot.accept("./value.js", () => console.log("accepted: " + [plain, typed, other]));
+    `,
+    "value.js": `export const value = 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran: 1,1,1");
+
+    await dev.write("value.js", `export const value = 2;`);
+    await c.expectMessage("accepted: 2,2,2");
+  },
+});
+devTest("a CommonJS module in an import cycle is bound to every import statement that names it", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./a.ts";`,
+    "a.ts": `import "./b.ts"; export const a = 1;`,
+    "b.ts": `
+      import "./a.ts";
+      import c1 from "./c.cjs";
+      import c2 from "././c.cjs";
+      import "./d.ts";
+      export function read() { return c1.n + "," + c2.n; }
+    `,
+    "c.cjs": `module.exports = { n: 1 };`,
+    "d.ts": `import { read } from "./b.ts"; console.log("d " + read());`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("d 1,1");
+  },
+});
 // The parser rewrites the `import.meta.hot.accept` dependency list's items in place.
 devTest("import.meta.hot.accept with a dependency list from a define", {
   files: {

@@ -139,7 +139,7 @@ extern "C" EncodedJSValue JSC__JSString__adopt(JSGlobalObject* globalObject, Str
 // It refs `string` before it allocates.
 extern "C" EncodedJSValue JSC__JSString__createSharing(JSGlobalObject* globalObject, StringImpl& string)
 {
-    size_t cost = string.cost();
+    size_t cost = string.costIf(Heap::shouldReportExtraMemory);
     JSString* result = jsOwnedStringKeepingImpl(globalObject->vm(), string);
     globalObject->vm().heap.reportExtraMemoryAllocated(result, cost);
     return JSValue::encode(result);
@@ -165,7 +165,7 @@ extern "C" void JSC__JSString__cache(JSGlobalObject* globalObject, EncodedJSValu
 // Another holder has been charged for it, but now this heap keeps it alive, too.
 extern "C" EncodedJSValue JSC__JSString__adoptShared(JSGlobalObject* globalObject, StringImpl* string)
 {
-    size_t cost = std::max(string->cost(), string->costDuringGC());
+    size_t cost = std::max(string->costIf(Heap::shouldReportExtraMemory), string->costDuringGC());
     JSString* result = jsString(globalObject->vm(), String(adoptRef(*string)));
     globalObject->vm().heap.reportExtraMemoryAllocated(result, cost);
     return JSValue::encode(result);

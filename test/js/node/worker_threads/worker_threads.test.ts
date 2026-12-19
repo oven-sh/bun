@@ -666,6 +666,16 @@ describe("captured stdio backpressure", () => {
   });
 });
 
+test("the console of a worker has Console", async () => {
+  const worker = new Worker(
+    `Object.assign(console, new console.Console({ stdout: process.stdout, colorMode: true }));
+     console.log(console.Console === require("node:console").Console);`,
+    { eval: true, stdout: true },
+  );
+  const [chunks, [code]] = await Promise.all([worker.stdout.toArray(), once(worker, "exit")]);
+  expect({ stdout: chunks.join(""), code }).toEqual({ stdout: "\x1b[33mtrue\x1b[39m\n", code: 0 });
+});
+
 // A synchronous worker exit leaves no loop turns for the reader's ack to release
 // the parked writev, so everything buffered behind it must be flushed from the
 // worker's process 'exit' (node's flushSync).

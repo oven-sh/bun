@@ -373,9 +373,8 @@ test.skipIf(!isMacOS)(
       uuids.push(readUuid(readFileSync(join(cwd, name))));
 
       await using run = Bun.spawn({ cmd: [join(cwd, name)], env: bunEnv, cwd, stdout: "pipe", stderr: "pipe" });
-      const [stdout, exitCode] = await Promise.all([run.stdout.text(), run.exited]);
-      expect(stdout).toBe(name + "\n");
-      expect(exitCode).toBe(0);
+      const [stdout, stderr, exitCode] = await Promise.all([run.stdout.text(), run.stderr.text(), run.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
     }
     expect(new Set(uuids).size).toBe(uuids.length);
   },

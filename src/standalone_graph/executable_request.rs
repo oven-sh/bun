@@ -100,20 +100,17 @@ impl InjectionAdditions<'_> {
     /// `payload` is what the executable gets, with the image as the compiler made it.
     pub(crate) fn name_executable(&mut self, payload: &PayloadParts<'_>) {
         self.build_id = self.has_code.then(|| {
-            let removed = (self.trim).map_or(bun_trim::FeatureSet::EMPTY, |plan| plan.removed());
-            let removed: Vec<u8> = (removed.iter())
-                .flat_map(|feature| feature.index().to_le_bytes())
-                .collect();
+            let trimmed = self.trim.map_or(Vec::new(), bun_trim::TrimPlan::name_parts);
             let mut parts = payload.slices();
-            parts.push(&removed);
+            parts.push(&trimmed);
             bun_exe_format::build_id::compute_of_parts(&parts)
         });
     }
 
     /// What tells a Mach-O executable with this payload from the others that are made of the same Bun.
     pub(crate) fn name_macho(&self, payload: &[u8]) -> [u8; MACHO_NAME_SIZE] {
-        let removed = (self.trim).map_or(bun_trim::FeatureSet::EMPTY, |plan| plan.removed());
-        name_macho(self.build_id, removed, payload)
+        let trimmed = self.trim.map_or(Vec::new(), bun_trim::TrimPlan::name_parts);
+        name_macho(self.build_id, &trimmed, payload)
     }
 
     /// A line of the stage log, which a build without compiled code does not have.
@@ -183,13 +180,11 @@ impl InjectionAdditions<'_> {
 /// name, and a hash that costs its build less.
 fn name_macho(
     build_id: Option<[u8; bun_exe_format::build_id::SIZE]>,
-    removed: bun_trim::FeatureSet,
+    trimmed: &[u8],
     payload: &[u8],
 ) -> [u8; MACHO_NAME_SIZE] {
     let id = build_id.unwrap_or_else(|| {
-        let seed = removed.iter().fold(0, |seed, feature| {
-            xxhash64(seed, &feature.index().to_le_bytes())
-        });
+        let seed = xxhash64(0, trimmed);
         let mut id = [0; bun_exe_format::build_id::SIZE];
         id[..size_of::<u64>()].copy_from_slice(&xxhash64(seed, payload).to_le_bytes());
         id
@@ -304,32 +299,26 @@ pub fn write_executable(request: &mut ExecutableRequest<'_>) -> crate::Result<Ex
 
 #[cfg(test)]
 mod tests {
-    use bun_trim::{Feature, FeatureSet};
-
     use super::*;
 
     #[test]
     fn macho_name_follows_what_the_executable_holds() {
-        let name = |removed, payload| name_macho(None, removed, payload);
-        let without_sql = FeatureSet::from_features(&[Feature::Sql]);
+        let name = |trimmed: &[u8], payload| name_macho(None, trimmed, payload);
         let names = [
-            name(FeatureSet::EMPTY, b"one"),
-            name(FeatureSet::EMPTY, b"two"),
-            name(without_sql, b"one"),
-            name(
-                FeatureSet::from_features(&[Feature::Sql, Feature::Glob]),
-                b"one",
-            ),
+            name(b"", b"one"),
+            name(b"", b"two"),
+            name(b"sql", b"one"),
+            name(b"sql, glob", b"one"),
         ];
         for (index, name) in names.iter().enumerate() {
             assert!(!names[..index].contains(name), "{index}");
         }
-        assert_eq!(name(without_sql, b"one"), names[2]);
+        assert_eq!(name(b"sql", b"one"), names[2]);
     }
 
     #[test]
     fn macho_name_of_compiled_code_is_the_start_of_its_build_id() {
         let build_id = Some(*b"0123456789abcdef");
-        assert_eq!(&name_macho(build_id, FeatureSet::EMPTY, b"one"), b"01234");
+        assert_eq!(&name_macho(build_id, b"", b"one"), b"01234");
     }
 }

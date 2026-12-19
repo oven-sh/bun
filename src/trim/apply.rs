@@ -1378,6 +1378,42 @@ mod tests {
     }
 
     #[test]
+    fn plans_that_take_other_bytes_have_other_name_parts() {
+        let with_package = |items| {
+            let mut plan = create_plan(Vec::new());
+            plan.icu_packages = vec![PlannedIcuPackage {
+                range: range(0x8000, 0x8040),
+                removed_items: vec![without_feature(items)],
+            }];
+            plan
+        };
+        let mut keeps_table = cut_and_fill_plan();
+        keeps_table.keeps_table = true;
+        let mut requested = cut_and_fill_plan();
+        requested.decision.requested = FeatureSet::from_features(&[named_feature()]);
+        let mut refuses = cut_and_fill_plan();
+        refuses.refused_entry_points = vec![RefusedEntryPoint {
+            range: range(0x7000, 0x7010),
+            named_feature: named_feature(),
+        }];
+        let plans = [
+            cut_and_fill_plan(),
+            two_record_plan(),
+            keeps_table,
+            requested,
+            refuses,
+            with_package(0..1),
+            with_package(0..2),
+        ];
+        let parts: Vec<Vec<u8>> = plans.iter().map(TrimPlan::name_parts).collect();
+        for (index, part) in parts.iter().enumerate() {
+            assert!(!parts[..index].contains(part), "{index}");
+        }
+        assert_eq!(cut_and_fill_plan().name_parts(), parts[0]);
+        assert!(TrimPlan::empty().name_parts().is_empty());
+    }
+
+    #[test]
     fn icu_package_past_text_is_outside_image() {
         let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
         let mut plan = create_plan(Vec::new());

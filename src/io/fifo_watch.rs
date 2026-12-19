@@ -38,7 +38,7 @@ static WATCHER: Guarded<Watcher> = Guarded::new(Watcher {
 impl FifoWatch {
     pub(crate) fn new(fifo: Fd) -> sys::Result<Self> {
         let fifo = JobFd::opened(sys::File::from_fd(sys::dup(fifo)?));
-        let (ours, theirs) = socket_pair()?;
+        let SocketPair { ours, theirs } = socket_pair()?;
         let entry = Arc::new(Entry {
             fifo,
             reports: theirs,
@@ -80,7 +80,7 @@ impl Watcher {
         if self.waker.is_some() {
             return Ok(());
         }
-        let (ours, theirs) = socket_pair()?;
+        let SocketPair { ours, theirs } = socket_pair()?;
         std::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(move || {
@@ -190,10 +190,15 @@ fn select_readable(fds: &[Fd], timeout: Option<libc::timeval>) -> sys::Result<Ve
     }
 }
 
-fn socket_pair() -> sys::Result<(JobFd, JobFd)> {
+struct SocketPair {
+    ours: JobFd,
+    theirs: JobFd,
+}
+
+fn socket_pair() -> sys::Result<SocketPair> {
     let pair = sys::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, true)?;
     let [ours, theirs] = pair.map(|fd| JobFd::opened(sys::File::from_fd(fd)));
-    Ok((ours, theirs))
+    Ok(SocketPair { ours, theirs })
 }
 
 /// A socket that takes no more bytes has some that aren't read yet, and one that is closed has nobody to tell.

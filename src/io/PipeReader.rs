@@ -524,7 +524,7 @@ impl PosixBufferedReader {
         ev: EventLoopHandle,
         pipe: sys::File,
     ) -> sys::Result<ReadResult> {
-        self.start_inner(ev, pipe.into(), true)
+        sys::Result::Ok(self.start_inner(ev, pipe.into(), true))
     }
 
     /// Like `start_exclusive_pipe`, but reads nothing until `unpause`.
@@ -545,7 +545,7 @@ impl PosixBufferedReader {
             let is_fifo = is_pollable && crate::fifo_watch::is_fifo(file.fd());
             self.update_flags(|f| f.set(ReaderFlags::FIFO, is_fifo));
         }
-        self.start_inner(ev, file, is_pollable)
+        sys::Result::Ok(self.start_inner(ev, file, is_pollable))
     }
 
     fn start_inner(
@@ -553,12 +553,12 @@ impl PosixBufferedReader {
         ev: EventLoopHandle,
         file: MaybeOwnedFile,
         is_pollable: bool,
-    ) -> sys::Result<ReadResult> {
+    ) -> ReadResult {
         if !is_pollable {
             self.buffer.with_taken(Vec::clear);
             self.update_flags(|f| f.remove(ReaderFlags::IS_DONE));
             self.handle.set_file(file);
-            return sys::Result::Ok(ReadResult::Pending);
+            return ReadResult::Pending;
         }
         self.update_flags(|f| f.insert(ReaderFlags::POLLABLE));
         if file.is_owned() || self.get_fd() != file.fd() {
@@ -566,10 +566,10 @@ impl PosixBufferedReader {
         }
         // With nothing left to read the fd is never waited on: like a non-pollable source, the owner's first read request ends the reader.
         if self.limit.reached() {
-            return sys::Result::Ok(ReadResult::Pending);
+            return ReadResult::Pending;
         }
 
-        sys::Result::Ok(self.register_poll(ev))
+        self.register_poll(ev)
     }
 
     // Exists for consistently with Windows.

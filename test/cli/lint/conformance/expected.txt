@@ -34,4 +34,4 @@ FAIL markdown/no-space-in-emphasis#205 messages differ
 4 cases have a fix that --fix holds back
 
 532 rules, 529 without failures, 0 not implemented
-71349 cases passed, 30 failed, 306 skipped
+71391 cases passed, 30 failed, 306 skipped

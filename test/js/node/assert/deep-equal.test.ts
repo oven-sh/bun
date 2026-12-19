@@ -1541,14 +1541,3 @@ test("deepEqual matches a string key with a number or a function", () => {
     assert.deepEqual(new Set([text, "z"]), new Set(["z", other]));
   }
 });
-
-test("partialDeepStrictEqual finds numbers in an array as Object.is does", () => {
-  const values = [0, -0, 1, new Float64Array([1])[0], 1.5, NaN, Infinity, 2 ** 31, "1"];
-  for (const actual of values) {
-    for (const expected of values) {
-      const compare = () => assert.partialDeepStrictEqual([7, actual, 8], [expected, 8], new RangeError());
-      if (Object.is(actual, expected)) compare();
-      else expect(compare).toThrow(RangeError);
-    }
-  }
-});

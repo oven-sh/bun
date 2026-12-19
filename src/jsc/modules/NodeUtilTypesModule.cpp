@@ -379,14 +379,6 @@ static ALWAYS_INLINE JSValue getElementOrEmpty(JSC::JSGlobalObject* globalObject
     return isOwn ? element : JSValue();
 }
 
-// Leaves NaN and the sign of zero to compareBranch().
-static ALWAYS_INLINE bool areDifferentNumbers(JSValue a, JSValue b)
-{
-    if (!a.isNumber() || !b.isNumber())
-        return false;
-    return a.isInt32() && b.isInt32() ? a != b : std::islessgreater(a.asNumber(), b.asNumber());
-}
-
 static void collectRemainingElements(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t start, JSC::MarkedArgumentBuffer& elements)
 {
     JSC::PropertyNameArrayBuilder names(globalObject->vm(), JSC::PropertyNameMode::Strings, JSC::PrivateSymbolMode::Exclude);
@@ -451,15 +443,9 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
             RETURN_IF_EXCEPTION(scope, false);
             if (!actualElement || !expectedElement)
                 return sparseArraySubsequence(globalObject, gcBuffer, cycles, scope, actualObject, actualPos, expectedObject, i);
-            actualPos++;
-            if (actualElement == expectedElement) {
-                matched = true;
-                break;
-            }
-            if (areDifferentNumbers(actualElement, expectedElement))
-                continue;
-            bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
+            bool equal = actualElement == expectedElement || compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
             RETURN_IF_EXCEPTION(scope, false);
+            actualPos++;
             if (equal) {
                 matched = true;
                 break;

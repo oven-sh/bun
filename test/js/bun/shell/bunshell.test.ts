@@ -2336,6 +2336,47 @@ describe("deno_task", () => {
 
     TestBuilder.command`echo hi > /dev/null`.quiet().runAsTest("redirect /dev/null");
 
+    describe("of an assignment", () => {
+      for (const [script, stdout] of [
+        ["A=`echo 1` 2>/dev/null; echo $A", "1\n"],
+        ["A=$(echo 1) 2>/dev/null && echo $A", "1\n"],
+        ["A=1 B=$A 2>&1; echo $A $B", "1 1\n"],
+        ["A=1 2>/dev/null | cat; echo [$A]", "[]\n"],
+      ]) {
+        TestBuilder.command`${{ raw: script }}`.quiet().stdout(stdout).runAsTest(script);
+      }
+      TestBuilder.command`A=1 > out.txt; echo $A`
+        .quiet()
+        .stdout("1\n")
+        .fileEquals("out.txt", "")
+        .runAsTest("creates the file");
+      TestBuilder.command`A=1 > out.txt B=2 echo hi; echo [$A$B]`
+        .quiet()
+        .stdout("[]\n")
+        .fileEquals("out.txt", "hi\n")
+        .runAsTest("is the redirect of a command after it");
+      TestBuilder.command`A=1 2>&1 echo hi; ls`
+        .quiet()
+        .ensureTempDir()
+        .stdout("hi\n")
+        .runAsTest("2>&1 before a command takes no file");
+      TestBuilder.command`A=1>out.txt; B=x12>>out.txt; C="q"$A${{ raw: "`echo 3`" }}2>>out.txt; echo $A $B $C`
+        .quiet()
+        .stdout("1 x12 q132\n")
+        .fileEquals("out.txt", "")
+        .runAsTest("leaves a digit in the value");
+      TestBuilder.command`A=1 < missing.txt || echo $A`
+        .quiet()
+        .ensureTempDir()
+        .stdout("1\n")
+        .stderr("bun: No such file or directory: missing.txt")
+        .runAsTest("fails when the file cannot be opened");
+      TestBuilder.command`export A=0; A=1 2>/dev/null; ${BUN} -p process.env.A`
+        .quiet()
+        .stdout("1\n")
+        .runAsTest("changes an exported variable");
+    });
+
     TestBuilder.command`BUN_DEBUG_QUIET_LOGS=1 ${BUN} -e ${"console.log('Hello friends')"} > /dev/null`
       .quiet()
       .runAsTest("subproc redirect /dev/null");

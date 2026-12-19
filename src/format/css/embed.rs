@@ -3,6 +3,7 @@
 use super::doc::{self, Doc, Line};
 use super::sink::Sink;
 use crate::ir::element::{Condition, Group, GroupMode, LineMode, PrintMode, TextWidth};
+use crate::options::HtmlRoot;
 use crate::js::print::template::write_embedded_template_expression;
 use crate::prelude::*;
 use crate::text;
@@ -313,6 +314,16 @@ enum Action<'w, 'a> {
     Write(&'w mut Formatter<'a>),
 }
 
+/// oxfmt puts the document of a style sheet into the template as it is, so a value that is one item of a `fill`
+/// (`grid-template-columns: a repeat(..)`) is measured without the `;` after it, as in a file. Prettier cleans the
+/// document first. So does the Prettier that oxfmt formats Vue and Svelte with, whose scripts come back here.
+fn fill_of_one_in_template(options: &FormatOptions) -> doc::FillOfOne {
+    match options.flavor.is_oxfmt() && options.in_html.root == HtmlRoot::None {
+        true => doc::FillOfOne::StaysAFill,
+        false => doc::FillOfOne::IsItsItem,
+    }
+}
+
 /// Prettier's `printEmbedCss`. Writes nothing and returns `false` if the text doesn't parse as SCSS, or if some
 /// substitution isn't in the document exactly once.
 fn print_embed_css<'a>(
@@ -341,7 +352,10 @@ fn print_embed_css<'a>(
     ) else {
         return false;
     };
-    let Ok(document) = sink.into_document().and_then(doc::text_to_doc) else {
+    let Ok(document) = sink
+        .into_document()
+        .and_then(|document| doc::text_to_doc_with(document, fill_of_one_in_template(options)))
+    else {
         return false;
     };
     if document.is_empty_text()

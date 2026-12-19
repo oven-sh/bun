@@ -633,6 +633,34 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       expect(lengths).toEqual(Object.fromEntries(Object.keys(makers).map(name => [name, expected])));
     });
 
+    it.each<[string, (blob: Blob) => Blob]>([
+      ["itself", blob => blob],
+      ["its slice()", blob => blob.slice()],
+      ["its slice(0)", blob => blob.slice(0)],
+      ["a slice() of its slice()", blob => blob.slice().slice()],
+    ])("the Blob of a slice's body is the slice: %s", async (_, copy) => {
+      using dir = tempDir("bun-file-slice-body", { source: "0123456789" });
+      const target = join(String(dir), "target");
+      const blobOfBody = async (...range: number[]) => {
+        const part = Bun.file(join(String(dir), "source")).slice(...range);
+        return copy(await new Response(new Response(part).body).blob());
+      };
+      for (const [range, expected] of [
+        [[5], "56789"],
+        [[2, 7], "23456"],
+        [[2, 100], "23456789"],
+      ] as const) {
+        await Bun.write(target, await blobOfBody(...range));
+        const { stdout } = Bun.spawnSync({ ...options, stdin: await blobOfBody(...range) });
+        const read = await new Response((await blobOfBody(...range)).stream()).text();
+        expect([readFileSync(target, "utf8"), Number(stdout.toString()), read]).toEqual([
+          expected,
+          expected.length,
+          expected,
+        ]);
+      }
+    });
+
     it("but a stream keeps its end if the destination is refused", async () => {
       using dir = tempDir("bun-file-stream-refused", { folder: {} });
       const source = join(String(dir), "source");

@@ -1347,6 +1347,7 @@ impl BlobExt for Blob {
         } else if let Some(slice) = blob.as_class_ref::<Blob>() {
             // It ends where this one does.
             (slice.ends_like_stream).set(self.ends_like_stream.get());
+            slice.asked_size.set(self.asked_size.get());
         }
         Ok(blob)
     }

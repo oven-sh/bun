@@ -11,6 +11,9 @@ use bun_core::strings;
 #[derive(Default)]
 pub(crate) struct ImportScanner<'a> {
     pub stmts: &'a mut [Stmt],
+    /// The unused names that were taken out of `import` statements, in the order of their declarations. No other file
+    /// has to avoid them.
+    pub removed_names: Vec<Ref>,
 }
 
 // `StoreStr` literal helper — keeps `Some(raw_str(b"…"))` ergonomic at the
@@ -219,6 +222,7 @@ impl<'a> ImportScanner<'a> {
                             // Remove the symbol if it's never used outside a dead code region
                             if removable!(default_name.ref_) {
                                 st.default_name = None;
+                                scanner.removed_names.push(default_name.ref_);
                             }
                         }
 
@@ -253,6 +257,19 @@ impl<'a> ImportScanner<'a> {
                                 if !has_any {
                                     st.star_name_loc = bun_ast::Loc::EMPTY;
                                     did_remove_star_loc = true;
+                                    // A `require()` can still declare it, under a name that the source did not ask for
+                                    if p.options.bundle {
+                                        let path = bun_paths::fs::PathName::init(record.path.text);
+                                        let base = path.non_unique_name_string_base();
+                                        p.symbols[st.namespace_ref.inner_index() as usize]
+                                            .original_name = bun_alloc::arena_format!(
+                                            in p.arena,
+                                            "import_{}",
+                                            bun_core::fmt::fmt_identifier(base)
+                                        )
+                                        .into_bump_str()
+                                        .as_bytes();
+                                    }
                                 }
                             }
                         }
@@ -279,6 +296,8 @@ impl<'a> ImportScanner<'a> {
                                         items[items_end] = items[idx];
                                     }
                                     items_end += 1;
+                                } else {
+                                    scanner.removed_names.push(ref_);
                                 }
                             }
 

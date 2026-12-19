@@ -502,6 +502,31 @@ describe.each(implementations)("ws client connection options ($name)", ({ ws: im
       expect(await conn.remainingFrames()).toEqual(["close 1000"]);
     });
 
+    test("agent.options.lookup is honored", async () => {
+      await using peer = await createPeer();
+      const calls: unknown[] = [];
+      const agent = new http.Agent({
+        lookup: (hostname, options: { family?: number; all?: boolean }, callback: (error: null, address: unknown, family?: number) => void) => {
+          calls.push({ hostname, family: options.family, all: options.all });
+          if (options.all) callback(null, [{ address: "127.0.0.1", family: 4 }]);
+          else callback(null, "127.0.0.1", 4);
+        },
+      });
+      using client = connect(`ws://${unresolvableHost}:${peer.port}/x`, { agent });
+      await nextEvent(client.ws, "open");
+      const conn = await peer.connection();
+      expect(conn.header("host")).toBe(`${unresolvableHost}:${peer.port}`);
+      expect(calls.length).toBeGreaterThanOrEqual(1);
+      expect(client.ws.readyState).toBe(WebSocket.OPEN);
+    });
+
+    test.skipIf(!isLinux)("agent.options.localAddress is honored", async () => {
+      await using peer = await createPeer();
+      using client = connect(peer.url, { agent: new http.Agent({ localAddress: "127.0.0.2" }) });
+      await nextEvent(client.ws, "open");
+      expect((await peer.connection()).socket.remoteAddress).toBe("127.0.0.2");
+    });
+
     const certRejected = ["error Error DEPTH_ZERO_SELF_SIGNED_CERT rs=2", abnormalClose];
     test.each([
       { label: "none", agent: {}, options: {}, events: certRejected },

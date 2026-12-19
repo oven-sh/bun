@@ -793,6 +793,7 @@ const nativeCalls = [
         onBehalfOf: [...channelUsers, "%Subprocess%.prototype.send"],
       },
       { file: "src/runtime/ipc_host.rs", caller: "handle_ipc_close", onBehalfOf: channelUsers },
+      { file: inBindings("BunProcess.cpp"), caller: "Process::schedulePendingMessages", onBehalfOf: channelUsers },
       {
         file: "src/runtime/node/node_crypto_binding.rs",
         caller: "random_int",

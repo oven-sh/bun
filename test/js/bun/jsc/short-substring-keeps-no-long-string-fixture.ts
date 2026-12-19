@@ -1,8 +1,8 @@
-// Each case keeps one piece of each of `count` texts of `size` characters and nothing else of them. It prints how much
-// memory outside the heap is still in use after a collection: `count * size` bytes or more where each piece keeps its text.
+// Each case keeps one piece of each of `count` texts of `size` characters and nothing else of them. It prints which part
+// of the bytes of the texts is still in use after a collection: about 1 where each piece keeps its text.
 import path from "node:path";
 
-const count = 1000;
+const count = 200;
 const size = 8192;
 const filler = Buffer.alloc(size, "x").toString();
 
@@ -35,32 +35,37 @@ const makers: Record<string, (text: string, length: number) => string> = {
   "path.basename": text => path.basename(text),
 };
 
-function megabytesKept(width: string, name: string, length: number) {
+// The pieces are the elements of an array that stays, and of nothing else.
+const kept: string[] = [];
+function keepPieces(width: string, name: string, length: number) {
   const flat = widths[width];
   const make = makers[name];
   if (name.endsWith(", compiled")) {
     const text = flat(textOf(length, 0));
-    for (let i = 0; i < 200_000; i++) make(text, length);
+    for (let i = 0; i < 100_000; i++) make(text, 3 + (i % 10));
   }
-  Bun.gc(true);
-  const before = process.memoryUsage().external;
-  const kept: string[] = [];
-  for (let i = 0; i < count; i++) kept.push(make(flat(textOf(length, i)), length));
-  Bun.gc(true);
-  Bun.gc(true);
-  const megabytes = (process.memoryUsage().external - before) / (1024 * 1024);
-  for (const piece of kept) {
+  for (let i = 0; i < count; i++) {
+    const piece = make(flat(textOf(length, i)), length);
     if (piece !== pieceOf(length)) throw new Error(`${name}: ${JSON.stringify(piece)} is not the piece`);
+    kept.push(piece);
   }
-  return megabytes;
+}
+
+function partOfTextsKept(width: string, name: string, length: number) {
+  keepPieces(width, name, length);
+  Bun.gc(true);
+  const withPieces = process.memoryUsage().external;
+  kept.length = 0;
+  Bun.gc(true);
+  return (withPieces - process.memoryUsage().external) / (count * size * (width === "8-bit" ? 1 : 2));
 }
 
 const results: Record<string, number> = {};
 for (const width of Object.keys(widths)) {
   for (const name of Object.keys(makers)) {
-    for (const length of [5, 12]) results[`${name} of ${length} of ${width}`] = megabytesKept(width, name, length);
+    for (const length of [5, 12]) results[`${name} of ${length} of ${width}`] = partOfTextsKept(width, name, length);
   }
   // A piece of 13 characters or more is a view of its text, as it is in V8. This is the number that kept texts give.
-  results[`slice of 13 of ${width}`] = megabytesKept(width, "slice", 13);
+  results[`slice of 13 of ${width}`] = partOfTextsKept(width, "slice", 13);
 }
 console.log(JSON.stringify(results));

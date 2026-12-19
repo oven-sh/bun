@@ -198,11 +198,16 @@ enum Pbkdf2OrScrypt {
     Scrypt(ScryptParams),
 }
 
+struct PasswordAndSalt<'h, 'a> {
+    password: ByteSource<'h, 'a>,
+    salt: ByteSource<'h, 'a>,
+}
+
 fn read_password_and_salt<'h, 'a>(
     heap: &'h JsHeap<'a>,
     password: PasswordOrSalt<'a>,
     salt: PasswordOrSalt<'a>,
-) -> Result<'a, (ByteSource<'h, 'a>, ByteSource<'h, 'a>)> {
+) -> Result<'a, PasswordAndSalt<'h, 'a>> {
     let read = |input, too_big_message| -> Result<'a, _> {
         let bytes = match input {
             PasswordOrSalt::Text(text) => ByteSource::from_string_view(text)?,
@@ -211,10 +216,10 @@ fn read_password_and_salt<'h, 'a>(
         check_size_int32(heap, bytes.len(), too_big_message)?;
         Ok(bytes)
     };
-    Ok((
-        read(password, "pass is too large")?,
-        read(salt, "salt is too large")?,
-    ))
+    Ok(PasswordAndSalt {
+        password: read(password, "pass is too large")?,
+        salt: read(salt, "salt is too large")?,
+    })
 }
 
 impl Pbkdf2OrScrypt {
@@ -287,7 +292,7 @@ impl Pbkdf2OrScrypt {
         keylen: u32,
     ) -> Result<'a, JsLocal<'a, BufferSource>> {
         let heap = &cx.heap;
-        let (password, salt) = read_password_and_salt(heap, password, salt)?;
+        let PasswordAndSalt { password, salt } = read_password_and_salt(heap, password, salt)?;
         let _clear = ClearErrorOnReturn::new();
         let key = heap.create_non_moving_buffer_with(keylen as usize, |out| {
             self.derive(password.as_slice(), salt.as_slice(), out)
@@ -309,7 +314,7 @@ impl Pbkdf2OrScrypt {
         keylen: u32,
         callback: JsLocal<'a, Callable>,
     ) -> Result<'a, ()> {
-        let (password, salt) = read_password_and_salt(&cx.heap, password, salt)?;
+        let PasswordAndSalt { password, salt } = read_password_and_salt(&cx.heap, password, salt)?;
         let job = Pbkdf2OrScryptJob {
             kdf: self,
             password: password.into_owned()?,

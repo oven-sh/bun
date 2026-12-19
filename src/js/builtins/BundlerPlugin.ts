@@ -117,9 +117,11 @@ export function loadAndResolvePluginsForServe(
     if (define === undefined) return;
     if (!$isObject(define)) throw new TypeError("build.config.define must be an object");
     let changed: string[] | undefined;
-    for (const key of Object.keys(define)) {
+    // A copy with no prototype: `for in` then gives the object's own keys, and needs no global that a user can replace.
+    const own: Record<string, unknown> = { __proto__: null, ...define };
+    for (const key in own) {
       if (key === "") continue;
-      const value = define[key];
+      const value = own[key];
       if (typeof value !== "string") {
         throw new TypeError(`build.config.define["${key}"] must be a JSON string`);
       }

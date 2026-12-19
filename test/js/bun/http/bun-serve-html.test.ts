@@ -2606,7 +2606,11 @@ describe.each(["true", "{ hmr: false }", "false"])(
           const pages = await serve({
             first(build) {
               initial = build.config.define;
-              build.config.define = { ...build.config.define, __MY_FLAG__: "false", EMPTY: "", "": '"no name"', café: '"ü日本"', TWICE: '{"a":1,"a":2}' };
+              const define = { ...build.config.define, __MY_FLAG__: "false", EMPTY: "", "": '"no name"', café: '"ü日本"', TWICE: '{"a":1,"a":2}' };
+              build.config.define = define;
+              // The server reads the defines without the functions that a page's own code can replace.
+              const keys = Object.keys;
+              Object.keys = object => (object === define ? [] : keys(object));
             },
           });
           // Every name in the script is a define. JSON leaves out an undefined "initial".

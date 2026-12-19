@@ -316,6 +316,12 @@ static int normalizeCompareVal(int val, size_t a_length, size_t b_length)
     return val;
 }
 
+// Out of line, create() spills its std::optional field by field and reloads it whole, which stalls the CPU.
+static ALWAYS_INLINE JSC::JSUint8Array* createFixedLengthView(JSC::JSGlobalObject* globalObject, JSC::Structure* structure, RefPtr<JSC::ArrayBuffer>&& buffer, size_t byteOffset, size_t length)
+{
+    [[clang::always_inline]] return JSC::JSUint8Array::create(globalObject, structure, WTF::move(buffer), byteOffset, length);
+}
+
 // `arg` is the original, uncoerced encoding argument; it only shapes the
 // ERR_INVALID_ARG_TYPE message. `argString` is its resolved JSString.
 static WebCore::BufferEncodingType parseEncoding(JSC::ThrowScope& scope, JSC::JSGlobalObject* lexicalGlobalObject, JSString* argString, JSValue arg, bool validateUnknown)
@@ -1026,8 +1032,7 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_byteLengthBody(JSC::JSGlo
     EnsureStillAliveScope arg0 = callFrame->argument(0);
     EnsureStillAliveScope arg1 = callFrame->argument(1);
 
-    if (callFrame->argumentCount() > 1) {
-
+    if (arg0.value().isString()) [[likely]] {
         if (arg1.value().isString()) {
             std::optional<BufferEncodingType> encoded = parseEnumeration<BufferEncodingType>(*lexicalGlobalObject, arg1.value());
             RETURN_IF_EXCEPTION(scope, {});
@@ -1037,10 +1042,8 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_byteLengthBody(JSC::JSGlo
                 encoding = encoded.value();
             }
         }
-    }
-
-    if (arg0.value().isString()) [[likely]]
         RELEASE_AND_RETURN(scope, jsBufferByteLengthFromStringAndEncoding(lexicalGlobalObject, asString(arg0.value()), encoding));
+    }
 
     if (auto* arrayBufferView = dynamicDowncast<JSC::JSArrayBufferView>(arg0.value())) {
         return JSValue::encode(jsNumber(arrayBufferView->byteLength()));
@@ -2464,7 +2467,7 @@ static ALWAYS_INLINE JSC::EncodedJSValue createBufferOverView(JSC::JSGlobalObjec
     auto* subclassStructure = view->isResizableOrGrowableShared()
         ? globalObject->JSResizableOrGrowableSharedBufferSubclassStructure()
         : globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset, length);
+    auto* uint8Array = createFixedLengthView(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset, length);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);
@@ -4177,7 +4180,7 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
         RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
     }
     auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, length);
+    auto* uint8Array = createFixedLengthView(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, length);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);

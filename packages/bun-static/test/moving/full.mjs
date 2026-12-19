@@ -62,6 +62,20 @@ const cases = {
     }
     for (let n = 0; n < 300000; n += 9999) assert(kept[n] === [name, n, n + 1, n + 2, n + 3, n + 4, n + 5].join("."));
   },
+  async "an array that has been cut short"() {
+    const lists = [[]];
+    leave(512);
+    try {
+      while (lists[0].length < 512) lists[0].push(new Uint8Array(8 * MB));
+    } catch {}
+    lists[0].length = 0;
+    await nextJob();
+    const refill = list => {
+      for (let n = 0; n < 32; n++) ballast.push(new Uint8Array(8 * MB));
+      return list.length;
+    };
+    assert.equal(refill(lists.pop()), 0);
+  },
   doubling() {
     leave(256);
     for (let text of ["abc", "字".repeat(15)])

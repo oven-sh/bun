@@ -129,6 +129,8 @@ static unsigned prefillSourceProviderCache(JSC::VM& vm, const SourceCode& source
     }
 
     JSC::SourceProviderCache* cache = vm.addSourceProviderCache(source.provider());
+    // With assertions, createBuiltinExecutable() has parsed the module, or a part of it if the stack was full. add() keeps what is there.
+    cache->clear();
     uint32_t functionCount = readVarint(cursor);
     uint32_t capturedNamesOwner = readVarint(cursor);
     for (uint32_t i = 0, offset = 0; i < functionCount; ++i) {

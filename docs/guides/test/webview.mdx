@@ -37,15 +37,20 @@ export const test = base.extend<Fixtures>({
     await using view = new Bun.WebView({
       width: 1280,
       height: 720,
+      backend: { type: "chrome", url: false },
       console: (...args) => logs.push(args),
     });
 
     await use(view);
 
     if (task.result.state === "fail") {
-      const name = task.name.replace(/[^\w-]+/g, "-");
-      await Bun.write(`test-results/${name}.png`, await view.screenshot());
       for (const args of logs) console.log("[page]", ...args);
+      try {
+        const name = task.fullName.replace(/[^\w-]+/g, "-");
+        await Bun.write(`test-results/${name}.png`, await view.screenshot());
+      } catch (error) {
+        console.log("[page] no screenshot:", error);
+      }
     }
   },
 
@@ -56,10 +61,11 @@ export const test = base.extend<Fixtures>({
 ```
 
 - `baseURL` starts your app's server once per test file and stops it after the file's last test. With `port: 0`, the operating system picks a free port, so test files that run [in parallel](/test/parallel) each get their own server. `server.stop(true)` also closes the connections that the browser keeps open.
-- `view` opens a view for each test that uses it. `await using` closes the view when the fixture returns. Set the viewport and the [backend](/runtime/webview#backends) here.
+- `view` opens a view for each test that uses it. `await using` closes the view when the fixture returns.
+- `backend: { type: "chrome", url: false }` makes Bun start its own headless Chrome on every platform. Without `url: false`, Bun connects to a Chrome that already runs with [remote debugging](/runtime/webview#existing-chrome) on, and the tests open as tabs in that browser. The [Chrome backend](/runtime/webview#backends) needs an installed Chrome, Chromium, Edge, or Brave.
 - `goto` resolves a path against `baseURL`, so a test navigates with `goto("/")`.
 
-The code after `use(view)` runs when the test is done. If the test failed, the fixture saves a screenshot to `test-results/` and prints the page's [`console` calls](/runtime/webview#console-capture).
+The code after `use(view)` runs when the test is done. If the test failed, the fixture prints the page's [`console` calls](/runtime/webview#console-capture) and saves a screenshot to `test-results/`. The file name comes from `task.fullName`, which has the file, the `describe` blocks and the test name. A view can't take a screenshot before its first navigation or after the browser exits. In those cases, the fixture prints the reason.
 
 ---
 
@@ -92,10 +98,17 @@ bun test
 
 ## Start the app with a command
 
-If a command starts your app, start it once for the whole run from a script. The script waits until the server answers, then runs `bun test` with the URL in an environment variable.
+If a command starts your app, start it once for the whole run from a script. The script waits until the server answers a request with any status, then runs `bun test` with the URL in an environment variable.
 
 ```ts e2e.ts icon="/icons/typescript.svg"
 const baseURL = "http://localhost:3000";
+
+async function isUp() {
+  const response = await fetch(baseURL, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+  return response !== null;
+}
+
+if (await isUp()) throw new Error(`Another server already answers at ${baseURL}`);
 
 // The command that starts your app.
 await using server = Bun.spawn(["bun", "server.ts"], {
@@ -103,13 +116,9 @@ await using server = Bun.spawn(["bun", "server.ts"], {
   stderr: "inherit",
 });
 
-async function isUp() {
-  const response = await fetch(baseURL).catch(() => null);
-  return response?.ok === true;
-}
-
 const deadline = Date.now() + 30_000;
 while (!(await isUp())) {
+  if (server.exitCode !== null || server.signalCode !== null) throw new Error("The server exited before it answered");
   if (Date.now() > deadline) throw new Error(`${baseURL} did not answer within 30 seconds`);
   await Bun.sleep(100);
 }
@@ -121,7 +130,7 @@ const tests = Bun.spawn(["bun", "test", ...process.argv.slice(2)], {
 process.exitCode = await tests.exited;
 ```
 
-`await using` stops the server when the script ends, including when the wait throws.
+The script throws if another server already answers at the URL, if the server process exits before it answers, or after 30 seconds. `await using` stops the server when the script ends, including when the wait throws.
 
 ---
 
@@ -146,7 +155,7 @@ bun e2e.ts --parallel
 
 ## Storage on the Chrome backend
 
-With the Chrome backend, Bun starts one browser for each Bun process, and every view is a tab in it. A view can read the cookies, `localStorage` and IndexedDB data that an earlier view wrote for the same origin, even after that view closed.
+The `view` fixture starts one Chrome for each Bun process, and every view is a tab in it. A view can read the cookies, `localStorage` and IndexedDB data that an earlier view wrote for the same origin, even after that view closed.
 
 To start each test with empty storage, clear the origin's data in the `view` fixture, before `use(view)`. [`view.cdp()`](/runtime/webview#cdp) needs one navigation first.
 

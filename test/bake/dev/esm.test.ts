@@ -748,6 +748,31 @@ devTest("non-enumerable getters of a CommonJS module can be read but are not lis
       .equals("default,lazy|default,length,name,own,prototype|default,lazy,length,name,own,prototype|3|4");
   },
 });
+devTest("non-enumerable getters of a CommonJS module can be read but are not listed (client)", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import * as object from './object.cjs';
+      import * as barrel from './barrel';
+      const keys = ns => Object.keys({ ...ns }).sort().join();
+      console.log([keys(object), keys(barrel), barrel.lazy, barrel.added].join('|'));
+      import.meta.hot.accept();
+    `,
+    "barrel.ts": `export * from './object.cjs';`,
+    "object.cjs": `
+      Object.defineProperty(exports, 'lazy', { get: () => 1 });
+      Object.defineProperty(exports, 'value', { value: 2 });
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client();
+    await c.expectMessage("default,value|default,value|1|");
+    await dev.write("object.cjs", `module.exports = Object.defineProperty({ lazy: 3 }, 'added', { get: () => 4 });`);
+    await c.expectMessage("default,lazy|default,lazy|3|4");
+  },
+});
 devTest("later CommonJS star re-export wins for a duplicate name", {
   files: {
     "index.html": emptyHtmlFile({

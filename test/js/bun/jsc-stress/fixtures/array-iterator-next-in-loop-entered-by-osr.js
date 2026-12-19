@@ -58,20 +58,30 @@ function kindsInLoop(view) {
     return total;
 }
 
+function sumOfDetachingAt(view, detachAt) {
+    let sum = 0;
+    let step = 0;
+    for (const value of view) {
+        sum += value;
+        if (++step === detachAt)
+            view.buffer.transfer();
+    }
+    return sum;
+}
+
+// The view is detached between two steps of the last for-of, so that next() is what throws.
 function detachedInLoop(view) {
     let total = 0;
     let error;
     try {
-        for (let i = 0; i < outerCount; ++i) {
-            if (i === outerCount - 1)
-                view.buffer.transfer();
-            total += sumOf(view);
-        }
+        for (let i = 0; i < outerCount; ++i)
+            total += sumOfDetachingAt(view, i === outerCount - 1 ? 3 : -1);
     } catch (e) {
         error = e;
     }
     shouldBe(error instanceof TypeError, true);
     shouldBe(error.message, "Underlying ArrayBuffer has been detached from the view or out-of-bounds");
+    shouldBe(view.length, 0);
     return total;
 }
 

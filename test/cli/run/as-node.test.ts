@@ -2375,6 +2375,24 @@ throw error;`,
       expect(stdout).toContain("1 pass");
     });
 
+    test("answers --revision, unless it is an argument of the script", async () => {
+      await using bun = Bun.spawn({ cmd: [bunExe(), "--revision"], env: bunEnv });
+      const files = { "a.js": `console.log(process.argv[2]); ${child(["--revision"])}` };
+      expect(await node(files, ["a.js", "--revision"])).toEqual({
+        stdout: `--revision\n${await bun.stdout.text()}`,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      [["--user-agent", "--revision"], 3],
+      [["--user-agent", "a", "--revision"], 0],
+      [["--user-agent=a", "--revision"], 0],
+    ])("tells --revision from the value of another flag in %j", async (args, exitCode) => {
+      expect(await node({ "a.js": "process.exit(3)" }, [...args, "a.js"])).toMatchObject({ stderr: "", exitCode });
+    });
+
     test.each(["install.js", "install/index.js", "install"])("prefers the file %s to a command", async name => {
       const files = { [name]: "console.log('file')", "a.js": child(["install"]) };
       expect(await node(files, ["a.js"])).toEqual({ stdout: "file\n", stderr: "", exitCode: 0 });

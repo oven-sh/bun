@@ -30,6 +30,9 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["depths", "--without closed --check"],
     ["depths", "--without inference"],
     ...(isASAN ? [] : [["garbage", "--without closed"]]),
+    ["ids", "--check"],
+    ["ids", "--without closed"],
+    ["ids", "--without inference"],
     ["plain", "--check"],
     ["plain", "--without inference --check"],
   ])("%s %s", async (name, flags) => {
@@ -37,7 +40,12 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     const [entry, exe] = [join(import.meta.dir, `found/bridge/${name}.js`), `${directory}/main`];
     const expected = await run(bunExe(), entry);
     expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
-    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags.split(" "));
+    const cli = [
+      ...(name === "ids" ? ["env", "BUN_STATIC_ID_BITS=16"] : []),
+      bunExe(),
+      join(import.meta.dir, "../cli.ts"),
+    ];
+    const build = await run(...cli, entry, "-o", exe, ...flags.split(" "));
     expect(build).toMatchObject({ exitCode: 0 });
     expect(await run(exe)).toEqual(expected);
   });

@@ -1072,6 +1072,7 @@ export class Snapshot {
       __leavesBytes: this.leavesBytes,
       __inParts: !!this.parts,
       __maxBytes: this.maxBytes,
+      __maxId: 2 ** +(process.env.BUN_STATIC_ID_BITS ?? 31) - 1,
       __readsBytes: !this.parts && READS_BYTES.test(this.source),
       __mentions: (this.#mentions ??= Object.fromEntries(
         Object.entries({ ...SPELLINGS, ...SMALL_SPELLINGS }).map(([what, pattern]) => [

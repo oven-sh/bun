@@ -225,6 +225,8 @@ function unsupportedFunction(what) {
 }
 /** Of a buffer. `$position` goes as far. */
 const MAX_BYTES = __maxBytes;
+/** The ids of timers, and of what the engine is sent, start over behind this. */
+const MAX_ID = __maxId;
 const indexOf = x => $position(+x);
 const farPosition = n => (n < 0 ? 0 - ($min(-n, 4294967295) >>> 0) : $min(n, 4294967295) >>> 0);
 function relative(x, length, fallback) {

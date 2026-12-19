@@ -170,6 +170,16 @@ const numberedTimers = new Map();
 /** How many keep the process alive, besides those in the engine. */
 let heldTimers = 0;
 let timerCount = 0;
+/** As `freshIds` in host.js. */
+let freshNumbers = MAX_ID;
+function numberToReuse() {
+  "use shared";
+  "use rare";
+  let number = timerCount;
+  do number = (number + 1) & MAX_ID;
+  while (!number || timersInEngine.has(number) || numberedTimers.has(number));
+  return ((freshNumbers = 0), number);
+}
 let lastDue = 0;
 function placeTimeout(timer, at) {
   "use shared";
@@ -211,7 +221,7 @@ class Timer {
   constructor(run, delay, repeats) {
     "use shared";
     this.$$isCopied = true;
-    this.$$number = timerCount = (timerCount + 1) & 0x7fffffff;
+    this.$$number = timerCount = timerCount < freshNumbers ? (timerCount + 1) & 0x7fffffff : numberToReuse();
     this.$$callback = run;
     this.$$enterContext = __open && __mentions.context ? inCurrentContext(() => {}) : undefined;
     this.$$delay = delay;

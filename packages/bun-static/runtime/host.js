@@ -23,7 +23,18 @@ const environments = new Map();
 const symbols = new Map();
 const symbolIds = new Map();
 const takeInteger = () => $c_host_take_number() | 0;
-const newId = () => (nextId = (nextId + 1) & 0x7fffffff || 1);
+/** No id between the latest and this one has been used. A busy program runs out of them within hours. */
+let freshIds = MAX_ID;
+const newId = () => (nextId = nextId < freshIds ? (nextId + 1) & 0x7fffffff : idToReuse());
+function idToReuse() {
+  "use reserve";
+  "use shared";
+  "use rare";
+  let id = nextId;
+  do id = (id + 1) & MAX_ID;
+  while (!id || exposed.has(id) || shown.has(~id) || symbols.has(id) || environments.has(id));
+  return ((freshIds = 0), id);
+}
 
 // Questions about primitives, which expose nothing and keep their results typed.
 

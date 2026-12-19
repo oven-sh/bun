@@ -116,6 +116,20 @@ check("a comparator seals an array with a hole", () => {
   const a = [, one, 2, 3];
   return attempt(() => a.sort((x, y) => (Object.seal(a), y - x)).length) + text(a);
 });
+check("instanceof ignores the prototype of a bound function", () => {
+  function Target() {}
+  function Other() {}
+  const [plain, changed] = [Target.bind(one), Target.bind(one)];
+  delete changed.length;
+  let answers = "";
+  for (const bound of [plain, changed])
+    for (let n = 0; n < 200; n++) {
+      if (n === 100) bound.prototype = Other.prototype;
+      const answer = [typeof bound.prototype, new Target() instanceof bound, new Other() instanceof bound] + " ";
+      if (!answers.endsWith(answer)) answers += answer;
+    }
+  return answers;
+});
 check("reversing a sealed hole", () => text(Object.seal([one, 2, ,]).reverse()));
 check("a list is read before it is converted", () => {
   const a = [

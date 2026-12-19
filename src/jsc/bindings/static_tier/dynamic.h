@@ -57,7 +57,7 @@ enum { ON_GET, ON_SET, ON_HAS, ON_DELETE, ON_KEY, ON_REFUSE, ON_INSTANCEOF, HOOK
 typedef struct Realm {
   R throwing, thrown, private_names, source, empty_shape, undefined, object, array, string, number, boolean, symbol, bigint, has_instance;
   Key length_key, prototype_key, constructor_key, has_instance_key, get_trap_key;
-  Key iterator_key, far_key;
+  Key iterator_key, far_key, bound_key;
   R guards;
   R hooks[HOOKS];
 } Realm;
@@ -1011,7 +1011,10 @@ static B is_cacheable(P o, Key key) {
 static void watch_up_to(P o, P holder) {
   while (o != holder && (o = R_P(body_of(o)->proto))) watch(own_body(o));
 }
+// With a memo of Symbol.hasInstance, `instanceof` would go by the `prototype` that a bound function has been given, and not by its target.
+RARE B may_mislead_instanceof(Shape* s) { return shape_find(s, REALM->bound_key) >= 0 && (s->flags & UNIQUE || shape_find(s, REALM->prototype_key) >= 0); }
 static void remember_read(P start, Key key, P holder, u32 n, B is_accessor) {
+  if (UNLIKELY(key == REALM->has_instance_key) && may_mislead_instanceof(shape_of(start))) return;
   if ((is_accessor && is_packed(holder)) || !is_cacheable(start, key)) return;
   watch_up_to(start, holder);
   remember(READS, body_of(start), key, !holder ? REALM->undefined : 8 * n + (holder == start ? 0 : body_of(holder)->slots), is_accessor);

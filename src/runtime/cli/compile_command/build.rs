@@ -848,15 +848,35 @@ fn emit_not_embedded_warnings(
     let with_text = output_files.iter().filter(is_file);
     let with_text = with_text.filter(|file| !has_no_text(file));
     let with_text = with_text.map(|it| bun_paths::without_leading_dot_slash(&it.dest_path));
-    let mut found: std::collections::BTreeSet<&[u8]> = Default::default();
-    found.extend(fs_only_paths.chain(with_text));
+    let found = fs_only_paths.chain(with_text).map(<[u8]>::to_vec);
+    let found: std::collections::BTreeSet<Vec<u8>> = found.collect();
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
-        if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
+        let path_under_root = spelled.strip_prefix(&root[..]);
+        let path_under_root = path_under_root.and_then(|it| it.strip_prefix(b"/"));
+        let is_found = path_under_root
+            .is_some_and(|it| found.contains(it) || is_folder_found_whole(&found, path, it));
+        if !is_found {
             log.warnings.update(|n| n + 1);
             log.add_msg(warning.clone());
         }
     }
+}
+
+/// Whether `found` has every file below `folder`, by their paths from the root. Stops at the first folder that lacks one.
+fn is_folder_found_whole(
+    found: &std::collections::BTreeSet<Vec<u8>>,
+    folder: &[u8],
+    path_under_root: &[u8],
+) -> bool {
+    let join = |parent: &[u8], name: &[u8]| [parent, b"/", name].concat();
+    holds_path_below(found, path_under_root)
+        && list_in(folder).is_some_and(|(files, folders)| {
+            (files.iter()).all(|it| found.contains(&join(path_under_root, it)))
+                && folders.iter().all(|it| {
+                    is_folder_found_whole(found, &join(folder, it), &join(path_under_root, it))
+                })
+        })
 }
 
 fn holds_path_below(paths: &std::collections::BTreeSet<Vec<u8>>, folder: &[u8]) -> bool {

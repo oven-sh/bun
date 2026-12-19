@@ -1860,6 +1860,77 @@ test.skipIf(isWindows)("a signal keeps no store once its listeners are removed",
   expect(exitCode).toBe(0);
 });
 
+describe.concurrent.each([
+  "AbortSignal.timeout(ms)",
+  "AbortSignal.any([new AbortController().signal, AbortSignal.timeout(ms)])",
+  "AbortSignal.any([AbortSignal.timeout(1e7), AbortSignal.any([AbortSignal.timeout(ms)])])",
+])("%s", signal => {
+  async function run(source: string) {
+    const prelude = `
+      const als = new (require("node:async_hooks").AsyncLocalStorage)();
+      const createSignal = ms => ${signal};
+      const collect = async () => { await new Promise(setImmediate); Bun.gc(true); };
+      using server = Bun.serve({ port: 0, fetch: () => new Response("body") });
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + source], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test("does not keep the store of a fetch() that is over", async () => {
+    const result = await run(`
+      const stores = await Promise.all(Array.from({ length: 20 }, () => als.run({}, async () => {
+        const store = als.getStore();
+        store.response = await fetch(server.url, { signal: createSignal(1e6) });
+        await store.response.text();
+        return new WeakRef(store);
+      })));
+      const alive = () => stores.filter(it => it.deref()).length;
+      for (let i = 0; i < 10 && alive() > 2; i++) await collect();
+      console.log(alive() <= 2 ? "collected" : alive());
+    `);
+    expect(result).toEqual({ stdout: "collected\n", stderr: "", exitCode: 0 });
+  });
+
+  test("after a collection, aborts an unread body and a pipe, and calls a new listener with the store", async () => {
+    const result = await run(`
+      const { jest } = require("bun:test");
+      const { setImmediate } = globalThis;
+      jest.useFakeTimers();
+      globalThis.setImmediate = setImmediate;
+      const signal = als.run("store", createSignal, 1e6);
+      const response = await fetch(server.url, { signal: createSignal(1e6) });
+      globalThis.responseBesidePipe = await (signal => {
+        new ReadableStream().pipeTo(new WritableStream(), { signal }).catch(error => console.log(error.name));
+        return fetch(server.url, { signal });
+      })(createSignal(1e6));
+      await collect();
+      await collect();
+      signal.onabort = () => console.log(als.getStore());
+      jest.advanceTimersByTime(1e6);
+      console.log(await response.text().catch(error => error.name));
+    `);
+    expect(result).toEqual({ stdout: "store\nTimeoutError\nTimeoutError\n", stderr: "", exitCode: 0 });
+  });
+
+  test("after a collection, calls a new listener of a Request's signal with the store", async () => {
+    const result = await run(`
+      const { jest } = require("bun:test");
+      const { setImmediate } = globalThis;
+      jest.useFakeTimers();
+      globalThis.setImmediate = setImmediate;
+      const createRequest = () => new Request(server.url, { signal: createSignal(1e6) });
+      const requests = als.run("store", () => [createRequest(), createRequest().clone(), createRequest()]);
+      globalThis.response = await fetch(requests[2]);
+      await collect();
+      await collect();
+      for (const { signal } of requests) signal.onabort = () => console.log(als.getStore());
+      jest.advanceTimersByTime(1e6);
+    `);
+    expect(result).toEqual({ stdout: "store\n".repeat(3), stderr: "", exitCode: 0 });
+  });
+});
+
 // With a store active, awaiting and .then() must not allocate side objects to
 // carry the frame (it rides in the reaction / microtask itself).
 test("an active store adds no per-await / per-then helper allocations", () => {

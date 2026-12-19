@@ -4159,6 +4159,93 @@ describe("rm", () => {
     }
   });
 
+  it.concurrent.each([true, false])("rm('..') ends if the working directory exists: %j", async exists => {
+    using dir = tempDir("rm-parent", { "a/b/parent/here/1.txt": "", "a/b/parent/c/2.txt": "" });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const fs = require("node:fs");
+          if (!${exists}) fs.rmSync(process.cwd(), { recursive: true });
+          const results = [];
+          try {
+            fs.rmSync("..", { recursive: true });
+          } catch (error) {
+            results.push(error.code);
+          }
+          results.push(await fs.promises.rm("..", { recursive: true, force: true }).catch(error => error.code));
+          const start = performance.now();
+          const options = { recursive: true, maxRetries: 2, retryDelay: 50 };
+          results.push(await fs.promises.rm("..", options).catch(error => error.code));
+          results.push(performance.now() - start >= 50 + 100);
+          console.log(results.join());
+        `,
+      ],
+      env: bunEnv,
+      cwd: join(String(dir), "a/b/parent/here"),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const expected = !isLinux ? expect.any(String) : "ENOTEMPTY,ENOTEMPTY,ENOTEMPTY,true\n";
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+    expect(readdirSync(join(String(dir), "a"))).toEqual(["b"]);
+  });
+
+  it.each([
+    ["rmSync()", "", `fs.rmSync("root", { recursive: true, force: true })`],
+    ["rm()", "", `await util.promisify(fs.rm)("root", { recursive: true })`],
+    ["promises.rm()", "", `await fs.promises.rm("root", { recursive: true, force: true })`],
+    ["promises.rm() 16 levels down", "a/".repeat(15), `await fs.promises.rm("root", { recursive: true })`],
+  ])("%s ends while other processes create files in the directory", async (_, nested, remove) => {
+    using dir = tempDir("rm-written-to", {
+      [`root/${nested}first`]: "",
+      "writer.js": `
+        const fs = require("node:fs");
+        while (fs.existsSync("root")) {
+          try {
+            for (let i = 0; i < 250; i++) fs.closeSync(fs.openSync("root/${nested}" + process.pid + "-" + i, "w"));
+          } catch {}
+        }
+      `,
+      "remove.mjs": `
+        import fs from "node:fs";
+        import util from "node:util";
+        try {
+          ${remove};
+          console.log("removed");
+        } catch (error) {
+          console.log(error.code);
+        }
+      `,
+    });
+    const options = { env: bunEnv, cwd: String(dir), stdout: "pipe", stderr: "pipe" } as const;
+    const writers = Array.from({ length: 4 }, () => Bun.spawn({ ...options, cmd: [bunExe(), "writer.js"] }));
+    try {
+      const folder = join(String(dir), "root", nested);
+      while (new Set(readdirSync(folder).map(name => name.split("-")[0])).size < 1 + writers.length) await Bun.sleep(1);
+      await using proc = Bun.spawn({ ...options, cmd: [bunExe(), "remove.mjs"] });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const expected = isWindows ? expect.any(String) : expect.stringMatching(/^(removed|ENOTEMPTY)\n$/);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+    } finally {
+      for (const writer of writers) writer.kill();
+      await Promise.all(writers.map(writer => writer.exited));
+    }
+  });
+
+  it.each(["", "a/".repeat(16)])("removes 5,000 files, and directories among them, in root/%s", nested => {
+    using dir = tempDir("rm-large", { [`root/${nested}first`]: "" });
+    const folder = join(String(dir), "root", nested);
+    for (let i = 0; i < 5000; i++) {
+      if (i % 500 === 0) mkdirSync(join(folder, `directory-${i}`));
+      writeFileSync(join(folder, i % 500 === 0 ? `directory-${i}/file` : `file-${i}`), "");
+    }
+    rmSync(join(String(dir), "root"), { recursive: true });
+    expect(readdirSync(String(dir))).toEqual([]);
+  });
+
   it("removes a file", () => {
     const path = `${tmpdir()}/${Date.now()}.rm.txt`;
     writeFileSync(path, "File written successfully", "utf8");

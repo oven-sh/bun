@@ -682,6 +682,11 @@ pub mod dir_iterator {
         pub fn next(&mut self) -> Result<Option<IteratorResult<'_>>> {
             self.state.next(self.dir)
         }
+        /// Whether `next()` has an entry without asking the system for more.
+        #[inline]
+        pub fn has_buffered(&self) -> bool {
+            self.state.index < self.state.end_index
+        }
     }
 
     pub fn iterate(dir: Fd) -> WrappedIterator {

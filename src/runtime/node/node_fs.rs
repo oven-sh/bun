@@ -3227,6 +3227,14 @@ pub(crate) mod args {
         pub(crate) recursive: bool,
         pub(crate) retry_delay: c_uint,
     }
+    impl RmDir<'_> {
+        pub(crate) fn retries(&self) -> DeleteRetries {
+            DeleteRetries {
+                max: self.max_retries,
+                delay: self.retry_delay,
+            }
+        }
+    }
     impl RmDir<'static> {
         pub(crate) fn from_js(
             ctx: &JSGlobalObject,
@@ -6986,7 +6994,12 @@ impl NodeFS {
         if args.recursive {
             note_found_on_disk();
             let path = args.path.slice_z(&mut self.sync_error_buf);
-            if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::Directory) {
+            if let Err(err) = zig_delete_tree(
+                &sys::Dir::cwd(),
+                path,
+                sys::FileKind::Directory,
+                args.retries(),
+            ) {
                 let mut errno: E = map_anyerror_to_errno(&err);
                 if cfg!(windows) && errno == E::ENOTDIR {
                     errno = E::ENOENT;
@@ -7022,7 +7035,9 @@ impl NodeFS {
         if args.recursive {
             note_found_on_disk();
             let path = args.path.slice_z(&mut self.sync_error_buf);
-            if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::File) {
+            if let Err(err) =
+                zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::File, args.retries())
+            {
                 if matches!(err, crate::Error::FileNotFound) {
                     if args.force {
                         return Ok(());
@@ -8626,22 +8641,150 @@ impl Drop for CopyDest {
     }
 }
 
+/// `maxRetries` and `retryDelay` of `fs.rm()`.
+#[derive(Clone, Copy)]
+pub(crate) struct DeleteRetries {
+    max: u32,
+    /// In milliseconds, and longer by as much with each retry.
+    delay: c_uint,
+}
+
+/// The attempts to empty one directory.
+#[derive(Default)]
+struct DeleteAttempts {
+    deleted: usize,
+    deleted_before: Option<usize>,
+    retries: u32,
+}
+
+impl DeleteAttempts {
+    /// For a directory that is not empty after its entries were deleted: other programs can create files in it, and a file system can
+    /// keep listing an entry that it does not find. It is worth another attempt as long as each one finds less to delete.
+    fn start_next(&mut self, retries: DeleteRetries) -> crate::Result<()> {
+        let deleted = core::mem::take(&mut self.deleted);
+        if self.deleted_before.is_none_or(|before| deleted < before) {
+            self.deleted_before = Some(deleted);
+            return Ok(());
+        }
+        if self.retries == retries.max {
+            return Err(dt_err(E::ENOTEMPTY));
+        }
+        self.retries += 1;
+        self.deleted_before = None;
+        let delay = u64::from(self.retries) * u64::from(retries.delay);
+        std::thread::sleep(core::time::Duration::from_millis(delay));
+        Ok(())
+    }
+}
+
+/// Gives out the entries of a directory that is emptied while it is listed.
+struct ReadAhead {
+    ends_at_directory: bool,
+    has_more: bool,
+    /// How often the iterator was asked for more than it had.
+    buffers: u32,
+    /// The entries after `DIRECT_BUFFERS`, read before any of them is deleted: a listing has no end while files are created faster than
+    /// deleted. For each one whether it is a directory, the length of its name with the NUL, and the name.
+    entries: Vec<u8>,
+    position: usize,
+}
+
+impl ReadAhead {
+    /// 128 KB of a listing, about 4,000 files. Most directories end before that, and none of their names is kept.
+    const DIRECT_BUFFERS: u32 = 16;
+
+    /// `ends_at_directory` is for a caller that lists everything again after the first directory.
+    const fn new(ends_at_directory: bool) -> Self {
+        Self {
+            ends_at_directory,
+            has_more: true,
+            buffers: 0,
+            entries: Vec::new(),
+            position: 0,
+        }
+    }
+
+    /// The next name, and whether it is listed as a directory.
+    #[inline]
+    fn next<'a>(
+        &'a mut self,
+        iterator: &'a mut DirIterator::WrappedIterator,
+    ) -> crate::Result<Option<(&'a ZStr, bool)>> {
+        if self.position == self.entries.len() && self.has_more {
+            let needs_more = !iterator.has_buffered();
+            if !needs_more || self.buffers < Self::DIRECT_BUFFERS {
+                self.buffers += u32::from(needs_more);
+                return Self::next_of(iterator);
+            }
+            self.read(iterator)?;
+        }
+        let entries = &self.entries[self.position..];
+        let Some((&[is_directory, low, high], name)) = entries.split_first_chunk() else {
+            return Ok(None);
+        };
+        let length = usize::from(u16::from_le_bytes([low, high]));
+        self.position += 3 + length;
+        let name = ZStr::from_slice_with_nul(&name[..length]);
+        Ok(Some((name, is_directory != 0)))
+    }
+
+    fn read(&mut self, iterator: &mut DirIterator::WrappedIterator) -> crate::Result<()> {
+        self.entries.clear();
+        self.position = 0;
+        self.has_more = false;
+        while let Some((name, is_directory)) = Self::next_of(iterator)? {
+            let name = name.as_bytes_with_nul();
+            let [low, high] = (name.len() as u16).to_le_bytes();
+            let header = [u8::from(is_directory), low, high];
+            self.entries.extend_from_slice(&header);
+            self.entries.extend_from_slice(name);
+            if is_directory && self.ends_at_directory {
+                self.has_more = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn next_of(
+        iterator: &mut DirIterator::WrappedIterator,
+    ) -> crate::Result<Option<(&ZStr, bool)>> {
+        match iterator.next() {
+            Ok(Some(entry)) => {
+                let is_directory = entry.kind() == sys::FileKind::Directory;
+                Ok(Some((entry.name.as_zstr(), is_directory)))
+            }
+            Ok(None) => Ok(None),
+            Err(err) if err.get_errno() == E::ENOENT => Ok(None),
+            Err(err) => Err(dt_err(err.get_errno())),
+        }
+    }
+}
+
 struct DeleteTreeStackItem {
     name: ZBox,
     /// Non-owning alias of either `self_` (first item) or the previous stack
-    /// frame's `iter.dir()`. Ownership of the descriptor stays with the
+    /// frame's `dir`. Ownership of the descriptor stays with the
     /// owner; this is just the raw fd for `Dir::borrow` at call sites.
     parent_dir: FD,
-    iter: DirIterator::OwnedIterator,
-    has_missing_entry: bool,
-    /// A file system can keep listing an entry that it does not find.
-    had_missing_entry: bool,
+    iter: DirIterator::WrappedIterator,
+    read_ahead: ReadAhead,
+    dir: sys::Dir,
+    attempts: DeleteAttempts,
+}
+
+impl DeleteTreeStackItem {
+    fn next_entry(&mut self) -> crate::Result<Option<(&ZStr, bool)>> {
+        self.read_ahead.next(&mut self.iter)
+    }
 }
 
 pub(crate) fn zig_delete_tree(
     self_: &sys::Dir,
     sub_path: &ZStr,
     kind_hint: sys::FileKind,
+    retries: DeleteRetries,
 ) -> crate::Result<()> {
     let initial_iterable_dir =
         match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
@@ -8658,24 +8801,17 @@ pub(crate) fn zig_delete_tree(
     stack.push(DeleteTreeStackItem {
         name: sub_path.to_zbox(),
         parent_dir: self_.fd,
-        iter: DirIterator::iterate_owned(initial_iterable_dir),
-        has_missing_entry: false,
-        had_missing_entry: false,
+        iter: DirIterator::iterate(initial_iterable_dir.fd),
+        read_ahead: ReadAhead::new(false),
+        dir: initial_iterable_dir,
+        attempts: DeleteAttempts::default(),
     });
 
     'process_stack: while !stack.is_empty() {
         let top_idx = stack.len() - 1;
-        let top_fd = stack[top_idx].iter.dir();
+        let top_fd = stack[top_idx].dir.fd;
         let has_room = stack.len() < stack.capacity();
-        loop {
-            let entry = match stack[top_idx].iter.next() {
-                Ok(Some(e)) => e,
-                Ok(None) => break,
-                Err(err) if err.get_errno() == E::ENOENT => break,
-                Err(err) => return Err(dt_err(err.get_errno())),
-            };
-            let entry_name = entry.name.as_zstr();
-            let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
+        while let Some((entry_name, mut treat_as_dir)) = stack[top_idx].next_entry()? {
             // Windows refuses to open a directory whose deletion is pending.
             let is_deleted = || {
                 cfg!(windows)
@@ -8693,9 +8829,10 @@ pub(crate) fn zig_delete_tree(
                                 stack.push(DeleteTreeStackItem {
                                     name,
                                     parent_dir: top_fd,
-                                    iter: DirIterator::iterate_owned(iterable_dir),
-                                    has_missing_entry: false,
-                                    had_missing_entry: false,
+                                    iter: DirIterator::iterate(iterable_dir.fd),
+                                    read_ahead: ReadAhead::new(false),
+                                    dir: iterable_dir,
+                                    attempts: DeleteAttempts::default(),
                                 });
                                 continue 'process_stack;
                             }
@@ -8728,7 +8865,8 @@ pub(crate) fn zig_delete_tree(
                         match zig_delete_tree_min_stack_size_with_kind_hint(
                             sys::Dir::borrow(&top_fd),
                             entry_name,
-                            entry.kind(),
+                            sys::FileKind::Directory,
+                            retries,
                         ) {
                             Ok(()) => break 'handle_entry false,
                             Err(crate::Error::FileNotFound) => break 'handle_entry true,
@@ -8773,20 +8911,24 @@ pub(crate) fn zig_delete_tree(
                     }
                 }
             };
-            stack[top_idx].has_missing_entry |= is_missing;
+            stack[top_idx].attempts.deleted += usize::from(!is_missing);
         }
 
         // On Windows, we can't delete until the dir's handle has been closed, so
         // close it before we try to delete.
-        let top = stack.pop().unwrap();
-        drop(top.iter);
+        let mut top = stack.pop().unwrap();
+        drop(top.dir);
 
         let parent_dir = top.parent_dir;
         let name: &ZStr = &top.name;
 
         let mut need_to_retry = false;
         match dt_delete_dir(sys::Dir::borrow(&parent_dir), name) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(parent) = stack.last_mut() {
+                    parent.attempts.deleted += 1;
+                }
+            }
             Err(E::ENOENT) => {}
             Err(E::ENOTEMPTY) => need_to_retry = true,
             // Some OSes report EEXIST instead of ENOTEMPTY for a non-empty
@@ -8813,11 +8955,8 @@ pub(crate) fn zig_delete_tree(
         }
 
         if need_to_retry {
-            if top.has_missing_entry && top.had_missing_entry {
-                return Err(dt_err(E::ENOTEMPTY));
-            }
-            // Since we closed the handle that the previous iterator used, we
-            // need to re-open the dir and re-create the iterator.
+            top.attempts.start_next(retries)?;
+            // Since we closed the handle, we need to re-open the dir and list it again.
             let mut treat_as_dir = true;
             let iterable_dir = 'handle_entry: loop {
                 if treat_as_dir {
@@ -8857,9 +8996,10 @@ pub(crate) fn zig_delete_tree(
             stack.push(DeleteTreeStackItem {
                 name: top.name,
                 parent_dir,
-                iter: DirIterator::iterate_owned(iterable_dir),
-                has_missing_entry: false,
-                had_missing_entry: top.has_missing_entry,
+                iter: DirIterator::iterate(iterable_dir.fd),
+                read_ahead: ReadAhead::new(false),
+                dir: iterable_dir,
+                attempts: top.attempts,
             });
             continue 'process_stack;
         }
@@ -8900,7 +9040,10 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
     self_: &sys::Dir,
     sub_path: &ZStr,
     kind_hint: sys::FileKind,
+    retries: DeleteRetries,
 ) -> crate::Result<()> {
+    // For the directory that the last round did not find empty.
+    let mut attempts = DeleteAttempts::default();
     'start_over: loop {
         let mut dir = match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
             Some(d) => d,
@@ -8916,15 +9059,10 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
         // open it, and close the original directory. Repeat. Then start the entire operation over.
         let result: crate::Result<()> = 'scan_dir: loop {
             let mut dir_it = DirIterator::iterate(dir.fd);
-            'dir_it: loop {
-                let entry = match dir_it.next() {
-                    Ok(Some(e)) => e,
-                    Ok(None) => break 'dir_it,
-                    Err(err) if err.get_errno() == E::ENOENT => break 'dir_it,
-                    Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
-                };
-                let entry_name = entry.name.as_zstr();
-                let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
+            let mut read_ahead = ReadAhead::new(true);
+            'dir_it: while let Some((entry_name, mut treat_as_dir)) =
+                read_ahead.next(&mut dir_it)?
+            {
                 'handle_entry: loop {
                     if treat_as_dir {
                         match dt_open_dir(&dir, entry_name) {
@@ -8946,7 +9084,10 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                         }
                     } else {
                         match dt_delete_file(&dir, entry_name) {
-                            Ok(()) => continue 'dir_it,
+                            Ok(()) => {
+                                attempts.deleted += 1;
+                                continue 'dir_it;
+                            }
                             Err(E::ENOENT) => continue 'dir_it,
                             Err(E::EISDIR) => {
                                 treat_as_dir = true;
@@ -8970,8 +9111,12 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
 
             if let Some(d) = cleanup_dir_parent {
                 match dt_delete_dir(&d, &dir_name) {
-                    Ok(()) | Err(E::ENOENT) | Err(E::ENOTEMPTY) | Err(E::EEXIST) => {
-                        // These two things can happen due to file system race conditions.
+                    Ok(()) | Err(E::ENOENT) => {
+                        attempts = DeleteAttempts::default();
+                        continue 'start_over;
+                    }
+                    Err(E::ENOTEMPTY | E::EEXIST) => {
+                        attempts.start_next(retries)?;
                         continue 'start_over;
                     }
                     Err(e) => {
@@ -8981,7 +9126,10 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
             } else {
                 match dt_delete_dir(self_, sub_path) {
                     Ok(()) | Err(E::ENOENT) => return Ok(()),
-                    Err(E::ENOTEMPTY) | Err(E::EEXIST) => continue 'start_over,
+                    Err(E::ENOTEMPTY | E::EEXIST) => {
+                        attempts.start_next(retries)?;
+                        continue 'start_over;
+                    }
                     Err(e) => return Err(dt_err(e)),
                 }
             }

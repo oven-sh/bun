@@ -3155,8 +3155,7 @@ test.concurrent.each([
   expect({ requests, exitCode }).toEqual({ requests: [], exitCode: 1 });
 });
 
-// A build with assertions refuses an empty `baseUrl`.
-test.concurrent.skipIf(isDebug || isASAN)("an empty baseUrl is the directory of tsconfig.json", async () => {
+test.concurrent("an empty baseUrl is the directory of tsconfig.json", async () => {
   using dir = tempDir("resolve-tsconfig-empty-base-url", {
     "src.js": `export default "sibling";`,
     "src/tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: "", paths: { "@": [""] } } }),

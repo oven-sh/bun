@@ -48,13 +48,13 @@ fn parse_latin1(
         if rest.is_empty() {
             return Ok(());
         }
-        let name = take_part(&mut rest, *b"%+&=", &PLAIN_IN_NAME, |it| {
+        let name = take_part(&mut rest, NAME_STOPS, &PLAIN_IN_NAME, |it| {
             IN_NAME.short_prefix_len(it)
         })?;
         let value = match rest {
             [b'=', after @ ..] => {
                 rest = after;
-                take_part(&mut rest, *b"%+&", &PLAIN_IN_VALUE, |it| {
+                take_part(&mut rest, VALUE_STOPS, &PLAIN_IN_VALUE, |it| {
                     (EncodedSlice::latin1(it).split_once_ascii(b'&'))
                         .map_or(it.len(), |it| it.0.len)
                 })?
@@ -68,6 +68,22 @@ fn parse_latin1(
 static IN_NAME: ByteSet = ByteSet::new(&[0..=b'%', b'\''..=b'<', b'>'..=0xff]);
 static PLAIN_IN_NAME: ByteSet = ByteSet::new(&[0..=b'$', b'\''..=b'*', b','..=b'<', b'>'..=0xff]);
 static PLAIN_IN_VALUE: ByteSet = ByteSet::new(&[0..=b'$', b'\''..=b'*', b','..=0xff]);
+
+const NAME_STOPS: [u8; 4] = stops_of(&PLAIN_IN_NAME);
+const VALUE_STOPS: [u8; 3] = stops_of(&PLAIN_IN_VALUE);
+
+const fn stops_of<const N: usize>(plain: &ByteSet) -> [u8; N] {
+    let (mut stops, mut count, mut byte) = ([0; N], 0, 0usize);
+    while byte <= 0xff {
+        if !plain.contains(byte as u8) {
+            stops[count] = byte as u8;
+            count += 1;
+        }
+        byte += 1;
+    }
+    assert!(count == N);
+    stops
+}
 
 /// So much of a part is read a word at a time, which spares a short one the call of the SIMD kernel.
 const WORD_SCAN_LENGTH: usize = 3 * size_of::<u64>();
@@ -169,6 +185,9 @@ fn serialize_short<'b>(pairs: &Pairs, buffer: &'b mut ShortBuffer) -> Option<&'b
 }
 
 pub fn serialize(pairs: &Pairs) -> Result<WTFString, AllocError> {
+    if pairs.is_empty() {
+        return Ok(WTFString::empty());
+    }
     let mut buffer = [MaybeUninit::uninit(); _];
     let short = serialize_short(pairs, &mut buffer);
     let length = short.map_or_else(|| serialized_length(pairs), <[u8]>::len);

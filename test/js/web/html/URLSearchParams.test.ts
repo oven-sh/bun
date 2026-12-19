@@ -609,8 +609,11 @@ it.each(["a", "#", "\xff", "\u6771", "\u{1f600}"])("serializes about 256 code un
     const value = Array(Math.floor(length / character.length))
       .fill(character)
       .join("");
-    const [params, expected] = [new URLSearchParams([["", value]]), "=" + encodeURIComponent(value)];
-    expect([params.toString(), await new Response(params).text()]).toEqual([expected, expected]);
+    for (const pairs of [[["", value]], [[value, ""]], [...value].map(part => [part, part])]) {
+      const params = new URLSearchParams(pairs);
+      const expected = pairs.map(pair => pair.map(encodeURIComponent).join("=")).join("&");
+      expect([params.toString(), await new Response(params).text()]).toEqual([expected, expected]);
+    }
   }
 });
 

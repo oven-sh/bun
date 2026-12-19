@@ -765,6 +765,10 @@ The renamed symbols are then used during final code generation to produce output
 - Collects the live parts of each run into part ranges. The runtime and the wrapped files go first in the chunk, then the namespace objects: a namespace object exists before any file runs
 - Records the other chunks in the order a walk from the chunk's files reaches their first file with side effects (`reached_chunks_in_order`), which orders the chunk's cross-chunk `import` statements
 
+#### `findEarlyExternalImports.rs`
+
+**Purpose**: Keeps external modules in source order. Wrapped files print first in a chunk, with their external `import` statements. Where that changes the order, the chunk starts with bare imports that restore it.
+
 #### `findImportedCSSFilesInJSOrder.rs`
 
 **Purpose**: Determines CSS file ordering for JavaScript chunks that import CSS.

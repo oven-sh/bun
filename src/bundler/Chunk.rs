@@ -976,6 +976,8 @@ impl EntryPoint {
 pub struct JavaScriptChunk {
     pub(crate) files_in_chunk_order: Box<[IndexInt]>,
     pub parts_in_chunk_in_order: Box<[PartRange]>,
+    /// See `find_early_external_imports`: a file, and the index of an import record of it.
+    pub(crate) early_external_imports: Box<[(IndexInt, u32)]>,
 
     // for code splitting
     /// The other chunks with top-level side effects that the walk ordering

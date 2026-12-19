@@ -390,7 +390,21 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         let target = c.resolver.opts.target;
 
         let js = chunk.content.javascript();
-        let prefix_stmts = bun_ast::StoreSlice::new(&js.cross_chunk_prefix_stmts);
+        let mut imports = js.cross_chunk_prefix_stmts.clone();
+        for &(file, index) in &js.early_external_imports {
+            let import = S::Import {
+                import_record_index: cross_chunk_import_records.len() as u32,
+                namespace_ref: Ref::NONE,
+                ..Default::default()
+            };
+            imports.push(Stmt::allocate(&arena, import, bun_ast::Loc::EMPTY));
+            cross_chunk_import_records.push(ImportRecord {
+                range: bun_ast::Range::NONE,
+                flags: ImportRecordFlags::default(),
+                ..c.graph.ast.items_import_records()[file as usize][index as usize]
+            });
+        }
+        let prefix_stmts = bun_ast::StoreSlice::new(&imports);
         let suffix_stmts = bun_ast::StoreSlice::new(if exports_join_entry_tail {
             &[]
         } else {

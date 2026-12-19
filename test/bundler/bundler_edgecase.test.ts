@@ -4526,6 +4526,71 @@ describe("bundler", () => {
     },
     run: { stdout: "1" },
   });
+  for (const [name, { files, imports, splitting }] of Object.entries<{
+    files: Record<string, string>;
+    imports?: string[];
+    splitting?: boolean;
+  }>({
+    LazyFile: {
+      files: { "/entry.js": `import "env"; import "db"; import("./lazy.js");`, "/lazy.js": `import "db";` },
+      imports: ["env", "db", "env", "db"],
+    },
+    LazyFileOfEarlierImport: {
+      files: {
+        "/entry.js": `import "./routes.js"; import * as env from "env"; globalThis.env = env;`,
+        "/routes.js": `import("./lazy.js");`,
+        "/lazy.js": `export * from "db";`,
+      },
+    },
+    DependencyOfLazyFile: {
+      files: {
+        "/entry.js": `import("./lazy.js");`,
+        "/lazy.js": `import "env"; import "./model.js";`,
+        "/model.js": `import "db";`,
+      },
+    },
+    RequiredFileInSharedChunk: {
+      files: {
+        "/entry.js": `import "./shared.js"; import("./lazy.js");`,
+        "/lazy.js": `import "./shared.js";`,
+        "/shared.js": `import "env"; require("./model.js");`,
+        "/model.js": `import "db";`,
+      },
+      splitting: true,
+    },
+    RequiredFileThatRunsFirst: {
+      files: {
+        "/entry.js": `import "./setup.cjs"; import "db";`,
+        "/setup.cjs": `function load() { require("./env.js"); } load();`,
+        "/env.js": `import "env";`,
+      },
+      imports: ["env", "db"],
+    },
+    Builtin: {
+      files: {
+        "/entry.js": `import "env"; import "db"; import("./lazy.js");`,
+        "/lazy.js": `import { sep } from "node:path"; globalThis.sep = sep;`,
+      },
+      imports: ["node:path", "env", "db"],
+    },
+  })) {
+    itBundled(`edgecase/ExternalImportOrderWith${name}`, {
+      files,
+      external: ["env", "db"],
+      target: "node",
+      splitting,
+      outdir: "/out",
+      runtimeFiles: {
+        "/node_modules/env/index.js": `console.log("env"); export {};`,
+        "/node_modules/db/index.js": `console.log("db"); export {};`,
+      },
+      onAfterBundle(api) {
+        if (!imports) return;
+        expect(Array.from(api.readFile("/out/entry.js").matchAll(/^import.*"(.*)"/gm), it => it[1])).toEqual(imports);
+      },
+      run: { file: "/out/entry.js", stdout: "env\ndb" },
+    });
+  }
   itBundled("edgecase/NonAsciiPathDerivedWrapperName", {
     files: {
       "/entry.ts": /* js */ `

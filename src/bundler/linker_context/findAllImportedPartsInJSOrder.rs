@@ -8,6 +8,7 @@ use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
+use crate::linker_context::find_early_external_imports::find_early_external_imports;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -186,8 +187,12 @@ pub(crate) fn find_imported_parts_in_js_order(
         Vec::new()
     };
 
+    let early_external_imports =
+        find_early_external_imports(this, chunk, &parts_in_chunk_order, &order.entered)?;
+
     match &mut chunk.content {
         chunk::Content::Javascript(js) => {
+            js.early_external_imports = early_external_imports;
             js.files_in_chunk_order = files.into_boxed_slice();
             js.parts_in_chunk_in_order = parts_in_chunk_order.into_boxed_slice();
             js.reached_chunks_in_order = reached_chunks.into_boxed_slice();

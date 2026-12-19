@@ -1584,12 +1584,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
     ) -> Result<bool, Error> {
         let lo = self.lexer.start as u32;
-        let did_skip =
+        let less_than = self.lexer.loc();
+        let has_type_arguments =
             self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)?;
-        if did_skip {
+        if has_type_arguments {
             self.ts_strip_blank_from(lo);
+            self.lexer.record_type_arguments(less_than);
         }
-        Ok(did_skip)
+        Ok(has_type_arguments)
     }
 
     pub(crate) fn try_skip_type_script_arrow_return_type_with_backtracking(

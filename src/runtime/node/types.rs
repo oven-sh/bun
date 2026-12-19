@@ -975,7 +975,10 @@ fn may_mean_another_path() -> bool {
 }
 
 /// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and a file of the executable that the program has written is on the disk.
-fn find_path_meant(path: &[u8], relative_paths: RelativePaths) -> Option<PathLike<'static>> {
+pub(crate) fn find_path_meant(
+    path: &[u8],
+    relative_paths: RelativePaths,
+) -> Option<PathLike<'static>> {
     let joined = match relative_paths {
         RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path)
             .or_else(|| bun_sys::permission::pin(path)),

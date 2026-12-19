@@ -166,6 +166,16 @@ int bsd_sendmmsg(LIBUS_SOCKET_DESCRIPTOR fd, struct udp_sendbuf* sendbuf, int fl
 
     return sendbuf->num;
 #else
+    /* sendto is cheaper: the kernel has no message header or iovec to copy in. */
+    if (sendbuf->num == 1) {
+        const struct msghdr *msg = &sendbuf->msgvec[0].msg_hdr;
+        while (1) {
+            if (sendto(fd, msg->msg_iov->iov_base, msg->msg_iov->iov_len, flags | MSG_NOSIGNAL,
+                       msg->msg_namelen ? (const struct sockaddr *) msg->msg_name : NULL, msg->msg_namelen) >= 0) return 1;
+            if (errno != EINTR) return -1;
+        }
+    }
+
     while (1) {
         int ret = sendmmsg(fd, sendbuf->msgvec, sendbuf->num, flags | MSG_NOSIGNAL);
         if (ret >= 0 || errno != EINTR) return ret;

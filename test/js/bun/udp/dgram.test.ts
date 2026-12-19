@@ -1065,3 +1065,74 @@ test("a worker exiting from its first 'message' of a batch does not crash", asyn
     worker.terminate();
   }
 });
+
+describe.each(["connected", "unconnected"])("send() on a socket that is %s", kind => {
+  async function open() {
+    await using stack = new AsyncDisposableStack();
+    const receiver = stack.use(createSocket("udp4"));
+    const sender = stack.use(createSocket("udp4"));
+    await once(receiver.bind(0, "127.0.0.1"), "listening");
+    await once(sender.bind(0, "127.0.0.1"), "listening");
+    const { port } = receiver.address();
+    if (kind === "connected") {
+      sender.connect(port, "127.0.0.1");
+      await once(sender, "connect");
+    }
+    async function roundTrip(view: NodeJS.ArrayBufferView) {
+      const { promise, resolve, reject } = Promise.withResolvers<number>();
+      const callback = (error: Error | null, sent: number) => (error ? reject(error) : resolve(sent));
+      if (kind === "connected") sender.send(view, callback);
+      else sender.send(view, port, "127.0.0.1", callback);
+      const [sent, [message]] = await Promise.all([promise, once(receiver, "message")]);
+      return { sent, received: [...message] };
+    }
+    return Object.assign(stack.move(), { sender, roundTrip });
+  }
+
+  const { buffer } = Uint8Array.of(0, 1, 2, 3, 4, 5, 6, 7);
+  const views = [new Uint8Array(buffer, 2, 4), new Uint16Array(buffer, 2, 2), new DataView(buffer, 2, 4)];
+
+  test("sends only the bytes of a view", async () => {
+    await using sockets = await open();
+    for (const view of views) expect(await sockets.roundTrip(view)).toEqual({ sent: 4, received: [2, 3, 4, 5] });
+    expect(await sockets.roundTrip(new Uint8Array(0))).toEqual({ sent: 0, received: [] });
+  });
+
+  test("sends a detached buffer as an empty datagram, like Node", async () => {
+    await using sockets = await open();
+    const view = new Uint8Array(8);
+    view.buffer.transfer();
+    expect(await sockets.roundTrip(view)).toEqual({ sent: 0, received: [] });
+  });
+
+  test("a view that waits for the kernel keeps its range", async () => {
+    const { kStateSymbol } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
+    await using sockets = await open();
+    const { handle } = sockets.sender[kStateSymbol];
+    async function queued(view: NodeJS.ArrayBufferView, whileQueued?: () => void) {
+      handle.sendQueue = [];
+      const result = sockets.roundTrip(view);
+      await new Promise(resolve => process.nextTick(resolve));
+      expect(sockets.sender.getSendQueueCount()).toBe(1);
+      whileQueued?.();
+      handle.drain();
+      return result;
+    }
+    for (const view of views) expect(await queued(view)).toEqual({ sent: 4, received: [2, 3, 4, 5] });
+
+    const resizable = new ArrayBuffer(2, { maxByteLength: 8 });
+    const tracking = new Uint8Array(resizable).fill(9);
+    expect(await queued(tracking, () => resizable.resize(8))).toEqual({ sent: 2, received: [9, 9] });
+    resizable.transfer();
+    expect(await queued(tracking)).toEqual({ sent: 0, received: [] });
+  });
+
+  // An unconnected socket throws from the next tick.
+  test.if(kind === "connected")("a detached DataView throws before anything is sent", async () => {
+    await using sockets = await open();
+    const view = new DataView(new ArrayBuffer(8));
+    view.buffer.transfer();
+    expect(() => sockets.sender.send(view)).toThrow(TypeError);
+    expect(await sockets.roundTrip(views[0])).toEqual({ sent: 4, received: [2, 3, 4, 5] });
+  });
+});

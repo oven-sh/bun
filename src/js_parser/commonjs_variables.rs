@@ -2,8 +2,8 @@
 
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
-use bun_ast::symbol::{Kind, follow_symbols};
-use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
+use bun_ast::symbol::{Kind, Use, follow_symbols};
+use bun_ast::{Expr, ExprData, OpCode, Part, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
@@ -100,6 +100,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let symbol = &mut self.symbols[ref_.inner_index() as usize];
             if symbol.kind == Kind::Unbound {
                 symbol.kind = Kind::Hoisted;
+            }
+        }
+    }
+
+    /// An ES module stores `exports.foo` on its namespace object unless a top-level statement declares the export, so
+    /// the parts that name it need that object.
+    pub(crate) fn use_exports_for_undeclared_names(&mut self, parts: &mut [Part]) {
+        for export in self.commonjs_named_exports.values() {
+            if !export.needs_decl {
+                continue;
+            }
+            for part in parts.iter_mut() {
+                let Some(uses) = part.symbol_uses.get(&export.loc_ref.ref_) else {
+                    continue;
+                };
+                let count = uses.count_estimate();
+                (part.symbol_uses)
+                    .get_or_put_value(self.exports_ref, Use::default())
+                    .value_ptr
+                    .merge(Use::unscoped(count));
+                self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate += count;
             }
         }
     }

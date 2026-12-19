@@ -6045,6 +6045,50 @@ describe.concurrent("bundler", () => {
     },
     run: { stdout: "1 2 3 4,5" },
   });
+  // https://github.com/oven-sh/bun/issues/51171
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled(`default/CommonJSExportBehindConditionInESM_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import * as ns from 'only-read-as-member'
+          import * as whole from 'whole'
+          import main, { late, es } from 'named'
+          import { late as throughStar } from './star.js'
+          console.log(typeof ns.Wallet, ns.other, ns.missing)
+          console.log(Object.keys(whole).sort().join(), whole.late)
+          console.log(main, late, es, throughStar)
+        `,
+        "/star.js": `export * from 'named'`,
+        "/node_modules/only-read-as-member/index.js": /* js */ `
+          import { isBrowser } from './env.js'
+          export { other } from './env.js'
+          if (!isBrowser) {
+            exports.Wallet = require('./wallet.js').default
+          }
+        `,
+        "/node_modules/only-read-as-member/env.js": `export const isBrowser = false, other = 1`,
+        "/node_modules/only-read-as-member/wallet.js": `export default class Wallet {}`,
+        "/node_modules/whole/index.js": `export const es = 1; if (es) exports.late = es + 1`,
+        "/node_modules/named/index.js": /* js */ `
+          export default 'main'
+          export const es = 'es'
+          export const unused = 'own'
+          if (es) exports.late = exports.unused + ' late'
+        `,
+      },
+      format,
+      run: { stdout: "function 1 undefined\nes,late 2\nmain own late es own late" },
+    });
+  }
+  itBundled("default/CommonJSExportReadInESMKeepsMissingImportError", {
+    files: {
+      "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
+      "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
+    },
+    bundleErrors: {
+      "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
+    },
+  });
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

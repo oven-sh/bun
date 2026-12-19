@@ -1,0 +1,278 @@
+//! `exports.name = value` in a file with `export` statements. `bun build` takes `exports` for the namespace of such a
+//! file, so the name becomes one of its exports.
+
+use bun_sema::atom::{Atom, Interner, known};
+use bun_sema::bind::{Binding, Bound, CommonJsVariable, Parent};
+use bun_sema::fold::Decisions;
+use bun_sema::hir::{
+    BinOp, Chain, Export, ExportId, ExportSpec, ExprId, ExprKind, File, FileBuilder, Flags,
+    PatKind, ResolutionMode, Span, StmtId, StmtKind, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
+};
+use bun_sema::resolve::TreeChange;
+use bun_sema::session::Arena;
+
+use crate::load::react_compiler::module_items::finish_file;
+
+/// No name in the text of a file begins with it.
+const VARIABLE_PREFIX: &[u8] = b"%exports:";
+
+struct Member {
+    access: ExprId,
+    name: Atom,
+}
+
+/// What a file does with `exports`, `module.exports` and `module`.
+#[derive(Default)]
+struct Uses {
+    /// `exports.name`
+    members: Vec<Member>,
+    /// `typeof exports` and `typeof module`. `bun build` folds them, so what they guard exports nothing.
+    checks: Vec<ExprId>,
+}
+
+fn find_uses(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> Uses {
+    let member_of = |object: ExprId| match bound.parent_of_expr(object) {
+        Parent::Expr(access) => match hir[access].kind {
+            ExprKind::Dot {
+                obj,
+                name,
+                chain: Chain::No,
+                ..
+            } if obj == object => Some(Member { access, name }),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut uses = Uses::default();
+    for &(ident, binding) in bound.ident_bindings() {
+        let object = match binding {
+            Binding::CommonJs(CommonJsVariable::Exports) => Some(ident),
+            Binding::CommonJs(CommonJsVariable::Module) => member_of(ident)
+                .filter(|member| member.name == known::exports)
+                .map(|member| member.access),
+            _ => continue,
+        };
+        if decisions.is_dead_expr(ident) {
+            continue;
+        }
+        uses.members.extend(object.and_then(member_of));
+        if let Parent::Expr(check) = bound.parent_of_expr(ident)
+            && matches!(
+                hir[check].kind,
+                ExprKind::Unary {
+                    op: UnOp::Typeof,
+                    ..
+                }
+            )
+        {
+            uses.checks.push(check);
+        }
+    }
+    uses
+}
+
+/// The names that the file stores to, in the order of the text, without those that it exports already.
+fn find_stored_names(hir: &File<'_>, bound: &Bound<'_>, members: &[Member]) -> Vec<Atom> {
+    let exports = bound.symbol(bound.file_symbol).exports;
+    let is_deleted = |access: ExprId| {
+        matches!(bound.parent_of_expr(access), Parent::Expr(parent)
+            if matches!(hir[parent].kind, ExprKind::Unary { op: UnOp::Delete, .. }))
+    };
+    let mut names: Vec<Atom> = Vec::new();
+    for member in members {
+        if member.name != known::__proto__
+            && !names.contains(&member.name)
+            && bound.get_assignment_target(hir, member.access).is_some()
+            && bound.lookup(exports, member.name).is_none()
+        {
+            names.push(member.name);
+        }
+    }
+    names.retain(|&name| {
+        !(members.iter()).any(|member| member.name == name && is_deleted(member.access))
+    });
+    names
+}
+
+/// `variable = class {}` gives the class a name, and `exports.name = class {}` does not.
+fn keep_function_unnamed(file: &mut FileBuilder, assignment: ExprId) {
+    let ExprKind::Assign { op, target, value } = file[assignment].kind else {
+        return;
+    };
+    if !matches!(file[value].kind, ExprKind::Fn(_) | ExprKind::Class(_)) {
+        return;
+    }
+    let (pos, end) = (file[value].pos, file[value].end);
+    let zero = file.number(0.0);
+    let zero = file.expr(ExprKind::Number(zero), pos, pos);
+    let unnamed = ExprKind::Binary {
+        op: BinOp::Comma,
+        left: zero,
+        right: value,
+    };
+    let value = file.expr(unnamed, pos, end);
+    file[assignment].kind = ExprKind::Assign { op, target, value };
+}
+
+fn declare_variables(file: &mut FileBuilder, variables: &[(Atom, Atom)], at: u32) -> StmtId {
+    let mut declarations = Vec::with_capacity(variables.len());
+    for &(_, variable) in variables {
+        declarations.push(VarDecl {
+            pat: file.pat(PatKind::Ident(variable), at, at),
+            ty: TypeNodeId::NONE,
+            init: ExprId::NONE,
+            kind: VarKind::Var,
+            flags: Flags::empty(),
+            loc: TextRange { pos: at, end: at },
+        });
+    }
+    let declarations = StmtKind::Var(file.add_var_decls(&declarations));
+    file.stmt(declarations, at)
+}
+
+fn export_variables(file: &mut FileBuilder, variables: &[(Atom, Atom)], at: u32) -> StmtId {
+    let export = ExportId(file.exports.len() as u32);
+    let start = file.export_specs.len() as u32;
+    let specs = variables.iter().map(|&(exported, local)| ExportSpec {
+        start: at,
+        local,
+        exported,
+        pos: at,
+        type_only: false,
+        local_pos: at,
+        end: at,
+        export,
+    });
+    file.export_specs.extend(specs);
+    file.exports.push(Export {
+        spec: Atom::NONE,
+        has_module_specifier: false,
+        items: Span::new(start, variables.len() as u32),
+        type_only: false,
+        mode: ResolutionMode::default(),
+        stmt: StmtId::NONE,
+        attributes: ExprId::NONE,
+    });
+    file.stmt(StmtKind::ExportNamed(export), at)
+}
+
+pub(crate) fn export_stored_names<'s>(
+    arena: &'s Arena,
+    atoms: &Interner<'s>,
+    hir: &mut File<'s>,
+    bound: &Bound<'s>,
+    decisions: &Decisions<'s>,
+) -> TreeChange {
+    if !hir.is_js()
+        || hir.has_errors
+        || hir.ran_out_of_stack
+        || !hir.known_evaluations.is_empty()
+        || !bound.runtime.is_computed()
+        || !bound.runtime.eval_scopes().is_empty()
+    {
+        return TreeChange::Unchanged;
+    }
+    let Uses { members, checks } = find_uses(hir, bound, decisions);
+    let names = find_stored_names(hir, bound, &members);
+    if names.is_empty() {
+        return TreeChange::Unchanged;
+    }
+    if !checks.is_empty() {
+        for check in checks {
+            hir[check].kind = ExprKind::String(known::undefined);
+        }
+        return TreeChange::ChangedAndUnfinished;
+    }
+    let variables: Vec<(Atom, Atom)> = names
+        .into_iter()
+        .map(|name| {
+            let variable = [VARIABLE_PREFIX, atoms.bytes(name)].concat();
+            (name, atoms.intern(&variable))
+        })
+        .collect();
+    let mut file = FileBuilder::from_file(hir);
+    for member in members {
+        let Some(&(_, variable)) = variables.iter().find(|it| it.0 == member.name) else {
+            continue;
+        };
+        file[member.access].kind = ExprKind::Ident(variable);
+        if let Parent::Expr(parent) = bound.parent_of_expr(member.access)
+            && matches!(file[parent].kind, ExprKind::Assign { target, .. } if target == member.access)
+        {
+            keep_function_unnamed(&mut file, parent);
+        }
+    }
+    let end = hir.written_text_end();
+    let mut body: Vec<StmtId> = hir.ids(hir.body).collect();
+    body.push(declare_variables(&mut file, &variables, end));
+    body.push(export_variables(&mut file, &variables, end));
+    file.body = file.list(&body);
+    *hir = finish_file(file, arena, atoms);
+    TreeChange::Changed
+}
+
+#[cfg(test)]
+mod tests {
+    use bstr::BStr;
+    use bun_sema::atom::Atom;
+
+    use crate::compile::testing::{default_settings, with_loaded_build, with_loaded_test_run};
+    use crate::load::ProjectId;
+
+    fn list_exports(name: &str, text: &str, is_test_run: bool) -> String {
+        let files = [(name, text)];
+        let list = |files: &bun_sema::program::Files<'_>| {
+            let path = format!("/project/{name}");
+            let file = files.by_path.get(path.as_bytes());
+            let hir = files.hir(file.expect("the file is in the program"));
+            let text_of = |name: Atom| BStr::new(files.atoms.bytes(name)).to_string();
+            let specs = hir.export_specs.iter();
+            let specs =
+                specs.map(|it| format!("{} as {}", text_of(it.local), text_of(it.exported)));
+            specs.collect::<Vec<String>>().join(", ")
+        };
+        match is_test_run {
+            true => with_loaded_test_run(&files, &default_settings(), |_, loaded| {
+                list(loaded.project(ProjectId::Application).loaded.files())
+            }),
+            false => with_loaded_build(&files, &default_settings(), |_, loaded| {
+                list(loaded.project(ProjectId::Application).loaded.files())
+            }),
+        }
+    }
+
+    #[test]
+    fn names_stored_on_exports_are_exported() {
+        let rows = [
+            ("if (a) exports.b = 1;", "%exports:b as b"),
+            (
+                "exports.b = 1; module.exports[\"c\"] = exports.b;",
+                "%exports:b as b, %exports:c as c",
+            ),
+            (
+                "function f() { [exports.b] = [1]; exports.c++; }",
+                "%exports:b as b, %exports:c as c",
+            ),
+            ("exports.default = class {};", "%exports:default as default"),
+            ("console.log(exports.b);", ""),
+            ("exports.a = 2;", ""),
+            ("exports.b = 1; delete exports.b;", ""),
+            ("exports.__proto__ = null;", ""),
+            ("if (typeof exports === 'object') exports.b = 1;", ""),
+            ("{ const exports = {}; exports.b = 1; }", ""),
+            ("exports.b = 1; eval(a);", ""),
+        ];
+        for (text, expected) in rows {
+            let text = format!("export const a = 1; {text}");
+            assert_eq!(list_exports("main.js", &text, false), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn other_files_keep_their_stores() {
+        let text = "export const a = 1; if (a) exports.b = 1;";
+        assert_eq!(list_exports("main.ts", text, false), "");
+        assert_eq!(list_exports("main.test.js", text, true), "");
+        assert_eq!(list_exports("main.js", "if (1) exports.b = 1;", false), "");
+    }
+}

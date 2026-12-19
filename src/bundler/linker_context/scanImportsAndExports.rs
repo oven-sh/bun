@@ -119,6 +119,11 @@ pub(crate) fn scan_imports_and_exports(
                 continue;
             }
 
+            // `exports.name` can read any of the file's own exports.
+            if ast.flags[id].contains(AstFlags::STORES_ON_OWN_NAMESPACE) {
+                dyn_ref_aliases[id].merge_all();
+            }
+
             // Named static imports contribute exactly their aliases to the
             // importee's observable-export set (see below); `* as ns` and
             // `export * from` make everything observable.
@@ -428,6 +433,15 @@ pub(crate) fn scan_imports_and_exports(
         // bundle time.
         {
             let _trace = perf::trace("Bundler.WrapDependencies");
+            for source_index in &reachable {
+                let id = source_index.get() as usize;
+                if id < ast.flags.len()
+                    && ast.flags[id].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
+                    && ast.exports_kind[id] == ExportsKind::Esm
+                {
+                    ast.exports_kind[id] = ExportsKind::EsmWithDynamicFallback;
+                }
+            }
             let mut dependency_wrapper = DependencyWrapper {
                 flags: meta.flags,
                 import_records: ast.import_records,

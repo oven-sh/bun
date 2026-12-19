@@ -350,6 +350,16 @@ const cases: Case[] = [
     `// The header.\n// about b2\n// oxlint-disable\nimport { a } from "./a";\nimport { b1, b2 } from "./b";\n`,
   ],
   [
+    "doesn't take a later import's comment for a line of the license when the first import is merged into it",
+    `// Copyright 2024 Someone\nimport { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// Copyright 2024 Someone\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "keeps a comment about the file below a license at the top when the first import is merged into the import below it",
+    `// Copyright 2024 Someone\nimport { b1 } from "./b";\n// about b2\n// oxlint-disable\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// Copyright 2024 Someone\n// about b2\n// oxlint-disable\nimport { a } from "./a";\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
     "doesn't take a later import's comment for the header when the first import is merged into it",
     `import { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
     `import { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,

@@ -695,14 +695,18 @@ impl<'a> ImportRun<'a> {
         // `sortImports` from bunfig.toml so does the rest of the file's header. They're printed before the run starts.
         let mut comments = f.comments().of_node(statement.as_ast_nodes()).leading;
         if is_first_of_file {
-            let about_the_file = || end_about_the_file(comments.iter(), f.file(), &self.how);
+            let about_the_file = |from: u32| {
+                let comments = comments.iter().skip_while(|it| it.span().start < from);
+                end_about_the_file(comments, f.file(), &self.how)
+            };
             let end = match self.how.keeps_comments_above_first_import() {
                 true => match f.options().header_end {
-                    // What's above this import isn't the file's header beyond there, so its text counts.
-                    Some(end) => end.max(about_the_file()),
+                    // What's above this import isn't the file's header beyond there, so its text counts. It's another
+                    // import's, so a license in the header doesn't go on in it.
+                    Some(end) => end.max(about_the_file(end)),
                     None => end_of_header(f.file()),
                 },
-                false => about_the_file(),
+                false => about_the_file(0),
             };
             let count = comments
                 .iter()

@@ -1364,6 +1364,57 @@ export function CalledAfterTheDeclaration() {
   return <div>{stamp()}</div>;
 }
 `,
+  // The function is one of two. In `OneOfTwoFirst`, `slow` is called during render and isn't reported: the walk came to
+  // `stamp` from `quick` before it came to it from `call`, and doesn't go on from there twice.
+  "one-of-two-functions.jsx": `const ITEMS = [{ id: "a" }];
+
+export function OtherFunctionFirst({ fast }) {
+  const quick = item => item.id + Math.random();
+  const slow = item => item.id + Date.now();
+  const stamp = fast ? quick : slow;
+  const hold = item => () => stamp(item);
+  const call = item => [quick(item), stamp(item)];
+  return <div>{ITEMS.map(item => [call(item), hold(item)])}</div>;
+}
+
+export function OneOfTwoFirst({ fast }) {
+  const quick = item => item.id + Math.random();
+  const slow = item => item.id + Date.now();
+  const stamp = fast ? quick : slow;
+  const hold = item => () => stamp(item);
+  const call = item => [stamp(item), quick(item)];
+  return <div>{ITEMS.map(item => [call(item), hold(item)])}</div>;
+}
+`,
+  // A call that is never reached still counts as a call by name, so both handlers are reported.
+  "dead-code.jsx": `const ITEMS = [{ id: "a" }];
+
+export function CallAfterReturn({ onPick }) {
+  const pick = item => onPick(item.id, Date.now());
+  return (
+    <div>
+      {ITEMS.map(item => {
+        return <button key={item.id} onClick={() => pick(item)} />;
+        pick(item);
+      })}
+    </div>
+  );
+}
+
+export function CallInDeadBranch({ onPick }) {
+  const pick = item => onPick(item.id, Date.now());
+  return (
+    <div>
+      {ITEMS.map(item => {
+        if (false) {
+          pick(item);
+        }
+        return <button key={item.id} onClick={() => pick(item)} />;
+      })}
+    </div>
+  );
+}
+`,
   // `react/globals` and `react/immutability` report through the same path.
   "other-rules.jsx": `const ITEMS = [{ id: "a" }, { id: "b" }];
 let picked = null;

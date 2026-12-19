@@ -228,7 +228,7 @@ const total = (files: Record<string, unknown[]>) => Object.values(files).reduce(
 
 if (compare === undefined) {
   const expected: Partial<Expected> = {
-    ...(flags.has("oxlint") && flags.has("modules") && flags.has("cases") ? {} : before()),
+    ...(flags.has("oxlint") && flags.has("later") && flags.has("modules") && flags.has("cases") ? {} : before()),
   };
   Object.assign(expected, { cases, fixtures });
   if (flags.has("oxlint")) {

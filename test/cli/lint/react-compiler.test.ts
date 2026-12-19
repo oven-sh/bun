@@ -447,11 +447,14 @@ describe.concurrent(
           "48:23 react(purity)",
           "56:35 react(purity)",
         ],
+        "dead-code.jsx": ["4:40 react(purity)", "16:40 react(purity)"],
         // `OrNothing` and `InARef`.
         "kinds-of-handlers.jsx": ["74:40 react(purity)", "86:53 react(purity)"],
         "later-declaration.jsx": ["9:12 react(purity)", "28:45 react(purity)", "35:29 react(purity)"],
         // `OptionalCall`. The ten others are calls during render that oxlint doesn't find either.
         "not-called-by-name.jsx": ["113:35 react(purity)"],
+        // `slow` in `OneOfTwoFirst`, at 14:34, is a call during render that oxlint doesn't find either.
+        "one-of-two-functions.jsx": ["4:35 react(purity)", "5:34 react(purity)", "13:35 react(purity)"],
         "order-of-walks.jsx": [
           "4:35 react(purity)",
           "11:35 react(purity)",

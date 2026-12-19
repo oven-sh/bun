@@ -526,8 +526,8 @@ pub(crate) struct Values {
     open_parens: Vec<OpenParen>,
     groups: Vec<ValueId>,
     group: Vec<ValueId>,
-    /// Whose rules say whether a `+` or a `-` is part of the word after it.
-    flavor: Flavor,
+    /// The language, if oxfmt's rules say whether a `+` or a `-` is part of the word after it.
+    signs_of_oxfmt: Option<Syntax>,
 }
 
 /// Returns the length of the `/^[+-]?((\d+(\.\d*)?)|(\.\d+))([eE][+-]?\d+)?/` match.
@@ -570,33 +570,31 @@ struct ValuesParser<'t> {
     position: usize,
     current: ValueId,
     spaces: bool,
-    syntax: Syntax,
     /// The last line passed to `line_column_to_index`, and its start offset.
     line: (u32, usize),
 }
 
-/// Which token the position of a word of several tokens comes from.
-#[derive(Copy, Clone)]
-enum Positions {
-    /// The last one, as if the word started there: what postcss-value-parser does, and Prettier relies on it.
-    OfLastToken,
-    /// The first one.
-    Exact,
+/// What oxfmt's tokenizer makes of a sign and the word that touches it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Signed {
+    Number,
+    /// Or the name of a function.
+    Identifier,
 }
 
-/// True if oxfmt reads `sign` and the `word` that touches it as one value when whitespace comes before the sign:
-/// `a -1px`, `a -b`, `a -f()`. Its tokenizer makes a number or an identifier of them. Anything else is an operator and
-/// an operand: in SCSS, `a +1` is an addition and `a -$b` a subtraction.
-fn is_signed_value_in_oxfmt(syntax: Syntax, sign: u8, word: &[u8]) -> bool {
+/// How oxfmt reads `sign` and the `word` that touches it when whitespace comes before the sign. One value: `a -1px`,
+/// `a -b`, `a -f()`. Or `None`, an operator and an operand: in SCSS, `a +1` is an addition and `a -$b` a subtraction.
+fn signed_value_in_oxfmt(syntax: Syntax, sign: u8, word: &[u8]) -> Option<Signed> {
     let is_number = matches!(word, [b'0'..=b'9', ..] | [b'.', b'0'..=b'9', ..]);
     let starts_identifier =
         |byte: &u8| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'\\') || !byte.is_ascii();
     match (sign, syntax) {
-        (b'+', Syntax::Scss) => false,
-        (b'+', _) => is_number,
+        (b'+', Syntax::Scss) => None,
+        _ if is_number => Some(Signed::Number),
+        (b'+', _) => None,
         // A property reference.
-        (_, Syntax::Less) if word.starts_with(b"$") => true,
-        _ => is_number || word.first().is_some_and(starts_identifier),
+        (_, Syntax::Less) if word.starts_with(b"$") => Some(Signed::Identifier),
+        _ => (word.first().is_some_and(starts_identifier)).then_some(Signed::Identifier),
     }
 }
 
@@ -739,7 +737,7 @@ impl ValuesParser<'_> {
                     self.position += 1;
                 }
                 TokenKind::UnicodeRange => self.simple(ValueKind::UnicodeRange, token),
-                _ => self.split_word(Positions::OfLastToken),
+                _ => self.split_word(),
             }
         }
         Ok(())
@@ -771,16 +769,25 @@ impl ValuesParser<'_> {
                 Some(last) => self.values.nodes[last as usize].kind == ValueKind::Operator,
             };
             if is_sign && self.token(self.position + 1).ok_or(ParseError)?.kind == TokenKind::Word {
-                self.split_word(Positions::OfLastToken);
+                self.split_word();
                 return Ok(());
             }
             if self.spaces
-                && self.values.flavor == Flavor::Oxfmt
+                && let Some(syntax) = self.values.signs_of_oxfmt
                 && let Some(word) = self.token(self.position + 1)
                 && word.kind == TokenKind::Word
-                && is_signed_value_in_oxfmt(self.syntax, sign, self.text_of(word))
+                && let Some(signed) = signed_value_in_oxfmt(syntax, sign, self.text_of(word))
             {
-                self.split_word(Positions::Exact);
+                // A word of several tokens is where its last token is, and `fix_value_word_loc` moves one that starts
+                // with `-` back. A number and the name of a function stay there, so they become one token.
+                let is_function_name = (self.token(self.position + 2))
+                    .is_some_and(|after| after.kind == TokenKind::OpenParen);
+                if signed == Signed::Number || is_function_name {
+                    self.position += 1;
+                    let word = &mut self.values.tokens[self.position];
+                    (word.pos, word.line, word.column) = (token.pos, token.line, token.column);
+                }
+                self.split_word();
                 return Ok(());
             }
         }
@@ -839,7 +846,7 @@ impl ValuesParser<'_> {
         Ok(())
     }
 
-    fn split_word(&mut self, positions: Positions) {
+    fn split_word(&mut self) {
         let Some(first) = self.token(self.position) else {
             return;
         };
@@ -858,6 +865,7 @@ impl ValuesParser<'_> {
                 self.position += 1;
             }
         }
+        // The positions come from the last token, as if the word started there.
         let Some(current) = self.token(self.position) else {
             return;
         };
@@ -866,11 +874,6 @@ impl ValuesParser<'_> {
             .is_some_and(|next| next.kind == TokenKind::OpenParen);
         let word_len = current.end as usize - word_start;
         let is_number = number_prefix_len(self.text_of(current)).is_some();
-        // `fix_value_word_loc` moves a word that starts with `-` to where it is.
-        let origin = match positions {
-            Positions::Exact if is_number || next_is_paren => first,
-            Positions::Exact | Positions::OfLastToken => current,
-        };
 
         // Split before every `@`, except one at the start.
         let mut ind = 0;
@@ -880,11 +883,11 @@ impl ValuesParser<'_> {
             let value = &word[ind..index];
             let (start, end) = (word_start + ind, word_start + index);
             let loc = Source {
-                index: origin.pos + ind as u32,
-                start_line: origin.line,
+                index: current.pos + ind as u32,
+                start_line: current.line,
                 end: (
                     current.end_line,
-                    (origin.column + index as u32).saturating_sub(1),
+                    (current.column + index as u32).saturating_sub(1),
                 ),
             };
             if value.starts_with(b"@") {
@@ -1278,9 +1281,9 @@ fn fix_value_word_loc(value: &[u8], index: u32) -> u32 {
 }
 
 impl Values {
-    pub(crate) fn new(flavor: Flavor) -> Self {
+    pub(crate) fn new(flavor: Flavor, syntax: Syntax) -> Self {
         Values {
-            flavor,
+            signs_of_oxfmt: (flavor == Flavor::Oxfmt).then_some(syntax),
             ..Default::default()
         }
     }
@@ -1410,7 +1413,6 @@ impl Values {
                 position: 0,
                 current: container,
                 spaces: false,
-                syntax,
                 line: (1, 0),
             }
             .parse()

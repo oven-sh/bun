@@ -41,10 +41,10 @@ pub(crate) struct Parsed {
 }
 
 impl Parsed {
-    pub(crate) fn new(flavor: Flavor) -> Self {
+    pub(crate) fn new(flavor: Flavor, syntax: Syntax) -> Self {
         Parsed {
             selectors: Selectors::default(),
-            values: Values::new(flavor),
+            values: Values::new(flavor, syntax),
         }
     }
 }
@@ -643,7 +643,7 @@ impl<'a> Context<'a> {
                 }
                 (_, 0) => text_len,
                 (Kind::Root, last) => self.end_of(tree, last, parsed),
-                (_, last) => self.end_of(tree, last, &mut Parsed::new(self.flavor)),
+                (_, last) => self.end_of(tree, last, &mut Parsed::new(self.flavor, self.syntax)),
             },
         }
         .min(text_len);

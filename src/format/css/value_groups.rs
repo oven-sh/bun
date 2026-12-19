@@ -238,7 +238,7 @@ impl<'a> Printer<'a, '_> {
 
     /// True if oxfmt reads `sign`, which has whitespace before it and none after it, as part of the value that
     /// `operand` starts, and not as an operator. Where that value is a word, the parser has made one node of the two
-    /// (`is_signed_value_in_oxfmt`). This is about the rest: in Less `-@a` and `-(1)`, in SCSS `-#{$a}`, and in CSS
+    /// (`signed_value_in_oxfmt`). This is about the rest: in Less `-@a` and `-(1)`, in SCSS `-#{$a}`, and in CSS
     /// whatever isn't CSS.
     fn is_sign_of_value_in_oxfmt(&self, sign: ValueRef<'_>, operand: ValueRef<'_>) -> bool {
         self.flavor == Flavor::Oxfmt

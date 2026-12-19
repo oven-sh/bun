@@ -200,6 +200,14 @@ export const lstatSyncUnchecked = b.fn({
 /** For paths that `realpath` has returned: the calls that `node:wasi` makes follow no symbolic link that has appeared since. Windows follows it. */
 export const realPathBinding = b.value({ returns: NodeJSFS, capability: "js" });
 
+/** For a path under which the system finds no file: the bytes that the executable holds, or the path on disk that the program means. */
+export const findEmbeddedFile = b.fn({
+  args: { path: b.string.utf8 },
+  returns: b.any.returning("Buffer", "string", "undefined"),
+  capability: "js",
+  throws: true,
+});
+
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
 

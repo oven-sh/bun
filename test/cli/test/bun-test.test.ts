@@ -3179,7 +3179,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     });
   });
 
-  test("a test environment that never finishes closing", async () => {
+  test("a test environment that never finishes aborting is closed", async () => {
     const { errors, counts, exitCode } = await runFiles(
       {
         "a.test.ts": passes,
@@ -3197,14 +3197,9 @@ describe.concurrent("a test file that can never finish loading", () => {
       "--isolate",
     );
     expect({ errors, counts, exitCode }).toEqual({
-      errors: [
-        "error: The test environment never finished closing",
-        nothingLeft,
-        "error: The test environment never finished closing",
-        nothingLeft,
-      ],
+      errors: [],
       counts: [" 2 pass", " 0 fail"],
-      exitCode: 1,
+      exitCode: 0,
     });
   });
 

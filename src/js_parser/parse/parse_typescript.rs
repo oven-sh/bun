@@ -196,12 +196,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 _ => {
                     // "@x<y>" / "@x.y<z>"
-                    if Self::IS_TYPESCRIPT_ENABLED {
-                        let type_args_lo = p.lexer.start as u32;
-                        if p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()? {
-                            p.ts_strip_blank_from(type_args_lo);
-                            continue;
-                        }
+                    let type_args_lo = p.lexer.start as u32;
+                    let less_than = p.lexer.loc();
+                    if Self::IS_TYPESCRIPT_ENABLED
+                        && p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?
+                    {
+                        p.ts_strip_blank_from(type_args_lo);
+                        p.lexer.record_type_arguments(less_than);
+                        continue;
                     }
                     break;
                 }

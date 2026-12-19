@@ -29,10 +29,10 @@ const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
 const {
   kOutHeaders,
-  kFlushError,
   kNeedDrain,
   kProxyConfig,
   checkShouldUseProxy,
+  kError,
   kPerRequestCheckServerIdentity,
 } = require("internal/http");
 const {
@@ -81,7 +81,6 @@ function onCreateConnection(this: any, err, socket) {
 
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
-const kError = Symbol("kError");
 const kPath = Symbol("kPath");
 const kAuthority = Symbol("kAuthority");
 const kProxyRewrittenToAbsolute = Symbol("kProxyRewrittenToAbsolute");
@@ -1057,9 +1056,9 @@ function parserOnIncomingClient(res, shouldKeepAlive) {
 
 // client
 function responseKeepAlive(req) {
-  // After a failed write the socket still needs its 'error' listener.
-  if (req[kFlushError]) return;
   const socket = req.socket;
+  // Its listeners still have to report the error and close the request.
+  if (socket.errored) return;
 
   $debug("AGENT socket keep-alive");
   if (req.timeoutCb) {

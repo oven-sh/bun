@@ -175,7 +175,6 @@ pub struct LexerSnapshot<'a> {
     pub(crate) fn_or_arrow_start_loc: Loc,
     pub(crate) regex_flags_start: Option<u16>,
     pub(crate) string_literal_raw: StringLiteralRaw<'a>,
-    pub(crate) string_literal_start: usize,
     pub(crate) track_comments: bool,
     pub(crate) track_react_suppressions: bool,
     // Vec buffer lengths — restore() truncates back to these.
@@ -243,10 +242,11 @@ pub struct Lexer<'a, 'log> {
     pub(crate) regex_flags_start: Option<u16>,
     pub(crate) arena: &'a Arena,
     pub(crate) string_literal_raw: StringLiteralRaw<'a>,
-    pub(crate) string_literal_start: usize,
     pub(crate) temp_buffer_u16: Vec<u16>,
     pub(crate) track_comments: bool,
     pub(crate) track_react_suppressions: bool,
+    /// See `restart_with_literals`.
+    track_literals: bool,
     /// `@name`, an intrinsic in the source of one of JavaScriptCore's builtins, is a name like any other.
     pub(crate) jsc_builtin_syntax: bool,
     pub(crate) all_comments: Vec<Range>,
@@ -341,7 +341,6 @@ impl<'a, 'log> Lexer<'a, 'log> {
             fn_or_arrow_start_loc: self.fn_or_arrow_start_loc,
             regex_flags_start: self.regex_flags_start,
             string_literal_raw: self.string_literal_raw,
-            string_literal_start: self.string_literal_start,
             track_comments: self.track_comments,
             track_react_suppressions: self.track_react_suppressions,
             all_comments_len: self.all_comments.len(),
@@ -380,7 +379,6 @@ impl<'a, 'log> Lexer<'a, 'log> {
         self.fn_or_arrow_start_loc = original.fn_or_arrow_start_loc;
         self.regex_flags_start = original.regex_flags_start;
         self.string_literal_raw = original.string_literal_raw;
-        self.string_literal_start = original.string_literal_start;
         self.track_comments = original.track_comments;
         self.track_react_suppressions = original.track_react_suppressions;
 
@@ -678,7 +676,8 @@ impl<'a, 'log> Lexer<'a, 'log> {
         contents: &[u8],
     ) -> Result<InnerStringLiteral, Error> {
         let mut suffix_len: u8 = if QUOTE == 0 { 0 } else { 1 };
-        let mut needs_decode = false;
+        // A string that is recorded takes the less common way in `parse_string_literal`.
+        let mut needs_decode = self.track_literals;
         'string_literal: loop {
             match self.code_point {
                 0x5C => {
@@ -817,20 +816,74 @@ impl<'a, 'log> Lexer<'a, 'log> {
             self.start + 1
         };
         let suffix_len = string_literal_details.suffix_len() as usize;
-        let end_pos = if self.end >= suffix_len {
-            self.end - suffix_len
-        } else {
-            self.end
-        };
-        let slice_end = contents.len().min(base.max(end_pos));
-        let raw = &contents[base..slice_end];
+        let raw = contents
+            .get(base..self.end.wrapping_sub(suffix_len))
+            .unwrap_or_default();
         self.string_literal_raw = if string_literal_details.needs_decode() {
+            if self.track_literals {
+                self.record_literal();
+            }
             StringLiteralRaw::NeedsDecode(raw)
         } else {
             StringLiteralRaw::Ascii(raw)
         };
-        self.string_literal_start = self.start;
         Ok(())
+    }
+
+    /// Adds the current token to `all_comments`.
+    #[cold]
+    #[inline(never)]
+    fn record_literal(&mut self) {
+        self.all_comments.push(self.range());
+    }
+
+    /// With `restart_with_literals`: records that type arguments of an expression begin at the `<` at `less_than`. What
+    /// stands between them is recorded already.
+    #[inline]
+    pub(crate) fn record_type_arguments(&mut self, less_than: Loc) {
+        if self.track_literals {
+            self.insert_record(less_than, 1);
+        }
+    }
+
+    /// With `restart_with_literals`: records that the type behind an `as` or `satisfies` ends in front of the current
+    /// token.
+    #[inline]
+    pub(crate) fn record_end_of_type(&mut self) {
+        if self.track_literals {
+            self.insert_record(self.loc(), 0);
+        }
+    }
+
+    /// With `restart_with_literals`: records that the `await` or `yield` at `loc` is an operator and not a name.
+    #[inline]
+    pub(crate) fn record_operator(&mut self, loc: Loc) {
+        if self.track_literals {
+            self.insert_record(loc, b"await".len() as i32);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_record(&mut self, loc: Loc, len: i32) {
+        let before = self
+            .all_comments
+            .partition_point(|it| (it.loc.start, it.len) < (loc.start, len));
+        self.all_comments.insert(before, Range { loc, len });
+    }
+
+    /// Reads the first token again. From now on `all_comments` also gets each string, template piece, regular
+    /// expression and JSX text, and the comments that begin with `<!--` or `-->` or stand in a JSX tag. See also
+    /// `record_type_arguments`, `record_end_of_type` and `record_operator`.
+    #[cold]
+    pub(crate) fn restart_with_literals(&mut self) -> Result<(), Error> {
+        self.track_comments = true;
+        self.track_literals = true;
+        self.all_comments.clear();
+        self.comments_to_preserve_before.clear();
+        (self.current, self.start, self.end) = (0, 0, 0);
+        self.step();
+        self.next()
     }
 
     fn remaining(&self) -> &[u8] {
@@ -2012,6 +2065,9 @@ impl<'a, 'log> Lexer<'a, 'log> {
             }
             self.step();
         }
+        if self.track_literals {
+            self.record_literal();
+        }
     }
 
     /// This scans a "// comment" in a single pass over the input.
@@ -2196,9 +2252,9 @@ impl<'a, 'log> Lexer<'a, 'log> {
             regex_flags_start: None,
             arena,
             string_literal_raw: StringLiteralRaw::Ascii(b""),
-            string_literal_start: 0,
             temp_buffer_u16: Vec::new(),
             track_comments: false,
+            track_literals: false,
             track_react_suppressions: false,
             jsc_builtin_syntax: false,
             all_comments: Vec::new(),
@@ -2223,12 +2279,13 @@ impl<'a, 'log> Lexer<'a, 'log> {
                 debug_assert!(self.temp_buffer_u16.is_empty());
                 let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
                 tmp.reserve(raw.len());
-                // `raw` starts one byte after the opening
-                // quote/backtick (see `base` in `parse_string_literal`); pass the
-                // content-start offset so `start + iter.i` inside the decoder
-                // lines up with absolute positions in the source.
-                let res =
-                    self.decode_escape_sequences(self.string_literal_start + 1, raw, &mut tmp);
+                // `raw` is a part of the source. Pass its offset, so that `start + iter.i` inside the decoder lines up
+                // with absolute positions in the source.
+                let start = raw
+                    .as_ptr()
+                    .addr()
+                    .wrapping_sub(self.contents.as_ptr().addr());
+                let res = self.decode_escape_sequences(start, raw, &mut tmp);
                 if let Err(e) = res {
                     tmp.clear();
                     self.temp_buffer_u16 = tmp;
@@ -2328,6 +2385,9 @@ impl<'a, 'log> Lexer<'a, 'log> {
                             }
                         }
                     }
+                    if self.track_literals {
+                        self.record_literal();
+                    }
                     return Ok(());
                 }
                 0x5B => {
@@ -2415,6 +2475,9 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                     _ => {}
                                 }
                             }
+                            if self.track_literals {
+                                self.record_literal();
+                            }
                             continue;
                         }
                         0x2A => {
@@ -2445,6 +2508,9 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                         self.step();
                                     }
                                 }
+                            }
+                            if self.track_literals {
+                                self.record_literal();
                             }
                             continue;
                         }
@@ -2562,6 +2628,9 @@ impl<'a, 'log> Lexer<'a, 'log> {
         } else {
             self.string_literal_raw = StringLiteralRaw::Ascii(raw_content_slice);
         }
+        if self.track_literals {
+            self.record_literal();
+        }
         Ok(())
     }
 
@@ -2628,6 +2697,9 @@ impl<'a, 'log> Lexer<'a, 'log> {
                     self.temp_buffer_u16 = tmp;
                 } else {
                     self.string_literal_raw = StringLiteralRaw::Ascii(raw_content_slice);
+                }
+                if self.track_literals && !self.is_empty_jsx_text() {
+                    self.record_literal();
                 }
             }
         }

@@ -204,13 +204,4 @@ impl<'a> PathOrFileDescriptor<'a> {
             Self::Fd(_) => unreachable!("PathOrFileDescriptor::path() on Fd variant"),
         }
     }
-
-    /// Unwrap the `Fd` arm. Panics on `Path`.
-    #[inline]
-    pub fn fd(&self) -> bun_sys::Fd {
-        match self {
-            Self::Fd(fd) => *fd,
-            Self::Path(_) => unreachable!("PathOrFileDescriptor::fd() on Path variant"),
-        }
-    }
 }

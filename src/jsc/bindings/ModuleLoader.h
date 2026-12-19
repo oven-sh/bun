@@ -146,6 +146,9 @@ JSValue fetchCommonJSModuleNonBuiltin(
     JSC::ThrowScope& scope,
     const CodeString* pluginContents = nullptr);
 
+// Empty or undefined if the builtin has not been loaded.
+JSC::JSValue loadedBuiltinModule(Zig::GlobalObject*, const BunString& specifier);
+
 JSValue resolveAndFetchBuiltinModule(
     Zig::GlobalObject* globalObject,
     const BunString* specifier);

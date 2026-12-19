@@ -14,24 +14,6 @@ describe("fake node cli", () => {
     expect(fakeNodeRun(temp, join(String(temp), "index.ts")).stdout).toBe(Bun.version);
   });
   test.each([
-    ["the entry point", "index.ts"],
-    ["require()", "require.cjs"],
-    ["import()", "import.mjs"],
-    ["a worker", "worker.cjs"],
-  ])("folds the arguments of a macro in %s", (_, entry) => {
-    using temp = tempDir("fake-node", {
-      "macro.ts": `export const list = (...args) => args;`,
-      "index.ts": `import { list } from "./macro.ts" with { type: "macro" };
-        const length = "abcd".length;
-        console.log(JSON.stringify(list("abc".length, [1, 2][0], ({ a: 2 }).a, [...[5]], "ab"?.length, length)));`,
-      "require.cjs": `require("./index.ts");`,
-      "import.mjs": `await import("./index.ts");`,
-      "worker.cjs": `new (require("worker_threads").Worker)("./index.ts");`,
-    });
-    // A debug build logs each call of a macro.
-    expect(fakeNodeRun(temp, entry).stdout.split("\n").at(-1)).toBe("[3,1,2,[5],2,4]");
-  });
-  test.each([
     [["--experimental-default-type", "module"]],
     [["--experimental-default-type=nope"]],
     [["--experimental-wasm-nope"]],

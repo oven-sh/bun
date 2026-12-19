@@ -211,8 +211,6 @@ pub mod Runtime {
 
         /// Also on for `bun run`, so by itself it must leave code recognizable.
         pub minify_syntax: bool,
-        /// Importing a macro turns `minify_syntax` on, which folds arguments such as `"abc".length`.
-        pub macros_minify_syntax: bool,
         /// Rewrites branches, loops and calls. Opt-in, because some libraries read `fn.toString()`. Needs `minify_syntax`.
         pub minify_restructure: bool,
         /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
@@ -315,7 +313,6 @@ pub mod Runtime {
                 no_macros: false,
                 commonjs_named_exports: true,
                 minify_syntax: false,
-                macros_minify_syntax: false,
                 minify_restructure: false,
                 is_library: false,
                 minify_identifiers: false,

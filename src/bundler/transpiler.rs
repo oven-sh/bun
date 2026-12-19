@@ -1360,10 +1360,6 @@ impl<'a> Transpiler<'a> {
                     self.options.vitest_globals || self.options.test_file_imports_vitest;
                 opts.features.own_test_globals = self.options.own_test_globals;
                 opts.features.minify_syntax = self.options.minify_syntax;
-                opts.features.macros_minify_syntax = this_parse.allow_commonjs
-                    && self.options.inlining
-                    && !self.options.debugger
-                    && bun_core::node_module_flags::pretends_to_be_node();
                 opts.features.minify_restructure =
                     self.options.minify_restructure && self.options.dead_code_elimination;
                 opts.features.minify_identifiers = self.options.minify_identifiers;

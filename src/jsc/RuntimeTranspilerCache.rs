@@ -112,8 +112,7 @@ bun_core::declare_scope!(cache, visible);
 /// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
 /// Version 72: An entry has the place of the URL of the source's `sourceMappingURL` comment. As `node`, "ffi" is printed as it is written.
 /// Version 73: As `node`, a file with `const require` or the like is an ES module.
-/// Version 74: As `node`, the syntax of a file that imports a macro is minified.
-const EXPECTED_VERSION: u32 = 74;
+const EXPECTED_VERSION: u32 = 73;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

@@ -82,12 +82,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .map(|stmt| match stmt.data {
                     // "if (typeof module === 'undefined') var module = {}"
                     StmtData::SIf(s) => {
-                        let dead = match self.result_of_module_check(s.test) {
-                            Some(false) => Some(s.yes),
-                            Some(true) if is_lenient => s.no,
-                            _ => None,
-                        };
-                        dead.map_or(0, |dead| match dead.data {
+                        let no = s.no.filter(|_| is_lenient);
+                        let dead = self.choose_by_module(s.test, no, Some(s.yes));
+                        dead.flatten().map_or(0, |dead| match dead.data {
                             StmtData::SBlock(block) => {
                                 block.stmts.iter().map(|it| count(it, &|_| true)).sum()
                             }
@@ -153,16 +150,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     e.left
                 }
-                ExprData::EBinary(e)
-                    if is_lenient
-                        && e.op == OpCode::BinLogicalAnd
-                        && self.result_of_module_check(e.left) == Some(true) =>
-                {
-                    e.right
+                ExprData::EBinary(e) if is_lenient && e.op == OpCode::BinLogicalAnd => {
+                    match self.choose_by_module(e.left, e.right, e.left) {
+                        Some(value) => value,
+                        None => return false,
+                    }
                 }
-                ExprData::EIf(e) => match self.result_of_module_check(e.test) {
-                    Some(true) => e.yes,
-                    Some(false) => e.no,
+                ExprData::EIf(e) => match self.choose_by_module(e.test, e.yes, e.no) {
+                    Some(value) => value,
                     None => return false,
                 },
                 _ => return self.is_named_module(expr),
@@ -173,26 +168,36 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Of "module", "!module" or "typeof module === 'undefined'", in the CommonJS wrapper.
-    fn result_of_module_check(&self, test: Expr) -> Option<bool> {
-        let is_object = |type_of, name: Expr| {
-            bun_ast::simplify::operand_of(type_of, OpCode::UnTypeof)
-                .filter(|&it| self.is_named_module(it))?;
-            Some(name.data.e_string()?.eql_comptime(b"object"))
+    /// `yes` or `no`, if `test` is "module", "!module" or "typeof module === 'object'", in the CommonJS wrapper.
+    fn choose_by_module<T>(&self, test: Expr, yes: T, no: T) -> Option<T> {
+        let is_type = |it| {
+            bun_ast::simplify::operand_of(it, OpCode::UnTypeof)
+                .is_some_and(|it| self.is_named_module(it))
         };
         match test.data {
             ExprData::EUnary(e) if e.op == OpCode::UnNot => {
-                self.is_named_module(e.value).then_some(false)
+                self.is_named_module(e.value).then_some(no)
             }
             ExprData::EBinary(e) => {
-                let is_equal = is_object(e.left, e.right).or_else(|| is_object(e.right, e.left))?;
+                let name = if is_type(e.left) {
+                    e.right
+                } else if is_type(e.right) {
+                    e.left
+                } else {
+                    return None;
+                };
+                let is_object = name.data.e_string()?.eql_comptime(b"object");
                 match e.op {
-                    OpCode::BinLooseEq | OpCode::BinStrictEq => Some(is_equal),
-                    OpCode::BinLooseNe | OpCode::BinStrictNe => Some(!is_equal),
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => {
+                        Some(if is_object { yes } else { no })
+                    }
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => {
+                        Some(if is_object { no } else { yes })
+                    }
                     _ => None,
                 }
             }
-            _ => self.is_named_module(test).then_some(true),
+            _ => self.is_named_module(test).then_some(yes),
         }
     }
 

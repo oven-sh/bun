@@ -1,5 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
+import { renameSync, writeFileSync } from "node:fs";
 import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -1806,3 +1807,114 @@ devTest("an open tab is offered an unchanged client component that a new route r
     }
   },
 });
+
+// Many editors save a file by renaming a new file over it. The watcher then drops the old file,
+// and the next `onLoad` of the path is the only thing that gets the new one watched. A module
+// outside the working directory of the server has no watched directory to report its next save.
+function saveByRename(dev: Dev, file: string, contents: string) {
+  writeFileSync(dev.join(file + ".next"), contents);
+  renameSync(dev.join(file + ".next"), dev.join(file));
+}
+for (const where of ["inside", "outside"] as const) {
+  const page = where === "inside" ? "web/page.ts" : "outside/page.ts";
+  const logs = (message: string) => `console.log(${JSON.stringify(message)}); import.meta.hot.accept();`;
+  const options = {
+    // The Windows watcher does not watch files outside the project directory.
+    skip: where === "outside" ? ["win32" as const] : [],
+    cwd: "web",
+  };
+  const files = {
+    "web/bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "web/plugin.ts": `
+      import { join } from "node:path";
+      const gate = join(import.meta.dir, "../gate");
+      export default {
+        name: "fails",
+        setup(build) {
+          build.onLoad({ filter: /page\\.ts$/ }, async ({ path }) => {
+            const contents = await Bun.file(path).text();
+            if (contents.startsWith("// throws")) throw new Error("thrown");
+            if (contents.startsWith("// errors")) return { errors: [{ text: "returned" }] };
+            if (contents.startsWith("// invalid")) return { contents: 123 };
+            if (contents.startsWith("// waits")) {
+              console.log("onLoad waits");
+              const deadline = Date.now() + 60_000;
+              while (!(await Bun.file(gate).exists())) {
+                if (Date.now() > deadline) throw new Error("the test did not open the gate");
+                await Bun.sleep(5);
+              }
+            }
+            return { contents, loader: "ts" };
+          });
+        },
+      };
+    `,
+    "web/index.html": emptyHtmlFile({ scripts: [where === "inside" ? "./page.ts" : "../outside/page.ts"] }),
+  };
+  const failures = {
+    throws: "error: thrown",
+    errors: "error: returned",
+    invalid: 'error: onLoad plugins must return an object with "contents" as a string or Uint8Array',
+  };
+  const shown = where === "inside" ? "page.ts" : "../outside/page.ts";
+
+  devTest(`a file whose onLoad fails after a save by rename is still watched (${where} the working directory)`, {
+    ...options,
+    files: { ...files, [page]: logs("one") },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("one");
+      for (const [failure, error] of Object.entries(failures)) {
+        for (const fix of ["by rename", "in place"]) {
+          {
+            await using _ = await dev.batchChanges({ errors: [`${shown}: ${error}`] });
+            saveByRename(dev, page, `// ${failure}`);
+          }
+          const fixed = logs(`${failure}, fixed ${fix}`);
+          if (fix === "by rename") {
+            await using _ = await dev.batchChanges();
+            saveByRename(dev, page, fixed);
+          } else {
+            await dev.write(page, fixed);
+          }
+          await c.expectMessage(`${failure}, fixed ${fix}`);
+        }
+      }
+    },
+  });
+
+  devTest(`a file whose first onLoad fails is watched (${where} the working directory)`, {
+    ...options,
+    files: { ...files, [page]: `// throws` },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: [`${shown}: ${failures.throws}`] });
+      await c.expectReload(async () => {
+        await dev.write(page, logs("fixed"));
+      });
+      await c.expectMessage("fixed");
+    },
+  });
+
+  devTest(`a save while onLoad runs builds the file again (${where} the working directory)`, {
+    ...options,
+    files: { ...files, [page]: logs("one") },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("one");
+      const waits = dev.output.waitForLine(/onLoad waits/);
+      saveByRename(dev, page, `// waits\nimport.meta.hot.accept();`);
+      await waits;
+      // The dev server can see one save as two changes and build the file twice.
+      saveByRename(
+        dev,
+        page,
+        `globalThis.ran ??= console.log("saved while onLoad ran") ?? true; import.meta.hot.accept();`,
+      );
+      writeFileSync(dev.join("gate"), "");
+      await c.expectMessage("saved while onLoad ran");
+    },
+  });
+}

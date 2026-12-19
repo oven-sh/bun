@@ -1306,6 +1306,8 @@ pub mod bv2_impl {
                 pub called_defer: bool,
                 /// The `Graph::defer_epoch` that a `.defer()` falls in: it cannot end while this load is pending.
                 pub(crate) defer_epoch: u32,
+                /// `false`: the watcher did not take the file when this load was dispatched, so the answer tries again.
+                pub(crate) watched: bool,
                 /// Intrusive node for the Mini-loop queue: carries this load's answer back to the bundle
                 /// thread (`on_load_async`).
                 pub task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext,
@@ -1326,6 +1328,7 @@ pub mod bv2_impl {
                     reads_attributes: false,
                     called_defer: false,
                     defer_epoch: bv2.graph.defer_epoch,
+                    watched: true,
                     task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                     defer_task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                 }
@@ -4607,7 +4610,10 @@ pub mod bv2_impl {
                 }
             }
 
-            // TODO: watcher
+            // The file can be absent at dispatch and present now: a save that unlinks and writes again.
+            if !load.watched {
+                let _ = this.watch_plugin_source(&path);
+            }
 
             match load.value {
                 jsc_api::JSBundler::LoadValue::NoMatch => {
@@ -4707,37 +4713,6 @@ pub mod bv2_impl {
                     parse_task.loader = Some(code.loader);
                     parse_task.contents_or_fd = parse_task::ContentsOrFd::Contents(source_code);
                     this.graph.pool().schedule(parse_task);
-
-                    if let Some(bun_watcher) = &this.bun_watcher {
-                        'add_watchers: {
-                            if !this.should_add_watcher_plugin(path.namespace, path.text) {
-                                break 'add_watchers;
-                            }
-
-                            // TODO: support explicit watchFiles array. this is not done
-                            // right now because DevServer requires a table to map
-                            // watched files and dirs to their respective dependants.
-                            let file = if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
-                                match bun_sys::File::open(
-                                    &bun_paths::Path::from(path.text),
-                                    bun_watcher::WATCH_OPEN_FLAGS,
-                                    0,
-                                ) {
-                                    bun_sys::Result::Ok(file) => Some(file),
-                                    bun_sys::Result::Err(_) => break 'add_watchers,
-                                }
-                            } else {
-                                None
-                            };
-
-                            // Failures to watch are intentionally ignored.
-                            let _ = bun_watcher.add_file(
-                                file,
-                                path.text,
-                                bun_wyhash::hash(path.text) as u32,
-                            );
-                        }
-                    }
                 }
                 jsc_api::JSBundler::LoadValue::Err(msg) => {
                     errors.add_and_count(msg);
@@ -5249,6 +5224,29 @@ pub mod bv2_impl {
             namespace == b"file" && bun_paths::is_absolute(path) && self.should_add_watcher(path)
         }
 
+        /// Watches the file that an `onLoad` plugin loads. `false`: the watcher did not take it.
+        fn watch_plugin_source(&self, path: &Fs::Path) -> bool {
+            let Some(bun_watcher) = &self.bun_watcher else {
+                return true;
+            };
+            if !self.should_add_watcher_plugin(path.namespace, path.text) {
+                return true;
+            }
+            // An explicit `watchFiles` array is not supported: DevServer has no table that maps
+            // watched files and directories to their dependants.
+            if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
+                return bun_watcher.add_file_by_path_slow(path.text);
+            }
+            let hash = bun_wyhash::hash(path.text) as u32;
+            match Fs::as_interned_path(path.text) {
+                Some(interned) if !cfg!(windows) => {
+                    bun_watcher.add_file_static(None, interned, hash)
+                }
+                _ => bun_watcher.add_file(None, path.text, hash),
+            }
+            .is_ok()
+        }
+
         fn should_add_watcher(&self, path: &[u8]) -> bool {
             if self.dev_server.is_some() {
                 strings::index_of(path, b"/node_modules/").is_none()
@@ -5722,9 +5720,14 @@ pub mod bv2_impl {
                     bstr::BStr::new(&parse.path.namespace),
                     bstr::BStr::new(&parse.path.text)
                 );
+                // Before the plugin runs: a file whose `onLoad` fails, or that is saved while `onLoad`
+                // runs, must still report its next save.
+                let watched = self.watch_plugin_source(&parse.path);
                 let owner = jsc_api::JSBundler::LoadOwner::Bundle(parse);
                 self.graph.plugin_requests += 1;
-                Box::new(jsc_api::JSBundler::Load::init(self, owner)).dispatch(self);
+                let mut load = Box::new(jsc_api::JSBundler::Load::init(self, owner));
+                load.watched = watched;
+                load.dispatch(self);
                 return None;
             }
 

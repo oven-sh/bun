@@ -885,9 +885,15 @@ test("Utf8Stream.destroy() gives the callback of flush() an error if the data is
   }
 });
 
-test.skipIf(isWindows).each([true, false])(
-  "Utf8Stream writes a character once if a full pipe takes a part of it, sync: %p",
-  async sync => {
+test.skipIf(isWindows).each([
+  [true, []],
+  [false, []],
+  // The stream doesn't call the function that the program replaces.
+  [true, ["write"]],
+  [false, ["writeSync"]],
+] as [boolean, ("write" | "writeSync")[]][])(
+  "Utf8Stream writes a character once if a full pipe takes a part of it, sync: %p, options.fs: %p",
+  async (sync, replaced) => {
     using dir = tempDir("utf8-stream-cut", {});
     const path = join(String(dir), "pipe");
     mkfifo(path);
@@ -906,11 +912,13 @@ test.skipIf(isWindows).each([true, false])(
     };
     // Reads when the pipe is full.
     const retryEAGAIN = () => (read(), true);
-    const stream = new Utf8Stream({ fd, sync, retryEAGAIN });
+    const ownFs = Object.fromEntries(replaced.map(name => [name, (...args: any[]) => (fs[name] as any)(...args)]));
+    const stream = new Utf8Stream({ fd, sync, retryEAGAIN, fs: ownFs });
     await once(stream, "ready");
     let given = "";
-    for (let i = 0; i < 8; i++) {
-      const text = "\u6f22".repeat(5000 + i) + i;
+    for (let i = 0; i < 2; i++) {
+      // More than a pipe holds.
+      const text = "\u6f22".repeat(30_000 + i) + i;
       given += text;
       stream.write(text);
     }
@@ -921,6 +929,24 @@ test.skipIf(isWindows).each([true, false])(
     expect(Buffer.concat(received).equals(Buffer.from(given))).toBe(true);
   },
 );
+
+test("Utf8Stream.flushSync() writes the rest of a character that options.fs.write() cut", async () => {
+  using dir = tempDir("utf8-stream-own-write", {});
+  const dest = join(String(dir), "file");
+  const given: unknown[] = [];
+  const write = (fd: number, text: string, encoding: BufferEncoding, done: (error: unknown, size?: number) => void) => {
+    given.push(text);
+    fs.write(fd, Buffer.from(text, encoding).subarray(0, 2), done);
+  };
+  const stream = new Utf8Stream({ dest, sync: false, fs: { write } });
+  await once(stream, "ready");
+  stream.once("write", () => stream.flushSync());
+  stream.write("\u6f22\u5b57");
+  stream.end();
+  await once(stream, "close");
+  expect(given).toEqual(["\u6f22\u5b57"]);
+  expect(fs.readFileSync(dest, "utf8")).toBe("\u6f22\u5b57");
+});
 
 test("Utf8Stream.reopen() with a flush() that waits and nothing to write, buffer", async () => {
   using dir = tempDir("utf8-stream-reopen", {});

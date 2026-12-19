@@ -139,9 +139,11 @@ class Utf8Stream extends EventEmitter {
   #writeRetries = 0;
   #writingBuf: any = "";
   // The bytes of the first character of `#writingBuf` and of `#bufs[0]` that a partial write has written already.
-  // Node.js hands a write function of `options.fs` the whole character again, so these stay 0 with one.
   #writtenOfCharacter = 0;
   #writtenOfQueuedCharacter = 0;
+  // How many of them the last write of `#writingBuf` left out. Node.js hands a write function of `options.fs` the whole
+  // character again, so that's 0 for one.
+  #skippedOfCharacter = 0;
   #write: (data: string | Uint8Array) => boolean;
   #flush: (cb: FlushCallback | null) => void;
   #flushSync: () => void;
@@ -150,6 +152,7 @@ class Utf8Stream extends EventEmitter {
   #fsWrite: () => void;
   #fs: StreamFs;
   #hasOwnWrite: boolean;
+  #hasOwnWriteSync: boolean;
 
   constructor(options = kNullPrototype) {
     validateObject(options, "options");
@@ -178,7 +181,8 @@ class Utf8Stream extends EventEmitter {
 
     validateObject(overrideFs, "options.fs");
     this.#fs = { ...lazyFs(), ...overrideFs };
-    this.#hasOwnWrite = overrideFs.write !== undefined || overrideFs.writeSync !== undefined;
+    this.#hasOwnWrite = overrideFs.write !== undefined;
+    this.#hasOwnWriteSync = overrideFs.writeSync !== undefined;
     validateFunction(this.#fs.write, "options.fs.write");
     validateFunction(this.#fs.writeSync, "options.fs.writeSync");
     validateFunction(this.#fs.fsync, "options.fs.fsync");
@@ -248,15 +252,15 @@ class Utf8Stream extends EventEmitter {
       this.#flushSync = this.#flushSyncUtf8.bind(this);
       this.#actualWrite = this.#actualWriteUtf8.bind(this);
       this.#fsWriteSync = function fsWriteSyncUtf8(this: Utf8Stream) {
-        return this.#writeTextSync(this.#writingBuf, this.#writtenOfCharacter);
+        this.#skippedOfCharacter = this.#hasOwnWriteSync ? 0 : this.#writtenOfCharacter;
+        return this.#writeTextSync(this.#writingBuf, this.#skippedOfCharacter);
       }.bind(this);
       this.#fsWrite = function fsWriteUtf8(this: Utf8Stream) {
         this.#writeInFlight = true;
         try {
-          const rest =
-            this.#writtenOfCharacter > 0
-              ? Buffer.from(this.#writingBuf).subarray(this.#writtenOfCharacter)
-              : this.#writingBuf;
+          const skipped = this.#hasOwnWrite ? 0 : this.#writtenOfCharacter;
+          this.#skippedOfCharacter = skipped;
+          const rest = skipped > 0 ? Buffer.from(this.#writingBuf).subarray(skipped) : this.#writingBuf;
           if (isSettleable) {
             this.#startedWrite = startWrite(boundWriteDone, this.#fd, rest);
           } else if (typeof rest === "string") {
@@ -539,15 +543,16 @@ class Utf8Stream extends EventEmitter {
   }
 
   #releaseWritten(n: number) {
-    const released = releaseWritingBuf(this.#writingBuf, this.#len, n, this.#writtenOfCharacter);
+    if (n === 0) return;
+    const released = releaseWritingBuf(this.#writingBuf, this.#len, n, this.#skippedOfCharacter);
     this.#len = released.len;
     this.#writingBuf = released.writingBuf;
-    this.#writtenOfCharacter = this.#hasOwnWrite ? 0 : released.writtenOfCharacter;
+    this.#writtenOfCharacter = released.writtenOfCharacter;
   }
 
-  #writeTextSync(text: string, writtenOfCharacter: number) {
-    return writtenOfCharacter > 0
-      ? this.#fs.writeSync(this.#fd, Buffer.from(text).subarray(writtenOfCharacter))
+  #writeTextSync(text: string, skipped: number) {
+    return skipped > 0
+      ? this.#fs.writeSync(this.#fd, Buffer.from(text).subarray(skipped))
       : this.#fs.writeSync(this.#fd, text, "utf8");
   }
 
@@ -1009,11 +1014,12 @@ class Utf8Stream extends EventEmitter {
     while (this.#bufs.length) {
       const buf: string = this.#bufs[0];
       try {
-        const n = this.#writeTextSync(buf, this.#writtenOfQueuedCharacter);
+        const skipped = this.#hasOwnWriteSync ? 0 : this.#writtenOfQueuedCharacter;
+        const n = this.#writeTextSync(buf, skipped);
         this.#writeRetries = 0;
-        const released = releaseWritingBuf(buf, this.#len, n, this.#writtenOfQueuedCharacter);
+        const released = releaseWritingBuf(buf, this.#len, n, skipped);
         this.#len = released.len;
-        this.#writtenOfQueuedCharacter = this.#hasOwnWrite ? 0 : released.writtenOfCharacter;
+        if (n !== 0) this.#writtenOfQueuedCharacter = released.writtenOfCharacter;
         if (released.writingBuf.length > 0) {
           this.#bufs[0] = released.writingBuf;
         } else {

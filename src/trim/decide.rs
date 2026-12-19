@@ -41,6 +41,11 @@ const TEST_RUNNER_RETAINED_BY_NAME: Feature = Feature::Test;
 // A path that is computed at run time may name a data file on disk: JSON, TOML, text.
 const LOADS_FILES_FROM_DISK: Feature = Feature::DataFileLoaders;
 
+// A library that bun:ffi loads is handed nothing of JavaScript. One that finds the engine through the symbols that the executable exports to addons gets an
+// error where it calls a removed feature. Where these two are removed the process ends instead, so they stay.
+const ENDS_PROCESS_WHERE_NATIVE_CODE_ENTERS: [Feature; 2] =
+    [Feature::RegExp, Feature::RegExpFromString];
+
 // What is made with the first is guarded by the second as well, where the trim table has no edge that says so.
 pub const NEEDED_ALONG_WITH: [(Feature, Feature); 13] = [
     // The engine parses the JSON files itself.
@@ -320,6 +325,11 @@ fn features_reachable_by(cause: UnseenCodeCause) -> FeatureSet {
         }
         UnseenCodeCause::RunsUnseenCode | UnseenCodeCause::RunsMachineCode => {
             let mut features = features_reachable_by_text();
+            features.insert(Feature::NativeAddons);
+            features
+        }
+        UnseenCodeCause::LoadsCodeWithoutJSAccess => {
+            let mut features = FeatureSet::from_features(&ENDS_PROCESS_WHERE_NATIVE_CODE_ENTERS);
             features.insert(Feature::NativeAddons);
             features
         }
@@ -619,6 +629,70 @@ mod tests {
 
         let addon = UsedFeatures::with_cause(UnseenCodeCause::RunsMachineCode);
         assert_eq!(decide_request(&addon, &removing_unused()).unused, expected);
+    }
+
+    #[test]
+    fn library_without_js_access_retains_addons_and_what_would_end_the_process() {
+        let nothing = decide_request(&using(&[]), &removing_unused()).unused;
+        let mut expected = nothing;
+        let retained = [
+            Feature::NativeAddons,
+            Feature::RegExp,
+            Feature::RegExpFromString,
+        ];
+        expected.subtract(&FeatureSet::from_features(&retained));
+
+        let library = UsedFeatures::with_cause(UnseenCodeCause::LoadsCodeWithoutJSAccess);
+        let decision = decide_request(&library, &removing_unused());
+        assert_eq!(decision.unused, expected);
+        for feature in retained {
+            assert_eq!(
+                decision.reason_of(feature),
+                Some(RetainReason::ReachableByUnseenCode(0)),
+                "{feature:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn library_without_js_access_is_an_addon_where_addons_are_allowed() {
+        let library = || UsedFeatures::with_cause(UnseenCodeCause::LoadsCodeWithoutJSAccess);
+        for name in [TrimFeature::NativeCode, TrimFeature::NativeAddons] {
+            let request = TrimRequest {
+                allow: vec![name],
+                ..removing_unused()
+            };
+            let mut allowed = library();
+            allowed.take_loaded_libraries_for_allowed_addons(&request);
+            assert!(
+                allowed.has_cause(UnseenCodeCause::RunsMachineCode),
+                "{name:?}"
+            );
+            assert!(!allowed.has_cause(UnseenCodeCause::LoadsCodeWithoutJSAccess));
+        }
+        for allow in [
+            vec![],
+            vec![TrimFeature::Ffi],
+            vec![TrimFeature::Interpreter],
+        ] {
+            let request = TrimRequest {
+                allow,
+                ..removing_unused()
+            };
+            let mut narrow = library();
+            narrow.take_loaded_libraries_for_allowed_addons(&request);
+            assert_eq!(narrow, library(), "{:?}", request.allow);
+        }
+        let mut text = UsedFeatures::with_cause(UnseenCodeCause::EvaluatesText);
+        let request = TrimRequest {
+            allow: vec![TrimFeature::NativeAddons],
+            ..removing_unused()
+        };
+        text.take_loaded_libraries_for_allowed_addons(&request);
+        assert_eq!(
+            text,
+            UsedFeatures::with_cause(UnseenCodeCause::EvaluatesText)
+        );
     }
 
     #[test]

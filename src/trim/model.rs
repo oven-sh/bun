@@ -27,12 +27,14 @@ pub enum UnseenCodeCause {
     LoadsCodeByName,
     RunsUnseenCode,
     RunsMachineCode,
+    /// Machine code that is handed no handle of JavaScript: what `dlopen`, `linkSymbols` and `CFunction` of bun:ffi call.
+    LoadsCodeWithoutJSAccess,
     OptionAdmitsCode,
 }
 
 impl UnseenCodeCause {
     #[cfg(any(test, feature = "test_support"))]
-    pub const ALL: [UnseenCodeCause; 10] = [
+    pub const ALL: [UnseenCodeCause; 11] = [
         UnseenCodeCause::ProgramNotCompiled,
         UnseenCodeCause::ReportMissing,
         UnseenCodeCause::FlowResultDisabled,
@@ -42,11 +44,15 @@ impl UnseenCodeCause {
         UnseenCodeCause::LoadsCodeByName,
         UnseenCodeCause::RunsUnseenCode,
         UnseenCodeCause::RunsMachineCode,
+        UnseenCodeCause::LoadsCodeWithoutJSAccess,
         UnseenCodeCause::OptionAdmitsCode,
     ];
 
     pub fn lets_unseen_code_run(self) -> bool {
-        !matches!(self, UnseenCodeCause::LoadsModuleByName)
+        !matches!(
+            self,
+            UnseenCodeCause::LoadsModuleByName | UnseenCodeCause::LoadsCodeWithoutJSAccess
+        )
     }
 
     pub fn admits_library_text(self) -> bool {
@@ -56,6 +62,7 @@ impl UnseenCodeCause {
                 | UnseenCodeCause::LoadsModuleByName
                 | UnseenCodeCause::RunsUnseenCode
                 | UnseenCodeCause::RunsMachineCode
+                | UnseenCodeCause::LoadsCodeWithoutJSAccess
         )
     }
 }
@@ -120,6 +127,19 @@ impl UsedFeatures {
             names_bun_build: features.contains(&Feature::Bundler),
             can_reach_test_runner: features.contains(&Feature::Test),
             builtin_functions: Vec::new(),
+        }
+    }
+
+    /// `allow` of native addons says that a library which bun:ffi loads may be one: it is handed nothing, and finds the engine through the symbols that the executable exports to addons.
+    pub fn take_loaded_libraries_for_allowed_addons(&mut self, request: &TrimRequest) {
+        let allows_addons = |name: &TrimFeature| name.features().contains(Feature::NativeAddons);
+        if !request.allow.iter().any(allows_addons) {
+            return;
+        }
+        for unseen in &mut self.causes {
+            if unseen.cause == UnseenCodeCause::LoadsCodeWithoutJSAccess {
+                unseen.cause = UnseenCodeCause::RunsMachineCode;
+            }
         }
     }
 

@@ -9,6 +9,7 @@ import {
   machineCode,
   open,
   retainsFeature,
+  sharedLibrary,
   type Use,
 } from "./runtime-use-expectations";
 import { declared, of, runtimeUse } from "./runtime-use-harness";
@@ -226,27 +227,32 @@ group("Bun, process and other holders", () => {
 });
 
 group("parts of Bun that run code the compiler does not see", () => {
+  // Only cc takes napi_env and napi_value. What the others load is handed nothing of JavaScript, and --trim keeps less for it.
   test.each([
     [
       "CFunction of bun:ffi",
       `import { CFunction } from "bun:ffi";\nconsole.log(CFunction({ ptr: 0 as any }));`,
-      "bun:ffi.CFunction",
+      sharedLibrary("bun:ffi.CFunction"),
     ],
-    ["dlopen of bun:ffi", `import { dlopen } from "bun:ffi";\nconsole.log(dlopen("made-up", {}));`, "bun:ffi.dlopen"],
+    [
+      "dlopen of bun:ffi",
+      `import { dlopen } from "bun:ffi";\nconsole.log(dlopen("made-up", {}));`,
+      sharedLibrary("bun:ffi.dlopen"),
+    ],
     [
       "linkSymbols of bun:ffi",
       `import { linkSymbols } from "bun:ffi";\nconsole.log(linkSymbols({}));`,
-      "bun:ffi.linkSymbols",
+      sharedLibrary("bun:ffi.linkSymbols"),
     ],
     [
       "cc of bun:ffi",
       `import { cc } from "bun:ffi";\nconsole.log(cc({ source: "made-up.c", symbols: {} }));`,
-      "bun:ffi.cc",
+      machineCode("bun:ffi.cc"),
     ],
-  ])("the report is open with %s, and names that alone", async (_, text, builtin) => {
+  ])("the report is open with %s, and names that alone", async (_, text, why) => {
     const { whyOpen, ...rest } = completeness(await of(text));
-    expect({ whyOpen, ...rest }).toEqual(open(machineCode(builtin)));
-    expect(whyOpen.filter(why => why.endsWith(")"))).toEqual([machineCode(builtin)]);
+    expect({ whyOpen, ...rest }).toEqual(open(why));
+    expect(whyOpen.filter(why => why.endsWith(")"))).toEqual([why]);
   });
 
   test.each([

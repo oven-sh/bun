@@ -268,6 +268,50 @@ fn every_engine_cause_maps() {
 }
 
 #[test]
+fn load_of_machine_code_is_narrowed_by_its_loader() {
+    let loaded_by = |cause: EngineCause, builtin: u32| UnseenCodeRecord {
+        builtin,
+        ..unseen_code(cause)
+    };
+    let cause_of_load = |builtin: u32| {
+        let records = [loaded_by(EngineCause::RunsMachineCode, builtin)];
+        from_records(&[], &records, &[], &text_of).causes[0].cause
+    };
+    for loader in [
+        BuiltinId::BunFfiDlopen,
+        BuiltinId::BunFfiLinkSymbols,
+        BuiltinId::BunFfiCFunction,
+    ] {
+        assert_eq!(
+            cause_of_load(loader.to_wire()),
+            UnseenCodeCause::LoadsCodeWithoutJSAccess,
+            "{loader:?}"
+        );
+    }
+    for loader in [
+        BuiltinId::BunFfiCc.to_wire(),
+        BuiltinId::ProcessDlopen.to_wire(),
+        BuiltinId::ConsoleLog.to_wire(),
+        ABSENT_WORD,
+    ] {
+        assert_eq!(
+            cause_of_load(loader),
+            UnseenCodeCause::RunsMachineCode,
+            "{loader}"
+        );
+    }
+    // The loader narrows no other cause.
+    for cause in EngineCause::ALL {
+        if cause == EngineCause::RunsMachineCode {
+            continue;
+        }
+        let records = [loaded_by(cause, BuiltinId::BunFfiDlopen.to_wire())];
+        let found = from_records(&[], &records, &[], &text_of);
+        assert_eq!(found.causes[0].cause, cause_of(cause), "{cause:?}");
+    }
+}
+
+#[test]
 fn causes_follow_section() {
     let records = [
         unseen_code(EngineCause::FlowResultDisabled),
@@ -357,6 +401,11 @@ fn test_runner_is_reached_by_any_use_and_by_unseen_code() {
         let unseen = [unseen_code(cause)];
         assert!(from_records(&[], &unseen, &[], &text_of).can_reach_test_runner);
     }
+    let library = UnseenCodeRecord {
+        builtin: BuiltinId::BunFfiDlopen.to_wire(),
+        ..unseen_code(EngineCause::RunsMachineCode)
+    };
+    assert!(from_records(&[], &[library], &[], &text_of).can_reach_test_runner);
 }
 
 #[test]

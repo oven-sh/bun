@@ -69,7 +69,7 @@ fn from_records(
         used.is_named = named.contains(used.feature);
     }
     let causes = unseen.iter().enumerate().map(|(index, record)| UnseenCode {
-        cause: cause_of(record.cause),
+        cause: cause_of_record(record),
         witness: witness_at(index),
     });
     UsedFeatures {
@@ -106,6 +106,18 @@ fn leads_to_test_runner(record: &FeatureUseRecord) -> bool {
     );
     let hangs_under_no_name = |builtin| table::text_of(builtin).starts_with('%');
     is_named || !builtin_of(record.builtin).is_some_and(hangs_under_no_name)
+}
+
+// The engine has one cause for every load of machine code, and names the loader.
+fn cause_of_record(record: &UnseenCodeRecord) -> UnseenCodeCause {
+    let loads_without_js_access =
+        || builtin_of(record.builtin).is_some_and(table::loads_code_without_js_access);
+    match cause_of(record.cause) {
+        UnseenCodeCause::RunsMachineCode if loads_without_js_access() => {
+            UnseenCodeCause::LoadsCodeWithoutJSAccess
+        }
+        cause => cause,
+    }
 }
 
 fn cause_of(cause: EngineCause) -> UnseenCodeCause {

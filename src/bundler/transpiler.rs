@@ -1290,6 +1290,7 @@ impl<'a> Transpiler<'a> {
                     repl_mode: self.options.repl_mode,
                     lower_toml_datetimes: false,
                     is_entry_point: false,
+                    is_without_commonjs_wrapper: false,
                 };
 
                 opts.apply_ts_config(this_parse.ts_config);

@@ -882,6 +882,8 @@ impl RewriterPipe {
         } else if !self.is_idle() || !self.pending_input.is_empty() {
             self.input_end.set(InputEnd::Ended);
         } else {
+            // Also while a handler for the end of the document waits: see `has_all_input`.
+            self.input_end.set(InputEnd::Ended);
             self.end_rewrite();
         }
         self.release_input_roots(src);

@@ -1370,4 +1370,35 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       expect(readFileSync(path, "utf8") === page).toBe(true);
     }
   });
+
+  it("leaves the file as it was if the handler for the end of the document throws", async () => {
+    using dir = tempDir("stream-onto-its-file", {});
+    const path = join(String(dir), "page.html");
+    for (const kilobytes of [1, 64, 1024]) {
+      for (const waits of [false, true]) {
+        const page = pageOf(kilobytes);
+        writeFileSync(path, page);
+        const { promise: isAtEnd, resolve: atEnd } = Promise.withResolvers<void>();
+        const { promise: mayFail, resolve: fail } = Promise.withResolvers<void>();
+        const rewriter = longer().onDocument({
+          async end() {
+            atEnd();
+            await mayFail;
+            throw new Error("at the end");
+          },
+        });
+        const response = rewriter.transform(new Response(Bun.file(path)));
+        // A small page is at its end before anybody reads the response.
+        if (waits && kilobytes < 1024) await isAtEnd;
+        const write = Bun.write(path, response).then(
+          () => "written",
+          error => error.message,
+        );
+        await isAtEnd;
+        fail();
+        expect(await write).toBe("at the end");
+        expect(readFileSync(path, "utf8") === page).toBe(true);
+      }
+    }
+  });
 });

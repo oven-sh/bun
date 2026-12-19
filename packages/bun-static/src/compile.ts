@@ -253,6 +253,11 @@ export async function compileBundle(entry: string, signatures: string, options: 
   const system = options.prepared?.system ?? systemLibrary();
   return { ...(await compileInParts(bundle, bundle.source, options, system)), reason: "it was asked for" };
 }
+/** What the program throws is of another realm. */
+const isOwnFault = (error: any) =>
+  error instanceof TypeError ||
+  error instanceof ReferenceError ||
+  /^(cannot emit|unknown operation) /.test(error?.message);
 export async function compileProgram(entry: string, signatures: string, options: CompileOptions) {
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
@@ -271,6 +276,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       };
     } catch (error: any) {
       if (options.strict || error instanceof BrokenRule || error instanceof ToolFailure) throw error;
+      if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
       if (rulesOf(signatures).includes("closed")) throw new BrokenRule(`closed: ${error?.message ?? error}`);
       reason = String(error?.message ?? error)
         .replace(/^unsupported: /, "")

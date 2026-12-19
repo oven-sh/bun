@@ -70,6 +70,22 @@ slow("objects stay values past a finalizer, a callback for super and an unread f
   expect(report).not.toMatch(/let this|unborn/);
 });
 
+slow("a verified build does not pass over a fault in the closed attempt", async () => {
+  const [file, fault, exe] = ["faulty.mjs", "fault.ts", "faulty"].map(name => join(directory, name));
+  await Bun.write(file, "console.log(process.argv.length);");
+  await Bun.write(
+    fault,
+    `import { Inference } from ${JSON.stringify(join(import.meta.dir, "../src/infer"))};
+    const { typeOf } = Inference.prototype;
+    Inference.prototype.typeOf = function (...args) { if (!this.snapshot.open) throw new TypeError("planted"); return typeOf.apply(this, args); };`,
+  );
+  const build = (verifies: string) =>
+    $`BUN_STATIC_VERIFY=${verifies} ${process.execPath} --preload ${fault} ${import.meta.dir}/../cli.ts ${file} -o ${exe}`;
+  expect(await build("").text()).toContain("dynamic: planted");
+  const { stderr, exitCode } = await build("1").nothrow().quiet();
+  expect([`${stderr}`, exitCode]).toEqual([expect.stringContaining("planted"), 1]);
+});
+
 test.skipIf(!hasTier).each([
   ["[other[key()], other[key()]]", false],
   ["[list[1], list[0]]", false],

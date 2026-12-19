@@ -909,7 +909,7 @@ function getStaticTierTestStep(
     retry: getRetry(),
     cancel_on_build_failing: isMergeQueue(),
     timeout_in_minutes: 45,
-    ...(runsEverything ? { parallelism: 4 } : { soft_fail: true, env: { STATIC_TIER_SOFT_FAIL: "1" } }),
+    ...(runsEverything ? { parallelism: 6 } : { soft_fail: true, env: { STATIC_TIER_SOFT_FAIL: "1" } }),
     command: [
       `buildkite-agent artifact download '${triplet}.zip' . --step ${buildStep}${buildId ? ` --build ${buildId}` : ""}`,
       `unzip -o '${triplet}.zip' '${triplet}/bun'`,

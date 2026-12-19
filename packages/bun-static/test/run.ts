@@ -16,7 +16,21 @@ const [shard, shards] = values.shard.split("/").map(Number);
 const all = positionals.length
   ? positionals.map(name => `${name}.test.ts`)
   : readdirSync(import.meta.dir).filter(name => name.endsWith(".test.ts"));
-const files = all.sort().filter((_, n) => n % shards === shard - 1);
+// On 16 processors. The others take under a minute on average.
+// prettier-ignore
+const MINUTES: Record<string, number> = {
+  parts: 8, ropes: 7, checkers: 4, annotations: 3, language: 3, system: 3, static: 2.5, peaks: 2.5, modules: 2,
+  "found-memory": 2, "harden-own": 2, "harden-types": 2, ownership: 2, records: 1.5, solver: 1.5, pages: 1.5,
+};
+const minutesOf = (file: string) => MINUTES[file.split(".")[0]] ?? 0.6;
+// The longest that is left goes to the shard that has the least.
+const loads = new Array<number>(shards).fill(0);
+const files: string[] = [];
+for (const file of all.sort().sort((a, b) => minutesOf(b) - minutesOf(a))) {
+  const least = loads.indexOf(Math.min(...loads));
+  loads[least] += minutesOf(file);
+  if (least === shard - 1) files.push(file);
+}
 if (!files.length) throw new Error(`there are no tests in shard ${values.shard}`);
 if (!hasTier) throw new Error("this Bun has no static tier, so its tests would all be skipped");
 

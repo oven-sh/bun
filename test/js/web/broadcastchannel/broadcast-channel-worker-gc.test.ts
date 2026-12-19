@@ -268,6 +268,10 @@ test(
       env: {
         ...bunEnv,
         BUN_JSC_numberOfGCMarkers: "8",
+        // The parallel markers join every collection from its start. Without this a
+        // collection asks for them when it has work to share, which heaps this small
+        // seldom have.
+        BUN_JSC_gcHelpersJoinWhenWorkIsShared: "0",
         // Route bmalloc/libpas to the system allocator so ASAN can see a UAF
         // on JSVMClientData instead of it being masked by the pool. Not set
         // on Windows: bmalloc's SystemHeap is unimplemented there and would

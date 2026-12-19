@@ -6249,12 +6249,23 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
   }
 
   async function timeOfBuild(line, step, flags) {
-    using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "build", ...flags, "entry.ts"], env: bunEnv, cwd: String(dir) });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect({ keepsAlias: stdout.includes(".b"), exitCode }).toEqual({ keepsAlias: false, exitCode: 0 });
+    // Without "export {}" the file is a script, where tsc keeps every alias.
+    const source = Array.from({ length }, (_, i) => line(i, step)).join("\n") + "\nexport {};";
+    using dir = tempDir("import-aliases", { "entry.ts": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...flags, "entry.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ keepsAlias: stdout.includes(".b"), stderr, exitCode }).toEqual({
+      keepsAlias: false,
+      stderr: "",
+      exitCode: 0,
+    });
     // Windows counts in ticks of 15.6 ms.
-    return Number(proc.resourceUsage().cpuTime.total) + 15_600;
+    return Number(proc.resourceUsage().cpuTime.total) + 4 * 15_600;
   }
 
   it.each([

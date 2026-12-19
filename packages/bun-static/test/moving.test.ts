@@ -13,6 +13,12 @@ async function run(cwd: string, cmd: string[], env = {}) {
 const build = (cwd: string, name: string, ...flags: string[]) =>
   run(cwd, [bunExe(), join(import.meta.dir, "../cli.ts"), pathOf(name), "-o", "main", ...flags]);
 const pathOf = (name: string) => join(import.meta.dir, "moving", name);
+// Four letters of any variable of the machine may spell a stale address.
+const WITHOUT_OTHERS = Object.fromEntries(
+  Object.keys(process.env)
+    .filter(name => !/^(BUN_|ASAN_|PATH$|TZ$|NO_COLOR$)/.test(name))
+    .map(name => [name, undefined]),
+);
 
 describe.concurrent.skipIf(!hasTier)("the collector", () => {
   for (const flags of [["--without", "inference"], ["--sealed"], ["--sealed", "--profile", "profile"]])
@@ -27,7 +33,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
         const expected = await run(cwd, [bunExe(), pathOf("holders.mjs"), ...args]);
         const stale = join(cwd, "stale" + args);
         for (const seed of ["1", "2", "3"]) {
-          const env = { BUN_STATIC_STRESS: seed, BUN_STATIC_STALE: stale };
+          const env = { ...WITHOUT_OTHERS, BUN_STATIC_STRESS: seed, BUN_STATIC_STALE: stale };
           expect(await run(cwd, ["./main", ...args], env)).toBe(expected);
         }
         const lines = new Set((await Bun.file(stale).text()).split("\n"));

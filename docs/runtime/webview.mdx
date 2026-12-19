@@ -147,6 +147,25 @@ If auto-detect finds a stale `DevToolsActivePort` file (Chrome crashed or restar
   `argv`.
 </Note>
 
+#### Connecting to hosted Chrome
+
+Set `url` to the complete browser-level `wss://` URL, including its path and query string. Load it from your secret store because it can contain a credential. For an example of issuing a hosted endpoint, see the [Cloudbrowser connection guide](https://cloudbrowser.tv/docs/connections).
+
+Each `WebView` opens a new tab. `close()` closes that tab and leaves the remote browser and its other tabs running.
+
+```ts
+const endpoint = process.env.CHROME_CDP_URL;
+if (!endpoint) throw new Error("Set CHROME_CDP_URL to a browser WebSocket URL");
+
+const view = new Bun.WebView({ backend: { type: "chrome", url: endpoint } });
+try {
+  await view.navigate("data:text/html,<title>Hosted WebView</title>");
+  console.log(view.title);
+} finally {
+  view.close();
+}
+```
+
 #### Launch flags
 
 When spawning, Bun passes a minimal flag set:

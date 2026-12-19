@@ -1309,6 +1309,10 @@ impl SendQueue {
                     self.on_io(event);
                 }
             }
+            // As after any other read, the ticks and microtasks of its messages run before the close.
+            if self.read_before_close.replace(false) {
+                return self.schedule_deferred();
+            }
             self.pending_close.set(false);
             self.close_socket(CloseReason::Normal, CloseFrom::User);
         }

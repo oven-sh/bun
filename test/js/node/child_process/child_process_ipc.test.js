@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { serialize } from "bun:jsc";
-import { bunEnv, bunExe, expectToEndAtThrow, isWindows, nodeExe, tempDir } from "harness";
+import { bunEnv, bunExe, expectToEndAtThrow, isLinux, isWindows, nodeExe, tempDir } from "harness";
 import { fork } from "node:child_process";
 import { createSecretKey } from "node:crypto";
 import { once } from "node:events";
@@ -531,3 +531,23 @@ test.concurrent.each(["parent", "child"])(
     expect(await run([`${dir}/main.cjs`])).toEqual(["first\nsecond\n", "", 0]);
   },
 );
+
+// The waiter thread reaps the child while the parent is busy, and only Linux can be told to use one.
+test.concurrent.skipIf(!isLinux)("the last messages wait when the exit is seen before them", async () => {
+  using dir = tempDir("ipc-pending", {
+    "child.cjs": `process.send("first"); process.send("second");`,
+    "main.cjs": `
+      const { once } = require("events");
+      const { fork, spawn } = require("child_process");
+      const child = fork(__dirname + "/child.cjs").on("disconnect", () => console.log("disconnect"));
+      ${blockUntil(`!require("fs").existsSync("/proc/" + child.pid)`)}
+      // By the time it reaps another process, it has posted the first exit.
+      const { pid } = spawn("true", { stdio: "ignore" });
+      ${blockUntil(`!require("fs").existsSync("/proc/" + pid)`)}
+      (async () => {
+        for (let i = 0; i < 2; i++) console.log((await once(child, "message"))[0]);
+      })();`,
+  });
+  const env = { BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "0" };
+  expect(await run([`${dir}/main.cjs`], env)).toEqual(["first\nsecond\ndisconnect\n", "", 0]);
+});

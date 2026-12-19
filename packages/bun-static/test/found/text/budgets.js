@@ -26,6 +26,9 @@ seeQuick(/(\d+,?)+x/g, 24, 10, (re, many) => (many("1") + " 2x").repeat(4).match
 // Many attempts, of which none takes long.
 seeQuick(/\/\*.*?\*\/$/, 5e4, 2, (re, many) => re.exec(many("/* ") + "\n/* found */"));
 seeQuick(/<!--(?:(?!-->).)*-->$/, 3e4, 1, (re, many) => re.exec(many("<!--") + "\n<!--a-->"));
+// A lookahead that pushes nothing, and rounds that are skipped.
+seeQuick(/(?=(?:ab)*c)a/, 2e5, 1, (re, many) => re.exec(many("ab") + " abc")[0]);
+seeQuick(/1\d*?(?=[xy])[xy]/, 3e5, 1, (re, many) => re.exec(many("1") + " 12x")[0]);
 // No group repeats.
 seeQuick(/^\s+|\s+$/g, 1e5, 4, (re, many) => ("a" + many(" ") + "b ").replace(re, "").slice(-2));
 seeQuick(/^.*a.*a.*a.*a.*b$/, 200, 20, (re, many) => re.test(many("a")));

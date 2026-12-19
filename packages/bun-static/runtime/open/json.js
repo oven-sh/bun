@@ -2,17 +2,17 @@
 
 const rawTextOf = x => (__mentions.rawJSON && $hasOwn(x, "$$raw") ? textOnly(x.$$raw) : "");
 /** Reads valid JSON again. A node has what was parsed there, and either its text or its members. */
-function sourcesOf(reader, value) {
+function sourcesOf(text, value) {
   "use shared";
-  const [first, start] = [reader.peek(), reader.at];
-  if (first !== 91 && first !== 123)
-    return (reader.value(), { value, source: reader.text.slice(start, reader.at), members: null });
-  const members = (reader.at++, $create(null));
-  for (let n = 0; !reader.eat(first + 2); reader.eat(44)) {
-    const key = first === 91 ? n++ : reader.string(true);
-    members[key] = (reader.eat(58), sourcesOf(reader, $is(value, "object") ? $c_dyn_own(value, key) : undefined));
+  const start = $c_re_capture(0);
+  if ($c_json_leaf(text) !== undefined)
+    return { value, source: trimmed($c_str_slice(text, start, $c_re_capture(0) - 1), true, true), members: null };
+  const [first, members] = [lastOfJSON(), $create(null)];
+  for (let n = 0; n ? lastOfJSON() === 44 : !$c_json_take(text, first + 2); n++) {
+    const key = first === 91 ? n : ($c_json_key(text) ?? "");
+    members[key] = sourcesOf(text, $is(value, "object") ? $c_dyn_own(value, key) : undefined);
   }
-  return { value, source: "", members };
+  return ($c_json_take(text, 0), { value, source: "", members });
 }
 function reviveAt(holder, key, reviver, node) {
   "use shared";
@@ -32,7 +32,7 @@ function reviveAt(holder, key, reviver, node) {
 }
 function reviveAll(value, reviver, text) {
   const count = $c_dyn_own(reviver, "length");
-  return reviveAt({ "": value }, "", reviver, count === 2 ? undefined : sourcesOf(new JSONReader(text), value));
+  return reviveAt({ "": value }, "", reviver, count === 2 ? undefined : ($c_re_set(0, 0), sourcesOf(text, value)));
 }
 implement(JSON, {
   rawJSON(given) {

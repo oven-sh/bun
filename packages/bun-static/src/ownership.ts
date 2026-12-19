@@ -243,7 +243,7 @@ export class Ownership {
       const stays =
         INSPECTS.includes(i.op) ||
         i.op === "keys" ||
-        (i.op === "native" && /^(str_join|text_order|array_find|reflect_count|address_of)$/.test(i.x)) ||
+        (i.op === "native" && /^(str_join|str_split|text_order|array_find|reflect_count|address_of)$/.test(i.x)) ||
         (ACCESSES.includes(i.op) && !n) ||
         i.op === "call" ||
         (i.op === "new" && (n > 0 || !i.arms.some(arm => arm.field)));

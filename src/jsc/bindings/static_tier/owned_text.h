@@ -74,6 +74,7 @@ INLINE B takes_more(P s, u64 more) {
 OUTLINE V extend_slowly(V a, V b, V own) {
   u64 left = LEN(a), length = left + LEN(b), wide = IS_WIDE(a) | IS_WIDE(b);
   P out = V_P(a);
+  if (a == UNTYPED(V, own) && LEN(b) <= MAX_COPIED && a != b && grows_own_wide(out, LEN(b))) return copy_wide(DATA(out) + 2 * left, V_P(b)), a;
   if (a != UNTYPED(V, own) || wide != IS_WIDE(a) || !takes_more(out, LEN(b))) {
     if (a != UNTYPED(V, own) || length > MAX_COPIED) return UNTYPED(V, own) = add_texts(a, b);
     str_copy(out = str_new(2 * length + 32, wide), 0, V_P(a));

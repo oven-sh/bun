@@ -43,9 +43,17 @@ INLINE Chunk look_up(Chunk table, Chunk nibbles) { return (Chunk)vqtbl1q_u8((uin
 #endif
 INLINE u64 first_of(u64 hits) { return __builtin_ctzl(hits) / HIT_BITS; }
 INLINE Chunk first_bytes(u64 count) { return CHUNK(state.mask + 16 - count); }
+constexpr Chunk PLACES = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 #include "vectors.h"
 
-INLINE Chunk followed_by(Chunk chunk, u64 count, P s) { return (chunk & first_bytes(count)) | (CHUNK(DATA(s) - count) & ~first_bytes(count)); }
+// Each byte moves up by so many places, around the end.
+INLINE Chunk rotated(Chunk chunk, u64 count) {
+  alignas(32) static constexpr Chunk twice[] = { PLACES, PLACES };
+  return look_up(chunk, CHUNK((P)twice + 16 - count));
+}
+INLINE Chunk blended(Chunk first, u64 count, Chunk rest) { return (first & first_bytes(count)) | (rest & ~first_bytes(count)); }
+// A string that was just made is read where it was written. A load across two stores has to wait for both to reach the cache.
+INLINE Chunk followed_by(Chunk chunk, u64 count, P s) { return blended(chunk, count, rotated(CHUNK(DATA(s)), count)); }
 INLINE P str_short(Chunk chunk, u64 length) {
   P s = new_cell(32, false);
   *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), 0 };
@@ -140,6 +148,13 @@ struct Growth {
   }
 };
 #include "ropes.h"
+// From 17 to 24 characters.
+INLINE P str_of_two_chunks(P data, u64 length) {
+  Chunk first = CHUNK(data);
+  u64 rest = UNTYPED(u64, data + 16);
+  P s = str_in(bin_of(40), length);
+  return CHUNK(s + 16) = first, UNTYPED(u64, s + 32) = rest, s;
+}
 OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   from = i64_max(from, 0);
   i64 length = i64_min(to, LEN(s)) - from;
@@ -152,12 +167,18 @@ OUTLINE P str_slice_any(P s, i64 from, i64 to) {
     P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
     return str_view(owner, data, length);
   }
-  if (!IS_WIDE(s)) return str_latin1(data, length);
-  u32 all = 0;
-  for (i64 n = 0; n < length; n++) all |= ((u16*)data)[n];
-  P out = str_new(length, all > 255);
-  for (i64 n = 0; n < length; n++) str_put(out, n, ((u16*)data)[n]);
-  return out;
+  if (!IS_WIDE(s)) return str_of_two_chunks(data, length);
+  // Each of these starts inside of the slice.
+  auto units = [&](i64 n) __attribute__((always_inline)) { return (WideChunk)(CHUNK(data + 2 * i64_min(n, length)) & first_bytes(2 * std::clamp(length - n, 0l, 8l))); };
+  WideChunk a = units(0), b = units(8), c = units(16);
+  if (hits_of((a | b | c) > 255)) {
+    P out = str_in(bin_of(32 + (2 * length - 1) / 16 * 16), length);
+    return copy_chunks(out + 16, data, 2 * length), EXTRA(out) = WIDE, out;
+  }
+  auto narrow = [](WideChunk x, WideChunk y) { return __builtin_shufflevector((Chunk)x, (Chunk)y, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30); };
+  if (length <= 16) return str_short(narrow(a, b), length);
+  Chunk both[] = { narrow(a, b), narrow(c, c) };
+  return str_of_two_chunks((P)both, length);
 }
 INLINE B has_short_cell(void) { return has_cell(bin_of(32)); }
 static P str_slice(P s, i64 from, i64 to) {
@@ -167,7 +188,8 @@ static P str_slice(P s, i64 from, i64 to) {
   if (length < 2) return length ? str_unit((u8)*data) : EMPTY;
   if (length == LEN(s)) return unowned(s);
   if (length <= 16) return LIKELY(has_short_cell()) ? str_short(CHUNK(data), length) : str_slice_any(s, from, to);
-  if (length <= 24 || UNLIKELY(!has_cell(bin_of(VIEW_SIZE)))) return str_slice_any(s, from, to);
+  if (length <= 24) return LIKELY(has_cell(bin_of(40))) ? str_of_two_chunks(data, length) : str_slice_any(s, from, to);
+  if (UNLIKELY(!has_cell(bin_of(VIEW_SIZE)))) return str_slice_any(s, from, to);
   return str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, data, length);
 }
 // A slice that keeps little else alive, for where the engine makes a new string. A field often outlives its document.
@@ -207,17 +229,19 @@ OUTLINE P repeated_sum(u64 count, P* parts, u64 after, u32 wide) {
   P sum = str_view(buffer, DATA(main), LEN(main) + same);
   return same == after ? sum : concat(2, std::array { sum, str_slice(rest, same, after) }.data());
 }
+INLINE P concat_short(u64 count, P* parts, u64 length) {
+  Chunk chunk = CHUNK(DATA(*parts));
+#pragma nounroll
+  for (u64 n = 1, at = 0; n < count; n++) chunk = followed_by(chunk, at += LEN(parts[n - 1]), parts[n]);
+  return str_short(chunk, length);
+}
 // Adding to a view at an edge of its buffer writes in place, which makes `s + x` and `x + s` amortized O(|x|).
 OUTLINE P concat(u64 count, P* parts) {
   u64 length = 0, at = 0;
   u32 wide = 0;
   for (u64 n = 0; n < count; n++) length += LEN(parts[n]), wide |= IS_WIDE(parts[n]);
-  P first = parts[0], out;
-  if (length <= 16 && !wide) {
-    Chunk chunk = CHUNK(DATA(first));
-    for (u64 n = 1; n < count; n++) chunk = followed_by(chunk, at += LEN(parts[n - 1]), parts[n]);
-    return str_short(chunk, length);
-  }
+  P out;
+  if (length <= 16 && !wide) return concat_short(count, parts, length);
   if (length <= MAX_COPIED && !wide) return out = str_in(roomy_bin(length), length), copy_parts(out + 16, parts, parts + count), out;
   if (length < 96) {
     P to = (out = str_in(roomy_bin(2 * length), length)) + 16;
@@ -263,17 +287,29 @@ INLINE u64 narrow_length(u64 count, P* parts) {
 static_assert(2 * MAX_LENGTH < HEAP);
 INLINE B ends_buffer(P s, P buffer, u32 wide) { return R_P(((Sequence*)s)->data) + (LEN(s) << wide) == DATA(buffer) + (LEN(buffer) << wide); }
 // A string that is added to over and over is a view of a buffer with room. Each step makes a new view, so nothing has to own the old one.
-INLINE B can_grow(P s, u64 more) {
-  P buffer = (EXTRA(s) & 7) == VIEW ? R_P(OWNER(s)) : EMPTY;
-  return EXTRA(buffer) & BUFFER && LEN(buffer) + more + 16 <= EXTRA(buffer) >> 3 && ends_buffer(s, buffer, 0);
+INLINE B can_grow(P s, u64 more, u32 wide = 0) {
+  P buffer = (EXTRA(s) & 7) == (VIEW | wide) ? R_P(OWNER(s)) : EMPTY;
+  return EXTRA(buffer) & BUFFER && LEN(buffer) + more + 16 <= EXTRA(buffer) >> 3 && ends_buffer(s, buffer, wide);
+}
+// A small piece of a buffer would take the room of the string that grows there, and keep all of it.
+INLINE B can_grow_wide(P s, u64 more) { return LEN(s) > MAX_COPIED && can_grow(s, more, WIDE) && LEN(s) >= LEN(R_P(OWNER(s))) / 2; }
+// None of them is a rope.
+INLINE void copy_wide_parts(P to, P* part, P* end) {
+#pragma nounroll
+  while (part < end) to = copy_wide(to, *part++);
+}
+INLINE P grown_wide(P s, u64 more, P* part, P* end) {
+  P buffer = R_P(OWNER(s));
+  return LEN(buffer) += more, copy_wide_parts(DATA(s) + 2 * LEN(s), part, end), str_view(buffer, DATA(s), LEN(s) + more);
 }
 INLINE P grown(P s, u64 more, P* part, P* end) {
   P buffer = R_P(OWNER(s));
   return LEN(buffer) += more, copy_parts(DATA(s) + LEN(s), part, end), str_view(buffer, DATA(s), LEN(s) + more);
 }
 INLINE P concat_quickly(u64 count, P* parts, u64 length) {
-  if (u64 more = length - LEN(*parts); UNLIKELY(length > MAX_COPIED || (length <= 16 && HAS_PARTS)))
-    return length > MAX_COPIED && more <= MAX_COPIED && can_grow(*parts, more) ? grown(*parts, more, parts + 1, parts + count) : concat(count, parts);
+  if (u64 more = length - LEN(*parts); UNLIKELY(length > MAX_COPIED))
+    return more <= MAX_COPIED && can_grow(*parts, more) ? grown(*parts, more, parts + 1, parts + count) : concat(count, parts);
+  if (length <= 16) return concat_short(count, parts, length);
   P out = str_in(roomy_bin(length), length);
   return copy_parts(out + 16, parts, parts + count), out;
 }
@@ -284,6 +320,9 @@ OUTLINE P str_add_any(P a, P b) {
     return copy_wide(copy_wide(out + 16, a), b), EXTRA(out) = WIDE, out;
   }
   if (LEN(a) > MAX_COPIED && LEN(b) <= MAX_COPIED && !IS_WIDE(b) && can_grow(a, LEN(b))) return grown(a, LEN(b), &b, &b + 1);
+  if (LEN(b) - 1u < MAX_COPIED && can_grow_wide(a, LEN(b))) return grown_wide(a, LEN(b), &b, &b + 1);
+  if (LEN(a) - 1u < MAX_COPIED && LEN(b) > MAX_COPIED && !(IS_WIDE(a) | IS_WIDE(b)) && !is_rope(b))
+    if (Growth sum { b, LEN(a), LEN(b), LEN(a) + LEN(b), 0 }; sum.claims_room()) return copy_bytes(sum.data, DATA(a), LEN(a)), str_view(sum.buffer, sum.data, sum.length);
   P parts[] = { a, b };
   if (LEN(a) && LEN(b)) return concat(2, parts);
   return unowned(LEN(a) ? a : b);
@@ -305,6 +344,7 @@ OUTLINE P str_concat_onto(u64 count, P* parts) {
   u64 length = narrow_length(count, parts);
   P first = parts[0];
   if (u64 more = length - LEN(first); can_grow(first, more)) return grown(first, more, parts + 1, parts + count);
+  if (u64 more = length - ANY_WIDE - LEN(first); more <= MAX_COPIED && can_grow_wide(first, more)) return grown_wide(first, more, parts + 1, parts + count);
   if (length > MAX_COPIED || LEN(first) < MIN_GROWING) return str_concat(count, parts);
   P buffer = str_in(roomy_bin(3 * length), length);
   EXTRA(buffer) = (3 * length + 16) << 3 | BUFFER;
@@ -323,9 +363,23 @@ INLINE B grows_own(P s, u64 more) {
   if (LIKELY(!(EXTRA(s) & (VIEW | WIDE))) ? LEN(s) + more + 32 > room_of_cell((P)s) : !can_grow(s, more) || (LEN(R_P(OWNER(s))) += more, false)) return false;
   return LEN(s) += more, EXTRA(s) &= 7, true;
 }
+INLINE B grows_own_wide(P s, u64 more) {
+  if ((EXTRA(s) & 7) == WIDE ? 2 * (LEN(s) + more) + 32 > room_of_cell(s) : !can_grow(s, more, WIDE) || (LEN(R_P(OWNER(s))) += more, false)) return false;
+  return LEN(s) += more, EXTRA(s) &= 7, true;
+}
+OUTLINE P extend_wide(u64 count, P* parts, u64 length) {
+  P out = *parts;
+  u64 left = LEN(out);
+  if (length - left <= MAX_COPIED && grows_own_wide(out, length - left)) return copy_wide_parts(DATA(out) + 2 * left, parts + 1, parts + count), out;
+  if (length > MAX_COPIED || length - left > 8) return str_concat_onto(count, parts);
+  // It may be kept, so it only gets a quarter more.
+  out = str_in(roomy_bin(2 * length + length / 2), length), EXTRA(out) = WIDE;
+  return copy_wide_parts(out + 16, parts, parts + count), out;
+}
 // Nothing else has the result.
 OUTLINE P str_extend_all(u64 count, P* parts, P own) {
   u64 length = narrow_length(count, parts), left = LEN(parts[0]);
+  if (UNLIKELY(length >= ANY_WIDE) && parts[0] == own) return extend_wide(count, parts, length - ANY_WIDE);
   if (parts[0] == own && grows_own(own, length - left)) return copy_parts(DATA(own) + left, parts + 1, parts + count), own;
   if (UNLIKELY(length > MAX_COPIED || (parts[0] != own && EXTRA(parts[0]) & VIEW))) return str_concat_onto(count, parts);
   P out = str_in(roomy_bin(parts[0] == own ? 2 * length + 32 : length + 16), length);
@@ -333,7 +387,8 @@ OUTLINE P str_extend_all(u64 count, P* parts, P own) {
 }
 OUTLINE P str_extend_any(P a, P b, P own) {
   P buffer = (EXTRA(a) & 7) == (VIEW | WIDE) ? R_P(OWNER(a)) : EMPTY;
-  u64 more = LEN(b), used = LEN(buffer);
+  u64 more = LEN(b), used = LEN(buffer), left = LEN(a);
+  if (LIKELY(more <= MAX_COPIED) && grows_own_wide(a, more)) return copy_wide(DATA(a) + 2 * left, b), a;
   if ((EXTRA(buffer) & 7) == (BUFFER | WIDE) && used + more <= EXTRA(buffer) >> 3 && DATA(a) + 2ul * LEN(a) == DATA(buffer) + 2 * used)
     return str_copy(buffer, used, b), LEN(buffer) += more, LEN(a) += more, EXTRA(a) &= 7, a;
   return more ? str_extend_all(2, std::array { a, b }.data(), own) : a;
@@ -342,7 +397,8 @@ OUTLINE P str_extend_any(P a, P b, P own) {
 static P str_extend(P a, P b, P own) {
   if (a != own) return str_append(a, b);
   u64 left = LEN(a), right = LEN(b);
-  return LIKELY(!IS_WIDE(b) && grows_own(a, right)) ? (copy_chunks(DATA(a) + left, CHARS(b), right), a) : str_extend_any(a, b, own);
+  if (right == 1 && !(IS_WIDE(b) | EXTRA(a)) && LIKELY(left + 17 <= room_of_cell(a))) return DATA(a)[left] = *DATA(b), LEN(a) = left + 1, a;
+  return LIKELY(!IS_WIDE(b) && !is_rope(b) && grows_own(a, right)) ? (copy_chunks(DATA(a) + left, DATA(b), right), a) : str_extend_any(a, b, own);
 }
 
 OUTLINE B str_matches_any(P s, P part, i64 at) {
@@ -365,7 +421,7 @@ INLINE B str_matches(P s, P part, i64 at) {
   return !hits_of((Chunk)(CHUNK(DATA(s) + at) != CHUNK(DATA(part))) & first_bytes(length));
 }
 INLINE B str_equals(P a, P b) { return a == b || (LEN(a) == LEN(b) && ((u64)a | (u64)b) >= HEAP && str_matches(a, b, 0)); }
-static i64 str_compare(P a, P b) {
+OUTLINE i64 str_compare_any(P a, P b) {
   flatten(a), flatten(b);
   u64 n = 0, length = i64_min(LEN(a), LEN(b));
   for (; n < length && !(IS_WIDE(a) | IS_WIDE(b)); n += 8)
@@ -376,6 +432,14 @@ static i64 str_compare(P a, P b) {
   if (IS_WIDE(a) | IS_WIDE(b)) while (n + 8 <= length && !hits_of(units_at(a, n) != units_at(b, n))) n += 8;
   for (; n < length; n++)
     if (str_code(a, n) != str_code(b, n)) return str_code(a, n) - str_code(b, n);
+  return (i64)LEN(a) - LEN(b);
+}
+static i64 str_compare(P a, P b) {
+  if (UNLIKELY(IS_WIDE(a) | IS_WIDE(b) || is_rope(a) || is_rope(b))) return str_compare_any(a, b);
+  const u8 *x = (u8*)DATA(a), *y = (u8*)DATA(b);
+#pragma nounroll
+  for (u64 n = 0, length = std::min(LEN(a), LEN(b)); n < length; n += 16)
+    if (u64 hits = hits_of(CHUNK(x + n) != CHUNK(y + n)); hits && (n += first_of(hits)) < length) return x[n] - y[n];
   return (i64)LEN(a) - LEN(b);
 }
 OUTLINE i64 str_find_wide(P s, P part, i64 from) {
@@ -516,10 +580,40 @@ static P str_piece(P s, P separator, u64 from) {
 // How often one character occurs, or 0 if that is not quick to tell.
 PURE i64 str_count(P s, P part) {
   u64 count = 0;
-  if (LEN(part) != 1 || IS_WIDE(s) | IS_WIDE(part) || is_rope(s)) return 0;
+  if (LEN(part) != 1 || IS_WIDE(part) || is_rope(s) || (IS_WIDE(s) && LEN(s) > MAX_COPIED)) return 0;
+  u64 size = LEN(s) << IS_WIDE(s), at = 0;
+  auto add_up = [&](auto hits) __attribute__((always_inline)) {
 #pragma nounroll
-  for (u64 at = 0; at < LEN(s); at += 16) count += __builtin_popcountl(hits_of((Chunk)(CHUNK(DATA(s) + at) == (u8)*DATA(part)) & first_bytes(i64_min(LEN(s) - at, 16))));
-  return count / HIT_BITS;
+    for (; at + 16 < size; at += 16) count += __builtin_popcountl(hits_of(hits()));
+    return (count + __builtin_popcountl(hits_of((Chunk)hits() & first_bytes(size - at)))) / HIT_BITS;
+  };
+  u8 c = *DATA(part);
+  return UNLIKELY(IS_WIDE(s)) ? add_up([&] { return *(WideChunk*)(DATA(s) + at) == (u16)c; }) / 2 : add_up([&] { return CHUNK(DATA(s) + at) == c; });
+}
+template<typename Unit, typename Element> OUTLINE i64 split_at(P out, P s, u8 separator) {
+  const Unit* units = (Unit*)DATA(s);
+  u64 from = 0, length = LEN(s), count = LEN(out), room = EXTRA(out) >> 2;
+  for (u64 at = 0;; at += 16 / sizeof(Unit)) {
+    constexpr u64 BITS = HIT_BITS * sizeof(Unit);
+    u64 hits = (sizeof(Unit) == 1 ? hits_of(CHUNK(units + at) == separator) : hits_of(*(WideChunk*)(units + at) == (u16)separator)) & ~0ul / ((1 << BITS) - 1);
+    if (length - at < 16 / sizeof(Unit)) hits |= 1ul << (length - at) * BITS;
+    for (; hits; hits &= hits - 1) {
+      if (UNLIKELY(count >= room)) return from;
+      u64 to = at + __builtin_ctzl(hits) / BITS;
+      P piece = sizeof(Unit) == 1 && to - from - 2 < 15 && LIKELY(has_short_cell()) ? str_short(CHUNK(units + from), to - from) : str_slice(s, from, to), place = DATA(out) + sizeof(Element) * count;
+      UNTYPED(Element, place) = (u64)piece, note_store(place), LEN(out) = ++count;
+      if ((from = to + 1) > length) return keep(P_V(s)), from;
+    }
+  }
+}
+// Adds as many pieces as a list has room for, whose elements have that size. Returns where the next one starts.
+static i64 str_split(P out, P s, P separator, u64 size) {
+  if (LEN(separator) != 1 || IS_WIDE(separator) || is_rope(s)) return 0;
+  // A search finds the end of a long piece sooner.
+  if (LEN(s) > MAX_COPIED && (IS_WIDE(s) || LEN(s) / 128 > EXTRA(out) >> 2)) return 0;
+  u8 c = *DATA(separator);
+  if (UNLIKELY(IS_WIDE(s))) return size == 4 ? split_at<u16, R>(out, s, c) : split_at<u16, V>(out, s, c);
+  return size == 4 ? split_at<u8, R>(out, s, c) : split_at<u8, V>(out, s, c);
 }
 
 // Where the next character is that a JSON string has to escape.
@@ -566,24 +660,39 @@ PROCESS_VARIABLES
 static struct { R string; u32 hash; } recent_texts[2048];
 static B has_recent_texts;
 KEPT_VARIABLES
+// Punctuation, arrows, boxes, Chinese, Japanese, Korean and emoji.
+INLINE u16 has_no_case(u16 c) {
+  auto within = [c](u16 from, u16 to) { return (u16)((u16)(c - from) < (u16)(to - from)); };
+  return within(0x2000, 0x2100) | within(0x2190, 0x2400) | within(0x2500, 0x2c00) | within(0x3000, 0xa000) | within(0xac00, 0xd800) | within(0xd83c, 0xe000);
+}
+// "table" has what each of the first characters turns into, or 0xffff. Undefined if that does not tell.
+static P str_map_case(P s, P table) {
+  const u16* changed = (u16*)DATA(table);
+  auto map = [&, count = LEN(table), length = LEN(s)](const auto* units) -> P {
+    auto at = [&](u64 n) __attribute__((always_inline)) -> u16 { return LIKELY(units[n] < count) ? changed[units[n]] : has_no_case(units[n]) ? units[n] : 0xffff; };
+    u16 highest = 0, changes = 0;
+    for (u64 n = 0; n < length; n++) highest = std::max(highest, at(n)), changes |= at(n) ^ units[n];
+    if (highest == 0xffff || (length > HUGE_TEXT && !str_fits(length, WIDE))) return 0;
+    if (!changes || length == 1) return changes ? str_unit(highest) : str_excerpt(s, 0, length);
+    P out = str_new(length, highest > 255);
+    auto fill = [&](auto* to) { for (u64 n = 0; n < length; n++) to[n] = at(n); };
+    return highest > 255 ? fill((u16*)(out + 16)) : fill(out + 16), keep(P_V(s)), out;
+  };
+  return flatten(s), IS_WIDE(s) ? map((u16*)DATA(s)) : map((u8*)DATA(s));
+}
 // Undefined if `s` may have other letters than those of ASCII.
 OUTLINE P str_wide_case(P s, u16 first) {
   const u16* units = (u16*)DATA(s);
   u16 all = 0, others = 0, changes = 0;
   u64 length = LEN(s);
-  // Punctuation, arrows, boxes, Chinese, Japanese, Korean and emoji have no case.
-  for (u16 c : std::span(units, length)) {
-    auto within = [c](u16 from, u16 to) { return (u16)((u16)(c - from) < (u16)(to - from)); };
-    all |= c, changes |= within(first, first + 26);
-    others |= !(within(0, 128) | within(0x2000, 0x2100) | within(0x2190, 0x2400) | within(0x2500, 0x2c00) | within(0x3000, 0xa000) | within(0xac00, 0xd800) | within(0xd83c, 0xe000));
-  }
+  for (u16 c : std::span(units, length)) all |= c, changes |= (u16)(c - first) < 26, others |= !((c < 128) | has_no_case(c));
   if (others) return 0;
   if (!changes && all > 127) return s;
   P out = str_new(length, all > 127);
   auto fill = [&](auto* to) { for (u64 n = 0; n < length; n++) to[n] = units[n] ^ ((u16)(units[n] - first) < 26) * 32; };
   return all > 127 ? fill((u16*)(out + 16)) : fill(out + 16), out;
 }
-static P str_case(P s, B upper) {
+OUTLINE P str_case_any(P s, B upper) {
   flatten(s);
   u8 first = upper ? 'a' : 'A';
   if (UNLIKELY(IS_WIDE(s))) return str_wide_case(s, first);
@@ -601,6 +710,13 @@ static P str_case(P s, B upper) {
 #pragma nounroll
   for (u64 at = 0; at < length; at += 16) CHUNK(out + 16 + at) = CHUNK(DATA(s) + at) ^ ((Chunk)(CHUNK(DATA(s) + at) - first < 26) & 32);
   return LEN(out) = length, out;
+}
+static P str_case(P s, B upper) {
+  u64 length = LEN(s);
+  if (length > 16 || UNLIKELY(IS_WIDE(s))) return str_case_any(s, upper);
+  Chunk c = CHUNK(DATA(s)) & first_bytes(length), changes = (Chunk)(c - (u8)(upper ? 'a' : 'A') < 26);
+  if (UNLIKELY(hits_of(c > 127))) return 0;
+  return !hits_of(changes) ? s : length == 1 ? str_unit(c[0] ^ 32) : LIKELY(has_short_cell()) ? str_short(c ^ (changes & 32), length) : str_case_any(s, upper);
 }
 
 // A stack of strings under construction. It is Latin-1 until something needs more, and again once it is empty.
@@ -647,6 +763,49 @@ static i64 text_copy(u64 at, P s) {
   if (UNLIKELY(length > MAX_COPIED || IS_WIDE(s) || text_wide || at + length + 16 > text_capacity)) return text_copy_any(at, s);
   copy_chunks(text + at, DATA(s), length);
   return text_top = at + length;
+}
+OUTLINE i64 text_copy_range_any(u64 at, P s, i64 from, i64 to) {
+  if ((from = i64_max(from, 0)) >= (to = i64_min(to, LEN(s)))) return at;
+  Sequence piece { {}, to - from, P_R(CHARS(s) + (from << IS_WIDE(s))), IS_WIDE(s) };
+  if (text_wide && to - from <= MAX_COPIED && at + (to - from) + 16 <= text_capacity) return copy_wide(text + 2 * at, (P)&piece), text_top = at + (to - from);
+  return text_copy_any(at, (P)&piece);
+}
+INLINE B copies_quickly(u64 at, P s, u64 from, u64 to, u64 more) {
+  return LIKELY(from <= to && to <= LEN(s) && to - from + more <= MAX_COPIED && !(IS_WIDE(s) | text_wide) && !is_rope(s) && at + (to - from + more) + 16 <= text_capacity);
+}
+INLINE i64 text_copy_range(u64 at, P s, i64 from, i64 to) {
+  if (!copies_quickly(at, s, from, to, 0)) return text_copy_range_any(at, s, from, to);
+  return copy_chunks(text + at, DATA(s) + from, to - from), text_top = at + (to - from);
+}
+// The text between two matches, and what replaces the second.
+OUTLINE i64 text_replace_any(u64 at, P s, i64 from, i64 to, P piece) { return text_copy_range_any(text_copy_range_any(at, s, from, to), piece, 0, LEN(piece)); }
+static i64 text_replace(u64 at, P s, i64 from, i64 to, P piece) {
+  u64 length = to - from, more = LEN(piece);
+  if (!copies_quickly(at, s, from, to, more) || UNLIKELY(IS_WIDE(piece))) return text_replace_any(at, s, from, to, piece);
+  P out = text + at;
+  return copy_chunks(out, DATA(s) + from, length), copy_chunks(out + length, DATA(piece), more), text_top = at + length + more;
+}
+// A copy, if it would keep a much longer text alive. Unlike "str_excerpt", also in parts.
+INLINE P without_owner(P s) {
+  if (LIKELY(!(EXTRA(s) & VIEW)) || is_rope(s)) return s;
+  P owner = R_P(OWNER(s));
+  u64 length = LEN(s);
+  if ((u64)owner < HEAP || LEN(owner) <= 2 * length + MAX_COPIED || (length > HUGE_TEXT && !str_fits(length, IS_WIDE(s)))) return s;
+  P out = str_new(length, IS_WIDE(s));
+  return str_copy(out, 0, s), out;
+}
+// With "piece" in place of a range. Null if that is too long.
+static P str_splice(P s, u64 from, u64 to, P piece) {
+  if (from > to || to > LEN(s)) return 0;
+  u64 more = LEN(piece), rest = LEN(s) - to, length = from + more + rest;
+  if (length >= MAX_LENGTH) return 0;
+  // A lexer may take each token off the rest of its input.
+  if (!from && !more && rest > 1024 + to) return str_slice(s, to, LEN(s));
+  if (!more && (!from || !rest)) return without_owner(from ? str_slice(s, 0, from) : str_slice(s, to, LEN(s)));
+  if (!from && !rest) return without_owner(unowned(piece));
+  if (length > MAX_COPIED || IS_WIDE(s) | IS_WIDE(piece) || is_rope(s)) return str_add(str_add(str_slice(s, 0, from), piece), str_slice(s, to, LEN(s)));
+  P out = str_in(roomy_bin(length), length);
+  return copy_chunks(out + 16, DATA(s), from), copy_chunks(out + 16 + from, DATA(piece), more), copy_chunks(out + 16 + from + more, DATA(s) + to, rest), out;
 }
 RARE B text_fits(u64 from, u64 to) {
   return !lacks_pages_for(16 + 2 * (to - from)) || str_fits(to - from, text_wide && std::any_of((u16*)text + from, (u16*)text + to, [](u16 c) { return c > 255; }));
@@ -700,24 +859,53 @@ OUTLINE i64 text_quote_any(u64 at, P s) {
   return text_top = at;
 }
 #include "decoding.h"
-// There is room for three bytes for each character. Returns the end.
+// There is room for three bytes for each character, or unless it is bulk, for the result. Returns the end.
 static P encode_to(P bytes, P s) {
   flatten(s);
   P out = bytes;
   if (is_bulk(LEN(s))) out += IS_WIDE(s) ? simdutf::convert_utf16_to_utf8((char16_t*)DATA(s), LEN(s), out) : simdutf::convert_latin1_to_utf8(DATA(s), LEN(s), out);
-  for (u64 n = out == bytes ? 0 : LEN(s); n < LEN(s); n++) {
-    for (u64 plain = 8; plain == 8 && n + 8 < LEN(s); n += plain, out += plain) {
-      *(HalfChunk*)out = __builtin_convertvector(units_at(s, n), HalfChunk);
-      plain = first_hit(units_at(s, n) > 127);
+  auto encode = [&, length = (u64)LEN(s)]<typename Unit>(const Unit* units) __attribute__((always_inline)) {
+    for (u64 n = 0; n < length;) {
+      u32 c = units[n];
+      if (c < 128 && n + 8 <= length) {
+        WideChunk eight = sizeof(Unit) == 2 ? *(WideChunk*)(units + n) : __builtin_convertvector(*(HalfChunk*)(units + n), WideChunk);
+        *(HalfChunk*)out = __builtin_convertvector(eight, HalfChunk);
+        u64 hits = hits_of(eight > 127);
+        if (!hits && (n += 8, out += 8)) continue;
+        n += first_of(hits) / 2, out += first_of(hits) / 2, c = units[n];
+      }
+      if (n++; c >> 11 == 0x1b) c = is_pair(s, n - 1) ? (c - 0xd7c0) << 10 | (units[n++] & 1023) : 0xfffd;
+      if (c < 128) *out++ = c;
+      else {
+        if (c > 0xffff) *out++ = 0xf0 | c >> 18, *out++ = 0x80 | (c >> 12 & 63);
+        else if (c > 0x7ff) *out++ = 0xe0 | c >> 12;
+        *out++ = (c > 0x7ff ? 0x80 : 0xc0) | (c >> 6 & 63), *out++ = 0x80 | (c & 63);
+      }
     }
-    u32 c = str_code(s, n);
-    if (c >> 11 == 0x1b) c = is_pair(s, n) ? (c - 0xd7c0) << 10 | (str_code(s, ++n) & 1023) : 0xfffd;
-    int more = (c > 127) + (c > 0x7ff) + (c > 0xffff);
-    *out++ = more ? 0xff80 >> more | c >> 6 * more : c;
-    while (more--) *out++ = 0x80 | (c >> 6 * more & 63);
-  }
+  };
+  if (out == bytes) IS_WIDE(s) ? encode((u16*)DATA(s)) : encode((u8*)DATA(s));
   return out;
 }
+static B str_is_well_formed(P s) {
+  if (!IS_WIDE(s) || !LEN(s)) return true;
+  u64 last = LEN(s) - 1;
+  if (str_code(s, 0) >> 10 == 0x37 || str_code(s, last) >> 10 == 0x36) return false;
+  for (u64 at = 0; at < last; at += 8)
+    if (u64 hits = hits_of((units_at(s, at) >> 10 == 0x36) != (units_at(s, at + 1) >> 10 == 0x37))) return at + first_of(hits) / 2 >= last;
+  return true;
+}
+// In UTF-8, of a string that is not a rope. A lone surrogate takes three bytes.
+INLINE u64 encoded_size(P s) {
+  u64 more = 0;
+  for (u64 at = 0; at < LEN(s); at += 8) {
+    WideChunk c = units_at(s, at) & (WideChunk)first_bytes(2 * i64_min(LEN(s) - at, 8));
+    more += std::popcount(hits_of(c > 127)) + std::popcount(hits_of(c > 0x7ff));
+    if (UNLIKELY(hits_of(c >> 10 == 0x36))) more -= 2 * std::popcount(hits_of((Chunk)((c >> 10 == 0x36) & (units_at(s, at + 1) >> 10 == 0x37)) & first_bytes(2 * i64_min(LEN(s) - at - 1, 8))));
+  }
+  return LEN(s) + more / (2 * HIT_BITS);
+}
+// At most the greatest length, which is what inference takes it for.
+static i64 str_utf8_size(P s) { return i64_min(stays_rope(s) ? size_of_rope(s) : !IS_WIDE(s) && is_ascii(DATA(s), LEN(s)) ? LEN(s) : encoded_size(s), MAX_LENGTH); }
 // Returns NUL-terminated UTF-8 for `dealloc`.
 static char* str_encode(P s, u64* length = nullptr) {
   char *bytes = alloc(3ul * LEN(s) + 1), *out = encode_to(bytes, s);
@@ -739,26 +927,65 @@ INLINE i64 text_quote(u64 at, P s) {
   return text_top = at + length + 2;
 }
 
+enum { UNRESERVED = 1, RESERVED = 2 };
+static constexpr auto uri_kinds = [] {
+  std::array<u8, 128> all {};
+  for (u8 c = 0; c < 128; c++) all[c] = isASCIIAlphanumeric((char)c) || std::string_view("-_.!~*'()").contains(c) ? UNRESERVED : RESERVED * std::string_view(";/?:@&=+$,#").contains(c);
+  return all;
+}();
+// Undefined if an escape is not valid. In parts, the result is empty if it does not fit.
+static P str_unescape_uri(P s, B keeps_reserved) {
+  auto next_sign = [&](i64 from) __attribute__((always_inline)) { return str_find(s, str_unit('%'), from); };
+  i64 sign = next_sign(0), from = 0;
+  if (sign < 0) return str_excerpt(s, 0, LEN(s));
+  auto byte_at = [s, length = LEN(s)](i64 n) __attribute__((always_inline)) -> i32 {
+    P data = CHARS(s);
+    B wide = IS_WIDE(s);
+    auto at = [&](i64 k) -> char16_t { return UNLIKELY(wide) ? ((u16*)data)[n + k] : (u8)data[n + k]; };
+    return n + 2 < length && at(0) == '%' && isASCIIHexDigit(at(1)) && isASCIIHexDigit(at(2)) ? toASCIIHexValue(at(1), at(2)) : -1;
+  };
+  i64 start = text_begin(), at = start;
+  P out = EMPTY;
+  // As in "replaceMatches", what is long is added up. The result is shorter than the text.
+  auto add_up = [&](i64 to) {
+    P buffered = text_end(start, at);
+    if (buffered) out = str_add(out, buffered), out = str_add(out, str_excerpt(s, std::exchange(from, to), to));
+    return start = at = text_begin(), !!buffered;
+  };
+  for (i64 end; sign >= 0; sign = next_sign(end)) {
+    i32 c = byte_at(sign);
+    if (end = sign + 3; c > 127) {
+      u8 rest[3], count = 1 + (c >= 0xe0) + (c >= 0xf0);
+      for (u32 n = 0; n < count; n++, end += 3) rest[n] = byte_at(end);
+      const u8* next = rest;
+      c = next_code(c, next, rest + count);
+    }
+    if (c < 0) return text_reset(start), nullptr;
+    if (keeps_reserved && c < 128 && uri_kinds[c] & RESERVED) continue;
+    if (UNLIKELY(sign - from > 512 || at - start > 4096) && !add_up(sign)) return EMPTY;
+    if ((at = text_copy_range(at, s, std::exchange(from, end), sign)) + 2 >= MAX_LENGTH) return text_reset(start), EMPTY;
+    if (text_reserve(at, 2, c > 255); c > 0xffff) text_put(at++, 0xd7c0 + (c >> 10)), c = 0xdc00 | (c & 1023);
+    text_put(at++, c), text_top = at;
+  }
+  if (UNLIKELY(LEN(out) || LEN(s) - from > 512)) return add_up(LEN(s)) ? out : EMPTY;
+  return text_end(start, text_copy_range(at, s, from, LEN(s))) ?: EMPTY;
+}
 // Undefined if there is a lone surrogate.
 // The result is empty if it does not fit.
 static P str_escape_uri(P s, B keeps_reserved) {
-  constexpr auto set_of = [](std::string_view marks) {
-    unsigned __int128 set = 0;
-    for (int c = 127; c >= 0; c--) set = set << 1 | (isASCIIAlphanumeric((char)c) || marks.contains(c));
-    return set;
-  };
-  constexpr auto plain = set_of("-_.!~*'()"), reserved = set_of("-_.!~*'();/?:@&=+$,#");
-  u64 low = (u64)(keeps_reserved ? reserved : plain), high = (keeps_reserved ? reserved : plain) >> 64, n = 0, length = LEN(s);
-  auto is_kept = [&](u32 c) { return c < 128 && (c < 64 ? low : high) >> (c & 63) & 1; };
-  while (n < length && is_kept(str_code(s, n))) n++;
+  u64 n = 0, length = LEN(s);
+  u8 kept = UNRESERVED | keeps_reserved * RESERVED;
+  auto is_kept = [&](u32 c) { return c < 128 && uri_kinds[c] & kept; };
+  auto code_at = [data = CHARS(s), wide = IS_WIDE(s)](u64 n) -> u32 { return UNLIKELY(wide) ? ((u16*)data)[n] : (u8)data[n]; };
+  while (n < length && is_kept(code_at(n))) n++;
   if (n == length) return s;
   if (!has_room(9 * length)) return EMPTY;
   char few[1024], *start = 9 * length <= sizeof few ? few : alloc(9 * length), *out = start;
-  auto escape = [&](u8 byte) { *out++ = '%', *out++ = upperNibbleToASCIIHexDigit(byte), *out++ = lowerNibbleToASCIIHexDigit(byte); };
+  auto escape = [&](u8 byte) { *out++ = '%', *out++ = "0123456789ABCDEF"[byte >> 4], *out++ = "0123456789ABCDEF"[byte & 15]; };
   for (n = 0; n < length; n++) {
-    u32 c = str_code(s, n);
-    if (is_kept(c)) {
-      *out++ = c;
+    u32 c = code_at(n);
+    if (LIKELY(c < 128)) {
+      is_kept(c) ? (void)(*out++ = c) : escape(c);
       continue;
     }
     if (c >> 11 == 0x1b && !is_pair(s, n)) break;
@@ -773,15 +1000,36 @@ static P str_escape_uri(P s, B keeps_reserved) {
 
 // Numbers
 
+// A digit in each byte, the highest first.
+INLINE u64 eight_digits(u32 value) {
+  u64 all = value / 10000 | (u64)(value % 10000) << 32, high = all * 10486 >> 20 & 0x7f0000007f;
+  all = (all - 100 * high) << 16 | high, high = all * 103 >> 10 & 0xf000f000f000f;
+  return (all - 10 * high) << 8 | high;
+}
+struct Numeral { Chunk chunk; u64 length; };
+constexpr u64 MAX_NUMERAL = 100000000000000;
+// The point is in front of the last "fraction" digits, of which there are at most 13. To trim them, not all may be zero.
+INLINE Numeral numeral_of(u64 value, B is_negative, u64 fraction = 0, B trims = false) {
+  typedef u64 Halves __attribute__((vector_size(16)));
+  Chunk digits = (Chunk)(value < 100000000 ? Halves { 0, eight_digits(value) } : Halves { eight_digits(value / 100000000), eight_digits(value % 100000000) });
+  u64 shown = hits_of(digits != 0) | 1ul << (15 - fraction) * HIT_BITS, length = 16 - first_of(shown) + is_negative;
+  u8 point = length - fraction;
+  // The sign takes the place of a zero.
+  Chunk chunk = look_up(digits, PLACES + (u8)(16 - length) + (fraction ? (Chunk)(PLACES > point) : Chunk {})) + '0' - (Chunk)Halves { is_negative * (u64)('0' - '-') };
+  if (!fraction) return { chunk, length };
+  return { PLACES == point ? Chunk {} + '.' : chunk, length + 1 - trims * (15 - (63 - __builtin_clzl(shown)) / HIT_BITS) };
+}
+INLINE P str_numeral(Numeral n) { return str_short(n.chunk, n.length); }
+// Of what is not an integer. Its length is 0 unless six decimals give the very number. No two numerals of up to 15 digits do, so none is shorter.
+INLINE Numeral numeral_of_fraction(f64 value) {
+  i64 millionths = fabs(value) < 1e8 ? (i64)(fabs(value) * 1e6 + 0.5) : 0;
+  return millionths / 1e6 == fabs(value) ? numeral_of(millionths, value < 0, 6, true) : Numeral {};
+}
 static P str_number(f64);
 OUTLINE P str_new_integer(i64 value) {
   if ((u64)value < 10) return str_unit('0' + value);
   if (llabs(value) > SAFE) return str_number(value);
-  if ((u64)value < 100000000) {
-    u64 packed = 0, length = 0;
-    for (u32 rest = value; rest; rest /= 10, length++) packed = packed << 8 | ('0' + rest % 10);
-    return str_short(__builtin_bit_cast(Chunk, (unsigned __int128)packed), length);
-  }
+  if ((u64)llabs(value) < MAX_NUMERAL) return str_numeral(numeral_of(llabs(value), value < 0));
   char digits[24], *end = digits + 24, *at = end;
   for (u64 rest = llabs(value); rest; rest /= 10) *--at = '0' + rest % 10;
   if (value < 0) *--at = '-';
@@ -796,11 +1044,16 @@ OUTLINE P str_keep_integer(i64 value) {
 INLINE P str_integer(i64 value) { return (u64)value >= std::size(small_integers) ? str_new_integer(value) : R_P(small_integers[value]) ?: str_keep_integer(value); }
 static P str_number(f64 value) {
   if (fabs(value) <= SAFE && value == (i64)value) return str_integer(value);
+  if (Numeral n = numeral_of_fraction(value); n.length) return str_numeral(n);
   WTF::NumberToStringBuffer buffer;
   auto digits = WTF::numberToStringAndSize(value, buffer);
   return str_latin1(digits.data(), digits.size());
 }
+constexpr f64 POWERS_OF_TEN[] = { 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15 };
 static P num_fixed(f64 value, u64 digits) {
+  // Rounding the product cannot take it past a half, only onto one.
+  if (f64 scaled = digits <= 13 ? fabs(value) * POWERS_OF_TEN[digits] : NAN; scaled < MAX_NUMERAL - 1)
+    if (f64 half = (i64)scaled + 0.5; scaled != half) return str_numeral(numeral_of((i64)scaled + (scaled > half), value < 0, digits));
   if (!(fabs(value) < 1e21) || digits > 100) return str_number(value);
   WTF::NumberToStringBuffer buffer;
   auto fixed = WTF::numberToFixedWidthString(value, digits, buffer);
@@ -824,6 +1077,11 @@ static P num_precision(f64 value, u64 digits) {
 static P num_digits(u32 value, u32 radix) {
   char digits[48], *end = digits + 32, *at = end;
   radix = std::clamp(radix, 2u, 36u);
+  if (radix == 16 && value > 15) {
+    u64 skipped = __builtin_clz(value) / 4;
+    WideChunk pairs = __builtin_convertvector(__builtin_bit_cast(HalfChunk, (u64)__builtin_bswap32(value << 4 * skipped)), WideChunk);
+    return str_short(look_up(CHUNK("0123456789abcdef"), (Chunk)(pairs >> 4 | pairs << 8) & 15), 8 - skipped);
+  }
   do {
     u32 rest = radix & (radix - 1) ? value / radix : value >> __builtin_ctz(radix), digit = value - rest * radix;
     *--at = digit + (digit < 10 ? '0' : 'a' - 10);
@@ -851,9 +1109,14 @@ static f64 parse_number(P s, B whole) {
   u64 from = 0, to = LEN(s);
   if (to && !IS_WIDE(s)) {
     const u8* bytes = (u8*)DATA(s);
-    u64 count = 0, integer = 0;
-    for (; to < 10 && count < to && isASCIIDigit(bytes[count]); count++) integer = integer * 10 + (bytes[count] - '0');
-    if (count == to) return (i64)integer;
+    u64 sign = bytes[0] == '-', count = sign, integer = 0;
+    auto digits = [&] { for (; to < 16 && count < to && isASCIIDigit(bytes[count]); count++) integer = integer * 10 + (bytes[count] - '0'); return count; };
+    u64 point = digits(), places = count < to && bytes[count] == '.' ? (count++, digits() - point - 1) : 0;
+    if (point > sign && (count == to || (!whole && (bytes[count] | 32) != 'e'))) {
+      // Both are exact, so their quotient is rounded once.
+      f64 size = places ? (i64)integer / POWERS_OF_TEN[places] : (i64)integer;
+      return sign ? -size : size;
+    }
     if (bytes[0] > '9' && bytes[0] < 128 && bytes[0] != 'I') return NAN;
     if (isASCIIDigit(bytes[to > 1 && bytes[0] == '-'])) {
       size_t parsed;
@@ -1197,6 +1460,25 @@ OUTLINE i64 re_require(const i32* code, P s, i64 from) {
 }
 INLINE B re_attempt(const i32* code, P s, i64 from) {
   return (state.re_registers[1] = (IS_WIDE(s) ? re_run<u16> : re_run<u8>)(code, code + 1 + code[2], s, from)) >= 0 && re_budget >= 0;
+}
+// What a template without names stands for, at the match in the registers. Null if it or a piece is long, and so is better not copied.
+static P re_expand(P how, P s, u64 groups) {
+  if (LEN(how) > 64) return 0;
+  const i32* range = state.re_registers;
+  i64 start = text_begin(), at = start, done = 0, length = LEN(how);
+  for (i64 sign = 0; sign + 1 < length; sign++) {
+    if (str_code(how, sign) != '$') continue;
+    u64 c = str_code(how, sign + 1), first = c - '0', second = sign + 2 < length ? str_code(how, sign + 2) - '0' : 10;
+    B is_long = first < 10 && second < 10 && 10 * first + second < groups;
+    u64 n = is_long ? 10 * first + second : first < 10 ? first : 0;
+    if (n ? n >= groups : c != '$' && c != '&' && c != '`' && c != '\'') continue;
+    at = text_copy_range(at, how, done, sign + (c == '$'));
+    i64 from = c == '`' || c == '$' ? 0 : range[c == '\'' ? 1 : 2 * n], to = c == '$' ? 0 : c == '\'' ? (i64)LEN(s) : range[c == '`' ? 0 : 2 * n + 1];
+    if (to - from > (i64)MAX_COPIED) return text_reset(start), nullptr;
+    at = text_copy_range(at, s, from, to);
+    done = (sign += 1 + is_long) + 1;
+  }
+  return text_end(start, text_copy_range(at, how, done, length));
 }
 // `from` is not the start of the text.
 OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {

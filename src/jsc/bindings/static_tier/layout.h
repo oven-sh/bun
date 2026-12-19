@@ -146,6 +146,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, path_basename, "PATH.basename") Y(X, path_dirname, "PATH.dirname") Y(X, path_is_absolute, "PATH.isAbsolute") Y(X, from_entries, "Object.fromEntries") \
   Y(X, own_iterator, "Iterator.prototype[Symbol.iterator]") Y(X, array_entries, "Array#entries") Y(X, array_splice, "Array#splice") Y(X, array_flat, "Array#flat") \
   Y(X, names_of, "namesOf") Y(X, normalize, "String#normalize") Y(X, from_code, "String.fromCharCode") Y(X, has_private, "hasPrivateField") \
+  Y(X, substr, "String#substr") Y(X, text_at, "String#at") Y(X, pad_start, "String#padStart") Y(X, pad_end, "String#padEnd") Y(X, repeat, "String#repeat") \
+  Y(X, parse_integer, "parseInt") Y(X, number_text, "Number#toString") Y(X, to_fixed, "Number#toFixed") \
   Y(X, to_well_formed, "String#toWellFormed") Y(X, test, "RegExp#test") Y(X, exec, "RegExp#exec") \
   Y(X, stringify, "JSON.stringify") Y(X, parse, "JSON.parse") Y(X, map_new, "Map") Y(X, map_has, "Map#has") Y(X, map_put, "Map#set") Y(X, map_delete, "Map#delete") \
   Y(X, set_new, "Set") Y(X, set_has, "Set#has") Y(X, set_put, "Set#add") Y(X, set_delete, "Set#delete") Y(X, weak_map_new, "WeakMap") \
@@ -221,7 +223,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(math_sinh, none) X(math_cosh, none) X(math_tanh, none) X(math_exp, none) X(math_expm1, none) X(math_log, none) X(math_log2, none) \
   X(math_log10, none) X(math_log1p, none) X(math_atan2, none) X(math_hypot, none) X(f64_mod, none) X(f64_pow, none) X(f64_min, none) \
   X(f64_max, none) X(f64_N, none) X(round_half_up, none) X(wrap_int32, none) X(num_clamp, none) X(clamp_byte, none) X(str_flatten, writes) X(str_rope_code, writes) X(str_matches, reads) \
-  X(str_compare, reads) X(str_find, reads) X(str_plain_end, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(spells_number, writes) X(far_set, writes) X(far_resize, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) X(in_wide_set, reads) \
+  X(str_compare, reads) X(str_find, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(spells_number, writes) X(far_set, writes) X(far_resize, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) \
   X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(begin_turns, writes) X(end_turn, writes) X(scrub_stack, writes) X(spoil, writes) \
   X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_next_dead, writes) X(weak_link, writes) \
@@ -231,7 +233,9 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_excerpt, writes) X(str_concat, writes) X(str_add, writes) \
   X(array_rotate, writes) X(array_sink, writes) X(typed_move, writes) X(typed_repeat, writes) X(str_repeat, writes) X(str_find_last, reads) X(str_digits, reads) \
   X(num_precision, writes) X(num_digits, writes) X(str_escape_uri, writes) X(bytes_digits, writes) X(str_undigits, writes) X(host_byte, writes) X(date_field, none) X(date_parse, writes) \
-  X(math_asinh, none) X(math_acosh, none) X(math_atanh, none) X(math_hypot3, none) X(str_concat_onto, writes) X(str_piece, writes) X(str_count, reads) X(re_skip, reads) X(re_seek, reads) X(re_adopt, writes) X(symbol_hide, writes) \
+  X(math_asinh, none) X(math_acosh, none) X(math_atanh, none) X(math_hypot3, none) X(str_concat_onto, writes) X(str_piece, writes) X(str_count, reads) X(str_split, writes) X(re_skip, reads) X(re_seek, reads) X(re_adopt, writes) \
+  X(re_expand, writes) X(text_replace, writes) X(str_splice, writes) X(json_leaf, writes) X(json_key, writes) X(json_take, writes) X(text_number, writes) X(text_unit, writes) X(text_key, writes) \
+  X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
   X(str_append, writes) X(str_extend, writes) X(str_extend_all, writes) X(str_rehash, writes) X(str_case, writes) X(str_integer, writes) X(str_float, writes) \
   X(num_fixed, writes) X(num_exponential, writes) X(text_begin, writes) X(text_reset, writes) X(text_copy, writes) X(text_end, writes) \
   X(text_quote, writes) X(vector_grow, writes) X(match_again, writes) X(re_search, writes) X(re_require, writes) X(re_hand_over, writes) X(array_pad, writes) X(other_to_number, writes) X(to_string, writes) \

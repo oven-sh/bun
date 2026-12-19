@@ -204,6 +204,9 @@ for (const [name, field] of Object.entries({
   "a value of JSON": `JSON.parse('["' + id + '","' + rest + '"]')[0]`,
   "a wide value of JSON": `JSON.parse('["' + id + '","あ' + rest + '"]')[0]`,
   "a key of JSON": `Object.keys(JSON.parse('{"' + id + '":"' + rest + '"}'))[0]`,
+  "an escaped value of JSON": `JSON.parse('["' + id + '\\\\n","' + rest + '"]')[0].trim()`,
+  "a path": `require("node:path").normalize(read(id + "&" + rest).split("&")[0])`,
+  "a text in lower case": `read(id + "я&" + rest).split("&")[0].toLowerCase().slice(0, -1)`,
   "a parameter": `new URLSearchParams(read("a=" + id + "&b=" + rest)).get("a")`,
   "a component": `decodeURIComponent(read(id + "&" + rest).split("&")[0])`,
   "a clone": `structuredClone(read(id + "&" + rest).split("&")[0])`,
@@ -216,6 +219,24 @@ for (const [name, field] of Object.entries({
     const read = text => Buffer.from(text).toString(), kept = ids.map(id => ${field});
     console.log(size() - before < 250_000, kept.join() === ids.join());`,
     [],
+    "true true\n",
+  );
+for (const flags of [[], ["--without", "closed"], ["--without", "inference"]])
+  check(
+    `what replace leaves does not keep its document alive ${flags.join(" ")}`.trim(),
+    `import { readFileSync } from "node:fs";
+    const rest = "y".repeat(5e5 + zero), read = text => Buffer.from(text).toString();
+    const ids = Array.from({ length: 1000 }, (_, n) => String(n).padEnd(n % 4 ? 600 : 36, "x"));
+    const size = () => +/VmRSS:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1], before = size();
+    const kept = [
+      id => read(id + "&" + rest).replace(/&.*/, () => ""),
+      id => read(rest + "&" + id).replace(/^[^&]*&/, () => ""),
+      id => read(rest + "&&" + id).replace(/[^&]*&/g, () => ""),
+      id => read(id + "&" + rest).replace(/^([^&]*)&.*/, "$1"),
+      id => read(id + "&" + rest).replace(/^([^&]*)&.*/, (_, head) => head),
+    ].map(cut => ids.map(cut));
+    console.log(size() - before < 250_000, kept.every(list => list.join() === ids.join()));`,
+    flags,
     "true true\n",
   );
 check(

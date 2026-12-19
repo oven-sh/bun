@@ -690,8 +690,16 @@ function caseTable(upper) {
   }
   return (caseTables[upper] = new Int32Array(rows));
 }
+/** For `str_map_case`: Latin, Greek, Cyrillic, Armenian, Hebrew and Arabic. What a sigma turns into depends on its place. */
+const nearCases = upper =>
+  (caseTables[2 + upper] ??= Uint16Array.from({ length: 0x700 }, (_, code) => {
+    const changed = String.fromCharCode(code)[upper ? "toUpperCase" : "toLowerCase"]();
+    return changed.length > 1 || (code === 0x3a3 && !upper) ? 0xffff : changed.charCodeAt(0);
+  }));
 function changeCaseSlowly(s, upper) {
   "use shared";
+  const mapped = $c_str_map_case(s, upper ? $fold(nearCases, 1) : $fold(nearCases, 0));
+  if (mapped !== undefined) return mapped;
   const table = upper ? $fold(caseTable, 1) : $fold(caseTable, 0);
   if (!upper && s.includes("\u03a3")) return textOnly(nativeText(Native.icuLowerCase, s));
   let out = "";
@@ -718,40 +726,17 @@ function encodeURIText(input, keepsReserved) {
   if (out.length < text.length) throwTooLong();
   return out;
 }
-function escapedByte(s, at) {
-  "use shared";
-  const high = digitValue(s.charCodeAt(at + 1));
-  const low = digitValue(s.charCodeAt(at + 2));
-  if (s[at] !== "%" || high > 15 || low > 15) throw new URIError("URI error");
-  return (high << 4) | low;
-}
-function decodeURIText(input, kept) {
-  "use shared";
-  const s = `${input}`;
-  let out = "";
-  let from = 0;
-  for (let at; (at = s.indexOf("%", from)) >= 0;) {
-    let code = escapedByte(s, at);
-    const more = (code >= 0xc0) + (code >= 0xe0) + (code >= 0xf0);
-    let valid = code < 128 || (code >= 0xc2 && code <= 0xf4);
-    if (more) code &= 63 >> more;
-    for (let n = 1; n <= more; n++) {
-      valid &&= escapedByte(s, at + 3 * n) >> 6 === 2;
-      code = (code << 6) | (escapedByte(s, at + 3 * n) & 63);
-    }
-    if (!valid || code >> 11 === 0x1b || code > 0x10ffff || (more > 1 && code < 2 << (5 * more)))
-      throw new URIError("URI error");
-    const c = codePointText(code);
-    out += s.slice(from, at) + (kept && kept.includes(c) ? s.slice(at, at + 3) : c);
-    from = at + 3 * more + 3;
-  }
-  return from ? out + s.slice(from) : $c_str_excerpt(s, 0, s.length);
+function decodeURIText(input, keepsReserved) {
+  const text = `${input}`;
+  const out = $c_str_unescape_uri(text, keepsReserved);
+  if (out === undefined) throw new URIError("URI error");
+  return text && !out ? throwTooLong() : out;
 }
 implement(globalThis, {
   encodeURI: x => encodeURIText(x, 1),
   encodeURIComponent: x => encodeURIText(x, 0),
-  decodeURI: x => decodeURIText(x, ";/?:@&=+$,#"),
-  decodeURIComponent: x => decodeURIText(x, ""),
+  decodeURI: x => decodeURIText(x, 1),
+  decodeURIComponent: x => decodeURIText(x, 0),
 });
 implement(String, {
   raw({ raw }, ...values) {

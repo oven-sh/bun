@@ -946,6 +946,12 @@ function timeAt(given, month, day, hours, minutes, seconds, ms, isLocal) {
   const time = (first - 1461689469 + Math.trunc(day)) * DAY + clock;
   return isLocal ? fromLocal(time) : clipTime(time);
 }
+const fieldOr = (time, n, field, value) => (n === field ? value : dateField(time, n));
+function withField(t, field, x, isLocal) {
+  "use shared";
+  // prettier-ignore
+  return timeAt(fieldOr(t, 0, field, x), fieldOr(t, 1, field, x), fieldOr(t, 2, field, x), fieldOr(t, 3, field, x), fieldOr(t, 4, field, x), fieldOr(t, 5, field, x), fieldOr(t, 6, field, x), isLocal);
+}
 function fromLocal(time) {
   const offset = zoneOffset(time - DAY);
   const isSteady = offset !== offset || (offset === zoneOffset(time + DAY) && Math.abs(time) <= 8.64e15);
@@ -1046,8 +1052,15 @@ for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(
         return orAsk(dateField(time + zoneOffset(time), 0) - 1900, "this method of a date", time, name);
       if (isField) {
         const shifted = isLocal ? time + zoneOffset(time) : time;
-        if (kind === "get")
-          return time === time ? orAsk(dateField(shifted, field), "this method of a date", time, name) : NaN;
+        if (kind === "get") {
+          const found = time === time ? dateField(shifted, field) : NaN;
+          return found === found || time !== time ? found : orAsk(found, "this method of a date", time, name);
+        }
+        const [first] = args;
+        if (args.length === 1 && typeof first === "number" && shifted === shifted) {
+          const changed = withField(shifted, field, first, isLocal);
+          return (this.$$time = orAsk(changed, "this method of a date", time, name, first));
+        }
         const given = args.slice(0, (field < 3 ? 3 : 7) - field).map(n => +n);
         if (time !== time && field) return NaN;
         const fields = [0, 1, 2, 3, 4, 5, 6].map(n =>

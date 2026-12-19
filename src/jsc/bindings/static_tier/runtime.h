@@ -126,6 +126,7 @@ PROCESS_VARIABLES
 #include "system.h"
 KEPT_VARIABLES
 #include "patterns.h"
+#include "json_tokens.h"
 #include "wording.h"
 #include "rest.h"
 
@@ -155,12 +156,14 @@ static P bytes_digits(P bytes, u64 from, u64 to, P digits, B pads) {
   }
   if (u64 whole = count / 3 * 3; is_bulk(whole))
     out += simdutf::binary_to_base64((P)in, whole, out, table[63] == '/' ? simdutf::base64_default : simdutf::base64_url), in += whole;
+  // From a value to its digit: for the capitals, the other letters, and each of the last twelve.
+  Chunk distances = CHUNK(table + 50) - PLACES - 50;
+  distances[0] = 'A';
   for (; end - in >= 16; in += 12, out += 16) {
     typedef u32 Four __attribute__((vector_size(16)));
     Four x = (Four)look_up(CHUNK(in), Chunk { 2, 1, 0, 0, 5, 4, 3, 3, 8, 7, 6, 6, 11, 10, 9, 9 });
-    Chunk six = (Chunk)((x >> 18 & 63) | (x >> 4 & 63 << 8) | (x << 10 & 63 << 16) | (x << 24 & 63 << 24)), text {};
-    for (u8 row = 0; row < 64; row += 16) text |= look_up(CHUNK(table + row), six & 15) & (Chunk)((six & 48) == row);
-    CHUNK(out) = text;
+    Chunk six = (Chunk)((x >> 18 & 63) | (x >> 4 & 63 << 8) | (x << 10 & 63 << 16) | (x << 24 & 63 << 24));
+    CHUNK(out) = six + look_up(distances, __builtin_elementwise_sub_sat(six, Chunk {} + 51) - (Chunk)(six > 25));
   }
   for (; in < end; in += 3, out += 4) {
     u32 three = in[0] << 16 | (in + 1 < end ? in[1] << 8 : 0) | (in + 2 < end ? in[2] : 0);
@@ -184,6 +187,16 @@ static P str_undigits(P s, P values, u64 bits) {
     if (hits_of(~is_letter & (Chunk)(c - '0' > 9))) break;
     WideChunk pairs = (WideChunk)((c & 15) + (is_letter & 9));
     *(HalfChunk*)out = __builtin_convertvector(pairs << 4 | pairs >> 8, HalfChunk);
+  }
+  for (; bits == 6 && !IS_WIDE(s) && n + 16 <= end; n += 16, out += 12) {
+    typedef u32 Four __attribute__((vector_size(16)));
+    Chunk c = CHUNK(DATA(s) + n);
+    // One more than its value, of either alphabet.
+    Chunk six = ((c - ('A' - 1)) & (Chunk)(c - 'A' < 26)) | ((c - ('a' - 27)) & (Chunk)(c - 'a' < 26)) | ((c + (53 - '0')) & (Chunk)(c - '0' < 10)) | (63 & (Chunk)((c == '+') | (c == '-'))) | (64 & (Chunk)((c == '/') | (c == '_')));
+    if (hits_of(six == 0)) break;
+    Four x = (Four)(((WideChunk)(six - 1) & 255) << 6 | (WideChunk)(six - 1) >> 8);
+    Chunk bytes = look_up((Chunk)(x << 12 | x >> 16), Chunk { 2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12 });
+    memcpy(out, &bytes, 12);
   }
   if (bits == 6 && !IS_WIDE(s) && LEN(values) >= 123)
     for (const u8 *in = (u8*)DATA(s), *table = (u8*)DATA(values); n + 4 <= end && std::max({ in[n], in[n + 1], in[n + 2], in[n + 3] }) < 123; n += 4, out += 3) {
@@ -257,6 +270,7 @@ static P str_utf8(P s) {
     P binary = str_new(simdutf::utf8_length_from_utf16(units, LEN(s)), 0);
     return (void)simdutf::convert_valid_utf16_to_utf8((char16_t*)DATA(s), LEN(s), DATA(binary)), binary;
   }
+  if (P binary = is_bulk(LEN(s)) ? 0 : str_new(encoded_size(s), 0)) return encode_to(binary + 16, s), binary;
   u64 length;
   char* bytes = str_encode(s, &length);
   P binary = str_latin1(bytes, length);
@@ -294,9 +308,11 @@ INLINE i64 date_field(f64 time, u64 field) {
   u64 biased = f64_i64(time) + 700 * 146097 * 86400000l;
   u32 days = biased / 86400000, ms = biased % 86400000;
   if (field > 2) return field == 3 ? ms / 3600000 : field == 4 ? ms / 60000 % 60 : field == 5 ? ms / 1000 % 60 : field == 6 ? ms % 1000 : (days + 4) % 7;
-  u32 in_era = (days + 719468) % 146097, year = (in_era - in_era / 1460 + in_era / 36524 - in_era / 146096) / 365;
-  u32 in_year = in_era - (365 * year + year / 4 - year / 100), since_march = (5 * in_year + 2) / 153;
-  return field == 2 ? in_year - (153 * since_march + 2) / 5 + 1 : field ? (since_march + 2) % 12 : year + ((days + 719468) / 146097 - 700l) * 400 + (since_march > 9);
+  // As Neri and Schneider do, in years that begin with March.
+  u32 quarters = 4 * (days + 719468) + 3;
+  u64 years = 2939745ul * (quarters % 146097 | 3);
+  u32 in_year = (u32)years / 11758980, months = 2141 * in_year + 197913, is_next = in_year >= 306;
+  return field == 2 ? (u16)months / 2141 + 1 : field ? (months >> 16) - 1 - 12 * is_next : quarters / 146097 * 100l + (i64)(years >> 32) + is_next - 280000;
 }
 // For toISOString, in the years 0 to 9999.
 static P date_text(f64 time) {

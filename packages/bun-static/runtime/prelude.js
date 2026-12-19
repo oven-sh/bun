@@ -2357,7 +2357,7 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   "use shared";
   if (typeof x === "bigint") return throwTypeError("JSON.stringify cannot serialize BigInt.");
   if (typeof x === "string") return $c_text_quote(at, x);
-  if (typeof x === "number") return $c_text_add(at, x - x === 0 ? `${x}` : "null");
+  if (typeof x === "number") return $c_text_number(at, x);
   if (typeof x !== "object" || x === null) return $c_text_add(at, x === true ? "true" : x === false ? "false" : "null");
   if (rawTextOf(x)) return $c_text_add(at, rawTextOf(x));
   if (x === ancestor) throwTypeError("JSON.stringify cannot serialize cyclic structures.");
@@ -2366,137 +2366,56 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   if (!(depth & (depth - 1))) ancestor = x;
   const inner = gap && indent + gap;
   if ($is(x, "array") || ((__open ? isExotic(x) : $is(x, "host")) && isArray(x))) {
-    const first = (at = $c_text_add(at, "["));
+    const first = (at = $c_text_unit(at, 91));
     for (let i = 0, n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x); i < n; i++) {
-      if (i) at = $c_text_add(at, ",");
-      at = writeJSON(
-        $c_text_add(at, inner),
-        jsonValue(
-          x,
-          !$is(x, "array") || (__open && !$isRegular(x)) ? x[i] : i < x.length ? $at(x, i) : undefined,
-          i,
-          replacer,
-        ),
-        gap,
-        inner,
-        depth + 1,
-        replacer,
-        names,
-        ancestor,
-      );
+      at = $c_text_add(i ? $c_text_unit(at, 44) : at, inner);
+      const given = !$is(x, "array") || (__open && !$isRegular(x)) ? x[i] : i < x.length ? $at(x, i) : undefined;
+      if (!replacer && typeof given === "number") at = $c_text_number(at, given);
+      else if (!replacer && typeof given === "string") at = $c_text_quote(at, given);
+      else at = writeJSON(at, jsonValue(x, given, i, replacer), gap, inner, depth + 1, replacer, names, ancestor);
     }
-    return $c_text_add(at > first ? $c_text_add(at, indent) : at, "]");
+    return $c_text_unit(at > first ? $c_text_add(at, indent) : at, 93);
   }
-  const first = (at = $c_text_add(at, "{"));
+  const first = (at = $c_text_unit(at, 123));
   for (const key of names ?? namesOf(x, false)) {
-    const value = jsonValue(x, names ? x[key] : ownValue(x, key), key, replacer);
-    if (isOmitted(value)) continue;
-    if (at > first) at = $c_text_add(at, ",");
-    at = $c_text_add($c_text_quote($c_text_add(at, inner), key), gap ? ": " : ":");
-    at = writeJSON(at, value, gap, inner, depth + 1, replacer, names, ancestor);
+    const given = names ? x[key] : ownValue(x, key);
+    if (!replacer && typeof given === "number") at = $c_text_number($c_text_key(at, first, inner, key), given);
+    else if (!replacer && typeof given === "string") at = $c_text_quote($c_text_key(at, first, inner, key), given);
+    else {
+      const value = jsonValue(x, given, key, replacer);
+      if (isOmitted(value)) continue;
+      at = writeJSON($c_text_key(at, first, inner, key), value, gap, inner, depth + 1, replacer, names, ancestor);
+    }
   }
-  return $c_text_add(at > first ? $c_text_add(at, indent) : at, "}");
+  return $c_text_unit(at > first ? $c_text_add(at, indent) : at, 125);
 }
-class JSONReader {
-  constructor(text) {
-    "use shared";
-    this.text = text;
-    this.at = 0;
+// See static_tier/json_tokens.h.
+const lastOfJSON = () => $c_re_capture(1);
+function refuseJSON(text) {
+  "use shared";
+  "use rare";
+  throw new SyntaxError($c_json_problem(text));
+}
+/** Takes a value and the character behind it. */
+function readJSON(text) {
+  const leaf = $c_json_leaf(text);
+  return leaf === undefined ? readMembers(text) : leaf;
+}
+function readMembers(text) {
+  "use shared";
+  if (lastOfJSON() === 91) {
+    const list = [];
+    if (!$c_json_take(text, 93))
+      do $push(list, readJSON(text));
+      while (lastOfJSON() === 44);
+    return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);
   }
-  expect(condition) {
-    "use shared";
-    if (!condition) throw new SyntaxError($c_json_problem(this.text));
-  }
-  peek() {
-    "use shared";
-    for (; ; this.at++) {
-      const c = this.text.charCodeAt(this.at);
-      if (c !== 32 && c !== 10 && c !== 13 && c !== 9) return c;
-    }
-  }
-  eat(code) {
-    "use shared";
-    return this.peek() === code && ++this.at > 0;
-  }
-  word(word) {
-    return (
-      this.text.charCodeAt(this.at) === word.charCodeAt(0) &&
-      $c_str_matches(this.text, word, this.at) &&
-      (this.at += word.length) > 0
-    );
-  }
-  digits() {
-    "use shared";
-    const start = this.at;
-    while (digitValue(this.text.charCodeAt(this.at)) < 10) this.at++;
-    this.expect(this.at > start);
-  }
-  string(isKey) {
-    "use shared";
-    this.expect(this.eat(34));
-    const text = this.text;
-    for (let out = "", i = this.at; ; i++) {
-      const c = text.charCodeAt((i = $c_str_plain_end(text, i)));
-      this.expect(c >= 32);
-      const piece = isKey ? $c_key_slice(text, this.at, i) : $c_str_excerpt(text, this.at, i);
-      out = out ? out + piece : piece;
-      this.at = i + 1;
-      if (c === 34) return out;
-      const escape = '"\\/bfnrtu'.indexOf(text[++i] ?? "?");
-      let code = escape === 8 ? 0 : '"\\/\b\f\n\r\t'.charCodeAt(escape);
-      for (let n = 0; escape === 8 && n < 4; n++) {
-        this.expect(digitValue(text.charCodeAt(++i)) < 16);
-        code = (code << 4) | digitValue(text.charCodeAt(i));
-      }
-      this.expect(escape >= 0);
-      out += String.fromCharCode(code);
-      this.at = i + 1;
-    }
-  }
-  value() {
-    "use shared";
-    const first = this.peek();
-    if (first === 34) return this.string(false);
-    if (first === 91 && this.eat(91)) {
-      const list = [];
-      if (this.eat(93)) return list;
-      do $push(list, this.value());
-      while (this.eat(44));
-      this.expect(this.eat(93));
-      return list;
-    }
-    if (first === 123 && this.eat(123)) {
-      const object = {};
-      if (this.eat(125)) return object;
-      do {
-        const key = this.string(true);
-        this.expect(this.eat(58));
-        $define(object, key, this.value());
-      } while (this.eat(44));
-      this.expect(this.eat(125));
-      return object;
-    }
-    if (first > 48 && first <= 57) {
-      const { text } = this;
-      let [end, value] = [this.at, 0];
-      for (let c; end < this.at + 9 && (c = text.charCodeAt(end)) >= 48 && c <= 57; end++)
-        value = (value * 10 + c - 48) | 0;
-      const next = text.charCodeAt(end);
-      if (next === 44 || next === 93 || next === 125) return ((this.at = end), value);
-    }
-    if (first === 116 && this.word("true")) return true;
-    if (first === 102 && this.word("false")) return false;
-    if (first === 110 && this.word("null")) return null;
-    const start = this.at;
-    this.word("-");
-    if (!this.word("0")) this.digits();
-    if (this.word(".")) this.digits();
-    if (this.word("e") || this.word("E")) {
-      if (!this.word("+")) this.word("-");
-      this.digits();
-    }
-    return +this.text.slice(start, this.at);
-  }
+  if (lastOfJSON() !== 123) refuseJSON(text);
+  const object = {};
+  if (!$c_json_take(text, 125))
+    do $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
+    while (lastOfJSON() === 44);
+  return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
 }
 implement(JSON, {
   stringify(input, given, spacing) {
@@ -2515,11 +2434,11 @@ implement(JSON, {
       $c_text_reset(start);
     }
   },
-  parse(text, reviver) {
-    const reader = new JSONReader(`${text}`);
-    const value = reader.value();
-    reader.expect(isNaN(reader.peek()));
-    return typeof reviver === "function" ? reviveAll(value, reviver, reader.text) : value;
+  parse(given, reviver) {
+    const text = `${given}`;
+    const value = ($c_re_set(0, 0), readJSON(text));
+    if (lastOfJSON() >= 0) refuseJSON(text);
+    return typeof reviver === "function" ? reviveAll(value, reviver, text) : value;
   },
 });
 

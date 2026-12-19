@@ -1513,6 +1513,13 @@ export class Emitter {
           if (i.x !== "array_append" && !(fits && /^(i32|u8)$/.test(rep))) return this.made(int(-2), "i64");
           operands.push(int(plan.sizeOf(rep)));
         }
+        if (i.x === "str_split") {
+          const [c] = a.type.cls;
+          const fits = !a.type.bits && a.type.cls.length === 1 && c.kind === "array" && !c.sparse && !c.attributed;
+          if (!fits || !(c.elements.type.bits & T.STR) || !/^[RV]$/.test(plan.elementRep(c)))
+            return this.made(int(0), "i64");
+          operands.push(int(plan.sizeOf(plan.elementRep(c))));
+        }
         if (i.x === "wasm_run") return [checks, call(i.x, operands)];
         if (i.x === "re_adopt") operands.push(int(this.#patterns.list()));
         const matcher = i.x === "re_search" && this.#patterns.names.get(constantOf(a.type)?.value);

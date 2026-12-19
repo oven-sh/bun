@@ -182,6 +182,7 @@ Object.assign(HOST.Buffer, {
     "use method";
     if (typeof x === "string") {
       const code = encodingOf(encoding);
+      if (code < 1 && x.length < 2 ** 27) return $c_str_utf8_size(x);
       if (code < 5) return code < 1 ? utf8Of(x).length : x.length << +(code === 2);
       return code === 7 ? x.length >> 1 : ((x.length - x.endsWith("=") - x.endsWith("==")) * 3) >>> 2;
     }
@@ -448,8 +449,15 @@ function normalizedParts(path, keepsParents) {
     else if (keepsParents) parts.push(part);
   return parts;
 }
+// Undefined during the build, and for a path that is long or not Latin-1.
+const tidiedPath = (path, resolves) => undefined;
+__native(tidiedPath, (path, resolves) => $c_path_tidied(path, resolves));
+const pathBetween = (from, to) => undefined;
+__native(pathBetween, (from, to) => $c_path_between(from, to));
 function normalizePath(path) {
   "use shared";
+  const tidied = tidiedPath(path, 0);
+  if (tidied) return tidied;
   const root = path.startsWith("/") ? "/" : "";
   const rest = normalizedParts(path, !root).join("/");
   return root && !rest ? root : root + (rest || ".") + (path.endsWith("/") ? "/" : "");
@@ -465,7 +473,8 @@ function lastName(path) {
   const end = beforeSlashes(path);
   return end ? path.slice(path.lastIndexOf("/", end - 1) + 1, end) : "";
 }
-const absoluteParts = path => normalizedParts(path.startsWith("/") ? path : `${process.cwd()}/${path}`, false);
+const fromRoot = path => (path.startsWith("/") ? path : `${process.cwd()}/${path}`);
+const absoluteParts = path => normalizedParts(fromRoot(path), false);
 /** Bun takes a String object for a path. */
 const plainPath = x => (__open && typeof x === "object" && typeof primitiveIn(x) === "string" ? `${x}` : x);
 const onPath = (name, f) => ({
@@ -534,12 +543,16 @@ Object.assign(
         if (typeof path !== "string") refuse("node:path", "resolve", ...paths);
         else if (path) joined = `${path}/${joined}`;
       }
-      return `/${absoluteParts(joined).join("/")}`;
+      joined = fromRoot(joined);
+      return (joined.startsWith("/") && tidiedPath(joined, 1)) || `/${normalizedParts(joined, false).join("/")}`;
     },
     relative(from, to) {
       [from, to] = [plainPath(from), plainPath(to)];
       if (typeof from !== "string" || typeof to !== "string") return refuse("node:path", "relative", from, to);
-      const [a, b] = [absoluteParts(from), absoluteParts(to)];
+      const [start, end] = [fromRoot(from), fromRoot(to)];
+      const between = pathBetween(start, end);
+      if (between !== undefined) return between;
+      const [a, b] = [normalizedParts(start, false), normalizedParts(end, false)];
       let common = 0;
       while (common < a.length && a[common] === b[common]) common++;
       return a.slice(common).fill("..").concat(b.slice(common)).join("/");

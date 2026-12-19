@@ -76,6 +76,7 @@ struct JSONWriter {
   }
   [[gnu::noinline]] static P fraction(P at, f64 x) {
     if (!isfinite(x)) return (P)memcpy(at, "null", 4) + 4;
+    if (Numeral n = numeral_of_fraction(x); n.length) return CHUNK(at) = n.chunk, at + n.length;
     auto digits = WTF::numberToStringAndSize(x, *new (at) WTF::NumberToStringBuffer);
     return (P)memmove(at, digits.data(), digits.size()) + digits.size();
   }

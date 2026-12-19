@@ -20,6 +20,7 @@ for (const [name, without] of [
   ["protocols", "inference"],
   ["polyfills", "closed"],
   ["early", "closed"],
+  ...["text", "patterns", "costs"].flatMap(name => ["", "closed", "inference"].map(without => [name, without])),
 ])
   test.concurrent.skipIf(!hasTier)(`${name}${without && ` without ${without}`}`, async () => {
     using directory = mkdtempDisposableSync(join(tmpdir(), "bun-static-library-"));

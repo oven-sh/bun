@@ -360,13 +360,7 @@ HOST["Intl.Segmenter.prototype"] = {
   resolvedOptions: () => $unsupported(OTHER_SEGMENTS),
 };
 
-function isWellFormed(s) {
-  "use shared";
-  for (let i = 0; i < s.length && $c_str_is_wide(s); i++)
-    if ($c_str_code(s, i) >> 11 === 0x1b && ($c_str_code(s, i) >> 10 !== 0x36 || s.charCodeAt(++i) >> 10 !== 0x37))
-      return false;
-  return true;
-}
+const isWellFormed = s => !$c_str_is_wide(s) || $c_str_is_well_formed(s);
 implement(String.prototype, {
   localeCompare(other, locale, options) {
     const [a, b, how] = [textOf(this), `${other}`, collation(locale, options)];

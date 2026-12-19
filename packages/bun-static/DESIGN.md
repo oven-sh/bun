@@ -387,6 +387,9 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
 - **A literal of constants** that is only looked into is made once, during the build (`src/tables.ts`).
 - **Regular expressions** are compiled to instructions by `runtime/regexp.js`. Those that the build knows become machine code (`src/patterns.ts`), once for Latin-1 and once for UTF-16, which a pattern made at run time with the same instructions uses too. `static_tier/text.h` interprets the rest. Neither remembers what has failed, so a search has a budget of about half a millisecond, plus up to a microsecond for each character of the text. Rounds of groups and runs that may be read again spend it, over all attempts. Then Yarr finishes the search (`re_hand_over`), so the tier never gives up where the engine finds a match. The budget grows with the whole text because Yarr's table does, and nothing is kept between searches.
   A search that goes on for long skips to a text that every match has (`re_require`).
+  In machine code, a loop of alternatives skips the characters that only lead around it (`idle`), which still count as rounds. A lookaround without choices needs no entry on the stack.
+- **The prelude's `replace`** writes to the runtime's buffer for text from its second match on, as `join` and `JSON.stringify` do. A replacer may use that buffer too, behind what is there. Long pieces, and each 4 K characters of short ones, are added up instead. So it is with `decodeURI`.
+- **JSON** is walked by the prelude, which knows the layouts. `static_tier/json_tokens.h` reads and writes its tokens. The position is in the registers of the patterns, so no code of the program may run while a text is read.
 
 The runtime is in Bun twice, the second time for `--check`. That copy does not reuse what is dropped, and tests the [rules of the collector](#tracing).
 

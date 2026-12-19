@@ -857,41 +857,83 @@ function plainText(x) {
   return `${x}`;
 }
 const hasDollar = text => text.includes("$");
-const isTemplate = text => $fold(hasDollar, text) ?? hasDollar(text);
+const isTemplate = text => $fold(hasDollar, text) ?? $c_str_find(text, "$", 0) >= 0;
 
 function replacementFor(how, pattern, s, start, end) {
-  if (typeof how !== "function") return isTemplate(how) ? substitute(how, lastMatch(pattern, s), start, s) : how;
+  if (typeof how !== "function")
+    return (
+      (pattern.names ? undefined : $c_re_expand(how, s, pattern.groups)) ??
+      substitute(how, lastMatch(pattern, s), start, s)
+    );
   const text = $c_str_slice(s, start, end);
   if (pattern.names) return `${how(...addCaptures([], pattern, s, 0), start, s, namedCaptures(pattern.names, s))}`;
   if (pattern.groups === 1) return `${how(text, start, s)}`;
   if (pattern.groups === 2) return `${how(text, capture(s, 1), start, s)}`;
   if (pattern.groups === 3) return `${how(text, capture(s, 1), capture(s, 2), start, s)}`;
+  if (pattern.groups === 4) return `${how(text, capture(s, 1), capture(s, 2), capture(s, 3), start, s)}`;
   return `${how(...addCaptures([], pattern, s, 0), start, s)}`;
+}
+/** More than this is added up, so that a long result is not in memory twice, and may be a rope. */
+const MOST_BUFFERED = 4096;
+const MOST_AT_ONCE = 512;
+function withBuffered(out, begin, at, s, from, to, piece) {
+  "use shared";
+  return out + ($c_text_end(begin, at) ?? throwTooLong()) + $c_str_slice(s, from, to) + piece;
+}
+function withLastMatch(out, begin, at, s, from, start, end, piece) {
+  "use shared";
+  if (out || s.length - from + piece.length > MOST_AT_ONCE)
+    return $c_str_splice(s, 0, end, withBuffered(out, begin, at, s, from, start, piece)) ?? throwTooLong();
+  at = $c_text_replace($c_text_replace(at, s, from, start, piece), s, end, s.length, "");
+  return $c_text_end(begin, at) ?? throwTooLong();
 }
 function replaceMatches(s, target, replacement, all) {
   const text = target instanceof RegExp ? "" : plainText(target);
   const how = typeof replacement === "function" ? replacement : `${replacement}`;
-  let out = "";
-  let from = 0;
-  if (target instanceof RegExp) {
-    const pattern = target.$$pattern;
-    if (pattern.global) setLastIndex(target, 0);
-    else if (all) throwTypeError("String.prototype.replaceAll argument must not be a non-global regular expression");
-    for (let at = 0; pattern.global ? search(pattern, s, at, pattern.sticky) >= 0 : !at && advance(target, s);) {
-      const start = $c_re_capture(0);
-      out += $c_str_slice(s, from, start);
-      from = $c_re_capture(1);
-      at = behindMatch(pattern, s);
-      out += replacementFor(how, pattern, s, start, from);
+  const pattern = target instanceof RegExp ? target.$$pattern : undefined;
+  if (pattern?.global) setLastIndex(target, 0);
+  else if (pattern && all)
+    throwTypeError("String.prototype.replaceAll argument must not be a non-global regular expression");
+  // A match is only written once there is another, so that a single one needs no copy of a long text.
+  let begin = -1,
+    at = 0,
+    from = 0,
+    start = -1,
+    end = 0,
+    piece = "",
+    out = "";
+  try {
+    for (let next = 0; next <= s.length;) {
+      const found = !pattern
+        ? $c_str_find(s, text, next)
+        : pattern.global
+          ? search(pattern, s, next, pattern.sticky)
+          : advance(target, s)
+            ? $c_re_capture(0)
+            : -1;
+      if (found < 0) break;
+      if (start >= 0) {
+        if (begin < 0) begin = at = $c_text_begin();
+        if (at - begin > MOST_BUFFERED || start - from + piece.length > MOST_AT_ONCE) {
+          out = withBuffered(out, begin, at, s, from, start, piece);
+          begin = at = $c_text_begin();
+        } else at = $c_text_replace(at, s, from, start, piece);
+        from = end;
+      }
+      start = found;
+      end = pattern ? $c_re_capture(1) : found + text.length;
+      next = pattern ? behindMatch(pattern, s) : found + (text.length || 1);
+      if (typeof how !== "function" && !isTemplate(how)) piece = how;
+      else if (pattern) piece = replacementFor(how, pattern, s, start, end);
+      else piece = typeof how === "function" ? `${how(text, start, s)}` : substitute(how, [text], start, s);
+      if (!(pattern ? pattern.global : all)) break;
     }
-  } else {
-    for (let i = 0; i <= s.length && (all || !i) && (i = $c_str_find(s, text, i)) >= 0; i += text.length || 1) {
-      out += $c_str_slice(s, from, i);
-      out += typeof how === "function" ? `${how(text, i, s)}` : isTemplate(how) ? substitute(how, [text], i, s) : how;
-      from = i + text.length;
-    }
+    if (start < 0) return s;
+    if (begin < 0) return $c_str_splice(s, start, end, piece) ?? throwTooLong();
+    return withLastMatch(out, begin, at, s, from, start, end, piece);
+  } finally {
+    if (begin >= 0) $c_text_reset(begin);
   }
-  return from || out ? out + $c_str_slice(s, from, s.length) : s;
 }
 const toRegExp = (x, flags) => (x instanceof RegExp ? x : new RegExp(x === undefined ? x : plainText(x), flags));
 function escapeSource(pattern) {
@@ -1005,7 +1047,10 @@ implement(String.prototype, {
     } else if (separator !== undefined) {
       const text = plainText(separator);
       if (!s && !text) return out;
-      if (s.length > 7 && limit === undefined) $reserve(out, text ? $c_str_count(s, text) + 1 : s.length);
+      if (s.length > 7 && limit === undefined) {
+        $reserve(out, text ? $c_str_count(s, text) + 1 : s.length);
+        from = $c_str_split(out, s, text);
+      }
       if (!text) for (let i = 0; i < s.length && i !== limit; i++) $push(out, s[i]);
       else
         while (from <= s.length && out.length !== limit) {

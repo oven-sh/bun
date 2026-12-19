@@ -722,6 +722,42 @@ MAKER(trim) {
   while (from < to && is_space(str_code(V_P(self), to - 1))) to--;
   return to - from == LEN(self) ? self : slice_of<home>(self, from, to);
 }
+// These get no owned operand.
+SHORTCUT(substr) {
+  NEED(is_text(self) && is_position(a) && is_position(b));
+  i64 from = relative(a, LEN(self), 0);
+  return slice_of(self, from, from + clamped(b, LEN(self) - from, LEN(self) - from));
+}
+SHORTCUT(text_at) {
+  NEED(is_text(self) && V_is_number(a));
+  i64 n = num_clamp(V_f64(a));
+  return (u64)(n += n < 0 ? LEN(self) : 0) < LEN(self) ? P_V(str_unit(str_lone_code(V_P(self), n))) : 0;
+}
+template<B at_start> static V pad(SIX) {
+  NEED(is_text(self) && V_is_number(a) && V_f64(a) <= MAX_COPIED && (!b || is_text(b)));
+  i64 count = num_clamp(V_f64(a)) - LEN(self);
+  if (count <= 0) return self;
+  P padding = str_repeat(b ? V_P(b) : str_unit(' '), count);
+  return at_start ? add_texts(P_V(padding), self) : add_texts(self, P_V(padding));
+}
+constexpr auto part_pad_start = pad<true>, part_pad_end = pad<false>;
+SHORTCUT(repeat) {
+  NEED(is_text(self) && V_is_number(a) && V_f64(a) >= 0 && V_f64(a) * LEN(self) < MAX_SMALL);
+  return P_V(str_repeat(V_P(self), num_clamp(V_f64(a)) * LEN(self)));
+}
+SHORTCUT(parse_integer) {
+  i64 value = is_text(a) && is_position(b) ? str_digits(V_P(a), (b ? to_int32(V_f64(b)) : 0) ?: 10) : -1;
+  NEED(value >= 0);
+  return i64_V(value);
+}
+SHORTCUT(number_text) {
+  NEED(V_is_number(self));
+  if (!a || a == f64_V(10)) return P_V(str_number(V_f64(self)));
+  u32 value = to_int32(V_f64(self));
+  NEED(V_is_number(a) && V_f64(a) >= 2 && V_f64(a) <= 36 && value == V_f64(self));
+  return P_V(num_digits(value, V_f64(a)));
+}
+SHORTCUT(to_fixed) { NEED(V_is_number(self) && V_is_number(a) && V_f64(a) >= 0 && V_f64(a) <= 100); return P_V(num_fixed(V_f64(self), V_f64(a))); }
 template<B upper> OUTLINE V change_letters(SIX) {
   if (IS_WIDE(self)) {
     String whole = text_of(V_P(self));
@@ -958,10 +994,7 @@ OUTLINE P replace_matches(V s, V target, V given, B all) {
   if (UNLIKELY(LEN(s) > 4096 || STRESSING) && !all && !LEN(how) && (!range[0] || range[1] == LEN(s)) && is_being_used_up(V_P(s), LEN(s) - range[1] + range[0], range[0]))
     return V_P(slice_of(s, range[0] ? 0 : range[1], range[0] ?: LEN(s)));
   i64 start = text_begin(), at = start, from = 0, groups = is_text(target) ? 1 : latest_match.groups, first_sign = str_find(how, str_unit('$'), 0);
-  auto copy = [&](P whole, i64 from, i64 to) {
-    Sequence piece { {}, to - from, P_R(CHARS(whole) + (from << IS_WIDE(whole))), IS_WIDE(whole) };
-    if (from < to) at = text_copy(at, (P)&piece);
-  };
+  auto copy = [&](P whole, i64 from, i64 to) __attribute__((always_inline)) { at = text_copy_range(at, whole, from, to); };
   auto finds_next = [&] {
     if (!is_text(target)) return search(target, s, behind_match(), 0);
     return range[0] = str_find(V_P(s), V_P(target), from), range[1] = range[0] + LEN(target), range[0] >= 0;

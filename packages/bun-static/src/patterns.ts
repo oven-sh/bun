@@ -6,6 +6,7 @@ import {
   add,
   and,
   below,
+  bitAnd,
   bitXor,
   call,
   choose,
@@ -117,12 +118,40 @@ export function withSharedSets(code: Int32Array, addressOf: (shared: Int32Array 
 const overlap = (a: number[], b: number[]) =>
   a.some((lo, i) => !(i & 1) && b.some((from, j) => !(j & 1) && from <= a[i + 1] && lo <= b[j + 1]));
 
+function without(ranges: number[], others: number[]) {
+  for (let n = 0; n < others.length; n += 2) {
+    const rest: number[] = [];
+    for (let i = 0; i < ranges.length; i += 2) {
+      if (ranges[i] < others[n]) rest.push(ranges[i], Math.min(ranges[i + 1], others[n] - 1));
+      if (ranges[i + 1] > others[n + 1]) rest.push(Math.max(ranges[i], others[n + 1] + 1), ranges[i + 1]);
+    }
+    ranges = rest;
+  }
+  return ranges;
+}
+/** Of the UTF-16 units from `first` on. */
+function bitsOf(ranges: number[], first: number, count: number) {
+  const bits = new Uint8Array((count + 7) >> 3);
+  for (let n = 0; n < ranges.length; n += 2)
+    for (let c = ranges[n] - first, last = ranges[n + 1] - first; c <= last; c = (c | 7) + 1)
+      bits[c >> 3] |= (255 << (c & 7)) & (255 >> (7 - (Math.min(last, c | 7) & 7)));
+  return bits;
+}
+/** For each high byte the number of its 32 bytes of bits, and then those. */
+function blocksOf(ranges: number[]) {
+  const [bits, blocks] = [Buffer.from(bitsOf(ranges, 0, 65536).buffer), new Map<string, number>()];
+  const numberOf = (n: number) => blocks.getOrInsert(bits.toString("latin1", 32 * n, 32 * n + 32), blocks.size);
+  return [...Array(256).keys().map(numberOf), ...Buffer.from([...blocks.keys()].join(""), "latin1")];
+}
+
 const hasWide = (run: number[]) => run.length > 12 && run.at(-1)! > 255;
 
 const NEWLINES = [10, 10, 13, 13, 0x2028, 0x2029];
 const WORD = [48, 57, 65, 90, 95, 95, 97, 122];
 /** So many characters are tested one by one before `re_skip` takes over. */
 const SHORT_RUN = 6;
+/** A loop of alternatives is often left after a few rounds, which take less time than a call. */
+const FEW_ROUNDS = 16;
 /** Before Yarr takes over, a search may go 2^8 rounds for each character, each instruction and 512 more. As `re_search`. */
 const [BUDGET_SHIFT, BUDGET_BASE] = [8, 512];
 /** Going back into a run takes about as long as eight rounds of a group, and one round as long as 2^3 characters of a run. */
@@ -240,6 +269,30 @@ class Program {
     return (op === FORK || op === FORK_LAZY) && isSet && next === JUMP && by === -2 - size;
   }
 
+  /** Whether it takes exactly one UTF-16 unit. */
+  isSingle(pc: number) {
+    return this.code[pc] === CHAR || (this.code[pc] === RUN && this.code[pc + 2] === 1 && this.code[pc + 3] === 1);
+  }
+
+  /** The units that only lead from behind this set around its loop and through it again, as most do in `(?:[^"]|"")*`. */
+  idle(set: number) {
+    const { code } = this;
+    const others = code[set] === POINT ? [0xd800, 0xdfff] : [];
+    let [pc, steps] = [set + sizeAt(code, set), 0];
+    for (; pc !== set && steps < 32; steps++) {
+      const [op, far] = [code[pc], pc + code[pc + 1]];
+      if (op === JUMP && (pc = far)) continue;
+      if (pc > set || (op === LOOK ? code[pc + 2] : op !== FORK && op !== FORK_LAZY && op !== PEEK)) return [];
+      const [taken, other] = op === LOOK ? [far, pc + 3] : set < far ? [pc + 2, far] : [far, pc + 2];
+      // If the rest cannot fail, nothing goes back to before the last round.
+      const endsSurely = op === FORK && other === far && code[far - 1] === pc - far + 2 && this.cannotFail(far);
+      const next = endsSurely ? { ranges: [] } : this.next(other, true);
+      if (!next || others.length + next.ranges.length > 256) return [];
+      (others.push(...next.ranges), (pc = taken));
+    }
+    return pc === set ? without(this.ranges(set), others) : [];
+  }
+
   cannotFail(pc: number): boolean {
     for (const { code } = this; code[pc] !== MATCH; pc = this.successors(pc).at(-1)!)
       if (![SAVE, UNSET, TICK, JUMP, FORK, PEEK, FORK_LAZY].includes(code[pc]) && (code[pc] !== RUN || code[pc + 2]))
@@ -327,6 +380,21 @@ export class Patterns {
     return this.#tables.getOrInsertComputed(how + values, () => this.image[how](values));
   }
 
+  /** Whether a unit is among sorted ranges, none of which has any of Latin-1. */
+  #isInWide(ranges: number[], c: Node): Node {
+    const within = (lo: number, hi: number) => (lo === hi ? eq(c, lo) : below(sub(c, lo), hi - lo + 1));
+    if (ranges.length <= 4) return or(NO, ...ranges.flatMap((lo, n) => (n & 1 ? [] : within(lo, ranges[n + 1]))));
+    const [lo, hi] = [ranges[0], ranges.at(-1)!];
+    const table = this.#tables.getOrInsertComputed(`wide${ranges}`, () =>
+      this.image.bytes(hi - lo < 2048 ? [...bitsOf(ranges, lo, hi - lo + 1)] : blocksOf(ranges)),
+    );
+    const byte = (n: Node) => low(load(place("u8", unsigned(n), table, "constant")));
+    const hasBit = (index: Node, n: Node) => ne(bitAnd(shr(byte(index), bitAnd(n, 7)), 1), 0);
+    return hi - lo < 2048
+      ? and(within(lo, hi), hasBit(shr(sub(c, lo), 3), sub(c, lo)))
+      : hasBit(add(shl(add(byte(shr(c, 8)), 8), 5), bitAnd(shr(c, 3), 31)), c);
+  }
+
   #matcher(program: Program, wide: boolean): Node {
     const { code, positions } = program;
     const runOf = (ranges: number[]): number[] =>
@@ -338,15 +406,13 @@ export class Patterns {
       const [lo, hi, more] = run.slice(12);
       if (more === undefined)
         return lo === undefined ? NO : lo === hi ? eq(unit(n), lo) : below(sub(unit(n), lo), hi - lo + 1);
+      const isInWide = (c: Node) => this.#isInWide(without(run.slice(12), [0, 255, 0x10000, Infinity]), c);
+      if (lo > 255) return once(unit(n), isInWide);
       const table = this.#tables.getOrInsertComputed(`${run.slice(4, 12)}`, () =>
         this.#table(Array.from({ length: 256 }, (_, c) => has(run, c))),
       );
       return once(unit(n), c =>
-        choose(
-          wide ? likely(below(c, 256)) : YES,
-          byteAt(table, unsigned(c)),
-          run.at(-1)! > 255 ? native("in_wide_set", this.#table(run, "array"), c) : NO,
-        ),
+        wide ? choose(likely(below(c, 256)), byteAt(table, unsigned(c)), isInWide(c)) : byteAt(table, unsigned(c)),
       );
     };
     const comes = (next?: Next) => (next ? choose(lt(at, length), isIn(next.ranges), +next.ends) : YES);
@@ -354,7 +420,7 @@ export class Patterns {
     const minChunked = wide ? 200 : 40;
     const isChunked = (run: number[]) => [...Array(256).keys()].filter(c => has(run, c)).length >= minChunked;
     /** Advances while the characters are in the set, or else while they are not. */
-    const skip = (ranges: number[], inside: boolean, end: Node, mayBeLong: boolean): Code => {
+    const skip = (ranges: number[], inside: boolean, end: Node, mayBeLong: boolean, mayStopEarly = false): Code => {
       const holds = inside ? isIn(ranges) : not(isIn(ranges));
       const run = runOf(ranges);
       const rows = Array.from({ length: 48 }, (_, n) => (n < 32 ? 0 : 1 << (n & 7)));
@@ -365,6 +431,15 @@ export class Patterns {
         if (has(run, c) === +inside && (c < 255 || passesRest))
           ((rows[(c & 15) + 16 * (c >> 7)] |= 1 << ((c >> 4) & 7)), count++);
       if (!mayBeLong || count < minChunked) return [set(limit, end), loop(and(lt(at, limit), holds), advance)];
+      if (mayStopEarly)
+        return [
+          set(limit, min(end, add(at, FEW_ROUNDS))),
+          loop(and(lt(at, limit), holds), advance),
+          when(
+            unlikely(and(eq(at, limit), lt(add(at, 16), end))),
+            set(at, native(wide ? "re_skip_wide" : "re_skip", this.#table(rows), data, at, end)),
+          ),
+        ];
       if (wide) {
         const isWorthIt = and(lt(add(at, 16), limit), passesRest ? YES : below(unit(at), 255));
         const leap = set(at, native("re_skip_wide", this.#table(rows), data, at, limit));
@@ -380,13 +455,31 @@ export class Patterns {
     };
 
     const resumed = new Set<string>();
-    const looks: number[] = [];
+    /** Those that are open. `start` gets its code once it is known whether the body pushes anything. */
+    const looks: { pc: number; start: Code[]; pushes: number }[] = [];
+    const stacked: number[] = [];
+    let pushes = 0;
+    let hasLooked = false;
+    /** In the instructions so far. A lookaround does, even without an entry on the stack. */
+    const goesBack = () => resumed.size > 0 || hasLooked;
+    const fail = () => goto(looks.length ? `F${looks.at(-1)!.pc}` : "fail");
+    /** Where anything but the instruction in front leads. */
+    const targets = new Set(
+      positions.flatMap(pc =>
+        [FORK, FORK_LAZY, PEEK, JUMP, LOOK].includes(code[pc])
+          ? program.successors(pc).flatMap(to => [to, to + sizeAt(code, to)])
+          : [],
+      ),
+    );
+    const merged = new Set<number>();
     const dispatched = new Set<number>();
     /** The registers that a failed attempt may leave set. */
     const stale = new Set<number>();
-    const push = (name: string, position = at, ...end: Node[]) =>
-      pushEntry([...resumed.add(name)].indexOf(name), position, ...end);
-    const expect = (condition: Node) => when(not(condition), goto("fail"));
+    const push = (name: string, position = at, ...end: Node[]) => (
+      pushes++,
+      pushEntry([...resumed.add(name)].indexOf(name), position, ...end)
+    );
+    const expect = (condition: Node) => when(not(condition), fail());
     const moveTo = (position: Node) => [set(at, position), expect(ge(at, 0))];
     // If a pattern that starts with a repetition fails, it does from anywhere in that repetition.
     const lead = positions.find(pc => code[pc] !== SAVE && (code[pc] !== BOUNDARY || code[pc + 1] !== 2))!;
@@ -401,40 +494,74 @@ export class Patterns {
     const ticks = new Map<Code[], Code>();
     const tick = (payment: Code = spend(1), place: Code[] = []) => (ticks.set(place, payment), place);
 
+    /** The rounds that are skipped cost as much as others. The jump back that follows tests the budget. */
+    const goAround = (pc: number): Code => {
+      const idle = code[pc] === CHAR ? [] : program.idle(pc);
+      if (!idle.length) return false;
+      const rounds = skip(idle, true, length, true, true);
+      return [tick(set(budget, add(budget, at))), rounds, tick(set(budget, sub(budget, at)))];
+    };
+    /** Single units in a row share a test of the length, and characters a comparison. */
+    const row = (start: number): Code => {
+      const all = [start];
+      for (let pc = start; all.length < 64 && program.isSingle((pc += sizeAt(code, pc))) && !targets.has(pc);)
+        (all.push(pc), merged.add(pc));
+      const tests = [expect(lt(add(at, all.length - 1), length))];
+      for (let n = 0, count; n < all.length; n += count) {
+        const fits = (pc?: number) => !!pc && code[pc] === CHAR && code[pc + 1] < (wide ? 65536 : 256);
+        count = !fits(all[n]) || !fits(all[n + 1]) ? 1 : !wide && fits(all[n + 2]) && fits(all[n + 3]) ? 4 : 2;
+        const value = all.slice(n, n + count).reduceRight((rest, pc) => (rest << (8 << +wide)) | code[pc + 1], 0);
+        const units = place(count << +wide === 4 ? "i32" : "u16", add(data, shl(at, +wide)), n << +wide, "text");
+        tests.push(expect(count > 1 ? eq(low(load(units)), value) : isIn(program.ranges(all[n]), add(at, n))));
+      }
+      return [tests, set(at, add(at, all.length))];
+    };
+
     const instruction = (pc: number): Code => {
       const [op, x, least, most] = code.subarray(pc, pc + 4);
       switch (op) {
         case MATCH: {
           const look = looks.pop();
           if (look === undefined) return [store(register(1), at), store(register(0), from), ret(from)];
-          const [matched, failed] = code[look + 2] ? [`L${pc + 2}`, "fail"] : ["fail", `L${pc + 2}`];
+          const [saved, isStacked] = [variable(`look${look.pc}`), pushes > look.pushes];
+          const [matched, failed] = code[look.pc + 2] ? [goto(`L${pc + 2}`), fail()] : [fail(), goto(`L${pc + 2}`)];
+          if (isStacked) stacked.push(look.pc);
+          look.start.push(
+            isStacked
+              ? [when(not(comes(program.next(look.pc + 3))), goto(`M${look.pc}`)), set(saved, top), push(`M${look.pc}`)]
+              : set(saved, at),
+          );
           return [
-            set(top, variable(`look${look}`)),
-            findEntry,
-            set(at, load(word(1))),
-            goto(matched),
-            label(`M${look}`),
-            goto(failed),
+            isStacked ? [set(top, saved), findEntry, set(at, load(word(1)))] : set(at, saved),
+            matched,
+            label(`F${look.pc}`),
+            isStacked ? goto("fail") : set(at, saved),
+            label(`M${look.pc}`),
+            failed,
           ];
         }
         case LOOK:
-          looks.push(pc);
-          return [
-            when(not(comes(program.next(pc + 3))), goto(`M${pc}`)),
-            set(variable(`look${pc}`), top),
-            push(`M${pc}`),
-          ];
+          hasLooked = true;
+          return (looks.push({ pc, start: [], pushes }), looks.at(-1)!.start);
         case POINT:
-          if (wide) return moveTo(native("match_point", this.#table([...code.subarray(pc, pc + x)], "array"), s, at));
+          return [
+            expect(lt(at, length)),
+            when(
+              wide ? unlikely(eq(shr(unit(at), 10), 0x36)) : NO,
+              wide && moveTo(native("match_point", this.#table([...code.subarray(pc, pc + x)], "array"), s, at)),
+              [expect(isIn(program.ranges(pc))), advance],
+            ),
+            goAround(pc),
+          ];
         case CHAR:
         case RUN: {
+          if (program.isSingle(pc)) return !merged.has(pc) && [row(pc), label(`A${pc}`), goAround(pc)];
           const ranges = program.ranges(pc);
-          if (op !== RUN || (least === 1 && most === 1)) return [expect(comes({ ranges, ends: false })), advance];
           const after = program.next(pc + x);
           const retries = least < most && (after ? overlap(after.ranges, ranges) : !program.cannotFail(pc + x));
           const mayRescan =
             most >= 2 ** 29 &&
-            (isAnchored ? resumed.size > 0 : pc !== lead || !skipsLead) &&
+            (isAnchored ? goesBack() : pc !== lead || !skipsLead) &&
             (looks.length > 0 || !program.cannotFail(pc + x));
           return [
             set(lowest, add(at, least)),
@@ -477,7 +604,7 @@ export class Patterns {
               lt(at, length),
               select(
                 unit(at),
-                [...cases].map(([to, codes]) => [goto(to ? `L${to}` : "fail"), codes]),
+                [...cases].map(([to, codes]) => [to ? goto(`L${to}`) : fail(), codes]),
               ),
             );
           }
@@ -486,9 +613,7 @@ export class Patterns {
             when(not(comes(a)), [dispatch, goto(`L${later}`)]),
             !!rival && when(rest.length < 8 ? comes(program.next(rival)) : YES, push(`L${rival}`)),
             // That character has just been tested.
-            a && !a.ends && (code[now] === CHAR || (code[now] === RUN && code[now + 2] === 1 && code[now + 3] === 1))
-              ? [advance, goto(`L${now + sizeAt(code, now)}`)]
-              : goto(`L${now}`),
+            a && !a.ends && program.isSingle(now) ? [advance, goto(`A${now}`)] : goto(`L${now}`),
           ];
         }
         case JUMP:
@@ -499,7 +624,7 @@ export class Patterns {
         case UNSET: {
           // Going back to before a register is set for sure leads to its being set again.
           const undoes = program.conditional.has(pc) || program.refersBack || op === UNSET;
-          if (undoes) stale.add(x);
+          if (undoes) (stale.add(x), pushes++);
           return [
             undoes && when(ne(top, 0), pushEntry(~x, load(register(x)))),
             store(register(x), op === SAVE ? at : -1),
@@ -524,8 +649,8 @@ export class Patterns {
 
     const body = positions.map(pc => [label(`L${pc}`), instruction(pc)]);
     const hasSource = code.at(-3) !== 0;
-    const isLimited = hasSource && ticks.size > 0 && (resumed.size > 0 || !isAnchored);
-    if (isLimited && resumed.size > 0) for (const [place, payment] of ticks) place.push(payment);
+    const isLimited = hasSource && ticks.size > 0 && (goesBack() || !isAnchored);
+    if (isLimited && goesBack()) for (const [place, payment] of ticks) place.push(payment);
     // As in `(a){0}`.
     for (let n = 2; n < 2 * code[0]; n++)
       if (!positions.some(pc => code[pc] === SAVE && code[pc + 1] === n)) stale.add(n);
@@ -588,7 +713,7 @@ export class Patterns {
         ),
       when(gt(at, last), ret(int(-1))),
       // Every failure seems to lead into each lookaround.
-      positions.map(pc => code[pc] === LOOK && set(variable(`look${pc}`), 0)),
+      stacked.map(pc => set(variable(`look${pc}`), 0)),
       skipsLead && wide && code[positions[0]] === BOUNDARY && set(tried, at),
       [set(from, at), set(top, 0), [...stale].map(n => store(register(n), -1))],
       body,
@@ -601,7 +726,7 @@ export class Patterns {
           when(stale.size ? lt(load(word(0)), 0) : NO, store(saved, load(word(1))), retry),
         ),
       // An attempt that never goes back only pays once it has failed.
-      isLimited && resumed.size === 0 && spendSince(from),
+      isLimited && !goesBack() && spendSince(from),
       isAnchored ? ret(int(-1)) : [set(at, skipsLead ? max(tried, add(from, 1)) : add(from, 1)), goto("search")],
       isLimited && [
         label("limit"),

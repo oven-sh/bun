@@ -30,7 +30,7 @@ use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, OwnRequire, find_module_printed_as_require, find_own_require,
     may_call_have_made_base_of_require,
 };
-use bun_sema::program::{FileId, Files, asks_for_type_at_run_time};
+use bun_sema::program::{FileId, Files};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sort::SortByNumber;
 use std::borrow::Cow;
@@ -619,10 +619,7 @@ fn plan_file_sites(
                 SiteKey::Call(call),
                 Node::Expression(call),
                 hir[call].pos,
-                text.is_proven_call(site.kind, call, scan.interop.kind, runs_tests)
-                    // Under another type, the call loads another form of the file.
-                    && !(modules.interop(target).kind == ModuleKind::Data
-                        && asks_for_type_at_run_time(hir, text.bound, text.decisions, site)),
+                text.is_proven_call(site.kind, call, scan.interop.kind, runs_tests),
             ),
             ImportSiteKind::ImportEquals(declaration) => {
                 let (key, statement) = (SiteKey::ImportEquals(declaration), hir[declaration].stmt);

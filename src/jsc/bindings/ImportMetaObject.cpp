@@ -215,7 +215,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSync(JSC::JSGlobalObje
 extern "C" JSC::EncodedJSValue ResolveMessage__createModuleNotFound(JSC::JSGlobalObject*, const BunString* specifier, const BunString* referrer, bool isForRequire);
 
 // require() hands a native addon to process.dlopen without asking the module loader, and it answers a module that has run from its cache.
-static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC::JSValue resolvedPath, JSC::JSValue written, JSC::JSValue from, JSC::JSValue options)
+static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC::JSValue resolvedPath, JSC::JSValue written, JSC::JSValue from)
 {
     if (!Bun::hasCompiledModules()) [[likely]]
         return;
@@ -227,11 +227,6 @@ static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC:
             JSC::throwException(globalObject, scope, Bun::createCodeGenerationFromStringsError(globalObject));
             return;
         }
-        // The `type` option asks for the text of the file, or what it parses to, and not for the module.
-        bool isRequestForData = Bun::hasDataForTypedRequire(globalObject, resolved, options);
-        RETURN_IF_EXCEPTION(scope, );
-        if (isRequestForData)
-            return;
         WTF::String requesterPath = from.isString() ? from.toWTFString(globalObject) : WTF::String();
         RETURN_IF_EXCEPTION(scope, );
         // The asker chooses the words of the refusal alone.
@@ -362,7 +357,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                         if (WTF::String known = Bun::pathInExecutable(str.data); !known.isNull() && Bun::compiledModuleForPath(known))
                             string = jsString(vm, known);
                     }
-                    throwIfResolvedFileIsRefused(lexicalGlobalObject, string, moduleName, from, resolveFilenameOptions);
+                    throwIfResolvedFileIsRefused(lexicalGlobalObject, string, moduleName, from);
                     RETURN_IF_EXCEPTION(scope, {});
                     return JSC::JSValue::encode(string);
                 }
@@ -411,7 +406,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                 }
 
                 if (!isRequireDotResolve) {
-                    throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), moduleName, from, resolveFilenameOptions);
+                    throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), moduleName, from);
                     RETURN_IF_EXCEPTION(scope, {});
                 }
 
@@ -439,7 +434,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
     }
 
     if (!isESM && !isRequireDotResolve) {
-        throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), moduleName, from, resolveFilenameOptions);
+        throwIfResolvedFileIsRefused(lexicalGlobalObject, JSC::JSValue::decode(result), moduleName, from);
         RETURN_IF_EXCEPTION(scope, {});
     }
 

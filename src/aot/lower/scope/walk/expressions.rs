@@ -21,7 +21,7 @@ use crate::builtins::table::{self, Scope};
 use crate::builtins::{Intrinsic, Mutability, Resolved};
 use crate::ir::ClassSlot;
 use crate::lower::jsx::find_key_argument;
-use crate::lower::module::{has_settled_type, may_call_require_itself};
+use crate::lower::module::has_settled_type;
 use crate::lower::scope::lexical_owners::{ScopeObjectSearch, find_binding_looked_for};
 use crate::lower::scope::plan::is_instance_jsx_import;
 use crate::lower::scope::{
@@ -613,15 +613,6 @@ impl Walker<'_, '_> {
         let names = analysis.alternatives_of(&site.specifier);
         let is_type_settled = has_settled_type(hir, &site, names, given, answer);
         has_module_operation(&site, answer, given.len(), is_type_settled)
-            && !may_call_require_itself(
-                hir,
-                bound,
-                self.decisions,
-                &site,
-                names,
-                given.len(),
-                answer,
-            )
             && self.is_bound_module_callee(call.callee)
     }
 

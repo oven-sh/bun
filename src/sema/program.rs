@@ -28,8 +28,7 @@ pub use self::ambient_patterns::{ImportAttribute, ImportAttributes, ModuleAttrib
 pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
 pub use self::code_imports::{
-    TYPES_ASKED_AT_RUN_TIME, asks_for_type_at_run_time, has_unread_options,
-    is_import_of_unread_type, may_name_type_at_run_time, writes_out_options_without_type,
+    has_unread_options, may_name_type_at_run_time, writes_out_options_without_type,
 };
 pub use self::code_load::CompileInputs;
 pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};

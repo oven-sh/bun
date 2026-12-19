@@ -42,13 +42,10 @@ std::optional<bool> isHiddenFromRequireCache(const WTF::String& key);
 
 // The attributes select the form of the file, if the executable has it. Null: the import has no attributes.
 JSC::JSPromise* importCompiledModule(Zig::GlobalObject*, const WTF::String& key, const JSC::ScriptFetchParameters* attributes, int64_t referrerAsyncOrder);
-// Null for a request with import attributes.
+// These three return null or false for a request with import attributes.
 JSC::JSPromise* compiledModuleSource(Zig::GlobalObject*, const WTF::String& key, const JSC::ScriptFetchParameters* attributes, const WTF::String& importer);
-// With the `type` option, which is null without one, it only answers for data.
-bool requireCompiledModule(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, const WTF::String& typeAttribute);
-// Whether the executable has what a require() of the file with these options asks for, if they name the type of a data file.
-bool hasDataForTypedRequire(JSC::JSGlobalObject*, const WTF::String& path, JSC::JSValue options);
-// The host function that require() calls for an ES module, if the path names a compiled one. Null for a request with the `type` option.
+bool requireCompiledModule(Zig::GlobalObject*, JSCommonJSModule* target, const WTF::String& path, bool hasImportAttributes);
+// The host function that require() calls for an ES module, if the path names a compiled one.
 JSC::JSObject* loaderOfCompiledESModule(Zig::GlobalObject*, const WTF::String& path, bool hasImportAttributes);
 
 JSC::JSValue loadCompiledModuleNamespace(Zig::GlobalObject*, const WTF::String& path);

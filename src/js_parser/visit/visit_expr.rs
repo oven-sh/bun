@@ -2155,7 +2155,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return None;
         };
         let symbol = &self.symbols[ident.ref_.inner_index() as usize];
-        (symbol.kind == js_ast::symbol::Kind::Unbound).then(|| symbol.original_name.slice())
+        (symbol.kind == js_ast::symbol::Kind::Unbound).then(|| symbol.original_name.as_slice())
     }
 
     /// `--compile`: rewrite `new URL("./file", import.meta.url)` to `new URL(require("./file"), import.meta.url)`
@@ -2170,7 +2170,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let Some(mut specifier) = args[0].data.as_e_string() else {
             return;
         };
-        if specifier.is_utf16 {
+        if specifier.is_utf16() {
             return;
         }
         let specifier = specifier.slice(self.arena);
@@ -2197,22 +2197,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
         let dir = source.path.name().dir;
-        let mut joined = bun_paths::path_buffer_pool::get();
-        let joined_len = {
-            let abs = bun_paths::resolve_path::join_abs_string_buf::<bun_paths::resolve_path::platform::Auto>(
-                dir,
-                &mut joined.0[..],
-                &[specifier],
-            );
-            abs.len()
-        };
-        if joined_len >= joined.0.len() {
-            return;
-        }
-        joined.0[joined_len] = 0;
-        let z = bun_core::ZStr::from_buf(&joined.0[..], joined_len);
+        let joined = bun_paths::Path::resolve(&[dir, specifier]);
         if !matches!(
-            bun_sys::exists_at_type(bun_sys::Fd::cwd(), z),
+            bun_sys::exists_at_type(bun_sys::Fd::cwd(), &joined),
             Ok(bun_sys::ExistsAtType::File)
         ) {
             return;

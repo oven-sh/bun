@@ -2521,21 +2521,30 @@ describe.concurrent("bundler", () => {
     target: "node",
     bundleErrors: { "/entry.js": notIgnored.map(path => `Could not resolve: "${path}"`) },
   });
-  itBundled("default/RawSuffixThatIsRefused", {
+  itBundled("default/RawSuffixWithATypeThatNamesNoLoader", {
+    files: {
+      "/entry.js": `import a from './notes.txt?raw' with { type: 'bogus' }`,
+      "/notes.txt": ``,
+    },
+    bundleErrors: { "/entry.js": [`Could not resolve: "./notes.txt?raw"`] },
+  });
+  // The import of a copied file stays in the output, where nothing reads the suffix.
+  itBundled("default/RawSuffixOnACopiedFile", {
     files: {
       "/entry.js": /* js */ `
-        import a from './notes.txt?raw' with { type: 'bogus' }
-        import b from './icon.svg?raw'
+        import a from './icon.svg?raw'
         import('./icon.svg?raw')
         require('./icon.svg?raw')
+        import b from './icon.svg'
       `,
-      "/notes.txt": ``,
       "/icon.svg": ``,
     },
-    // The import of a copied file stays in the output.
     loader: { ".svg": "copy" },
+    outdir: "/out",
     bundleErrors: {
-      "/entry.js": [`Could not resolve: "./notes.txt?raw"`, ...Array(3).fill(`Could not resolve: "./icon.svg?raw"`)],
+      "/entry.js": Array(3).fill(
+        `Cannot import "./icon.svg?raw" as text because the file is loaded with the "copy" loader`,
+      ),
     },
   });
   // A page runs its script, so `?raw` there cannot ask for the text of the file.

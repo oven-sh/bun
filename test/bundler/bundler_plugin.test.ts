@@ -1882,19 +1882,16 @@ describe("bundler", () => {
         import b from "./a.lang" with { type: "text" };
         import c from "./a.lang?raw" with { type: "text" };
         import d from "./b.lang?raw";
-        import e from "./c.lang?raw";
-        done([a, b, c, d, e, import.meta.glob("./a.lang", { query: "?raw", import: "default", eager: true })])`;
+        done([a, b, c, d, import.meta.glob("./a.lang", { query: "?raw", import: "default", eager: true })])`;
       const resolved: unknown[] = [];
       const loaded: unknown[] = [];
-      const files = { "entry.js": entry, "a.lang": `text of a`, "b.lang": `text of b`, "c.lang": `text of c` };
+      const files = { "entry.js": entry, "a.lang": `text of a`, "b.lang": `text of b` };
       const { code, logs } = await build(files, build => {
         build.onResolve({ filter: /\.lang/ }, args => void resolved.push([args.path, args.with]));
         build.onLoad({ filter: /a\.lang$/ }, args => {
           loaded.push([path.basename(args.path), args.suffix, args.with]);
           return { contents: `compiled a`, loader: "text" };
         });
-        // As for the import with the attribute, the loader that a callback returns wins.
-        build.onLoad({ filter: /c\.lang$/ }, () => ({ contents: `export default ["compiled c"]`, loader: "js" }));
       });
       expect(logs).toEqual([]);
       expect(resolved).toContainEqual(["./a.lang?raw", {}]);
@@ -1904,9 +1901,50 @@ describe("bundler", () => {
         "compiled a",
         "compiled a",
         "text of b",
-        ["compiled c"],
         { "./a.lang": "compiled a" },
       ]);
+    });
+
+    // `bun run` gives the text of the file, whatever a plugin makes of it.
+    test.each([
+      [`import "./a.lang?raw"`, { loader: "js" }],
+      [`import "./a.lang?raw"`, {}],
+      [`import "./a.lang"; import "./a.lang?raw" with { type: "text" }`, { loader: "js" }],
+      [`import "./a.lang" with { type: "text" }; import "./late.js"`, { loader: "json" }],
+    ] as const)(
+      "an onLoad callback that compiles the file of a ?raw import is an error: %s %j",
+      async (entry, result) => {
+        const files = { "entry.js": entry, "late.js": `import "./a.lang?raw"`, "a.lang": `source` };
+        const { success, logs } = await build(files, build => {
+          build.onLoad({ filter: /late\.js$/ }, async ({ defer }) => void (await defer()));
+          build.onLoad({ filter: /\.lang$/ }, () => ({ contents: `"compiled"`, ...result }));
+        });
+        const loader = "loader" in result ? result.loader : "js";
+        expect({ success, logs }).toEqual({
+          success: false,
+          logs: [
+            expect.stringMatching(
+              new RegExp(
+                `^(entry|late).js:1:\\d+ error Cannot import "./a.lang\\?raw" as text because the file is loaded with the "${loader}" loader$`,
+              ),
+            ),
+          ],
+        });
+      },
+    );
+
+    test("an onLoad callback can leave the text of a ?raw import to Bun", async () => {
+      const files = {
+        "entry.js": `import a from "./a.lang?raw"; import b from "./a.lang"; done([a, b])`,
+        "a.lang": `source`,
+      };
+      const { code, logs } = await build(files, build => {
+        build.onLoad({ filter: /\.lang$/ }, args =>
+          args.with?.type === "text" ? undefined : { contents: `export default "compiled"`, loader: "js" },
+        );
+      });
+      expect(logs).toEqual([]);
+      expect(await new Promise(done => new Function("done", code!)(done))).toEqual(["source", "compiled"]);
     });
 
     test.each([

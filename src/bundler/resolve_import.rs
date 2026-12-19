@@ -1,6 +1,9 @@
 //! What the bundler adds to the resolver, which it shares with the runtime.
 
-use bun_ast::{ImportAttribute, ImportAttributes, ImportKind, ImportRecord, Loader, SideEffects};
+use bun_ast::{
+    ImportAttribute, ImportAttributes, ImportKind, ImportRecord, ImportRecordFlags, Loader,
+    SideEffects,
+};
 use bun_core::strings;
 use bun_paths::{Path, fs};
 use bun_resolver::fs::PathResolverExt as _;
@@ -161,8 +164,7 @@ impl SuffixInBundle {
         suffix: &[u8],
         importer: Option<(Loader, &ImportRecord)>,
     ) -> Self {
-        let by_extension = path.loader(&options.loaders);
-        let Some(meaning) = ImportSuffix::find(suffix, by_extension) else {
+        let Some(meaning) = ImportSuffix::find(suffix, path.loader(&options.loaders)) else {
             return Self::Opaque;
         };
         let loader = match meaning {
@@ -176,10 +178,7 @@ impl SuffixInBundle {
             | ImportSuffix::Init
             | ImportSuffix::Worker(_) => return Self::Refused,
         };
-        if options.has_dev_server
-            // The import of a copied file stays in the output, where only Bun reads its `type`.
-            || by_extension == Some(Loader::Copy)
-        {
+        if options.has_dev_server {
             return Self::Refused;
         }
         let Some((importer, record)) = importer else {
@@ -227,21 +226,23 @@ fn resolve_without_suffix<'a>(
     }
     match SuffixInBundle::of(options, path, suffix, Some((importer, record))) {
         SuffixInBundle::Refused => return None,
-        // What `onLoad` callbacks and the check of conflicting attributes read is the attribute.
-        SuffixInBundle::Loader(loader) if record.attributes.find(b"type").is_none() => {
-            let loc = record.range.loc;
-            let written = record.attributes.entries;
-            let type_attribute = ImportAttribute {
-                key: b"type",
-                value: loader.type_attribute().as_bytes(),
-                key_loc: loc,
-                value_loc: loc,
-            };
-            let entries = arena.alloc_slice_fill_copy(written.len() + 1, type_attribute);
-            entries[..written.len()].copy_from_slice(written);
-            record.set_attributes(ImportAttributes { entries });
+        SuffixInBundle::Loader(loader) => {
+            record.flags.insert(ImportRecordFlags::HAS_TYPE_OF_SUFFIX);
+            // What `onLoad` callbacks and the check of conflicting attributes read is the attribute.
+            if record.attributes.find(b"type").is_none() {
+                let loc = record.range.loc;
+                let written = record.attributes.entries;
+                let type_attribute = ImportAttribute {
+                    key: b"type",
+                    value: loader.type_attribute().as_bytes(),
+                    key_loc: loc,
+                    value_loc: loc,
+                };
+                let entries = arena.alloc_slice_fill_copy(written.len() + 1, type_attribute);
+                entries[..written.len()].copy_from_slice(written);
+                record.set_attributes(ImportAttributes { entries });
+            }
         }
-        SuffixInBundle::Loader(_) => {}
         // The modules of the dev server, pages and style sheets are known by their path alone.
         SuffixInBundle::Opaque if options.has_dev_server => {
             if strings::contains_char(suffix, b'#') {

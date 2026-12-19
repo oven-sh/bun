@@ -570,6 +570,13 @@ const IS_UV_FS_COPYFILE_DISABLED =
       }
     });
 
+    it("by a path through a directory that Bun.write() makes", async () => {
+      using dir = tempDir("bun-write-onto-itself-mkdirp", { "source": "important data" });
+      const source = join(String(dir), "source");
+      expect(await Bun.write(`${dir}/new/../source`, Bun.file(source))).toBe(14);
+      expect(fs.readFileSync(source, "utf8")).toBe("important data");
+    });
+
     // The slice and where it's written overlap in the first two.
     it.each([
       ["behind the slice", "r+", 10, 1_000],
@@ -604,6 +611,24 @@ const IS_UV_FS_COPYFILE_DISABLED =
       }
       expect(fs.statSync(source).size).toBe(0);
     });
+  });
+
+  it("a descriptor that is not at the start of a large file", async () => {
+    const size = 3 * 1024 * 1024;
+    using dir = tempDir("bun-write-from-descriptor", { "src.bin": Buffer.alloc(size, "x") });
+    const target = join(String(dir), "target");
+    // Windows reads a descriptor from its start.
+    const expected = isWindows ? size : 10;
+    for (const to of isWindows ? [target] : [target, "/dev/null"]) {
+      const fd = fs.openSync(join(String(dir), "src.bin"), "r");
+      try {
+        fs.readSync(fd, Buffer.alloc(size - 10));
+        expect(await Bun.write(to, Bun.file(fd))).toBe(expected);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    expect(fs.statSync(target).size).toBe(expected);
   });
 
   describe.skipIf(isWindows)("a file to a path that is no file on disk", () => {
@@ -665,6 +690,19 @@ const IS_UV_FS_COPYFILE_DISABLED =
         expect(await Bun.write(fifo, Bun.file(join(String(dir), "src.txt")))).toBe(1000);
         const bytes = Buffer.alloc(2000);
         expect(bytes.toString("utf8", 0, fs.readSync(fd, bytes))).toBe("first\n" + contents);
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+
+    it.skipIf(!isLinux)("a FIFO that cannot be copied leaves the target as it is", async () => {
+      using dir = tempDir("bun-write-unsupported-source", { "target": "important data" });
+      const [fifo, target] = ["fifo", "target"].map(name => join(String(dir), name));
+      mkfifo(fifo);
+      const fd = fs.openSync(fifo, "r+");
+      try {
+        await expect(Bun.write(target, Bun.file(fifo))).rejects.toThrow("Non-regular files aren't supported yet");
+        expect(fs.readFileSync(target, "utf8")).toBe("important data");
       } finally {
         fs.closeSync(fd);
       }

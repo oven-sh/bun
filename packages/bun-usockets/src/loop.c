@@ -692,6 +692,7 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 
 extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
+extern void Bun__CPUProfiler__setIdle(void * _Nonnull jsc_vm, int is_idle);
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
@@ -718,7 +719,8 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
 
     /* Must come after everything that can change a poll. */
-    if (us_internal_loop_prepare_wait(loop) || wait_ns == 0)
+    const int returns_at_once = us_internal_loop_prepare_wait(loop) || wait_ns == 0;
+    if (returns_at_once)
         will_idle_inside_event_loop = 0;
 
     /* The scavenger sweeps our heaps while we are in the kernel. Must come after
@@ -738,9 +740,20 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         }
     }
 
+#ifdef __APPLE__
+    const int may_block = will_idle_inside_event_loop;
+#else
+    /* had_wakeups also counts a wakeup that ended the previous wait. */
+    const int may_block = !returns_at_once;
+#endif
+    if (may_block && loop->data.jsc_vm)
+        Bun__CPUProfiler__setIdle(loop->data.jsc_vm, 1);
+
     const struct timespec wait_ts = {(time_t) (wait_ns / 1000000000LL), (long) (wait_ns % 1000000000LL)};
     us_internal_loop_wait(loop, wait_ns < 0 ? NULL : &wait_ts, now_ns, will_idle_inside_event_loop);
 
+    if (may_block && loop->data.jsc_vm)
+        Bun__CPUProfiler__setIdle(loop->data.jsc_vm, 0);
     /* Before anything can allocate again. */
     if (handed_off)
         mi_on_thread_idle_end();

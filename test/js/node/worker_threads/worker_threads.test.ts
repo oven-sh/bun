@@ -1063,6 +1063,464 @@ describe("getHeapSnapshot", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/44077
+test("startCpuProfile() reports the time a worker waits for messages as (idle)", async () => {
+  const worker = new Worker("require('worker_threads').parentPort.on('message', () => {}).postMessage('ready')", {
+    eval: true,
+  });
+  try {
+    await once(worker, "message");
+    let profile, waited;
+    for (let ms = 50; ms < 2000 && !(profile?.samples.length >= 10); ms *= 2) {
+      const handle = await worker.startCpuProfile();
+      const start = performance.now();
+      // The wait being profiled.
+      await Bun.sleep(ms);
+      waited = performance.now() - start;
+      profile = JSON.parse(await handle.stop());
+    }
+    const { nodes, samples, startTime, endTime } = profile;
+
+    const idleNode = nodes.find(node => node.callFrame.functionName === "(idle)");
+    expect(idleNode?.callFrame).toMatchObject({ functionName: "(idle)", url: "", lineNumber: -1, columnNumber: -1 });
+    expect(samples.filter(id => id === idleNode.id).length).toBeGreaterThan(samples.length / 2);
+    expect((endTime - startTime) / 1000).toBeGreaterThan(waited - 1);
+  } finally {
+    await worker.terminate();
+  }
+});
+
+test("each handle of startCpuProfile() has a profile and an interval of its own", async () => {
+  const worker = new Worker(
+    `const { parentPort } = require("worker_threads");
+     const busy = ms => { for (const end = performance.now() + ms; performance.now() < end; ); };
+     const functions = { first(ms) { busy(ms); }, second(ms) { busy(ms); }, third(ms) { busy(ms); } };
+     Object.values(functions).forEach(require("bun:jsc").noInline);
+     parentPort.on("message", ([name, ms]) => (functions[name](ms), parentPort.postMessage(name)));`,
+    { eval: true },
+  );
+  const call = (name: string, ms: number) => (worker.postMessage([name, ms]), once(worker, "message"));
+  const names = (profile: string) =>
+    ["first", "second", "third"].filter(name =>
+      JSON.parse(profile).nodes.some(node => node.callFrame.functionName === name),
+    );
+  try {
+    let result;
+    // On a busy machine the sampler may not run once in the shorter times.
+    for (let ms = 30; ms < 500 && !(result?.inner.length && result.outer.length === 3); ms *= 4) {
+      const outer = await worker.startCpuProfile();
+      const slow = await worker.startCpuProfile({ sampleInterval: 60_000 });
+      await call("first", ms);
+      const inner = await worker.startCpuProfile();
+      await call("second", ms);
+      const innerProfile = inner.stop();
+      expect(inner.stop()).toBe(innerProfile);
+      await innerProfile;
+      await call("third", ms);
+      result = {
+        inner: names(await innerProfile),
+        outer: names(await outer.stop()),
+        isSlow: JSON.parse(await slow.stop()).samples.length <= 1,
+      };
+    }
+    expect(result).toEqual({ inner: ["second"], outer: ["first", "second", "third"], isSlow: true });
+
+    for (const sampleInterval of [-1, 2 ** 31 / 1000, NaN]) {
+      expect(() => worker.startCpuProfile({ sampleInterval })).toThrow(
+        expect.objectContaining({ code: "ERR_OUT_OF_RANGE" }),
+      );
+    }
+    await worker.startCpuProfile();
+  } finally {
+    await worker.terminate();
+  }
+});
+
+const workerThatProfilesItself = `
+  const session = new (require("node:inspector").Session)();
+  session.connect();
+  session.post("Profiler.enable");
+  session.post("Profiler.start");
+  onmessage = () => session.post("Profiler.stop", (error, result) => postMessage(error?.message ?? typeof result.profile));`;
+
+test.each([
+  ["", "setInterval(() => {}, 1e6)"],
+  [", beside those of the worker's inspector sessions", workerThatProfilesItself],
+])("startCpuProfile() allows 100 profiles at a time%s", async (_, source) => {
+  const worker = new Worker(source, { eval: true });
+  const start = () => worker.startCpuProfile({ sampleInterval: 60_000 });
+  try {
+    const handles = await Promise.all(Array.from({ length: 100 }, start));
+    expect(await start().catch(error => error)).toMatchObject({
+      name: "Error",
+      code: "ERR_CPU_PROFILE_TOO_MANY",
+      message: "There are too many CPU profiles",
+    });
+    await handles[0].stop();
+    await start();
+  } finally {
+    await worker.terminate();
+  }
+});
+
+// By what Linux leaves of the name "jsc.sampling-profiler.thread".
+const countSamplers = `() =>
+  readdirSync("/proc/self/task").filter(thread => {
+    try {
+      return readFileSync("/proc/self/task/" + thread + "/comm", "utf8").trim() === "thread";
+    } catch {}
+  }).length`;
+
+describe.concurrent("a profile of startCpuProfile() that nothing can stop any more", () => {
+  const patience = isDebug ? 60_000 : 8000;
+  async function run(worker: string, parent: string, env = bunEnv) {
+    using dir = tempDir("worker-dropped-cpu-profile", {
+      "common.mjs": `
+        import { heapStats } from "bun:jsc";
+        export async function until(what, isDone) {
+          for (const end = performance.now() + ${patience}; !isDone(); await Bun.sleep(1))
+            if (performance.now() > end) throw new Error("In vain: " + what);
+        }
+        export const handles = [];
+        export async function start(worker, count) {
+          for (let i = 0; i < count; i++) handles.push(await worker.startCpuProfile());
+        }
+        // Never the last one: what was awaited last can stay in a slot of the frames above a script that nothing writes.
+        export function collectAllButTheLast(count) {
+          handles.splice(0, handles.length - count);
+          return until(count + " are left", () => (Bun.gc(true), heapStats().objectTypeCounts.WorkerCpuProfile === count));
+        }`,
+      "worker.mjs": `
+        import { profile } from "bun:jsc";
+        import { Worker, parentPort, workerData as state } from "node:worker_threads";
+        import { collectAllButTheLast, start } from "./common.mjs";
+        ${worker}`,
+      "parent.mjs": `
+        import { once } from "node:events";
+        import { readdirSync, readFileSync } from "node:fs";
+        import { Worker } from "node:worker_threads";
+        import { collectAllButTheLast, handles, start, until } from "./common.mjs";
+        const state = new Int32Array(new SharedArrayBuffer(8));
+        const worker = new Worker(new URL("./worker.mjs", import.meta.url), { workerData: state });
+        ${parent}`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "parent.mjs"], env, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: stderr.replace(/ after .+?:/g, " early:").replaceAll("\r\n", "\n"), exitCode };
+  }
+
+  test("is discarded, and makes room for another", async () => {
+    const result = await run(
+      `function work() {
+         for (const end = performance.now() + 5; performance.now() < end; );
+       }
+       parentPort.on("message", () => {
+         let samples = 0;
+         for (const end = performance.now() + ${patience}; samples < 20 && performance.now() < end; )
+           samples += profile(work).stackTraces.traces.length;
+         parentPort.postMessage(samples >= 20);
+       });`,
+      `await start(worker, 100);
+       worker.postMessage("work");
+       const [isFull] = await once(worker, "message");
+       // The function alone is enough to keep one.
+       handles.push(handles.pop().stop);
+       await collectAllButTheLast(1);
+       await start(worker, 99);
+       const { code } = await worker.startCpuProfile().catch(error => error);
+       console.log(isFull, code, JSON.parse(await handles[0]()).endTime > 0);
+       await worker.terminate();`,
+      { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "5" },
+    );
+    expect(result).toEqual({
+      stdout: "true ERR_CPU_PROFILE_TOO_MANY true\n",
+      // Only of the one that is stopped.
+      stderr:
+        "warn: The CPU profile ends early: there was no room for more samples\n" +
+        "note: A longer sampling interval covers more time\n",
+      exitCode: 0,
+    });
+  });
+
+  test.if(isLinux).each([
+    ["", `parentPort.on("message", () => {});`],
+    [" since beforeExit", `process.once("beforeExit", () => parentPort.on("message", () => {}));`],
+  ])("takes the sampler's thread along, in a worker that waits%s", async (_, source) => {
+    const result = await run(
+      source,
+      `const samplers = ${countSamplers};
+       await start(worker, 2);
+       await handles[1].stop();
+       await until("it has started", samplers);
+       await collectAllButTheLast(1);
+       await until("it has ended", () => !samplers());
+       await worker.terminate();`,
+      // Their timers would end the wait.
+      { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_sweepSynchronously: "1" },
+    );
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test("is no work, after which beforeExit is emitted again", async () => {
+    const result = await run(
+      `parentPort.once("message", () => {});
+       process.on("beforeExit", () => {
+         if (Atomics.add(state, 1, 1)) return;
+         Atomics.store(state, 0, 1);
+         Atomics.wait(state, 0, 1);
+       });`,
+      `await start(worker, 2);
+       worker.postMessage("leave");
+       await until("it leaves", () => Atomics.load(state, 0));
+       await collectAllButTheLast(1);
+       Atomics.store(state, 0, 2);
+       Atomics.notify(state, 0);
+       await once(worker, "exit");
+       console.log(state[1]);`,
+    );
+    expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+
+  test("makes room for a request that waits for the worker's turn to end", async () => {
+    const result = await run(
+      `parentPort.on("message", () => {
+         Atomics.store(state, 0, 1);
+         Atomics.wait(state, 0, 1);
+       });`,
+      `await start(worker, 100);
+       worker.postMessage("block");
+       await until("it is blocked", () => Atomics.load(state, 0));
+       await collectAllButTheLast(1);
+       const started = worker.startCpuProfile();
+       Atomics.store(state, 0, 2);
+       Atomics.notify(state, 0);
+       await started;
+       await worker.terminate();`,
+    );
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test("may be of a worker that does not listen, or is gone", async () => {
+    const result = await run(
+      `parentPort.once("message", () => {
+         for (Atomics.store(state, 0, 1); ; );
+       });`,
+      `await start(worker, 40);
+       worker.postMessage("block");
+       await until("it is blocked", () => Atomics.load(state, 0));
+       await collectAllButTheLast(20);
+       await worker.terminate();
+       await collectAllButTheLast(1);`,
+    );
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test("may have been started by a worker that is terminated", async () => {
+    const result = await run(
+      `if (state) {
+         const inner = new Worker(new URL(import.meta.url));
+         await start(inner, 20);
+         await collectAllButTheLast(10);
+         // Their answers arrive too late.
+         for (let i = 0; i < 20; i++) inner.startCpuProfile();
+         for (Atomics.store(state, 0, 1); ; );
+       } else parentPort.on("message", () => {});`,
+      `await until("it has started them", () => Atomics.load(state, 0));
+       console.log(await worker.terminate());`,
+    );
+    expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+});
+
+test("the parent cannot stop a profile that it has not started", async () => {
+  const url = URL.createObjectURL(new Blob([workerThatProfilesItself]));
+  const [worker, other]: any[] = [new globalThis.Worker(url), new globalThis.Worker(url)];
+  try {
+    const [own, others] = await Promise.all([worker.startCpuProfileInternal(), other.startCpuProfileInternal()]);
+    const profiles = await Promise.all([
+      ...[undefined, 0, 1, 2, 0xffffffff, {}, others].map(profile => worker.stopCpuProfileInternal(profile)),
+      worker.stopCpuProfileInternal(own),
+      worker.stopCpuProfileInternal(own),
+      other.stopCpuProfileInternal(others),
+    ]);
+    expect(profiles.map(profile => JSON.parse(profile).nodes[0]?.id)).toEqual([...Array(7), 1, undefined, 1]);
+    worker.postMessage("stop");
+    expect((await once(worker, "message"))[0].data).toBe("object");
+  } finally {
+    worker.terminate();
+    other.terminate();
+  }
+});
+
+test("startCpuProfile() does not call what script has put on Math", async () => {
+  await using worker = new Worker("setInterval(() => {}, 1e6)", { eval: true });
+  const { floor, max } = Math;
+  let started;
+  try {
+    Math.floor = Math.max = () => 0.5;
+    started = worker.startCpuProfile({ sampleInterval: 60_000.5, maxBufferSize: 1.5 });
+  } finally {
+    Object.assign(Math, { floor, max });
+  }
+  expect(JSON.parse(await (await started).stop())).toHaveProperty("nodes");
+});
+
+test("startCpuProfile() lists the first maxBufferSize samples and counts all of them", async () => {
+  const worker = new Worker("setInterval(() => {}, 1e6)", { eval: true });
+  const hits = profile => profile.nodes.reduce((sum, node) => sum + node.hitCount, 0);
+  try {
+    let profile;
+    // This timer is the wait being profiled.
+    for (let ms = 50; !profile || hits(profile) < 10; ms *= 2) {
+      const handle = await worker.startCpuProfile({ maxBufferSize: 3.9 });
+      await Bun.sleep(ms);
+      profile = JSON.parse(await handle.stop());
+    }
+    expect(profile.samples).toHaveLength(3);
+    expect(profile.timeDeltas).toHaveLength(3);
+
+    for (const maxBufferSize of [0.9, 2 ** 32, NaN]) {
+      expect(() => worker.startCpuProfile({ maxBufferSize })).toThrow(
+        expect.objectContaining({ code: "ERR_OUT_OF_RANGE" }),
+      );
+    }
+    expect(() => worker.startCpuProfile(null as any)).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+    );
+  } finally {
+    await worker.terminate();
+  }
+});
+
+test("the handles of startCpuProfile() and startHeapProfile() can be disposed", async () => {
+  await using worker = new Worker("setInterval(() => {}, 1e6)", { eval: true });
+  for (let i = 0; i < 101; i++) {
+    await using _ = await worker.startCpuProfile({ sampleInterval: 60_000 });
+  }
+  await using _ = await worker.startHeapProfile();
+});
+
+test("a handle of startCpuProfile() rejects once the worker has exited", async () => {
+  const worker = new Worker("setInterval(() => {}, 1e6)", { eval: true });
+  const handle = await worker.startCpuProfile();
+  await worker.terminate();
+  expect(await handle.stop().catch(error => error)).toMatchObject({
+    name: "Error",
+    code: "ERR_WORKER_NOT_RUNNING",
+    message: "Worker instance not running",
+  });
+});
+
+test.concurrent("a profile of startCpuProfile() that is full ends there", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `import { once } from "node:events";
+       import { Worker } from "node:worker_threads";
+       const worker = new Worker(
+         'const { parentPort } = require("worker_threads"); parentPort.on("message", ms => { for (const end = performance.now() + ms; performance.now() < end; ); parentPort.postMessage(0); });',
+         { eval: true },
+       );
+       let endsEarly = false;
+       for (let ms = 20; ms < 1000 && !endsEarly; ms *= 2) {
+         const handle = await worker.startCpuProfile();
+         worker.postMessage(ms);
+         await once(worker, "message");
+         const { startTime, endTime } = JSON.parse(await handle.stop());
+         endsEarly = (endTime - startTime) / 1000 < ms;
+       }
+       console.log(endsEarly);
+       await worker.terminate();`,
+    ],
+    env: { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "5" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "true\n",
+    stderr: expect.stringContaining("there was no room for more samples"),
+    exitCode: 0,
+  });
+});
+
+test.if(isLinux)("the profiles of a worker share the thread that samples it", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { once } = require("events");
+       const { readdirSync, readFileSync } = require("fs");
+       const { Worker } = require("worker_threads");
+       const worker = new Worker(
+         'const { parentPort } = require("worker_threads"); parentPort.on("message", () => { for (const end = performance.now() + 50; performance.now() < end; ); parentPort.postMessage(0); });',
+         { eval: true },
+       );
+       const handles = [];
+       for (let i = 0; i < 20; i++) handles.push(await worker.startCpuProfile());
+       worker.postMessage(0);
+       await once(worker, "message");
+       const samplers = (${countSamplers})();
+       const profiles = new Set(await Promise.all(handles.map(handle => handle.stop()))).size;
+       console.log(JSON.stringify({ samplers, profiles }));
+       await worker.terminate();`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({ samplers: 1, profiles: 20 });
+  expect(exitCode).toBe(0);
+});
+
+test.if(isLinux)("the thread that samples a worker ends with the worker and gives its stack back", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { once } = require("events");
+       const { readdirSync, readFileSync } = require("fs");
+       const { Worker } = require("worker_threads");
+       const samplers = ${countSamplers};
+       // The stack of a thread that was detached or joined is used again. Helper threads start when there is work.
+       const stacksWithoutThread = () =>
+         [...readFileSync("/proc/self/maps", "utf8").matchAll(/^(\\w+)-(\\w+) ---p .*\\n\\2-\\w+ rw-p /gm)].filter(
+           ([, guardStart, guardEnd]) => parseInt(guardEnd, 16) - parseInt(guardStart, 16) <= 65536,
+         ).length - readdirSync("/proc/self/task").length;
+       async function profileWorkers(count) {
+         for (let i = 0; i < count; i++) {
+           const worker = new Worker(
+             'require("bun:jsc").startSamplingProfiler(undefined, 60_000_000); setInterval(() => {}, 1e6); postMessage(0);',
+             { eval: true },
+           );
+           await once(worker, "message");
+           await worker.terminate();
+           for (const end = performance.now() + 2000; samplers(); await Bun.sleep(1)) {
+             if (performance.now() > end) throw new Error("the sampler outlived the worker");
+           }
+         }
+       }
+       await profileWorkers(2);
+       const before = stacksWithoutThread();
+       await profileWorkers(8);
+       console.log(stacksWithoutThread() - before);`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stderr).toBe("");
+  expect(Number(stdout)).toBeLessThan(5);
+  expect(exitCode).toBe(0);
+});
+
 test("failed Worker construction restores transferred FileHandles", async () => {
   const dir = tmpdirSync("worker-fh-transfer");
   const file = join(dir, "x.txt");

@@ -126,7 +126,7 @@ export function expectFunctionTableWithout(
   return { before: entries.length, after: kept.length };
 }
 
-/** A build copies the table of functions behind the program if the last page of .pdata has no room for the entries of its code. */
+/** A build copies the table of functions behind the program if .pdata cannot grow by the entries of its code. */
 export const sizeOfCopiedTable = (pe: PeFile) =>
   pe.directoryAddress(exceptionDirectory) >= startOfPayload(pe) ? pe.directoryBytes(exceptionDirectory).length : 0;
 

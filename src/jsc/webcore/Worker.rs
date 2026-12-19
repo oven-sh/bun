@@ -18,12 +18,12 @@ use super::global_scope::GlobalScope;
 use super::ordered::Ordered;
 use super::transfer_list;
 use super::worker_mailbox::{
-    Answer, Budget, EMPTY_CPU_PROFILE, ErrorReport, Mailbox, Question, Request, ThrownValue,
-    ToParent, ToParentTask, drain, string_or_empty,
+    Answer, Budget, ErrorReport, Mailbox, Question, Request, ThrownValue, ToParent, ToParentTask,
+    WorkerCpuProfile, drain, string_or_empty,
 };
 use super::worker_options::{Requested, RequestedEnv};
 use crate::bindgen::{
-    Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Result,
+    Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsPayload as _, JsScope, JsWrapper, Result,
 };
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::worker::{ThreadCpuUsage, WorkerHeapStatistics, js_Worker as js};
@@ -146,7 +146,8 @@ fn create_not_running_error(global: &JSGlobalObject) -> JSValue {
 impl Answer {
     fn into_js<'a>(self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
         match self {
-            Self::Nothing => Ok(JsLocal::UNDEFINED),
+            Self::CpuProfile(Some(profile)) => Ok(profile.into_js(heap).as_value().as_value()),
+            Self::CpuProfile(None) => Ok(JsLocal::UNDEFINED),
             Self::Text(text) => Ok(heap.create_string(text)?.as_value()),
             Self::HeapStatistics {
                 size,
@@ -334,9 +335,6 @@ impl Worker {
             let value = promise.value();
             self.unanswered.borrow_mut().push(id, promise);
             value
-        } else if let Question::StopCpuProfile = question {
-            let profile = cx.heap.create_latin1_string(EMPTY_CPU_PROFILE.as_bytes());
-            JSPromise::resolved_promise_value(cx.global(), profile.to_js())
         } else {
             let global = cx.global();
             JSPromise::rejected_promise(global, create_not_running_error(global)).to_js()
@@ -374,15 +372,27 @@ impl Worker {
     pub(crate) fn start_cpu_profile_internal<'a>(
         &self,
         cx: &mut JsScope<'a>,
+        interval_microseconds: u32,
+        sample_limit: u32,
     ) -> Result<'a, JsLocal<'a>> {
-        self.ask(cx, Question::StartCpuProfile)
+        let question = Question::StartCpuProfile {
+            interval_microseconds,
+            sample_limit,
+        };
+        self.ask(cx, question)
     }
 
     pub(crate) fn stop_cpu_profile_internal<'a>(
         &self,
         cx: &mut JsScope<'a>,
+        profile: Option<&WorkerCpuProfile>,
     ) -> Result<'a, JsLocal<'a>> {
-        self.ask(cx, Question::StopCpuProfile)
+        let is_own = |it| self.with_running_thread(|thread| thread.mailbox.has_delivered(it));
+        let profile = profile.filter(|it| is_own(it) == Some(true));
+        let id = profile.and_then(|it| it.id.get());
+        let answer = self.ask(cx, Question::StopCpuProfile(id))?;
+        profile.inspect(|it| it.id.set(None));
+        Ok(answer)
     }
 
     pub(crate) fn cpu_usage_internal<'a>(&self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {

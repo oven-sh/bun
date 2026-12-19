@@ -1,5 +1,17 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  Heap,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+  tls,
+} from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -60,6 +72,8 @@ async function runTests(
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
+
+const startCPUProfile = `session.connect(), session.post("Profiler.enable"), session.post("Profiler.start");`;
 
 describe.concurrent("bun test --isolate", () => {
   test("without --isolate, leaked global is visible to next file", async () => {
@@ -338,6 +352,73 @@ describe.concurrent("bun test --isolate", () => {
     expect(normalizeBunSnapshot(stderr, parallel)).toContain("2 pass");
     expect(exitCode).toBe(0);
   });
+
+  const keptCPUProfiles = [
+    ["an inspector session", `const session = (globalThis.session = new Session()); ${startCPUProfile}`],
+    [
+      "profile() with a promise that the file keeps",
+      `profile(() => {
+        for (const end = performance.now() + 20; performance.now() < end; );
+        return new Promise(resolve => (globalThis.resolve = resolve));
+      });`,
+    ],
+  ];
+  const withoutCollector = { BUN_JSC_useGC: "0" };
+  const cpuProfiles = [
+    ...keptCPUProfiles,
+    // A collection of what the file has left would end it too.
+    ...keptCPUProfiles.map(([name, start]) => [name + " that nothing collects", start, withoutCollector]),
+    ["an inspector session that the file drops", `const session = new Session(); ${startCPUProfile}`, withoutCollector],
+    // More functions than get an allocation of their own, and a collection that need not sweep.
+    [
+      "an inspector session that is dead",
+      `const sessions = Array.from({ length: 100 }, () => new Session());
+      for (const session of sessions) ${startCPUProfile}
+      afterAll(() => ((sessions.length = 0), fullGC()));`,
+    ],
+    [
+      "profile() with a promise that is dead",
+      `const promises = Array.from({ length: 100 }, () => new Promise(() => {}));
+      for (let i = 0; i < promises.length; i++) profile(() => promises[i]);
+      afterAll(() => ((promises.length = 0), fullGC()));`,
+    ],
+  ] as [string, string, Record<string, string>?][];
+  test.if(isLinux).each(isolateFlags.flatMap(isolate => cpuProfiles.map(row => [isolate, ...row] as const)))(
+    "with %s, the CPU profile of %s ends before the next file",
+    async (isolate, _, start, env = {}) => {
+      const prelude = `
+      import { expect, test } from "bun:test";
+      import { readdirSync, readFileSync } from "node:fs";
+      // What is left of "jsc.sampling-profiler.thread".
+      const samplers = () =>
+        readdirSync("/proc/self/task").filter(thread => {
+          try {
+            return readFileSync("/proc/self/task/" + thread + "/comm", "utf8").trim() === "thread";
+          } catch {}
+        }).length;`;
+      using dir = tempDir("isolate-cpu-profile", {
+        "a-leaker.test.ts": `${prelude}
+        import { fullGC, profile } from "bun:jsc";
+        import { afterAll } from "bun:test";
+        import { Session } from "node:inspector";
+        test("start", () => {
+          ${start}
+          // The first allocation of the sampler may start the allocator's thread, which has this name until it takes its own.
+          let count = samplers();
+          for (const end = performance.now() + 3000; count !== 1 && performance.now() < end; count = samplers());
+          expect(count).toBe(1);
+        });`,
+        "b-observer.test.ts": `${prelude}
+        test("observe", () => {
+          for (const end = performance.now() + 3000; samplers() && performance.now() < end; );
+          expect(samplers()).toBe(0);
+        });`,
+      });
+      const { stderr, exitCode } = await runTests(String(dir), [isolate], undefined, { ...bunEnv, ...env });
+      expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   test("with --isolate, --preload re-runs in each file's fresh global", async () => {
     using dir = tempDir("isolate-preload", {
@@ -1668,6 +1749,38 @@ describe.concurrent("bun test --isolate=modules", () => {
 
   test("what a file leaves open is closed, and what it put on globalThis is gone", async () => {
     await passes(fixtures, 2);
+  });
+
+  test("an inspector session that outlives its file has no CPU profile, and can start one", async () => {
+    await passes(
+      {
+        "a.test.js": `
+          import inspector from "node:inspector";
+          test("a", () => {
+            inspector.kept = Array.from({ length: 3 }, () => new inspector.Session());
+            for (const session of inspector.kept) ${startCPUProfile}
+          });
+        `,
+        "b.test.js": `
+          import inspector from "node:inspector";
+          test("b", () => {
+            const [stops, changesInterval, starts] = inspector.kept;
+            expect(() => stops.post("Profiler.stop")).toThrow("Profiler is not started");
+            changesInterval.post("Profiler.setSamplingInterval", { interval: 500 });
+            starts.post("Profiler.start");
+            expect(starts.post("Profiler.stop").profile.nodes).not.toBeEmpty();
+            let samples = [];
+            for (let ms = 10; ms < 2000 && !samples.length; ms *= 2) {
+              starts.post("Profiler.start");
+              for (const end = performance.now() + ms; performance.now() < end; );
+              ({ samples } = starts.post("Profiler.stop").profile);
+            }
+            expect(samples).not.toBeEmpty();
+          });
+        `,
+      },
+      2,
+    );
   });
 
   // onmessage, onerror and Error.prepareStackTrace are data properties to a script, with native code behind them. The

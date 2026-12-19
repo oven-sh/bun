@@ -5,8 +5,8 @@ declare const self: Omit<typeof globalThis, "onmessage"> & {
 type WebWorker = InstanceType<typeof globalThis.Worker> & {
   getHeapSnapshot(options: unknown): Promise<string>;
   getHeapStatistics(): Promise<Record<string, number | boolean>>;
-  startCpuProfileInternal(): Promise<void>;
-  stopCpuProfileInternal(): Promise<string>;
+  startCpuProfileInternal(intervalMicroseconds: number, sampleLimit: number): Promise<object | undefined>;
+  stopCpuProfileInternal(started: object): Promise<string>;
   cpuUsageInternal(): Promise<{ user: number; system: number }>;
 };
 
@@ -813,6 +813,15 @@ function moveMessagePortToContext(port, _context) {
 
 const workerThreadsChannel = builtinChannel("worker_threads");
 
+function makeProfileHandle(stop: () => Promise<string>) {
+  return {
+    stop,
+    async [Symbol.asyncDispose]() {
+      await stop();
+    },
+  };
+}
+
 class Worker extends EventEmitter {
   #worker: WebWorker;
   #performance;
@@ -1113,23 +1122,26 @@ class Worker extends EventEmitter {
   }
 
   startCpuProfile(options?: { sampleInterval?: number; maxBufferSize?: number }) {
-    // node validates synchronously before starting; the underlying JSC sampler
-    // ignores these knobs but the range checks must still match.
-    if (options !== undefined && options !== null) {
+    let intervalMicroseconds = 0;
+    let sampleLimit = 0xffffffff;
+    if (options !== undefined) {
       validateObject(options, "options");
-      const { maxBufferSize, sampleInterval } = options;
-      if (maxBufferSize !== undefined) validateInteger(maxBufferSize, "options.maxBufferSize", 1);
-      if (sampleInterval !== undefined) validateNumber(sampleInterval, "options.sampleInterval");
+      const { sampleInterval, maxBufferSize } = options;
+      if (sampleInterval !== undefined) {
+        validateNumber(sampleInterval, "options.sampleInterval", 0, 0x7fffffff / 1000);
+        if (sampleInterval > 0) intervalMicroseconds = (sampleInterval * 1000) >>> 0 || 1;
+      }
+      if (maxBufferSize !== undefined) {
+        validateNumber(maxBufferSize, "options.maxBufferSize", 1, 0xffffffff);
+        sampleLimit = maxBufferSize >>> 0;
+      }
     }
-    // JSC has one thread-local sampler; cache stop() on the WORKER so overlapping
-    // handles resolve to the same profile instead of empty JSON. Cleared on start
-    // so a fresh non-overlapping run gets a fresh profile.
-    this.#pendingCpuProfileStop = undefined;
-    return this.#worker.startCpuProfileInternal().then(() => {
-      return { stop: () => (this.#pendingCpuProfileStop ??= this.#worker.stopCpuProfileInternal()) };
+    return this.#worker.startCpuProfileInternal(intervalMicroseconds, sampleLimit).then(started => {
+      if (!started) throw $ERR_CPU_PROFILE_TOO_MANY("There are too many CPU profiles");
+      let profile: Promise<string> | undefined;
+      return makeProfileHandle(() => (profile ??= this.#worker.stopCpuProfileInternal(started)));
     });
   }
-  #pendingCpuProfileStop: Promise<string> | undefined;
 
   cpuUsage(prevValue?: { user: number; system: number }) {
     let prevUser = 0;
@@ -1176,7 +1188,7 @@ class Worker extends EventEmitter {
     // v8 sampling-heap-profile so the handle/stop() shape matches node.
     const empty =
       '{"head":{"callFrame":{"functionName":"(root)","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1},"selfSize":0,"id":1,"children":[]},"samples":[]}';
-    return Promise.$resolve({ stop: () => Promise.$resolve(empty) });
+    return Promise.$resolve(makeProfileHandle(() => Promise.$resolve(empty)));
   }
 
   #onClose(e) {

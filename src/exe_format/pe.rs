@@ -614,12 +614,12 @@ impl PEFile {
         };
         let code = code
             .filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64)
-            .map(|code| code.start as u32..code.end as u32);
+            .map(|code| (code.start as u32, (code.end - code.start) as u32));
+        let code_size = code.map(|(_, size)| size);
+        crate::pe_unwind::fit_section_of_rows(self, code_size, payload_sections.len())?;
         let rows = match code {
-            Some(code) => {
-                let size = code.end - code.start;
-                crate::pe_unwind::make_room_for_rows(self, size, payload_sections.len())?;
-                crate::pe_unwind::NewRows::plan(&self.data, size)?.zip(Some(code.start))
+            Some((start, size)) => {
+                crate::pe_unwind::NewRows::plan(&self.data, size)?.zip(Some(start))
             }
             None => None,
         };
@@ -745,8 +745,7 @@ impl PEFile {
     }
 }
 
-/// For a template that is cut before it gets another payload. A cut ends the table of functions behind its last row. Where that is
-/// the row of the payload and begins a page, the table is a page short of the next section once the row is out.
+/// For a template that is cut before it gets another payload: the cut has to see the table of functions as it is without one.
 pub fn remove_payload(pe: &mut Vec<u8>) -> Result<(), Error> {
     let layout = PEFile::layout_of(pe)?;
     let mut file = PEFile::from_layout(core::mem::take(pe), layout);

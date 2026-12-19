@@ -137,6 +137,9 @@ function planClosed(
   const { sharesHashes = false, sharesCopies = false, leavesBytes = false } = learned;
   const retry = (more: typeof learned) => planClosed(flat, signatures, options, { ...learned, ...more });
   if (flat.length > MAX_CLOSED_SOURCE && !options.strict && !signatures) throw new Error("a program this large");
+  // Only an open program finds out when it is done with an object that an addon has wrapped.
+  if (flat.includes("process.dlopen(") && !options.strict && !rulesOf(signatures).includes("closed"))
+    throw new Error("an addon");
   const snapshot = Snapshot.withMadeFunctions(flat, {
     assumeEnv: !!options.assumeEnv,
     signatures,

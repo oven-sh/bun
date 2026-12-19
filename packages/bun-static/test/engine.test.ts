@@ -36,8 +36,7 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     const at = (path: string) => join(import.meta.dir, path);
     const compile = [cc!, "-shared", "-fPIC", `-I${at("../../../src/runtime/napi")}`, at("addons/addon.c")];
     expect(await run(`${cwd}`, ...compile, "-o", "addon.node")).toMatchObject({ stderr: "", exitCode: 0 });
-    // A closed program frees none of those objects.
-    const [entry, args] = [at(`addons/${name}.js`), [`${cwd}/addon.node`, flags.includes("without") ? "frees" : ""]];
+    const [entry, args] = [at(`addons/${name}.js`), [`${cwd}/addon.node`, "frees"]];
     const expected = await run(`${cwd}`, bunExe(), entry, ...args);
     expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
     const built = await run(`${cwd}`, bunExe(), at("../cli.ts"), entry, "-o", "main", ...flags.split(" "));

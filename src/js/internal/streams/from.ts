@@ -2,6 +2,7 @@ const SymbolIterator: typeof Symbol.iterator = Symbol.iterator;
 const SymbolAsyncIterator: typeof Symbol.asyncIterator = Symbol.asyncIterator;
 const PromisePrototypeThen = Promise.prototype.$then;
 const { aggregateTwoErrors } = require("internal/errors");
+const { kReadsRequest, readsRequest } = require("internal/streams/utils");
 
 interface MaybeIterable {
   [Symbol.asyncIterator]?(): AsyncIterator<unknown>;
@@ -49,6 +50,8 @@ function from<T extends $Node.Readable>(
           ...opts,
         });
 
+  if (isAsync && readsRequest(iterable)) readable[kReadsRequest] = true;
+
   // Flag to protect against _read
   // being called before last iteration completion.
   let reading = false;
@@ -76,7 +79,7 @@ function from<T extends $Node.Readable>(
       const combinedError = destroyError || error;
       PromisePrototypeThen.$call(
         close(combinedError),
-        $isCallable(cb) ? () => process.nextTick(cb, combinedError) : () => {}, // nextTick is here in case cb throws
+        $isCallable(cb) ? () => process.nextTick(cb, combinedError) : undefined, // nextTick is here in case cb throws
         $isCallable(cb) ? closeError => process.nextTick(cb, aggregateTwoErrors(combinedError!, closeError)) : () => {},
       );
     });

@@ -1,8 +1,10 @@
 import { exposedInternals } from "bun:internal-for-testing";
 import { describe, expect, it, jest } from "bun:test";
-import { bunEnv, bunExe, bunRun, isGlibcVersionAtLeast, isMacOS, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, bunRun, isGlibcVersionAtLeast, isMacOS, tempDir, tls as tlsCert, tmpdirSync } from "harness";
 import { EventEmitter } from "node:events";
 import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import {
   Duplex,
@@ -2763,4 +2765,85 @@ it("a Writable behind a Proxy that prints its keys writes a batch", () => {
   proxy.write("b");
   proxy.uncork();
   expect(sizes).toEqual([2]);
+});
+
+describe("an operator that returns a promise", () => {
+  const collectors = [
+    ["toArray()", stream => stream.toArray()],
+    ["reduce()", stream => stream.reduce((chunks, chunk) => [...chunks, chunk], [])],
+    ["map().toArray()", stream => stream.map(chunk => chunk).toArray()],
+    ["Readable.from().toArray()", stream => Readable.from(stream).toArray()],
+    ["a chain of both", stream => Readable.from(stream.drop(0)).filter(Boolean).toArray()],
+  ];
+
+  describe.each(["the listener", "a callback"])("on an HTTP/1 request in %s", where => {
+    async function serve(handler, protocol = http) {
+      const { promise, resolve } = Promise.withResolvers();
+      await using server = protocol.createServer(protocol === https ? tlsCert : {}, function handle(req, res) {
+        if (where === "a callback" && !req.complete) setImmediate(handle, req, res);
+        else resolve(handler(req, res));
+      });
+      await EventEmitter.once(server.listen(0, "127.0.0.1"), "listening");
+      const { port } = server.address();
+      const client = protocol.request({ host: "127.0.0.1", port, method: "POST", rejectUnauthorized: false });
+      try {
+        // Some handlers reset the connection.
+        client.on("error", () => {}).end("body");
+        return await promise;
+      } finally {
+        client.destroy();
+      }
+    }
+    const thenEnd = collect => async (req, res) => {
+      const chunks = collect(req);
+      res.end();
+      return (await chunks).join("");
+    };
+
+    it.each([...collectors, ["compose().toArray()", req => req.compose(new PassThrough()).toArray()]])(
+      "%s then res.end() gets the body",
+      async (_, collect) => {
+        expect(await serve(thenEnd(collect))).toBe("body");
+      },
+    );
+
+    it("toArray() then res.end() gets the body over TLS", async () => {
+      const handler = thenEnd(req => req.toArray());
+      expect(await serve(handler, https)).toBe("body");
+    });
+
+    it("forEach() outlasts res.end() and res.destroy()", async () => {
+      let body = "";
+      await serve((req, res) => {
+        const closed = EventEmitter.once(req.socket, "close");
+        const done = req.forEach(async chunk => {
+          await closed;
+          body += chunk;
+        });
+        res.end().destroy();
+        return done;
+      });
+      expect(body).toBe("body");
+    });
+
+    it("toArray() then destroy(error) rejects", async () => {
+      const error = new Error("boom");
+      const result = await serve(req => {
+        const chunks = req.toArray();
+        req.destroy(error);
+        return chunks.catch(reason => reason);
+      });
+      expect(result).toBe(error);
+    });
+  });
+
+  it.each(collectors)("%s leaves the first chunk of a native stream to a listener added next", async (_, collect) => {
+    // Outside a microtask the stream flows before the operator starts, unlike in Node.js.
+    await null;
+    const stream = Readable.fromWeb(new Blob(["abc"]).stream());
+    const seen = [];
+    const chunks = collect(stream);
+    stream.setEncoding("utf8").on("data", chunk => seen.push(chunk));
+    expect([await chunks, seen]).toEqual([["abc"], ["abc"]]);
+  });
 });

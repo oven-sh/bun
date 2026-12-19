@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5b3c7ace5d3d9cbb6f1fa8287ed9fd58b271b7bf73166f5d8bbc8c1ef5779b01.
+// Written against that file with the SHA-256 acdcaf467b07b68c472123b9de2b97d0bd54d538fffe8072fd6cea7f6cd4a54c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -34,7 +34,9 @@ for (let i = 0; i < streamKeys.length; i++) {
     if (new.target) {
       throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
-    return Stream.Readable.from(op.$apply(this, args));
+    const readable = Stream.Readable.from(op.$apply(this, args));
+    if (utils.readsRequest(this)) readable[utils.kReadsRequest] = true;
+    return readable;
   };
   ObjectDefineProperty(fn2, "name", { __proto__: null, value: op.name });
   ObjectDefineProperty(fn2, "length", { __proto__: null, value: op.length });
@@ -54,6 +56,9 @@ for (let i = 0; i < promiseKeys.length; i++) {
     if (new.target) {
       throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
+    // res.end() discards a body that has no reader yet. Over TLS, res.destroy() would abort one that waits for a callback.
+    if (utils.readsRequest(this, key === "toArray")) return op.$apply(this, args);
+    // Node never defers. Here, native streams push inside _read() and HTTP/2 streams close inside end().
     return Promise.$resolve().then(() => op.$apply(this, args));
   };
   ObjectDefineProperty(fn2, "name", { __proto__: null, value: op.name });

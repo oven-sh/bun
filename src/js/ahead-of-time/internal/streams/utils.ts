@@ -1,9 +1,10 @@
 // What the compiler reads in place of src/js/internal/streams/utils.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 66049638ddf6855cd42ef94d2cdc6b387c5b7ceac70f287da22b463b552a58b0.
+// Written against that file with the SHA-256 3e38c81fc645d2e244bd37578672b645aa28329048845ed11a4ac69a7cec92f8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
 
+const ObjectHasOwn = Object.hasOwn;
 const streamState = require("internal/streams/state");
 const { isReadableState, isWritableState } = streamState;
 const kState: typeof streamState.kState = streamState.kState;
@@ -456,6 +457,16 @@ function isServerRequest(stream: $Node.AnyStream) {
   );
 }
 
+const kReadsRequest = Symbol("kReadsRequest");
+
+// An HTTP/1 server request, or a stream that an operator or Readable.from() made of one. It runs no getter or trap of another stream.
+function readsRequest(stream: any, includesTLS = false): boolean {
+  if (!$isObject(stream) || $isProxyObject(stream)) return false;
+  if (!ObjectHasOwn(stream, "_dumped")) return ObjectHasOwn(stream, kReadsRequest);
+  const request: any = stream;
+  return typeof request.method === "string" && (includesTLS || !request.client?.encrypted);
+}
+
 function willEmitClose(stream: $Node.MaybeStream) {
   if (!isNodeStream(stream)) return null;
   return willNodeStreamEmitClose(stream);
@@ -515,6 +526,8 @@ export default {
   isWritableFinished,
   isWritableErrored,
   isServerRequest,
+  kReadsRequest,
+  readsRequest,
   willEmitClose,
   isWritableSideFinished,
   isReadableSideFinished,

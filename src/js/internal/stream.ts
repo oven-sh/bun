@@ -29,7 +29,9 @@ for (let i = 0; i < streamKeys.length; i++) {
     if (new.target) {
       throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
-    return Stream.Readable.from(op.$apply(this, args));
+    const readable = Stream.Readable.from(op.$apply(this, args));
+    if (utils.readsRequest(this)) readable[utils.kReadsRequest] = true;
+    return readable;
   }
   ObjectDefineProperty(fn, "name", { __proto__: null, value: op.name });
   ObjectDefineProperty(fn, "length", { __proto__: null, value: op.length });
@@ -49,6 +51,9 @@ for (let i = 0; i < promiseKeys.length; i++) {
     if (new.target) {
       throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
+    // res.end() discards a body that has no reader yet. Over TLS, res.destroy() would abort one that waits for a callback.
+    if (utils.readsRequest(this, key === "toArray")) return op.$apply(this, args);
+    // Node never defers. Here, native streams push inside _read() and HTTP/2 streams close inside end().
     return Promise.$resolve().then(() => op.$apply(this, args));
   }
   ObjectDefineProperty(fn, "name", { __proto__: null, value: op.name });

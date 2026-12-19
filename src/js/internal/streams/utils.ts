@@ -1,5 +1,6 @@
 "use strict";
 
+const ObjectHasOwn = Object.hasOwn;
 const SymbolFor = Symbol.for;
 const SymbolIterator = Symbol.iterator;
 const SymbolAsyncIterator = Symbol.asyncIterator;
@@ -236,6 +237,16 @@ function isServerRequest(stream) {
   );
 }
 
+const kReadsRequest = Symbol("kReadsRequest");
+
+// An HTTP/1 server request, or a stream that an operator or Readable.from() made of one. It runs no getter or trap of another stream.
+function readsRequest(stream: any, includesTLS = false): boolean {
+  if (!$isObject(stream) || $isProxyObject(stream)) return false;
+  if (!ObjectHasOwn(stream, "_dumped")) return ObjectHasOwn(stream, kReadsRequest);
+  const request: any = stream;
+  return typeof request.method === "string" && (includesTLS || !request.client?.encrypted);
+}
+
 function willEmitClose(stream) {
   if (!isNodeStream(stream)) return null;
 
@@ -289,6 +300,8 @@ export default {
   isWritableFinished,
   isWritableErrored,
   isServerRequest,
+  kReadsRequest,
+  readsRequest,
   willEmitClose,
   isTransformStream,
   kState,

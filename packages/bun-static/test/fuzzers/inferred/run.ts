@@ -13,6 +13,7 @@ import { parseArgs } from "node:util";
 import { corners } from "./corners";
 import { Judge, type Mode, type Verdict } from "./judge";
 import { kernels } from "./kernels";
+import { mixes } from "./mixes";
 import { mutant } from "./mutants";
 import { program, Random } from "./programs";
 import { nodesOf, parsed, reduce } from "./reduce";
@@ -22,7 +23,7 @@ import { storage } from "./storage";
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    "kinds": { type: "string", default: "mixed,objects,numbers,coroutines,corners,storage,kernels,kernels" },
+    "kinds": { type: "string", default: "mixed,objects,numbers,coroutines,corners,storage,kernels,kernels,mixes" },
     "modes": { type: "string", default: "strict,closed,closed,closed,closed,signed,default,open,dynamic" },
     "minutes": { type: "string", default: "Infinity" },
     "jobs": { type: "string", default: `${availableParallelism()}` },
@@ -37,6 +38,7 @@ const { values, positionals } = parseArgs({
 const GENERATORS: Record<string, (seed: number, isOpen: boolean) => string> = {
   kernels,
   storage,
+  mixes,
   mutants: mutant,
   sizes: sized,
   corners: (seed, isOpen) => corners(seed, isOpen ? 8 : 1),

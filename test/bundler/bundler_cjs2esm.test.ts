@@ -339,6 +339,159 @@ describe("bundler", () => {
       stdout: "development",
     },
   });
+  const loggingReact = {
+    Lifted: `console.log("react"); exports.version = "19"; exports.unused = "REMOVE";`,
+    Wrapped: `console.log("react"); module.exports = { version: "19" };`,
+  };
+  // Each of these logs "before", loads React and logs its version.
+  const requiresReactLate = {
+    Statement: `console.log("before"); require("react"); console.log("19");`,
+    Variable: `console.log("before"); const React = require("react"); console.log(React.version);`,
+    Pattern: `console.log("before"); const { version } = require("react"); console.log(version);`,
+    Argument: `console.log([console.log("before"), require("react").version][1]);`,
+    Assignment: `let React; console.log("before"); React = require("react"); console.log(React.version);`,
+    AfterRequire: `require("./before.cjs"); var React = require("react"); console.log(React.version); module.exports = 1;`,
+    Function: `function load() { const React = require("react"); return React.version; } console.log("before"); console.log(load());`,
+    Declarators: `(function () { const a = [console.log("before")], React = require("react"), b = React.version; console.log(a.length && b); })();`,
+    BranchNotTaken: `if (globalThis.missing) require("react"); console.log("before"); console.log(require("react").version);`,
+    GuardedVar: `console.log("before"); if (typeof React === "undefined") var React = require("react"); console.log(React.version);`,
+    VarInBranchNotTaken: `if (globalThis.missing) { var React = require("react"); } console.log("before"); console.log((React || require("react")).version);`,
+    Exported: `console.log("before"); export const React = require("react"); console.log(React.version);`,
+  };
+  for (const [kind, react] of Object.entries(loggingReact)) {
+    for (const [name, entry] of Object.entries(requiresReactLate)) {
+      for (const minify of [false, true]) {
+        itBundled(`cjs2esm/UnwrappedRequireRunsAtCall${name}${kind}${minify ? "Minified" : ""}`, {
+          files: {
+            "/entry.js": entry,
+            "/before.cjs": `console.log("before");`,
+            "/node_modules/react/index.js": react,
+          },
+          minifySyntax: minify,
+          minifyIdentifiers: minify,
+          minifyWhitespace: minify,
+          run: { stdout: "before\nreact\n19" },
+        });
+      }
+    }
+    itBundled(`cjs2esm/UnwrappedRequireRunsAtCallSplitting${kind}`, {
+      files: {
+        "/entry.js": /* js */ `
+          globalThis.neverCalled = () => require("react").version;
+          console.log("before");
+          await import("./page.js");
+        `,
+        "/page.js": `import { version } from "react"; console.log(version);`,
+        "/node_modules/react/index.js": react,
+      },
+      splitting: true,
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "before\nreact\n19" },
+    });
+    itBundled(`cjs2esm/UnwrappedRequireRunsAtCallWithoutSideEffects${kind}`, {
+      files: {
+        "/entry.js": `console.log("before"); const unused = require("react");`,
+        "/node_modules/react/index.js": react,
+        "/node_modules/react/package.json": `{ "name": "react", "sideEffects": false }`,
+      },
+      run: { stdout: "before\nreact" },
+    });
+  }
+  for (const name of ["Statement", "Function", "Argument"] as const) {
+    itBundled(`cjs2esm/UnwrappedRequireRunsAtCallTreeShakes${name}`, {
+      files: {
+        "/entry.ts": requiresReactLate[name],
+        "/node_modules/react/index.js": loggingReact.Lifted,
+      },
+      dce: true,
+      cjs2esm: true,
+      run: { stdout: "before\nreact\n19" },
+    });
+  }
+  itBundled("cjs2esm/UnwrappedRequireInUnusedFunctionIsRemoved", {
+    files: {
+      "/entry.js": `function unused() { return require("react").version; } console.log("entry");`,
+      "/node_modules/react/index.js": `module.exports = { version: "REMOVE" };`,
+      "/node_modules/react/package.json": `{ "name": "react", "sideEffects": false }`,
+    },
+    dce: true,
+    run: { stdout: "entry" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireInFunctionKeepsOrderOfChunks", {
+    files: {
+      "/a.js": `import { load } from "./lazy.js"; import "./first.js"; import "./second.js"; console.log(load());`,
+      "/b.js": `import { load } from "./lazy.js"; import "./second.js"; load();`,
+      "/c.js": `import "./first.js"; import { version } from "react"; console.log(version);`,
+      "/lazy.js": `export const load = () => require("react").version;`,
+      "/first.js": `console.log("first");`,
+      "/second.js": `console.log("second");`,
+      "/node_modules/react/index.js": loggingReact.Lifted,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/a.js", stdout: "first\nsecond\nreact\n19" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireInVarDeclaredTwice", {
+    files: {
+      "/entry.ts": /* ts */ `
+        if (globalThis.missing) { var React = require("react"); } else { var React = require("react"); }
+        console.log(React.version);
+      `,
+      "/node_modules/react/index.js": loggingReact.Lifted,
+    },
+    run: { stdout: "react\n19" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireAtTopOfFileNeedsNoWrapper", {
+    files: {
+      "/entry.js": /* js */ `
+        /*! license */
+        "use strict";
+        function log(...args) { console.log(...args); }
+        var React = require("react"), version = require("react").version;
+        log(React.version, version);
+      `,
+      "/node_modules/react/index.js": loggingReact.Lifted,
+    },
+    dce: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("__esm");
+    },
+    run: { stdout: "react\n19 19" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireInComponentIsStillCompiled", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        export function Button({ onDone }) {
+          return <button onClick={() => require("react-dom").flushSync(onDone)} />;
+        }
+      `,
+    },
+    reactCompiler: true,
+    external: ["react", "react-dom"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("_c(");
+    },
+  });
+  // A browser has no `require()`.
+  itBundled("cjs2esm/UnwrappedRequireOfExternalStaysAnImport", {
+    files: {
+      "/entry.js": `${requiresReactLate.Function} ${requiresReactLate.Pattern}`,
+    },
+    external: ["react"],
+    runtimeFiles: { "/node_modules/react/index.js": loggingReact.Lifted },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("require");
+    },
+    run: { stdout: "react\nbefore\n19\nbefore\n19" },
+  });
+  itBundled("cjs2esm/UnwrappedRequireOfTopLevelAwaitStaysAnImport", {
+    files: {
+      "/entry.js": requiresReactLate.Function,
+      "/node_modules/react/index.js": `export const version = await Promise.resolve("19");`,
+    },
+    run: { stdout: "before\n19" },
+  });
   itBundled("cjs2esm/UnwrappedModuleRequireAssigned", {
     files: {
       "/entry.js": /* js */ `

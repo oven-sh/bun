@@ -447,6 +447,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
+                if let Some(call) = E::UnwrappedRequireCall::from_expr(&val)
+                    && let BData::BIdentifier(id) = decl.binding.data
+                    && matches!(written.data, ExprData::ECall(it)
+                        if matches!(it.target.data, ExprData::ERequireCallTarget))
+                    && !is_export
+                    && !kind.is_using()
+                {
+                    decl.value = self.bind_unwrapped_require(call, id.r#ref, kind, val);
+                    if decl.value.is_none() {
+                        continue 'outer;
+                    }
+                }
+
                 // `const|let|var <binding> = await import("str")` — record which
                 // exports of the importee are observed so the linker can drop
                 // the rest from its namespace. The statement is left as written.
@@ -660,6 +673,48 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         j
+    }
+
+    /// Makes `name` the namespace of the import that `init` has just become, if it can. Returns what is left of `init`.
+    #[cold]
+    fn bind_unwrapped_require(
+        &mut self,
+        mut call: E::UnwrappedRequireCall,
+        name: Ref,
+        kind: LocalKind,
+        init: Expr,
+    ) -> Option<Expr> {
+        let symbol = &self.symbols[name.inner_index() as usize];
+        let is_var = kind == LocalKind::KVar;
+        let is_declared_twice =
+            is_var && (symbol.has_link() || self.symbols.iter().any(|it| it.link.get().eql(name)));
+        // Code can test a `var` to see if the call has run.
+        let may_be_read_unset = is_var
+            && (symbol.use_count_estimate > 0
+                || self.is_inside_single_stmt_body
+                || !self.current_scope.kind_stops_hoisting());
+        if may_be_read_unset && !is_declared_twice {
+            return Some(init);
+        }
+
+        let import = self.imports_to_convert_from_require.last_mut();
+        import
+            .expect("infallible: the call added it")
+            .namespace
+            .ref_ = name;
+        self.import_items_for_namespace
+            .insert(name, ImportItemForNamespaceMap::default());
+        // The other declaration may have made it a namespace that is set from the start.
+        if is_declared_twice {
+            self.import_records.items_mut()[call.import_record_index as usize]
+                .flags
+                .remove(bun_ast::ImportRecordFlags::RUNS_AT_CALL);
+            return None;
+        }
+        // `s_local` makes a statement of this.
+        call.namespace = Expr::init_identifier(name, init.loc);
+        call.value = None;
+        Some(call.to_expr(init.loc))
     }
 
     /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.

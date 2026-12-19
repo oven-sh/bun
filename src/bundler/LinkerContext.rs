@@ -1759,8 +1759,10 @@ impl<'a> LinkerContext<'_, 'a> {
         }
 
         let other_flags = self.graph.meta.items_flags()[record.source_index.get() as usize];
+        let runs_at_call = (record.flags).contains(bun_ast::ImportRecordFlags::RUNS_AT_CALL);
         match other_flags.wrap {
             WrapKind::None => {}
+            WrapKind::Esm if runs_at_call => {}
             WrapKind::Cjs => {
                 // Replace the statement with a call to "require()" since the other module is CJS-wrapped
                 stmts
@@ -1775,7 +1777,7 @@ impl<'a> LinkerContext<'_, 'a> {
                                     },
                                     loc,
                                 ),
-                                value: Some(Expr::init(
+                                value: (!runs_at_call).then_some(Expr::init(
                                     E::RequireString {
                                         import_record_index,
                                         ..Default::default()

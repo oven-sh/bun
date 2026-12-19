@@ -947,6 +947,16 @@ impl<'a> LinkerGraph<'a> {
                 }
             }
         }
+
+        // Only an import can wait for an async module.
+        for records in self.ast.items_import_records_mut() {
+            for record in records.iter_mut() {
+                let other = flags.get(record.source_index.get() as usize);
+                if other.is_some_and(|it| it.is_async_or_has_async_dependency) {
+                    (record.flags).remove(bun_ast::ImportRecordFlags::RUNS_AT_CALL);
+                }
+            }
+        }
     }
 }
 

@@ -3447,6 +3447,58 @@ pub(crate) mod __gated_printer {
             self.print(b")");
         }
 
+        /// What runs the module of `call`. `None` if its `import` has done that, or there is nothing to run.
+        #[cold]
+        pub(crate) fn effect_of_unwrapped_require(
+            &self,
+            call: E::UnwrappedRequireCall,
+            loc: bun_ast::Loc,
+        ) -> Option<Expr> {
+            let import_record_index = call.import_record_index;
+            let record = self.import_record(import_record_index as usize);
+            let file = record.source_index;
+            if !file.is_valid() || !record.flags.contains(ImportRecordFlags::RUNS_AT_CALL) {
+                return None;
+            }
+            let meta = (self.options).require_or_import_meta_for_source(file.get(), false);
+            if !meta.wrapper_ref.is_valid() {
+                return None;
+            }
+            Some(if meta.exports_ref.is_valid() {
+                let init = E::Call {
+                    target: Expr::init_identifier(meta.wrapper_ref, loc),
+                    ..Default::default()
+                };
+                Expr::init(init, loc)
+            } else {
+                let require = E::RequireString {
+                    import_record_index,
+                    ..Default::default()
+                };
+                Expr::assign(call.namespace, Expr::init(require, loc))
+            })
+        }
+
+        #[cold]
+        fn print_unwrapped_require(
+            &mut self,
+            call: E::UnwrappedRequireCall,
+            loc: bun_ast::Loc,
+            level: Level,
+            flags: ExprFlagSet,
+        ) {
+            let value = match (self.effect_of_unwrapped_require(call, loc), call.value) {
+                (Some(effect), Some(value)) => match (effect.data, value.data) {
+                    // "(ns = a, ns)" => "ns = a"
+                    (ExprData::EBinary(_), ExprData::EIdentifier(_)) => effect,
+                    _ => effect.join_with_comma(value),
+                },
+                (Some(only), None) | (None, Some(only)) => only,
+                (None, None) => Expr::init(E::Number::new(0.0), loc),
+            };
+            self.print_expr(value, level, flags);
+        }
+
         /// What starts at `comment_start` starts after the comment that was just printed there.
         fn restore_expr_start_flags(&mut self, comment_start: i32) {
             let comment_end = self.writer.written();
@@ -3951,6 +4003,7 @@ pub(crate) mod __gated_printer {
                             in_flags,
                         );
                     }
+                    E::Special::UnwrappedRequire(_) => unreachable!("printed with its call"),
                     E::Special::InlinedMacroResult => {
                         self.assignment_to_macro_result.get_or_insert(expr.loc);
                     }
@@ -4008,6 +4061,9 @@ pub(crate) mod __gated_printer {
                     js_ast::prefetch_after(e.args.as_ptr());
                     if let Some(value) = self.value_of_pure_iife(e, level) {
                         return self.print_expr(value, level, flags);
+                    }
+                    if let Some(call) = E::UnwrappedRequireCall::from_expr(&expr) {
+                        return self.print_unwrapped_require(call, expr.loc, level, flags);
                     }
 
                     let mut wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);

@@ -296,6 +296,11 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     /// Used with unwrap_commonjs_packages
     pub(crate) imports_to_convert_from_require: List<'a, DeferredImportNamespace>,
+    /// The argument of the call that the current part starts with, if no part above has side effects.
+    argument_of_leading_call: Option<bun_ast::Loc>,
+    has_part_with_side_effects: bool,
+    /// Never printed. It makes a part with an `E::UnwrappedRequireCall` depend on the imports, and so on their wrappers.
+    pub(crate) unwrapped_require_ref: Ref,
     pub(crate) imports_to_convert_from_dynamic_import: List<'a, DeferredImportNamespace>,
     pub(crate) dynamic_import_aliases: bun_ast::ast_result::DynamicImportAliases,
     /// User-declared locals holding an `import()` / `require()` namespace
@@ -1722,6 +1727,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.import_items_for_namespace
                         .insert(namespace_ref, ImportItemForNamespaceMap::default());
                     self.record_usage(namespace_ref);
+
+                    // An import runs ahead of the rest of the file. The packages on the list don't mind.
+                    if !self.unwrap_all_requires
+                        && self.argument_of_leading_call != Some(arg.loc)
+                        // The React Compiler has no instruction for the call.
+                        && !self.react_compiler_may_replace_body
+                    {
+                        self.import_records.items_mut()[import_record_index as usize]
+                            .flags
+                            .insert(bun_ast::ImportRecordFlags::RUNS_AT_CALL);
+                        if !self.unwrapped_require_ref.is_valid() {
+                            self.unwrapped_require_ref =
+                                self.new_symbol(js_ast::symbol::Kind::Other, b"unwrapped_require");
+                        }
+                        self.record_usage(self.unwrapped_require_ref);
+                        let namespace = Expr::init_identifier(namespace_ref, arg.loc);
+                        let call = E::UnwrappedRequireCall {
+                            import_record_index,
+                            namespace,
+                            value: Some(namespace),
+                        };
+                        return call.to_expr(state.loc);
+                    }
 
                     if state.consumer != Consumer::Declaration {
                         return self.new_expr(
@@ -4923,6 +4951,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.had_commonjs_named_exports_this_visit = false;
         self.part_has_inferred_pure_call = false;
+        self.argument_of_leading_call = stmts
+            .first()
+            .filter(|_| self.should_unwrap_commonjs_to_esm() && !self.has_part_with_side_effects)
+            .and_then(argument_of_leading_call);
 
         let arena = self.arena;
         let mut opts = PrependTempRefsOpts::default();
@@ -4979,6 +5011,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // outstanding `&mut` aliases the stored pointer afterwards.
             let final_stmts = bun_ast::StoreSlice::from_bump(part_stmts);
             let can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
+            self.has_part_with_side_effects |= !can_be_removed_if_unused
+                && !final_stmts.iter().all(|it| {
+                    use js_ast::StmtData::{SComment, SDirective, SExportStar};
+                    matches!(it.data, SComment(_) | SDirective(_) | SExportStar(_))
+                });
 
             let symbol_uses = self.take_symbol_uses();
             parts.push(js_ast::Part {
@@ -6809,6 +6846,27 @@ fn path_package_name<'a>(path: &fs::Path<'a>) -> Option<&'a [u8]> {
         return None;
     }
     Some(pkgname)
+}
+
+/// Where `"x"` is, if the first thing that `stmt` does is to call `f("x")`.
+fn argument_of_leading_call(stmt: &Stmt) -> Option<bun_ast::Loc> {
+    let mut expr = match stmt.data {
+        js_ast::StmtData::SLocal(local) => local.decls.first()?.value?,
+        js_ast::StmtData::SExpr(stmt) => stmt.value,
+        _ => return None,
+    };
+    loop {
+        expr = match expr.data {
+            js_ast::ExprData::EDot(dot) => dot.target,
+            js_ast::ExprData::ECall(call) => match call.target.data {
+                js_ast::ExprData::EIdentifier(_) => {
+                    return (call.single_non_spread_arg().filter(Expr::is_string)).map(|it| it.loc);
+                }
+                _ => call.target,
+            },
+            _ => return None,
+        };
+    }
 }
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
@@ -8664,6 +8722,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             declared_symbols: Default::default(),
             runtime_imports: RuntimeImports::default(),
             imports_to_convert_from_require: BumpVec::new_in(arena),
+            argument_of_leading_call: None,
+            has_part_with_side_effects: false,
+            unwrapped_require_ref: Ref::NONE,
             imports_to_convert_from_dynamic_import: BumpVec::new_in(arena),
             dynamic_import_aliases: Default::default(),
             dynamic_import_namespace_locals: Default::default(),

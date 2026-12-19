@@ -70,6 +70,13 @@ impl LinkerContext<'_, '_> {
         let mut import_has_no_side_effects = |record: &bun_ast::ImportRecord| {
             record.flags.contains(ImportRecordFlags::IS_UNUSED)
                 || match record.kind {
+                    // The part with the call decides, unless `declared_pure` skips that part.
+                    ImportKind::Stmt
+                        if record.source_index.is_valid()
+                            && record.flags.contains(ImportRecordFlags::RUNS_AT_CALL) =>
+                    {
+                        wrapped || !declared_pure
+                    }
                     ImportKind::Stmt => {
                         // Outside of a wrapper, a disabled module counts as an external one.
                         if record.source_index.is_valid()
@@ -137,7 +144,8 @@ impl LinkerContext<'_, '_> {
             for &i in part.import_record_indices.iter() {
                 let record = &records[i as usize];
                 if record.kind == ImportKind::Stmt
-                    && !record.flags.contains(ImportRecordFlags::IS_UNUSED)
+                    && !(record.flags)
+                        .intersects(ImportRecordFlags::IS_UNUSED | ImportRecordFlags::RUNS_AT_CALL)
                     && record.source_index.is_valid()
                     && record.source_index.get() != source_index
                     && flags[record.source_index.get() as usize].wrap != WrapKind::None

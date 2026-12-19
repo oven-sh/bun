@@ -358,6 +358,7 @@ pub(crate) fn lower_expression(
             | E::Special::HotData
             | E::Special::HotAccept
             | E::Special::HotAcceptVisited
+            | E::Special::UnwrappedRequire(_)
             | E::Special::InlinedMacroResult => Err(todo_err("ESpecial", loc)),
         },
 

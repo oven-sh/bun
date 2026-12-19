@@ -219,6 +219,45 @@ pub enum Special {
     ResolvedSpecifierString(u32),
     /// An assignment target whose reads are replaced by the result of a macro. Printing it is an error.
     InlinedMacroResult,
+    /// The target of an `UnwrappedRequireCall` (an `ImportRecord` index).
+    UnwrappedRequire(u32),
+}
+
+/// Takes the place of a `require()` that became `import * as namespace`: it runs the module, then evaluates `value`.
+/// In the tree it is a `Call`, which nothing moves or removes.
+#[derive(Clone, Copy)]
+pub struct UnwrappedRequireCall {
+    pub import_record_index: u32,
+    /// Assigned if the module stays CommonJS. This doesn't count as a use.
+    pub namespace: Expr,
+    pub value: Option<Expr>,
+}
+impl UnwrappedRequireCall {
+    #[inline]
+    pub fn from_expr(expr: &Expr) -> Option<Self> {
+        if let crate::ExprData::ECall(call) = &expr.data
+            && let crate::ExprData::ESpecial(Special::UnwrappedRequire(index)) = call.target.data
+        {
+            return Some(Self {
+                import_record_index: index,
+                namespace: call.args[0],
+                value: call.args.get(1).copied(),
+            });
+        }
+        None
+    }
+
+    pub fn to_expr(self, loc: crate::Loc) -> Expr {
+        let data = crate::ExprData::ESpecial(Special::UnwrappedRequire(self.import_record_index));
+        let mut args = ExprNodeList::init_one(self.namespace);
+        args.extend(self.value);
+        let call = Call {
+            target: Expr { data, loc },
+            args,
+            ..Default::default()
+        };
+        Expr::init(call, loc)
+    }
 }
 
 pub struct Call {

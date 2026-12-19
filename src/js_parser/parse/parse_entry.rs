@@ -1741,6 +1741,14 @@ impl<'a, 'log> Parser<'a, 'log> {
                         ref_: ns_ref,
                         is_top_level: true,
                     });
+                    if (p.import_records.items()[import_record_id as usize].flags)
+                        .contains(ImportRecordFlags::RUNS_AT_CALL)
+                    {
+                        declared_symbols.append(DeclaredSymbol {
+                            ref_: p.unwrapped_require_ref,
+                            is_top_level: true,
+                        })?;
+                    }
                     before.push(js_ast::Part {
                         stmts: import_part_stmts.into(),
                         declared_symbols,
@@ -1895,6 +1903,9 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     //      module.exports = Foo;
                                     //
                                     // This is what fixes #3537
+                                    let right = E::UnwrappedRequireCall::from_expr(&right)
+                                        .and_then(|call| call.value)
+                                        .unwrap_or(right);
                                     if let js_ast::ExprData::EIdentifier(id) = &right.data {
                                         if p.import_records.len() == 1
                                             && p.imports_to_convert_from_require.len() == 1

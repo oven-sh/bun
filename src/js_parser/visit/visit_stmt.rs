@@ -1103,6 +1103,42 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         data.decls.truncate(new_len);
 
+        // "var a = f(), React = require('react'), b = g()" => "var a = f(); init_react(); var b = g()"
+        while !p.imports_to_convert_from_require.is_empty()
+            && let Some((at, value)) = data.decls.iter().enumerate().find_map(|(at, decl)| {
+                let value = decl.value?;
+                let call = E::UnwrappedRequireCall::from_expr(&value)?;
+                call.value.is_none().then_some((at, value))
+            })
+        {
+            if at > 0 {
+                let decls = G::DeclList::from_slice(&data.decls[..at]);
+                let head = p.s(S::Local { decls, ..*data }, stmt.loc);
+                if let js_ast::StmtData::SLocal(mut local) = head.data {
+                    Self::append_visited_local(p, stmts, &head, &mut local);
+                }
+            }
+            stmts.push(p.s(
+                S::SExpr {
+                    value,
+                    ..Default::default()
+                },
+                value.loc,
+            ));
+            data.decls.drain(..=at);
+            if data.decls.is_empty() {
+                return;
+            }
+        }
+        Self::append_visited_local(p, stmts, stmt, data);
+    }
+
+    fn append_visited_local(
+        p: &mut Self,
+        stmts: &mut StmtList<'a>,
+        stmt: &Stmt,
+        data: &mut S::Local,
+    ) {
         if p.leaves_out_var_require && data.kind == S::Kind::KVar {
             let decls = data.decls.slice_mut();
             let mut kept = 0;
@@ -1115,7 +1151,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     kept += 1;
                 }
             }
-            if kept == 0 && new_len > 0 {
+            if kept == 0 && !decls.is_empty() {
                 return;
             }
             data.decls.truncate(kept);
@@ -1427,6 +1463,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 BareStatementNamespace::None => {}
+            }
+            if let Some(mut call) = E::UnwrappedRequireCall::from_expr(&data.value)
+                && let Some(js_ast::ExprData::EIdentifier(ns)) = call.value.take().map(|it| it.data)
+            {
+                p.ignore_usage(ns.ref_);
+                data.value = call.to_expr(data.value.loc);
             }
         }
 

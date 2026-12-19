@@ -271,6 +271,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                 }
+                // "require('react').a" => "(init_react(), $a)", which would not pass `this` to a call.
+                js_ast::ExprData::ECall(_) if !used_as.is_callee() => {
+                    if let Some(mut call) = E::UnwrappedRequireCall::from_expr(&target)
+                        && let Some(ns) = call.value
+                        && matches!(ns.data, js_ast::ExprData::EIdentifier(_))
+                    {
+                        let item =
+                            p.maybe_rewrite_property_access(loc, ns, name, name_loc, used_as, out)?;
+                        call.value = Some(item);
+                        return Some(call.to_expr(loc));
+                    }
+                }
                 js_ast::ExprData::ERequireString(req) => {
                     // `require("str").foo` — record the alias; the expression is left as-is.
                     if can_track_dynamic_import_member {

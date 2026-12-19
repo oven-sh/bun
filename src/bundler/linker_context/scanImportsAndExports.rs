@@ -480,7 +480,9 @@ pub(crate) fn scan_imports_and_exports(
                 for record in import_records[id].as_slice() {
                     if record.source_index.is_valid() {
                         let si = record.source_index.get();
-                        if dependency_wrapper.exports_kind[si as usize] == ExportsKind::Cjs {
+                        if dependency_wrapper.exports_kind[si as usize] == ExportsKind::Cjs
+                            || record.flags.contains(ImportRecordFlags::RUNS_AT_CALL)
+                        {
                             dependency_wrapper.wrap(si);
                         }
                     }

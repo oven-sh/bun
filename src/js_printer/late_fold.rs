@@ -176,8 +176,15 @@ impl<W: WriterTrait> Printer<'_, W> {
     /// Whether a statement list can leave `stmt` out.
     #[inline]
     pub(crate) fn can_omit_statement(&mut self, stmt: &Stmt) -> bool {
-        self.folds_late()
-            && matches!(stmt.data, StmtData::SExpr(s) if self.late_fold_unused(s.value).is_none())
+        let StmtData::SExpr(s) = stmt.data else {
+            return false;
+        };
+        match E::UnwrappedRequireCall::from_expr(&s.value) {
+            Some(call) => {
+                call.value.is_none() && self.effect_of_unwrapped_require(call, stmt.loc).is_none()
+            }
+            None => self.late_fold_unused(s.value).is_none(),
+        }
     }
 
     /// The plain key that a computed key turns into.

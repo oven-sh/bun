@@ -141,6 +141,10 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
+        /// The `import * as ns` of an unwrapped `require()` that only binds `ns`.
+        /// A bundled module runs where the call was: see `E::UnwrappedRequireCall`.
+        const RUNS_AT_CALL = 1 << 14;
+
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.
         const IMPORTS_CHUNK = 1 << 15;

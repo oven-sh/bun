@@ -935,7 +935,11 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         // The hash names the file. `bun lint` and `bun run` would take turns to overwrite it.
         let features = &parser_options.features;
         let defers_more = features.defers_requires && has_react_compiler(source.path.text);
-        let variant = u64::from(features.lists_loads) + u64::from(defers_more);
+        let mut variant = u64::from(features.lists_loads) + u64::from(defers_more);
+        // So would `node`, and its workers, which minify syntax where its main thread does not.
+        if bun_core::node_module_flags::pretends_to_be_node() {
+            variant += if features.minify_syntax { 8 } else { 4 };
+        }
         let input_hash = hash(&source.contents).wrapping_add(variant);
 
         let mut features_hasher = Wyhash::init(SEED);

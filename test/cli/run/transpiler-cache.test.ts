@@ -10,9 +10,10 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "fs";
-import { bunEnv, bunExe, bunRun, isWindows, MAX_PATH_BYTES, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, bunRun, fakeNodeRun, isWindows, MAX_PATH_BYTES, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
 
@@ -76,6 +77,28 @@ describe("transpiler cache", () => {
     expect(newCacheCount()).toBe(1);
     expect(await bunRun(join(temp_dir, "a.js"), env)).toSpawn("a");
     expect(newCacheCount()).toBe(0);
+  });
+  test("bun, node and a worker of node each keep an entry", async () => {
+    writeFileSync(join(temp_dir, "a.js"), dummyFile(50 * 1024, "1", "a"));
+    writeFileSync(join(temp_dir, "b.js"), `new Worker("./a.js");`);
+    const modes = [
+      () => bunRun(join(temp_dir, "a.js"), env),
+      () => fakeNodeRun(temp_dir, "a.js", env),
+      () => fakeNodeRun(temp_dir, "b.js", env),
+    ];
+    for (const run of modes) {
+      expect((await run()).stdout).toBe("a");
+      expect(newCacheCount()).toBe(1);
+    }
+
+    const entries = readdirSync(cache_dir).map(name => join(cache_dir, name));
+    const past = new Date("2020-01-01");
+    for (const entry of entries) utimesSync(entry, past, past);
+    for (const run of modes) {
+      expect((await run()).stdout).toBe("a");
+      expect(newCacheCount()).toBe(0);
+      expect(entries.map(entry => statSync(entry).mtime)).toEqual([past, past, past]);
+    }
   });
   test("works with empty files", async () => {
     writeFileSync(join(temp_dir, "a.js"), "//" + "a".repeat(50 * 1024 * 1.5));

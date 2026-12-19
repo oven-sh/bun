@@ -2749,8 +2749,6 @@ async function executeTopLevelTestNode(node: TestNode, fn: TestFn) {
   const root = getRootNode();
   root.runningTest = node;
   try {
-    // Node calls a test from a microtask: promise reactions run before process.nextTick() callbacks in it.
-    await undefined;
     return await executeTestNode(node, fn);
   } finally {
     if (root.runningTest === node) root.runningTest = undefined;

@@ -68,14 +68,9 @@ describe("node:test", () => {
     });
   });
 
-  test("should call a test from a microtask, and run the tests of a module that a test imports", async () => {
-    const { exitCode, stdout, stderr } = await runTests(["32-called-from-a-microtask.js"]);
+  test("should run the tests of a module that a test imports", async () => {
+    const { exitCode, stdout, stderr } = await runTests(["32-imports-modules-with-tests.js"]);
     expect(stdout.split("\n").filter(line => line.startsWith("> "))).toEqual([
-      "> test: promise, nextTick",
-      "> async test: promise, nextTick",
-      "> test with a callback: promise, nextTick",
-      "> subtest: promise, nextTick",
-      "> test in a suite: promise, nextTick",
       "> test of an imported module",
       "> test in a suite of an imported module",
       "> test that imports a module with tests > test that a function of an imported module declares",

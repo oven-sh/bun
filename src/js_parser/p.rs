@@ -7397,10 +7397,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// specifiers that were imported. We enforce that they line up exactly
     /// with ones that were imported, so that it can share an import record.
     ///
-    /// This function replaces all specifier strings with `e_special.resolved_specifier_string`.
-    /// A specifier that this file imports with more than one `type` names a module for each:
-    /// it becomes an array of them, and `accept(string, Function)` gets `true` as a third
-    /// argument, which tells that array from the one of `accept(string[], Function)`.
+    /// This function replaces all specifier strings with `e_special.resolved_specifier_string`
+    /// A specifier imported with more than one `type` becomes an array; `accept(string, Function)` then gets a third argument `true`, unlike `accept(string[], Function)`.
     pub(crate) fn handle_import_meta_hot_accept_call(&mut self, call: &mut E::Call) {
         if call.args.len_u32() == 0 {
             return;
@@ -7455,8 +7453,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         str_.to_utf8(self.arena);
         let specifier = str_.data;
 
-        // With two `type` attributes, one specifier can name two modules. It names each.
-        // Import statements of one specifier and `type` are one module, so one record of each `type` is printed.
+        // One specifier can name a module per `type`: every matching record is accepted and one record of each `type` is printed.
         let is_accepted = !self.is_control_flow_dead;
         let mut first_match: Option<(usize, Option<js_ast::Loader>)> = None;
         let mut other_types: Vec<(usize, Option<js_ast::Loader>)> = Vec::new();

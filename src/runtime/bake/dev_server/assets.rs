@@ -81,8 +81,7 @@ impl DevServer {
 
         debug_assert!(server.is_some());
 
-        // The entry borrows `path_map` and cannot stay live across calls that
-        // take `&mut Assets`. A new slot gets its value at the end.
+        // The entry borrows `path_map` and cannot stay live across calls that take `&mut Assets`; a new slot gets its value at the end.
         let entry = assets.path_map.entry(abs_path, key_loader);
         let path_index = entry.index();
         let existing_entry = match entry {

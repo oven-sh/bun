@@ -332,10 +332,7 @@ fn record_target(
     map?.get_keyed(&rec.path, rec.key_loader())
 }
 
-/// The module of a named import's record: its resolved path and key loader. HMR lowering merges a
-/// statement into the first one of its specifier and `with { type }`, and only that one's record
-/// is resolved: a merged record gets the module of a resolved record of the same specifier and loader.
-/// `hmr_records` are the importer's records in the dev server, and empty otherwise.
+/// The resolved path and key loader of a named import's record; a record that HMR lowering merged takes them from the resolved record of its specifier and loader.
 fn named_import_module<'a>(
     ir: &bun_ast::ImportRecord<'a>,
     hmr_records: &[bun_ast::ImportRecord<'a>],
@@ -447,15 +444,15 @@ pub(crate) fn schedule_barrel_deferred_imports(
     // so we can detect bare imports (those with no specific export bindings).
     let mut named_ir_indices = AutoBitSet::init_empty(file_import_records.len())?;
 
-    // In HMR, ConvertESMExportsForHmr deduplicates import records by path and
-    // `with { type }`: two `import { X } from 'mod'` statements become one, and
-    // the second record is marked is_unused=true. resolveImportRecords then skips those
+    // In HMR, ConvertESMExportsForHmr deduplicates import records by path and `type`:
+    // two `import { X } from 'mod'` statements become one, and the second
+    // record is marked is_unused=true. resolveImportRecords then skips those
     // records, so their path.text stays as the raw specifier while the
     // surviving record's path.text becomes the resolved absolute path.
     // named_imports entries created for the dedup'd record still point at
     // its index, so the direct path lookup below fails for those entries.
-    // Build a fallback: raw specifier → the resolved path of a record whose
-    // module has no key loader, using non-unused records in this file. See #28886.
+    // Build a fallback: raw specifier → surviving record's resolved path,
+    // using non-unused records without a key loader in this file. See #28886.
     let mut dedup_fallback: StringArrayHashMap<bun_paths::fs::Path<'_>> =
         StringArrayHashMap::default();
     let hmr_records: &[bun_ast::ImportRecord] = if dev_handle.is_some() {

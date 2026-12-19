@@ -3882,8 +3882,7 @@ pub mod bv2_impl {
                 source: core::mem::take(source),
                 loader,
                 side_effects: loader.side_effects(),
-                // Outside the dev server a key on the row of a copy changes the paths in the output
-                // (`disambiguate_pretty_paths`).
+                // Outside the dev server a key on a copy's row changes output paths (`disambiguate_pretty_paths`).
                 key_loader: key_loader.filter(|_| self.dev_server.is_some()),
                 ..Default::default()
             })?;
@@ -5858,8 +5857,7 @@ pub mod bv2_impl {
             )
         }
 
-        /// `path_with_pretty_initialized` for the dev server, where `pretty` is the id of the
-        /// module: with a key it ends in the type, as in `d.json with { type: 'text' }`.
+        /// `path_with_pretty_initialized` for a dev server module id: with a key it ends in the type, as in `d.json with { type: 'text' }`.
         pub(crate) fn dev_server_module_path(
             &self,
             path: &Fs::Path<'_>,
@@ -6700,8 +6698,7 @@ pub mod bv2_impl {
 
                 // A disabled module is empty under any `type`: it stays one module.
                 let typed = typed && path.namespace != crate::resolve_import::DISABLED_NAMESPACE;
-                // The path's loader and the key of a record with a written `type`. A record that the
-                // dev server's cache answers below leaves with its loader and `KEYED_BY_LOADER` set.
+                // A typed record gets its loader and `KEYED_BY_LOADER` here, so a hit in the dev server's cache below leaves with both.
                 let typed_key = if typed {
                     let path_loader = path
                         .loader(&self.transpiler_for_target(target).options.loaders)

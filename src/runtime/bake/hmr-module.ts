@@ -280,10 +280,7 @@ export class HMRModule {
     }
   }
 
-  /**
-   * A specifier is printed as the id of the module that it names, or as the array of ids when this module
-   * imports it with more than one `type`. `oneSpecifier` is `true` when `specifiers` is such an array.
-   */
+  /** A specifier is printed as a module id, or as the array of ids of one imported with more than one `type` (`oneSpecifier` is then `true`). */
   acceptSpecifiers(
     specifiers: Id | readonly (Id | readonly Id[])[],
     cb?: HotAcceptFunction | HotArrayAcceptFunction,

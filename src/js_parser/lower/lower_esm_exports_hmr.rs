@@ -12,8 +12,7 @@ use bun_ast::{self as js_ast, B, Binding, E, Expr, G, S, Stmt};
 pub(crate) struct ConvertESMExportsForHmr<'a> {
     pub last_part: &'a mut js_ast::Part,
     pub imports_seen: StringArrayHashMap<ImportRef>,
-    /// The imports with a `type` that names a loader: the loader can make another module of the
-    /// same specifier. Empty, and without a heap block, until the first one.
+    /// Imports with a `type` that names a loader, which can be another module of the same specifier. No heap block until the first one.
     pub typed_imports_seen: ArrayHashMap<js_ast::Loader, StringArrayHashMap<ImportRef>>,
     pub exports: Vec<HmrExport>,
     pub stmts: Vec<Stmt>,
@@ -356,8 +355,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
-    /// Deduplicates imports of one specifier and loader, returning a previously
-    /// used Ref and import record index if present.
+    /// Deduplicates imports by specifier and `type`, returning a previously used Ref and import record
+    /// index if present.
     fn deduplicated_import<'p, const TS: bool>(
         &mut self,
         p: &mut P<'p, '_, TS>,

@@ -323,8 +323,7 @@ pub(crate) struct IncrementalGraph<const SIDE: bake::Side> {
     pub(crate) edges: Vec<Edge<SIDE>>,
     /// Freed edge slots for reuse by `new_edge`.
     pub(crate) edges_free_list: Vec<EdgeIndex>,
-    /// The modules with a key loader that lost an importer since `retire_orphans` ran. Not per bundle: a deleted file
-    /// adds to it before its bundle starts.
+    /// The keyed modules that lost an importer since `retire_orphans` ran; a deleted file adds to it before its bundle starts.
     pub(crate) lost_importer: Vec<FileIndex<SIDE>>,
     // ── per-bundle scratch (`current_chunk_*`) ─────────────────────────
     /// Total byte length of the current JS chunk being assembled.
@@ -626,8 +625,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         if self.bundled_files.has_keyed_rows() {
             let imported = edge.imported.get() as usize;
             let importer = &self.bundled_files.values()[edge.dependency.get() as usize];
-            // A file that both server graphs bundle has one row, which keeps the imports of the graph that was
-            // processed last. What the other graph imports loses its edge here and is still imported.
+            // One row holds a file of both server graphs and keeps the imports of the graph processed last, so the other graph can still import what loses its edge here.
             if self.bundled_files.key_loader_at(imported).is_some()
                 && !(importer.is_rsc && importer.is_ssr)
             {
@@ -666,9 +664,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         }
     }
 
-    /// Free the key string and tombstone the slot. Cannot swap-remove since
-    /// FrameworkRouter / SerializedFailure / DirectoryWatchStore hold FileIndices into this graph.
-    /// Tombstoned slots are not reused; a free-list is a pending idea.
+    /// Tombstones the slot without a swap-remove or reuse: FrameworkRouter, SerializedFailure and DirectoryWatchStore hold FileIndices into this graph.
     fn tombstone(&mut self, file_index: FileIndex<SIDE>) {
         let lists = &self.edge_lists[file_index.get() as usize];
         debug_assert!(lists.first_dep.is_none());
@@ -698,7 +694,8 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                 self.current_chunk_parts.retain(|part| *part != file_index);
                 let removed = parts - self.current_chunk_parts.len();
                 self.current_chunk_len = self.current_chunk_len.saturating_sub(removed * code_len);
-                self.unchanged_files.retain(|unchanged| *unchanged != file_index);
+                self.unchanged_files
+                    .retain(|unchanged| *unchanged != file_index);
             }
             Side::Server => {
                 let mut i = 0;
@@ -752,10 +749,7 @@ impl DevServer {
         }
     }
 
-    /// A module with a key loader that lost its last importer leaves its graph, the failures and the browser, as
-    /// when the `type` of the import that named it changes: that import then names another module of the file.
-    /// An import that names the module again finds no row, so the module is built again.
-    /// Runs when every importer of the bundle has its edges.
+    /// A keyed module that lost its last importer leaves its graph, the failures and the browser. Runs when every importer of the bundle has its edges.
     pub(crate) fn retire_orphans(&mut self) {
         self.graph_safety_lock.assert_locked();
 
@@ -1572,7 +1566,10 @@ impl Graphs {
         };
         if is_hmr_root {
             let key = &self.client.bundled_files.keys()[file_index.get() as usize];
-            let key_loader = self.client.bundled_files.key_loader_at(file_index.get() as usize);
+            let key_loader = self
+                .client
+                .bundled_files
+                .key_loader_at(file_index.get() as usize);
             if let Some(index) = self.server.get_file_index(key, key_loader) {
                 self.trace_dependencies(index, gts, goal, index);
             }
@@ -1644,7 +1641,10 @@ impl Graphs {
         };
         if is_scb || kind == FileKind::Css {
             let key = &self.server.bundled_files.keys()[file_index.get() as usize];
-            let key_loader = self.server.bundled_files.key_loader_at(file_index.get() as usize);
+            let key_loader = self
+                .server
+                .bundled_files
+                .key_loader_at(file_index.get() as usize);
             if let Some(index) = self.client.get_file_index(key, key_loader) {
                 self.trace_imports(index, gts, goal);
             }

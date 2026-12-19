@@ -2945,3 +2945,66 @@ test.skipIf(isASAN)("the development server's memory does not grow with every sa
   expect(Number(stdout.match(/GROWTH (-?\d+)/)?.[1])).toBeLessThan(30);
   expect(exitCode).toBe(0);
 }, 60_000);
+
+// The page asks the server for the place in the file, and for the lines around it.
+test("an error in a hot update is reported with its file and source", async () => {
+  using dir = tempDir("dev-server-update-error", {
+    "index.html": `<script type="module" src="./index.js"></script>`,
+    "index.js": `import { fail } from "./fail.js"; fail;`,
+    "fail.js": "",
+    "serve.js": `
+      import index from "./index.html";
+      import { writeFileSync } from "node:fs";
+      const server = Bun.serve({ port: 0, development: { hmr: true }, routes: { "/": index } });
+      const origin = server.url.origin;
+      const html = await (await fetch(origin)).text();
+      await (await fetch(origin + html.match(/src="([^"]+)"/)[1])).text();
+
+      const updates = new WebSocket(origin.replace("http", "ws") + "/_bun/hmr");
+      let updated;
+      updates.binaryType = "arraybuffer";
+      updates.onmessage = ({ data }) => {
+        const text = Buffer.from(data).toString();
+        if (text.startsWith("u")) updated(text.slice(text.indexOf("self[")));
+      };
+      await new Promise(resolve => (updates.onopen = resolve));
+      updates.send("she");
+
+      const int = value => Buffer.from(new Int32Array([value]).buffer);
+      const string = value => Buffer.concat([int(value.length), Buffer.from(value)]);
+      for (const version of ["first", "other"]) {
+        const { promise, resolve } = Promise.withResolvers();
+        updated = resolve;
+        writeFileSync(import.meta.dir + "/fail.js", "// 1\\n// 2\\nexport function fail() {\\n  throw new Error('" + version + "');\\n}\\n");
+        const script = await promise;
+        const before = script.slice(0, script.indexOf("new Error")).split("\\n");
+        const [, id] = script.match(/"([0-9a-f]{16})"\\)/);
+        const response = await fetch(origin + "/_bun/report_error", {
+          method: "POST",
+          body: Buffer.concat([
+            ...["Error", version, origin + "/"].map(string),
+            ...[1, before.length, before.at(-1).length + 1].map(int),
+            ...["fail", origin + "/_bun/client/hmr-" + id + ".js"].map(string),
+          ]),
+        });
+        const report = Buffer.from(await response.arrayBuffer());
+        const preview = report.toString().match(/new Error\\(.(\\w+)/)?.[1];
+        console.log("REPORT", report.toString().includes("fail.js"), "line", report.readInt32LE(4), preview);
+      }
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "serve.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.split("\n").filter(line => line.startsWith("REPORT"))).toEqual([
+    "REPORT true line 4 first",
+    "REPORT true line 4 other",
+  ]);
+  expect(exitCode).toBe(0);
+});

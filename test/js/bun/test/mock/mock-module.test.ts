@@ -3801,6 +3801,17 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect([dep.a, dep.b]).toEqual(["mocked-again", "mocked-b"]);
           });
         `,
+        "outer.ts": `export * from "./dep";`,
+        "1-shared.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as outer from "./outer";
+          test("as for import, a later mock of the module that it re-exports writes over the patch", () => {
+            mock.module("./outer", () => ({ a: "mocked-outer" }));
+            mock.module("./dep", () => ({ a: "mocked-a" }));
+            expect(require("./outer")).toBe(outer);
+            expect([outer.a, outer.b]).toEqual(["mocked-a", "real-b"]);
+          });
+        `,
         "2.test.ts": `
           import { expect, mock, test } from "bun:test";
           import * as dep from "./dep";
@@ -3848,7 +3859,7 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
           });
         `,
       },
-      8,
+      9,
       args,
     );
   });
@@ -4037,7 +4048,13 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect(ns.a).toBe("mocked-a");
             expect(require("./function")).toBe(exports);
           });
+          test("the default export of a function marked __esModule", () => {
+            const exports = Object.assign(() => "called", { __esModule: true, default: { a: "mocked-a" } });
+            mock.module("./function-default", () => exports);
+            expect(require("./function-default")).toBe(exports.default);
+          });
         `,
+        "function-default.ts": dep,
         "throws.ts": `export const a = "real-a"; throw new Error("failed to evaluate");`,
         "throws.test.ts": `
           import { expect, mock, test } from "bun:test";
@@ -4124,14 +4141,14 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
         `,
         "pending.ts": dep,
         "pending.test.ts": `
-          import { expect, mock, test } from "bun:test";
+          import { expect, jest, mock, test } from "bun:test";
           import "./pending";
           test("not what an earlier mock patched in, while the patch of an async factory is pending", async () => {
             mock.module("./pending", () => ({ a: "first" }));
-            let isPatched = false;
-            mock.module("./pending", async () => (await Promise.resolve(), { a: "second" })).then(() => (isPatched = true));
+            const didPatch = jest.fn();
+            mock.module("./pending", async () => (await Promise.resolve(), { a: "second" })).then(didPatch);
             const seen = new Set();
-            for (let tick = 0; tick < 100 && !isPatched; tick++) {
+            for (let tick = 0; tick < 100 && !didPatch.mock.calls.length; tick++) {
               seen.add(require("./pending").a);
               await Promise.resolve();
             }
@@ -4155,8 +4172,35 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect([ranEarly, ran]).toEqual([false, true]);
           });
         `,
+        "mocks-assigned.ts": `
+          import { mock } from "bun:test";
+          globalThis.assignedOver = { a: "mocked-a" };
+          mock.module("./assigned", () => assignedOver);
+        `,
+        "assigned.ts": `import "./mocks-assigned"; export const a = "real-a";`,
+        "cycle.ts": `import "./mocks-cycle"; export const a = "real-a";`,
+        "mocks-cycle.ts": `
+          import { mock } from "bun:test";
+          import "./cycle";
+          globalThis.inCycle = { a: "mocked-a" };
+          mock.module("./cycle", () => inCycle);
+        `,
+        "assigned.test.ts": `
+          import { expect, test } from "bun:test";
+          import "./mocks-assigned";
+          import * as assigned from "./assigned";
+          import * as cycle from "./cycle";
+          test("of a module whose body has assigned over the patch", () => {
+            expect(assigned.a).toBe("real-a");
+            expect(require("./assigned")).toBe(assignedOver);
+          });
+          test("also in an import cycle", () => {
+            expect(cycle.a).toBe("real-a");
+            expect(require("./cycle")).toBe(inCycle);
+          });
+        `,
       },
-      20,
+      23,
       args,
     );
   });

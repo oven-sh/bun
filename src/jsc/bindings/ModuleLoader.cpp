@@ -448,9 +448,6 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
 
     if (auto* mockedCommonJSModule = moduleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
         RELEASE_AND_RETURN(scope, mockedCommonJSModule->exportsObject());
-    // No namespace object can be called.
-    if (moduleMock && object->isCallable())
-        return object;
 
     auto esModuleValue = object->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
     RETURN_IF_EXCEPTION(scope, {});
@@ -463,7 +460,8 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
             return isOfOriginal ? JSValue(object) : defaultValue;
         }
     }
-    return {};
+    // No namespace object can be called.
+    return moduleMock && object->isCallable() ? JSValue(object) : JSValue();
 }
 
 template<bool allowPromise>
@@ -554,10 +552,8 @@ static JSValue handleVirtualModuleResult(
             if (!exports && wasModuleMock) {
                 JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, commonJSModule->moduleGraph());
                 RETURN_IF_EXCEPTION(scope, {});
-                bool returnsPatchedModule = Bun::requireReturnsPatchedESModule(globalObject, loader, specifier->toWTFString(BunString::ZeroCopy), object);
-                RETURN_IF_EXCEPTION(scope, {});
                 // Like import(), require() then returns the namespace object of the loaded module, not the factory's object.
-                if (returnsPatchedModule)
+                if (Bun::requireReturnsPatchedESModule(globalObject, loader, specifier->toWTFString(BunString::ZeroCopy), object))
                     return jsNumber(-1);
                 exports = exportsObject;
             }

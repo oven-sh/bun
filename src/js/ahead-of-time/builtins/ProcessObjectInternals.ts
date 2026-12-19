@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 abe963f9366bf15b3e939c8d041d6f4a22371e041cb5400824683244da9ebae4.
+// Written against that file with the SHA-256 195c2ac4f368c141d77be0d582f07b581167b5675aec9e0b6344620d0ed62a96.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -882,7 +882,8 @@ export function createOnWarning(
           program = require("node:path").basename(argv0);
         } catch {}
       }
-      msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;
+      const flag = isDeprecation ? "--trace-deprecation" : "--trace-warnings";
+      msg += `\n(Use \`${program} ${flag} ...\` to show where the warning was created)`;
     }
     writeOut(msg);
   };

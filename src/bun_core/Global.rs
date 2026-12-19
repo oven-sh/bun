@@ -578,7 +578,7 @@ pub fn set_thread_name(name: &ZStr) {
         // SAFETY: PR_SET_NAME takes a NUL-terminated byte string; `&ZStr` guarantees
         // `ptr[len] == 0`.
         unsafe {
-            let _ = libc::prctl(libc::PR_SET_NAME, name.as_ptr() as usize);
+            let _ = libc::prctl(libc::PR_SET_NAME, name.as_ptr());
         }
     }
     #[cfg(target_os = "macos")]

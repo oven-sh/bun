@@ -1074,7 +1074,8 @@ describe("a new version of a file", () => {
   it.each<[string, Record<number, number>]>([
     ["level 5", params(5)],
     ["level 6", params(6)],
-    ["the lazy strategy", { [zlib.constants.ZSTD_c_strategy]: zlib.constants.ZSTD_lazy }],
+    ["the lazy2 strategy", { ...params(6), [zlib.constants.ZSTD_c_strategy]: zlib.constants.ZSTD_lazy2 }],
+    ["the btlazy2 strategy", { ...params(6), [zlib.constants.ZSTD_c_strategy]: zlib.constants.ZSTD_btlazy2 }],
   ])("finds its place in a large dictionary of similar lines with %s", async (_, params) => {
     const paths = ["users", "orders", "items", "cart"];
     const lines = Array.from(noise(12000, 14), (it, i) => `${17e11 + i * 1000},GET,/api/${paths[it & 3]},200,${it}\n`);

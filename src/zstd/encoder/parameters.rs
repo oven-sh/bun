@@ -352,12 +352,13 @@ impl Request {
     }
 
     pub(crate) fn tuning(&self, input_len: Option<u64>, purpose: Purpose) -> Tuning {
-        const LARGE_DICTIONARY_LEN: u64 = 128 << 10;
+        const LARGE_DICTIONARY_LEN: usize = 128 << 10;
         let mut of_level = Tuning::for_level(self.level, input_len, purpose);
         let strategy = self.strategy.unwrap_or(of_level.strategy);
         // At 1, these have a dictionary only on the first rung of the ladder, where similar records displace each other.
-        if (Strategy::Greedy..=Strategy::Lazy2).contains(&strategy)
-            && purpose.dictionary_len() > LARGE_DICTIONARY_LEN
+        // Frames take over the tuning of their dictionary.
+        if (Strategy::Greedy..=Strategy::TreeLazy2).contains(&strategy)
+            && matches!(purpose, Purpose::Dictionary { len } if len > LARGE_DICTIONARY_LEN)
         {
             of_level.search_log = of_level.search_log.max(2);
         }

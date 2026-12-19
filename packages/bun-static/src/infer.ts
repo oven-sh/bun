@@ -142,10 +142,15 @@ export class Class {
     if (isHidden(key)) {
       if (key === HIDDEN + "value" || this.kind === "cell" || (this.code && !this.singleton))
         return this.fields.has(key) && !(this.code && this.unsure.has(key));
-    } else if (this.deletesComputed || (this.enumerated && this.ordered && !this.ordered.includes(key))) return false;
-    return !this.unsure.has(key) && (this.definite?.includes(key) ?? this.fields.has(key));
+    } else if (this.deletesComputed || (this.enumerated && this.ordered && !isAmong(key, this.ordered))) return false;
+    return !this.unsure.has(key) && (this.definite ? isAmong(key, this.definite) : this.fields.has(key));
   }
 }
+
+const keySets = new WeakMap<Key[], Set<Key>>();
+/** The list must not change afterwards. */
+const isAmong = (key: Key, keys: Key[]) =>
+  keys.length < 256 ? keys.includes(key) : keySets.getOrInsertComputed(keys, () => new Set(keys)).has(key);
 
 /** One specialization of a function. */
 export class Instance {
@@ -641,7 +646,7 @@ export class Inference {
   }
   #bornWith(c: Class, keys: Key[], ordered = keys) {
     ordered = ordered.filter(k => !isHidden(k));
-    const definite = c.definite?.filter(k => keys.includes(k)) ?? keys;
+    const definite = c.definite?.filter(k => isAmong(k, keys)) ?? keys;
     if (c.ordered) ordered = commonPrefix(c.ordered, ordered);
     if (definite.length !== c.definite?.length) this.#learn(c, "definite", definite);
     if (ordered.length !== c.ordered?.length) this.#learn(c, "ordered", ordered);

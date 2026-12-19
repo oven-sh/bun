@@ -136,6 +136,29 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
   });
 
+  test("an object of the build with very many keys", async () => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `
+        const table = {};
+        for (let n = 0; n < 100_000; n++) table["key" + n] = n;
+        table["key" + process.argv.length] = 7;
+        let sum = 0;
+        for (const key in table) sum += table[key];
+        console.log(sum);`,
+      "count.js": `
+        const { includes } = Array.prototype;
+        let searches = 0;
+        Array.prototype.includes = function (...args) {
+          if (this.length >= 100_000 && ++searches > 1000) (console.error("a search for each key"), process.exit(1));
+          return includes.apply(this, args);
+        };`,
+    });
+    const { stdout, stderr } = await run(cwd, bunExe(), "--preload", "./count.js", ...COMMAND.slice(1, -1), "main");
+    expect(stderr).toContain("ran 2 statements");
+    expect(stdout).not.toContain("dynamic");
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
   test("a statement that makes much data in no time is left to run time", async () => {
     using cwd = tempDir("bun-static-building", {
       "main.mjs": `

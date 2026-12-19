@@ -26,7 +26,10 @@ type Properties = Map<string, PropertyDescriptor>;
 
 interface Environment {
   window: any;
+  document: unknown;
   properties: Properties;
+  // What was assigned to the window's names since they were put on globalThis.
+  assigned: Map<string, unknown>;
   keys: string[];
   forgetLastFile?(): void;
   close(): void | Promise<void>;
@@ -77,7 +80,7 @@ function dataProperty(value: unknown, enumerable: boolean): PropertyDescriptor {
   return { __proto__: null, value, writable: true, enumerable, configurable: true } as PropertyDescriptor;
 }
 
-function windowProperty(win: any, key: string): PropertyDescriptor {
+function windowProperty(win: any, key: string, assigned: Environment["assigned"]): PropertyDescriptor {
   const initial = win[key];
   const first = key.$charCodeAt(0);
   const bound = typeof initial === "function" && first >= 97 /* a */ && first <= 122 /* z */ && initial.bind(win);
@@ -91,6 +94,7 @@ function windowProperty(win: any, key: string): PropertyDescriptor {
     set(value) {
       isOverridden = true;
       override = value;
+      assigned.$set(key, value);
       // Read-only window properties like `document` throw here. The override on globalThis still applies.
       try {
         win[key] = value;
@@ -101,12 +105,16 @@ function windowProperty(win: any, key: string): PropertyDescriptor {
   } as PropertyDescriptor;
 }
 
-function windowProperties(win: any, additionalKeys: string[]): Pick<Environment, "window" | "properties" | "keys"> {
+function windowProperties(
+  win: any,
+  additionalKeys: string[],
+): Pick<Environment, "window" | "document" | "properties" | "assigned" | "keys"> {
   const properties: Properties = new $Map();
+  const assigned: Environment["assigned"] = new $Map();
   const keys: string[] = [];
   function take(key: string) {
     if (properties.$has(key)) return;
-    properties.$set(key, windowProperty(win, key));
+    properties.$set(key, windowProperty(win, key, assigned));
     $arrayPush(keys, key);
   }
   for (let i = 0; i < additionalKeys.length; i++) take(additionalKeys[i]);
@@ -129,7 +137,7 @@ function windowProperties(win: any, additionalKeys: string[]): Pick<Environment,
       configurable: true,
     } as PropertyDescriptor);
   }
-  return { window: win, properties, keys };
+  return { window: win, document, properties, assigned, keys };
 }
 
 // Like vitest and Jest, report window errors to the runner unless the file has its own "error" listener.
@@ -530,7 +538,7 @@ function open(
   optionsText: string | undefined,
   file: string,
   keep: boolean,
-  beforeCreating: () => void,
+  mayCreate: () => boolean,
   sharesGlobal = false,
 ) {
   const isForSameFile = isOpeningAgain;
@@ -547,7 +555,7 @@ function open(
   const last = kept.$get(id);
   if (last && !isClosed(last.window)) return last;
   // Which names a new window gives globalThis depends on the names that are there.
-  beforeCreating();
+  if (!mayCreate()) return;
 
   let options;
   try {
@@ -578,6 +586,21 @@ function ownProperty(key: string): PropertyDescriptor | undefined {
   return descriptor && ({ __proto__: null, ...descriptor } as PropertyDescriptor);
 }
 
+// Whether a file registered its own DOM over the environment's, not just the document of some window.
+function hasDOMOfTestFile(environment: Environment) {
+  try {
+    const global = globalThis as any;
+    const { document } = global;
+    if (document === environment.document) return false;
+    const view = document?.defaultView;
+    if (!view) return false;
+    // happy-dom's registrator leaves `window` as globalThis.
+    return view === global.window || (view.HTMLElement !== undefined && view.HTMLElement === global.HTMLElement);
+  } catch {
+    return false;
+  }
+}
+
 function putBack(key: string, original: PropertyDescriptor | undefined) {
   try {
     if (original) $Object.$defineProperty(globalThis, key, original);
@@ -595,7 +618,7 @@ let left: { environment: Environment; teardown(isLoadingFileAgain: boolean): unk
 let leaveBeforeNextSetup: (() => void) | undefined;
 
 function enter(name: string, environment: Environment, keep: boolean) {
-  const { properties, keys } = environment;
+  const { properties, assigned, keys } = environment;
   const defined: string[] = [];
   const originals: (PropertyDescriptor | undefined)[] = [];
   for (let i = 0; i < keys.length; i++) {
@@ -613,6 +636,7 @@ function enter(name: string, environment: Environment, keep: boolean) {
     $arrayPush(defined, key);
     $arrayPush(originals, original);
   }
+  assigned.$clear();
   environment.forgetLastFile?.();
 
   function teardown(isLoadingFileAgain: boolean) {
@@ -630,6 +654,8 @@ function enter(name: string, environment: Environment, keep: boolean) {
 
   function leave() {
     let stuck: string | undefined;
+    // Often registered by a module that isn't evaluated again for the next file, so the file's DOM stays.
+    const keepsDOM = keep && hasDOMOfTestFile(environment);
     for (let i = 0; i < defined.length; i++) {
       const key = defined[i];
       const ours = properties.$get(key)!;
@@ -638,9 +664,17 @@ function enter(name: string, environment: Environment, keep: boolean) {
       if (current) properties.$set(key, current);
       else properties.$delete(key);
 
-      if (putBack(key, originals[i])) continue;
+      const isOurs = !current || (current.get === ours.get && current.value === ours.value);
+      let next = originals[i];
+      if (keepsDOM) {
+        // `window` and the like are globalThis in both DOMs.
+        if (!isOurs || current?.value === globalThis) continue;
+        // Not for a name that the file has deleted.
+        if (current && assigned.$has(key)) next = dataProperty(assigned.$get(key), true);
+      }
+      if (putBack(key, next)) continue;
       // Only an error if the stuck property is still ours, not one the file redefined as non-configurable.
-      if (!current || (current.get === ours.get && current.value === ours.value)) stuck ??= key;
+      if (isOurs) stuck ??= key;
     }
     if (stuck !== undefined) {
       throw new Error(
@@ -718,7 +752,7 @@ function setupSharedGlobal(
   if (!isOpeningAgain) currentWindowProperties = undefined;
   let result;
   try {
-    result = open(name, optionsText, file, false, () => {}, true);
+    result = open(name, optionsText, file, false, () => true, true);
   } catch (error) {
     if (!isFromComment) throw error;
     result = String((error as Error)?.message ?? error);
@@ -767,7 +801,12 @@ function setup(
 
   let result;
   try {
-    result = open(name, optionsText, file, keep, () => last && leaveLast());
+    result = open(name, optionsText, file, keep, () => {
+      if (!last) return true;
+      leaveLast();
+      return !("document" in globalThis);
+    });
+    if (result === undefined) return;
   } catch (error) {
     if (last) leaveLast();
     if (!isFromComment) throw error;

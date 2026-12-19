@@ -2366,6 +2366,11 @@ declare module "bun" {
     maxLength: number,
     asUint8Array: true,
   ): Uint8Array<ArrayBuffer>;
+  function concatArrayBuffers(
+    buffers: Array<ArrayBufferView | ArrayBufferLike>,
+    maxLength: number,
+    asUint8Array: boolean,
+  ): ArrayBuffer | Uint8Array<ArrayBuffer>;
 
   /**
    * Consume all data from a {@link ReadableStream} until it closes or errors,

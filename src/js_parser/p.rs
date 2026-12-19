@@ -448,6 +448,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) react_compiler_outlined_from_nested: Vec<Stmt>,
     pub(crate) block_functions_of_repl: Vec<LocRef>,
     pub(crate) functions_kept_in_switch: Vec<LocRef>,
+    /// By the address of a function's scope and the name: the first function in a `case` there. The others link to it.
+    pub(crate) functions_in_cases: HashMap<(usize, &'a [u8]), Ref>,
 
     /// only applicable when `.options.features.server_components` is
     /// configured to wrap exports. populated before visit pass starts.
@@ -1855,11 +1857,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         spans.push(file(self.exports_ref.inner_index()));
         spans.push(file(self.module_ref.inner_index()));
         // The parser may print a temporary or helper it generated in a deeper
-        // scope than it referenced it in; not so its generated import items.
+        // scope than it referenced it in; not so its generated import items
+        // and a function in a `case`, which the source declares.
         fn generated(symbols: &[Symbol], scope: &Scope, spans: &mut Vec<ScopeUseSpan>) {
             scope.prefetch_later_scopes();
             for ref_ in scope.generated.slice() {
-                if symbols[ref_.inner_index() as usize].kind != js_ast::symbol::Kind::Import {
+                use js_ast::symbol::Kind::{HoistedFunction, Import};
+                let kind = symbols[ref_.inner_index() as usize].kind;
+                if !matches!(kind, Import | HoistedFunction) {
                     spans.push(ScopeUseSpan::whole_file(ref_.inner_index()));
                 }
             }
@@ -7907,6 +7912,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // The eval'd code may reference any top-level symbol.
                     part.can_be_removed_if_unused = false;
                 }
+                if !result.removed_names.is_empty() {
+                    let mut removed = result.removed_names.iter().peekable();
+                    (part.declared_symbols)
+                        .retain(|name| removed.next_if(|&&it| it == name).is_none());
+                }
                 if part.declared_symbols.len() == 0 {
                     part.declared_symbols = self.declared_symbols.clone().expect("unreachable");
                 } else {
@@ -8653,6 +8663,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_outlined_from_nested: Vec::new(),
             block_functions_of_repl: Vec::new(),
             functions_kept_in_switch: Vec::new(),
+            functions_in_cases: Default::default(),
             server_components_wrap_ref: Ref::NONE,
             jest: Jest::default(),
             imported_mock_apis: Default::default(),

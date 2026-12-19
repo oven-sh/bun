@@ -870,7 +870,7 @@ A CSS bundle gets a `*.css.map` sourcemap, which maps each rule to its source.
 
 Follows the `sourceMappingURL` comment of each bundled file, so that the generated sourcemap points to the original source. The CLI flag is `--input-sourcemaps`. It is off by default, because reading the sourcemaps makes the build slower.
 
-Bun reads `data:` URLs, and local files in the same package or project. In code that a plugin returns, Bun only follows `data:` URLs. Bun ignores the sourcemap of a package if any of its sources is missing, or if it is far larger than the file. For a file outside the working directory, Bun reads missing sources only from the package or folder of that file, and ignores the sourcemap if one is still missing or if that folder contains the working directory. An invalid sourcemap does not fail the build. The development server and `--compile` do not follow these comments or generate CSS sourcemaps. A `--dts` build that writes `.aot.ts` files does not follow these comments.
+Bun reads `data:` URLs, and local files in the same package or project. In code that a plugin returns, Bun only follows `data:` URLs. Bun ignores the sourcemap of a package if any of its sources is missing, or if it is far larger than the file. For a file outside the working directory, Bun reads missing sources only from the package or folder of that file, and ignores the sourcemap if one is still missing or if that folder contains the working directory. An invalid sourcemap does not fail the build. The development server and `--compile` do not follow these comments or generate CSS sourcemaps. A `--dts` build that writes `.aot.ts` files does not follow these comments in JavaScript.
 
 ### minify
 

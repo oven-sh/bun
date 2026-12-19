@@ -1273,6 +1273,17 @@ impl<'a> Content<'a> {
         }
     }
 
+    /// A stylesheet only has a map for other tools, which read `sources` as URLs.
+    pub(crate) fn sources_are_urls(
+        &self,
+        options: &crate::linker_context_mod::LinkerOptions,
+    ) -> bool {
+        match self {
+            Content::Javascript(_) | Content::Html => options.full_source_maps,
+            Content::Css(_) => true,
+        }
+    }
+
     pub(crate) fn loader(&self) -> Loader {
         match self {
             Content::Javascript(_) => Loader::Js,

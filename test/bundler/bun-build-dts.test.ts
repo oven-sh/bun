@@ -171,29 +171,78 @@ describe.concurrent("bun build --dts", () => {
     expect(read("_.._/shared/shared.d.ts")).toBe(`export type Shared = number;\n`);
   });
 
-  const withStylesheet = {
+  // Two modules declare `helper`, so the bundle renames one of them. Only a source map for other tools has `names`,
+  // and only that one follows the `sourceMappingURL` comment of dep.js.
+  const withSourceMaps = {
     ...project,
-    "src/page.css": `body { color: red }\n`,
+    "src/index.ts": `import { a } from "./a";
+import { b } from "./b";
+import { dep } from "./dep.js";
+export const sum: number = a() + b() + dep();
+`,
+    "src/a.ts": `const helper = (): number => 1;
+export const a = (): number => helper();
+`,
+    "src/b.ts": `const helper = (): number => 2;
+export const b = (): number => helper();
+`,
+    "src/index.js": `import { a } from "./a.js";
+import { b } from "./b.js";
+import { dep } from "./dep.js";
+export const sum = a() + b() + dep();
+`,
+    "src/a.js": `const helper = () => 1;
+export const a = () => helper();
+`,
+    "src/b.js": `const helper = () => 2;
+export const b = () => helper();
+`,
+    "src/dep.js": `export function dep() {
+  return 3;
+}
+//# sourceMappingURL=dep.js.map
+`,
+    "src/dep.d.ts": `export declare function dep(): number;\n`,
+    "src/dep.js.map": JSON.stringify({
+      version: 3,
+      sources: ["dep.source.js"],
+      sourcesContent: ["export function dep() {\n  return 3;\n}\n"],
+      names: [],
+      mappings: "AAAA;AACA;AACA",
+    }),
+    // A source map for other tools has `#` as `%23` in `sources`.
+    "src/pa#ge.css": `body { color: red }\n`,
+    "src/mapped.css": `a { color: blue }\n/*# sourceMappingURL=mapped.css.map */\n`,
+    "src/mapped.css.map": JSON.stringify({
+      version: 3,
+      sources: ["mapped.scss"],
+      sourcesContent: ["a { color: blue }\n"],
+      names: [],
+      mappings: "AAAA",
+    }),
   };
   const filesIn = (dir: string, folder: string) =>
     readdirSync(join(dir, folder), { recursive: true }).map(String).sort();
+  const skipped = (option: string) =>
+    `warn: the .aot.ts files that --aot compiles a package from are left out: they do not support ${option} yet\n`;
 
   test.each(["linked", "external", "inline"])(
     "--no-bundle --sourcemap=%s writes the source maps that it writes without --dts",
     async sourcemap => {
-      using dir = tempDir("build-dts-no-bundle-sourcemap", withStylesheet);
+      using dir = tempDir("build-dts-no-bundle-sourcemap", withSourceMaps);
       const root = String(dir);
-      const args = ["build", "./src/index.ts", "./src/page.css", "--no-bundle", `--sourcemap=${sourcemap}`];
+      const entryPoints = ["./src/index.ts", "./src/pa#ge.css", "./src/mapped.css"];
+      const args = ["build", ...entryPoints, "--no-bundle", `--sourcemap=${sourcemap}`, "--input-sourcemaps"];
       const [plain, built] = await Promise.all([
         bun(root, ...args, "--outdir", "plain"),
         bun(root, ...args, "--outdir", "out", "--dts"),
       ]);
-      expect(built.stderr).toBe(
-        "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --no-bundle yet\n",
-      );
+      expect(built.stderr).toBe(skipped("--no-bundle"));
       const written = filesIn(root, "plain");
       expect(written).toEqual(
-        sourcemap === "inline" ? ["index.js", "page.css"] : ["index.js", "index.js.map", "page.css", "page.css.map"],
+        sourcemap === "inline"
+          ? ["index.js", "mapped.css", "pa#ge.css"]
+          : ["index.js", "index.js.map", "mapped.css", "mapped.css.map", "pa#ge.css", "pa#ge.css.map"],
       );
       expect(filesIn(root, "out")).toEqual(["index.d.ts", ...written]);
       const read = (folder: string, name: string) => readFileSync(join(root, folder, name), "utf8");
@@ -205,65 +254,69 @@ describe.concurrent("bun build --dts", () => {
     },
   );
 
-  test("a stylesheet gets the source map that was asked for", async () => {
-    using dir = tempDir("build-dts-css-sourcemap", withStylesheet);
+  test("a stylesheet gets the source map that it gets without --dts", async () => {
+    using dir = tempDir("build-dts-css-sourcemap", withSourceMaps);
     const root = String(dir);
-    const args = ["build", "./src/index.ts", "./src/page.css", "--sourcemap=linked"];
-    const [plain, built] = await Promise.all([
-      bun(root, ...args, "--outdir", "plain"),
-      bun(root, ...args, "--outdir", "out", "--dts"),
+    const args = ["build", "./src/index.ts", "./src/pa#ge.css", "./src/mapped.css"];
+    const sourceMaps = ["--sourcemap=linked", "--input-sourcemaps"];
+    const [plain, built, withoutSourceMaps] = await Promise.all([
+      bun(root, ...args, ...sourceMaps, "--outdir", "plain"),
+      bun(root, ...args, ...sourceMaps, "--outdir", "out", "--dts"),
+      bun(root, ...args, "--outdir", "typed", "--dts"),
     ]);
-    expect(built.stderr).toBe("");
-    expect(filesIn(root, "out")).toEqual([
-      "index.aot.ts",
-      "index.d.ts",
-      "index.js",
-      "index.js.map",
-      "join.d.ts",
-      "page.css",
-      "page.css.map",
-    ]);
-    const read = (folder: string, name: string) => readFileSync(join(root, folder, name), "utf8");
-    expect(read("out", "page.css")).toContain("/*# sourceMappingURL=page.css.map */");
-    expect(read("out", "page.css.map")).toBe(read("plain", "page.css.map"));
-    expect({ plain: plain.exitCode, built: built.exitCode }).toEqual({ plain: 0, built: 0 });
-  });
-
-  test("a stylesheet gets no source map if none was asked for", async () => {
-    using dir = tempDir("build-dts-css-no-sourcemap", withStylesheet);
-    const root = String(dir);
-    const built = await bun(root, "build", "./src/index.ts", "./src/page.css", "--outdir", "out", "--dts");
-    expect(built.stderr).toBe("");
-    expect(filesIn(root, "out")).toEqual(["index.aot.ts", "index.d.ts", "index.js", "join.d.ts", "page.css"]);
-    expect(readFileSync(join(root, "out/page.css"), "utf8")).not.toContain("sourceMappingURL");
-    expect(built.exitCode).toBe(0);
-  });
-
-  test("the source map names what the bundle renamed if the .aot.ts files are left out", async () => {
-    using dir = tempDir("build-dts-skipped-sourcemap", {
-      ...project,
-      "src/index.ts": `import { a } from "./a";
-import { b } from "./b";
-export const sum: number = a() + b();
-`,
-      "src/a.ts": `const helper = (): number => 1;
-export const a = (): number => helper();
-`,
-      "src/b.ts": `const helper = (): number => 2;
-export const b = (): number => helper();
-`,
+    expect({ built: built.stderr, withoutSourceMaps: withoutSourceMaps.stderr }).toEqual({
+      built: "",
+      withoutSourceMaps: "",
     });
-    const root = String(dir);
-    const built = await bun(
-      root,
-      ...["build", "./src/index.ts", "--outdir", "out", "--dts", "--format=cjs", "--sourcemap=external"],
-    );
-    expect(built.stderr).toBe(
-      "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --format other than esm yet\n",
-    );
-    expect(JSON.parse(readFileSync(join(root, "out/index.js.map"), "utf8")).names).toEqual(["helper"]);
-    expect(built.exitCode).toBe(0);
+    const typed = ["a.d.ts", "b.d.ts", "index.aot.ts", "index.d.ts", "index.js", "mapped.css", "pa#ge.css"];
+    expect(filesIn(root, "typed")).toEqual(typed);
+    expect(filesIn(root, "out")).toEqual([...typed, "index.js.map", "mapped.css.map", "pa#ge.css.map"].sort());
+    const read = (name: string) => readFileSync(join(root, name), "utf8");
+    for (const name of ["pa#ge.css", "pa#ge.css.map", "mapped.css", "mapped.css.map"]) {
+      expect({ name, text: read(`out/${name}`) }).toEqual({ name, text: read(`plain/${name}`) });
+    }
+    expect(JSON.parse(read("out/pa#ge.css.map")).sources).toEqual(["../src/pa%23ge.css"]);
+    expect(JSON.parse(read("out/mapped.css.map")).sources).toEqual(["../src/mapped.scss"]);
+    expect(read("out/pa#ge.css")).toContain("/*# sourceMappingURL=pa%23ge.css.map */");
+    expect(read("typed/pa#ge.css")).not.toContain("sourceMappingURL");
+    // The .aot.ts file is made from the source map of the JavaScript, whether it was asked for or not.
+    const withoutComments = (text: string) => text.replace(/^\/\/# (debugId|sourceMappingURL)=.*\n/gm, "").trimEnd();
+    expect(withoutComments(read("out/index.aot.ts"))).toBe(withoutComments(read("typed/index.aot.ts")));
+    expect({ plain: plain.exitCode, built: built.exitCode, withoutSourceMaps: withoutSourceMaps.exitCode }).toEqual({
+      plain: 0,
+      built: 0,
+      withoutSourceMaps: 0,
+    });
   });
+
+  test.each([
+    ["--format=cjs", "./src/index.ts", skipped("--format other than esm"), "--sourcemap=external"],
+    ["--format=iife", "./src/index.ts", skipped("--format other than esm"), "--sourcemap=external"],
+    ["--sourcemap=inline", "./src/index.ts", skipped("--sourcemap=inline")],
+    ["--sourcemap=external", "./src/index.js", ""],
+  ])(
+    "%s %s: the source map of a bundle without an .aot.ts file is for other tools",
+    async (flag, entry, stderr, ...flags) => {
+      using dir = tempDir("build-dts-skipped-sourcemap", withSourceMaps);
+      const root = String(dir);
+      const built = await bun(root, "build", entry, "--outdir", "out", "--dts", "--input-sourcemaps", flag, ...flags);
+      expect(built.stderr).toBe(stderr);
+      const inline = readFileSync(join(root, "out/index.js"), "utf8").match(
+        /^\/\/# sourceMappingURL=data:application\/json;base64,(.+)$/m,
+      );
+      const map = JSON.parse(
+        flag === "--sourcemap=inline"
+          ? Buffer.from(inline![1], "base64").toString()
+          : readFileSync(join(root, "out/index.js.map"), "utf8"),
+      );
+      expect({ names: map.names, followsInputSourceMap: map.sources.includes("../src/dep.source.js") }).toEqual({
+        names: ["helper"],
+        followsInputSourceMap: true,
+      });
+      expect(filesIn(root, "out")).not.toContain("index.aot.ts");
+      expect(built.exitCode).toBe(0);
+    },
+  );
 
   test.each<[string, string, object, string, ...string[]]>([
     ["src/a.js", "out/a.d.ts", { module: "src/a.js" }, ": number"],

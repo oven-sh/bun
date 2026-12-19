@@ -988,9 +988,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             SourceMapOptions {
                 omit_contents: self.writes_to_disk() && !is_in_html && has_map_file,
                 chunk_abs_dir: &chunk_abs_dir,
-                // Nothing in Bun reads the map of a stylesheet.
-                sources_are_urls: self.options.full_source_maps
-                    || matches!(chunk.content, crate::chunk::Content::Css(_)),
+                sources_are_urls: chunk.content.sources_are_urls(&self.options),
                 debug_id: output.debug_id(chunk),
                 can_have_shifts: matches!(
                     output.intermediate_output,
@@ -1068,7 +1066,7 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) line_limit: u32,
     pub(crate) abs_paths: crate::options::AbsPaths,
     pub(crate) legal_comments: crate::options::LegalComments,
-    /// See [`BundleOptions::full_source_maps`].
+    /// Of JavaScript. See [`BundleOptions::full_source_maps`].
     pub(crate) full_source_maps: bool,
     pub(crate) input_source_maps: bool,
     pub(crate) target: Target,
@@ -1124,7 +1122,9 @@ impl<'l> LinkerOptions<'l> {
                 false => options.source_map_that_fits_destination(),
             },
             full_source_maps: options.full_source_maps(),
-            input_source_maps: options.full_source_maps() && options.output.input_sourcemaps,
+            // Without `full_source_maps`, only a stylesheet has the comment that names its map.
+            input_source_maps: options.has_source_maps_for_tools()
+                && options.output.input_sourcemaps,
             legal_comments: options.legal_comments(),
             line_limit: options.output.line_limit,
             abs_paths: options.output.abs_paths,

@@ -4248,6 +4248,7 @@ extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
 extern "C" void Bun__willFetch(void* bunVM, uint32_t graph, const BunString* importer);
 extern "C" void Bun__didFetch(void* bunVM);
 extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
+extern "C" void Bun__importIsPending(void* bunVM, const BunString* key);
 extern "C" void Bun__willImport(void* bunVM, uint32_t graph, const BunString* key, const BunString* importer);
 
 static uint32_t identifierOf(Bun::JSModuleGraph* graph)
@@ -4705,6 +4706,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
         if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)
             Bun__didFetchImport(bunVM, &moduleKeyBun);
+        else if (fetched && fetched->status() == JSC::JSPromise::Status::Pending)
+            Bun__importIsPending(bunVM, &moduleKeyBun);
     }
     Bun__didFetch(bunVM);
 

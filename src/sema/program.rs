@@ -6831,10 +6831,8 @@ impl<'s> Files<'s> {
                 modules.clear();
                 depths.clear();
             }
-            let waits_for_its_name = |path: &[u8]| {
-                options.roots_read_when_named.contains(path)
-                    || compile.is_some_and(|it| it.host.is_seen_only_by_name(path))
-            };
+            let waits_for_its_name =
+                |path: &[u8]| compile.is_some_and(|it| it.host.is_seen_only_by_name(path));
             type Roots<'a, 's> = (&'a [Vec<u8>], Option<&'s [Vec<u8>]>);
             let (roots, listed_roots): Roots<'_, 's> = match (listed_anew, root_file_names) {
                 (Some(roots), _) => (roots, Some(roots)),
@@ -9614,13 +9612,6 @@ impl<'s> Files<'s> {
     /// themselves are in `options.problems`.
     pub fn program_problems(&self) -> &[Problem] {
         self.program_errors
-    }
-
-    /// See `Options::reports_files_outside_its_roots`.
-    pub fn has_files_outside_its_roots(&self) -> bool {
-        let included = self.include_errors.iter().map(|it| &it.3);
-        let mut problems = self.program_errors.iter().chain(included);
-        problems.any(|problem| matches!(problem.code, 6059 | 6307))
     }
 
     /// `GetIncludeProcessorDiagnostics`: errors about the inclusion of a file in the program,

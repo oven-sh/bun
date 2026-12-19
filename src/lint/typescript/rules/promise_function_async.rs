@@ -170,10 +170,26 @@ impl PromiseFunctionAsync {
             (Tool::Oxlint, true) => report.suggest(MISSING_ASYNC_HYBRID_RETURN_SUGGESTION, |fixer| {
                 add_async_as_tsgolint(fixer, node)
             }),
-            (Tool::Oxlint, false) => report.fix(|fixer| add_async_as_tsgolint(fixer, node)),
-            (Tool::Eslint, _) => report.fix(|fixer| add_async(fixer, node)),
+            (Tool::Oxlint, false) => {
+                report.fix_where_safe(|| only_returns_variable(node), |fixer| add_async_as_tsgolint(fixer, node))
+            }
+            (Tool::Eslint, _) => report.fix_where_safe(|| only_returns_variable(node), |fixer| add_async(fixer, node)),
         };
     }
+}
+
+/// True for `() => promise`. Anything else in the function could throw, and an `async` function returns a rejected promise
+/// instead.
+fn only_returns_variable(func: Func) -> bool {
+    let returned = match func.body() {
+        FnBody::Expr(body) => Some(body),
+        _ => func.body_statements().filter(|it| it.len() == 1).and_then(|it| match it.first()?.kind() {
+            StmtKind::Return(value) => value,
+            _ => None,
+        }),
+    };
+    returned.is_some_and(|it| it.tag() == ExprTag::Ident)
+        && func.params().iter().all(|it| it.default().is_none() && it.pat().tag() == PatTag::Ident)
 }
 
 impl Rule for PromiseFunctionAsync {

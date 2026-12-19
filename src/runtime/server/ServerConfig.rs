@@ -1219,7 +1219,7 @@ impl ServerConfig {
         if args.development.is_hmr_enabled()
             && (development.is_some() || opts.previous_development.is_none())
         {
-            let bunfig = &vm.transpiler.get().options.transform_options;
+            let bunfig = vm.transpiler.transform_options();
             args.allowed_hosts
                 .get_or_insert_with(|| bunfig.serve_allowed_hosts.clone());
         }

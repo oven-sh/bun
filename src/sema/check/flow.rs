@@ -294,10 +294,7 @@ pub(super) struct FlowMemo {
     unions_of_non_nullable_members: FxHashSet<TypeId>,
     /// `switchStatementLinks`
     switch_statement_links: FxHashMap<(FileId, StmtId), SwitchStatementLinks>,
-    /// `contextFreeTypes`, for the results that depend on the incomplete type of a loop in
-    /// progress. The others are in `Program::context_free_expr_types`.
-    context_free_types_in_loops: FxHashMap<(FileId, ExprId), TypeId>,
-    /// How many times one of them was read.
+    /// How many times one of `Program::context_free_types_in_loops` was read.
     reads_of_types_in_loops: u64,
     /// How many times `getNarrowableTypeForReference` may have returned another type than it was given.
     narrowable_types_not_as_given: u64,
@@ -8368,16 +8365,45 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         e: ExprId,
     ) -> TypeId {
+        self.check_afresh(file, e, |c| {
+            let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
+            c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
+        })
+    }
+
+    /// The type that `e` would have in a place where `contextual_type` is expected, computed as if nothing had resolved
+    /// the calls in `e`. None of it is cached. A function in `e` keeps the parameter types that it already has.
+    pub(super) fn type_of_expression_in_context(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        contextual_type: Option<TypeId>,
+    ) -> TypeId {
+        self.check_afresh(file, e, |c| {
+            c.push_contextual_type(file, e, contextual_type, false);
+            let expected = contextual_type.unwrap_or(TypeId::ANY);
+            let mode = CheckMode::empty();
+            let ty = c.check_with_inference_context(file, e, expected, None, mode, |c, mode| {
+                c.check_expression_ex(file, e, mode)
+            });
+            c.pop_contextual_type();
+            ty
+        })
+    }
+
+    fn check_afresh(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        check: impl FnOnce(&mut Self) -> TypeId,
+    ) -> TypeId {
         let reported = self.reported.len();
         let level = self.inference_contexts.len() + 1;
         let outer = std::mem::replace(&mut self.context_free_level, level);
         let range = (file, self.hir(file)[e].pos, self.end_of_expr(file, e));
         let outer_range = self.calls_to_resolve_afresh.replace(range);
         let outer_resolved = std::mem::take(&mut self.calls_resolved_afresh);
-        let (ty, _) = self.run_memoizable(|c| {
-            let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
-            c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
-        });
+        let (ty, _) = self.run_memoizable(check);
         self.calls_to_resolve_afresh = outer_range;
         self.calls_resolved_afresh = outer_resolved;
         self.context_free_level = outer;
@@ -8386,16 +8412,15 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getContextFreeTypeOfExpression`. tsgo caches the first result, even one that depends on a
-    /// loop's incomplete type (`FlowMemo::context_free_types_in_loops`).
+    /// loop's incomplete type (`Program::context_free_types_in_loops`).
     pub(super) fn context_free_type_of_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
         if let Some(cached_type) = self.p.context_free_expr_types.get(&self.task, &(file, e)) {
             return cached_type;
         }
-        let in_loops = &self.flow_memo.context_free_types_in_loops;
-        if !in_loops.is_empty()
-            && let Some(&cached_type) = in_loops.get(&(file, e))
-        {
+        let node = (file, self.hir(file).node(e));
+        if let Some(cached_type) = self.p.context_free_types_in_loops.get(&self.task, &node) {
             self.flow_memo.reads_of_types_in_loops += 1;
+            self.note_type_of_unfinished_loop(file, e);
             return cached_type;
         }
         let depth = self.flow_type_cache.depth;
@@ -8414,8 +8439,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             (self.p.context_free_expr_types).rewrite(&self.task, (file, e), ty, stored);
         } else if is_in_back_edge && ty != TypeId::UNRESOLVED {
-            let in_loops = &mut self.flow_memo.context_free_types_in_loops;
-            in_loops.insert((file, e), ty);
+            let in_loops = &self.p.context_free_types_in_loops;
+            in_loops.rewrite(&self.task, node, ty, Stored::new());
+            self.note_type_of_unfinished_loop(file, e);
         }
         ty
     }
@@ -9261,16 +9287,15 @@ impl<'p, 's> Checker<'p, 's> {
                     break FlowType::new(self.union_or_evolving(&types, walk), incomplete).ty;
                 }
                 Flow::Loop { start, len } => {
-                    let edges = bound.edges(start, len);
-                    match *edges {
+                    let (entry_edge, back_edges) = match *bound.edges(start, len) {
                         // A loop label without antecedents: it follows `while (true) {}`.
                         [] => break self.convert_auto_to_any(walk.declared),
                         [only] => {
                             flow = only;
                             continue;
                         }
-                        _ => {}
-                    }
+                        [ref first, ref others @ ..] => (first, others),
+                    };
                     walk.has_passed_join = true;
                     // `getTypeAtFlowLoopLabel`: a reference without a key has its declared type at
                     // a loop label.
@@ -9326,7 +9351,7 @@ impl<'p, 's> Checker<'p, 's> {
                             break FlowType::new(so_far, true).ty;
                         }
                     }
-                    let entry = self.flow_type(walk, edges[0]);
+                    let entry = self.flow_type(walk, *entry_edge);
                     // The result is incomplete only if the first antecedent is.
                     incomplete = entry.incomplete;
                     let entry = entry.ty;
@@ -9351,7 +9376,7 @@ impl<'p, 's> Checker<'p, 's> {
                             self.stack.len(),
                         ));
                         let mut restarted = None;
-                        for &edge in &edges[1..] {
+                        for &edge in back_edges {
                             let cache = FlowTypeCache::empty(self.stack.len());
                             let cache = std::mem::replace(&mut self.flow_type_cache, cache);
                             let t = self.flow_type(walk, edge).ty;
@@ -10298,11 +10323,21 @@ impl<'p, 's> Checker<'p, 's> {
             if self.task.was_discarded() {
                 return ty;
             }
-            if self.task.is_trusted_about_every_cycle() {
+            let is_resolved = !self.task.is_trusted_about_every_cycle()
+                || self.is_resolving_array_mutation && self.has_added_before(file, expr);
+            // In a loop, the check of `a.push(x)` asks for `a` first, and the walk of `a` gets back to `x`.
+            let depth = self.flow_type_cache.depth;
+            let is_added_first = depth != usize::MAX
+                && self.is_flow_loop_visible(depth)
+                && adds_only_variables(self.hir(file), expr);
+            if !is_resolved && !is_added_first {
                 self.resolve_array_mutation(file, expr);
             }
             let before = self.type_arguments_from_any;
             let ty = self.add_mutation(file, ty, expr, unmade, delays_union);
+            if !is_resolved && is_added_first {
+                self.resolve_array_mutation(file, expr);
+            }
             if self.type_arguments_from_any != before {
                 self.task.discard_unless_first(|| false);
             }
@@ -10315,6 +10350,7 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn resolve_array_mutation(&mut self, file: FileId, expr: ExprId) {
         let hir = self.hir(file);
+        let is_for_another = std::mem::replace(&mut self.is_resolving_array_mutation, true);
         match hir[expr].kind {
             ExprKind::Call(_) if !self.is_in_flight(Query::Call(file, expr)) => {
                 self.resolved_signature(file, expr);
@@ -10323,6 +10359,33 @@ impl<'p, 's> Checker<'p, 's> {
                 self.type_of_expr(file, value);
             }
             _ => {}
+        }
+        self.is_resolving_array_mutation = is_for_another;
+    }
+
+    /// True if `add_mutation` has added the values of `expr` before, and finds their types in `contextFreeTypes`.
+    ///
+    /// Nothing that's resolved in a loop is stored, and resolving `a.push(x)` asks for `a`, which asks for every mutation of
+    /// it in the loop. A mutation that has been added before isn't resolved again for another one. It's still resolved for
+    /// its own sake: that decides what comes first when `x` has a function that calls the one around the loop.
+    fn has_added_before(&self, file: FileId, expr: ExprId) -> bool {
+        let hir = self.hir(file);
+        let has_type = |value: ExprId| {
+            let value = match hir[value].kind {
+                ExprKind::Spread(inner) => inner,
+                _ => value,
+            };
+            (self.p.context_free_types_in_loops)
+                .get(&self.task, &(file, hir.node(value)))
+                .is_some()
+                || (self.p.context_free_expr_types)
+                    .get(&self.task, &(file, value))
+                    .is_some()
+        };
+        match hir[expr].kind {
+            ExprKind::Call(c) => hir.ids(hir[c].args).all(has_type),
+            ExprKind::Assign { value, .. } => has_type(value),
+            _ => true,
         }
     }
 
@@ -12946,5 +13009,52 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.narrow(reference, start, test, sense)
         }
+    }
+}
+
+/// True if the values that the array mutation `expr` adds are made of variables and literals, and the array isn't one of
+/// them. A function or call may ask for the array again, or for the function around the loop, so it's resolved first.
+fn adds_only_variables(hir: &File, expr: ExprId) -> bool {
+    let array = Checker::array_of_mutation(hir, expr).map(|array| hir[array].kind);
+    let Some(ExprKind::Ident(array)) = array else {
+        return false;
+    };
+    match hir[expr].kind {
+        ExprKind::Call(c) => hir
+            .ids(hir[c].args)
+            .all(|arg| is_made_of_variables(hir, arg, array)),
+        ExprKind::Assign { value, .. } => is_made_of_variables(hir, value, array),
+        _ => false,
+    }
+}
+
+fn is_made_of_variables(hir: &File, value: ExprId, array: Atom) -> bool {
+    let is_part = |value: ExprId| is_made_of_variables(hir, value, array);
+    match hir[value].kind {
+        ExprKind::Ident(name) => name != array,
+        ExprKind::Null
+        | ExprKind::True
+        | ExprKind::False
+        | ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::BigInt(_) => true,
+        ExprKind::Spread(it) | ExprKind::NonNull(it) | ExprKind::AsConst(it) => is_part(it),
+        ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => is_part(expr),
+        ExprKind::Unary { operand, .. } => is_part(operand),
+        ExprKind::Binary { left, right, .. } => is_part(left) && is_part(right),
+        ExprKind::Cond { test, branches } => {
+            let branches = hir.branches(branches);
+            is_part(test) && is_part(branches.yes) && is_part(branches.no)
+        }
+        ExprKind::Template { exprs } => hir.ids(exprs).all(is_part),
+        ExprKind::Array(elements) => hir.ids(elements).all(is_part),
+        ExprKind::Object(props) => props.iter().all(|it| {
+            let prop = &hir[it];
+            matches!(
+                prop.kind,
+                PropKind::Init | PropKind::Shorthand | PropKind::Spread
+            ) && is_part(prop.value)
+        }),
+        _ => false,
     }
 }

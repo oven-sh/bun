@@ -48,7 +48,10 @@ function project(files: Files) {
     check(...args: string[]) {
       return this.checkIn(".", ...args);
     },
-    async checkIn(directory: string, ...args: string[]) {
+    checkIn(directory: string, ...args: string[]) {
+      return this.run(directory, "--incremental", ...args);
+    },
+    async run(directory: string, ...args: string[]) {
       const cwd = join(String(dir), directory);
       const cmd = [bunExe(), "check", "--timing", ...args];
       await using proc = spawn({ timeout: longLimit, cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
@@ -582,17 +585,22 @@ describe.concurrent("the saved state", () => {
   test.each<[object, string[], string[]]>([
     [off, [], []],
     [off, ["-i"], [state]],
-    [off, ["-b"], [state]],
-    [{ ...off, composite: true }, [], [state]],
+    [off, ["-b"], []],
+    [off, ["-b", "-i"], [state]],
+    [{}, [], []],
+    [{}, ["-b"], []],
+    [{}, ["--force"], []],
+    [{ ...off, composite: true }, [], []],
+    [{ ...off, composite: true }, ["-i"], [state]],
     [{ ...off, tsBuildInfoFile: "info" }, [], []],
     [{}, ["--incremental", "false"], []],
-    [{}, ["a.ts"], []],
-    [{ outDir: "out/deep" }, [], [`out/deep/${state}`]],
-    [{ tsBuildInfoFile: "cache/app.tsbuildinfo" }, [], ["cache/app.bun-check.tsbuildinfo"]],
-    [{ tsBuildInfoFile: "a.ts" }, [], ["a.ts.bun-check.tsbuildinfo"]],
+    [{}, ["-i", "a.ts"], []],
+    [{ outDir: "out/deep" }, ["-i"], [`out/deep/${state}`]],
+    [{ tsBuildInfoFile: "cache/app.tsbuildinfo" }, ["-i"], ["cache/app.bun-check.tsbuildinfo"]],
+    [{ tsBuildInfoFile: "a.ts" }, ["-i"], ["a.ts.bun-check.tsbuildinfo"]],
   ])("%j with %j writes %j", async (options, args, written) => {
     using it = project({ "a.ts": `export {};`, "tsconfig.json": config(options) });
-    expect((await it.check(...args)).codes).toEqual([]);
+    expect((await it.run(".", ...args)).codes).toEqual([]);
     expect(it.written()).toEqual(written);
   });
 
@@ -601,9 +609,33 @@ describe.concurrent("the saved state", () => {
     expect((await it.check()).codes).toEqual(["TS5033", "TS2322"]);
   });
 
-  test("-b without incremental is no error if it can't be written", async () => {
-    using it = project({ ...files, "out": "", "tsconfig.json": config({ outDir: "out", incremental: undefined }) });
-    expect((await it.check("-b")).codes).toEqual(["TS2322"]);
+  test.each([[[]], [["-b"]]])("without --incremental, %j checks every file and reads nothing", async args => {
+    using it = project({
+      "history.ts": `export class Entry {
+  constructor(readonly position: number) {}
+}
+export function record(count: number) {
+  const entries = [];
+  let current = undefined;
+  while (entries.length < count) {
+    entries.unshift(current);
+    current = new Entry(entries.length);
+  }
+  return entries;
+}`,
+      "user.ts": `import { record } from "./history";\nexport const none: undefined[] = record(3);`,
+    });
+    const first = await it.run(".", ...args);
+    expect(first).toMatchObject({ codes: ["TS2322"], checked: 2, output: { exitCode: 1 } });
+    expect(await it.run(".", ...args)).toEqual(first);
+    it.edit({ "user.ts": ["record(3);", "record(3); // edited"] });
+    expect(await it.run(".", ...args)).toEqual(first);
+    expect(it.written()).toEqual([]);
+
+    await it.check(...args);
+    expect(it.written()).toEqual([state]);
+    it.edit({ "user.ts": ["// edited", "// edited again"] });
+    expect(await it.run(".", ...args)).toEqual(first);
   });
 
   describe.each<object>([
@@ -622,9 +654,9 @@ describe.concurrent("the saved state", () => {
       expect(output.stdout).toContain(".bun-check.tsbuildinfo': EINVAL");
     });
 
-    test("no error with -b alone", async () => {
-      using it = project({ ...files, "tsconfig.json": config({ ...options, ...off }) });
-      const { codes } = await it.check("-b");
+    test("no error without --incremental", async () => {
+      using it = project({ ...files, "tsconfig.json": config(options) });
+      const { codes } = await it.run(".", "-b");
       expect(readdirSync(it.cwd).sort()).toEqual(entries);
       expect(codes).toEqual(["TS2322"]);
     });
@@ -655,7 +687,7 @@ describe.concurrent("the saved state", () => {
       "lib/b.ts": `export const b = 1;`,
     });
     expect((await it.check()).codes).toEqual([]);
-    expect(it.written()).toEqual([]);
+    expect(it.written()).toEqual([state]);
   });
 
   test("a project with thousands of files checks only the edited one", async () => {

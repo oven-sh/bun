@@ -1,0 +1,92 @@
+//! `pluginData` goes from an `onResolve` result to `onLoad`, and from an `onLoad` result to the `onResolve` of each import.
+
+use bun_collections::StringHashMap;
+use bun_resolver::PluginData;
+use bun_threading::Guarded;
+
+use crate::bundle_v2::api::JSBundler::{Load, LoadOwner, Resolve, ResolveOwner, ResolveValue};
+
+#[derive(Default)]
+pub struct PluginDataSlots {
+    /// No request will get its value, so the next value takes its place.
+    free: Guarded<Option<PluginData>>,
+    /// By what tells modules apart. A module is loaded for the first answer that names it.
+    first_answers: Guarded<StringHashMap<PluginData>>,
+    /// By path. `--aot` has no parse task to carry the data, and loads each path once.
+    loaded: Guarded<StringHashMap<PluginData>>,
+}
+
+fn key(namespace: &[u8], path: &[u8]) -> Vec<u8> {
+    match namespace {
+        b"" => [b"file\0", path].concat(),
+        _ => [namespace, b"\0", path].concat(),
+    }
+}
+
+impl PluginDataSlots {
+    pub fn take_free(&self) -> Option<PluginData> {
+        self.free.lock().take()
+    }
+
+    /// Runs on the plugins' thread, which can be thousands of answers ahead of the bundle thread.
+    pub(crate) fn add_resolve(&self, resolve: &mut Resolve) {
+        let (Some(data), ResolveValue::Success(answer)) = (resolve.returned_data, &resolve.value)
+        else {
+            return;
+        };
+        if !matches!(resolve.owner, ResolveOwner::Bundle) {
+            *self.free.lock() = Some(data);
+            return;
+        }
+
+        let record = &resolve.import_record;
+        let mut key = key(&answer.namespace, &answer.path);
+        for text in record.with.iter().flat_map(|(name, value)| [name, value]) {
+            key.push(0);
+            key.extend_from_slice(text);
+        }
+        key.extend_from_slice(&[0, record.original_target as u8, record.kind as u8]);
+        key.extend_from_slice(&answer.suffix);
+        let mut first_answers = self.first_answers.lock();
+        match first_answers.get(&key[..]) {
+            Some(&first) => *self.free.lock() = resolve.returned_data.replace(first),
+            None => {
+                first_answers.put(&key, data);
+            }
+        }
+    }
+
+    pub(crate) fn add_load(&self, load: &Load) {
+        if let (
+            Some(data),
+            LoadOwner::Waiter {
+                namespace, path, ..
+            },
+        ) = (load.returned_data, &load.owner)
+        {
+            self.loaded.lock().put(&key(namespace, path), data);
+        }
+    }
+}
+
+impl Resolve<'_> {
+    pub fn plugin_data(&self, slots: &PluginDataSlots) -> Option<PluginData> {
+        let record = &self.import_record;
+        match self.owner {
+            ResolveOwner::Bundle => record.plugin_data,
+            ResolveOwner::Waiter(_) | ResolveOwner::Batch(..) => {
+                let importer = key(record.importer_namespace, record.source_file);
+                slots.loaded.lock().get(&importer[..]).copied()
+            }
+        }
+    }
+}
+
+impl Load<'_> {
+    pub fn plugin_data(&self) -> Option<PluginData> {
+        match &self.owner {
+            LoadOwner::Bundle(task) => task.plugin_data,
+            LoadOwner::Waiter { .. } => None,
+        }
+    }
+}

@@ -753,6 +753,14 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    auto_tick_within(vm, None);
+}
+
+/// The longest wait for a caller that checks a flag set by a signal handler. A signal does not end the poll, which retries on `EINTR`.
+pub(crate) const MS_BETWEEN_SIGNAL_CHECKS: i64 = 1000;
+
+/// [`auto_tick`] that waits for I/O no longer than `longest_wait_ms`.
+pub(crate) fn auto_tick_within(vm: &VirtualMachine, longest_wait_ms: Option<i64>) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
@@ -770,15 +778,11 @@ fn auto_tick(vm: &VirtualMachine) {
         loop_.unref_count(pending_unref);
     }
 
-    // ── DateHeaderTimer / imminent-GC ───────────────────────────────────
-    let state = try_runtime_state();
-    if let Some(state) = state {
-        state.timer.update_date_header_timer_if_necessary(loop_, vm);
-    }
+    // ── imminent-GC ─────────────────────────────────────────────────────
     el.run_imminent_gc_timer();
 
     // ── poll the I/O loop with the next-timer deadline ──────────────────
-    let Some(state) = state else {
+    let Some(state) = try_runtime_state() else {
         // No high-tier state (unit test) — fall back to a non-blocking I/O
         // poll. The uws loop must always be polled
         // (`tick_with_timeout`/`tick_without_idle`); `EventLoop::tick()` would only
@@ -791,51 +795,68 @@ fn auto_tick(vm: &VirtualMachine) {
         return;
     };
 
+    // An immediate that just ran may have satisfied the condition the caller waits on.
+    let has_work = has_yielded_tasks || did_run_immediates;
+    poll_and_drain_timers(vm, state, has_work, longest_wait_ms);
+
+    vm.on_after_event_loop();
+    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
+    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+}
+
+/// Hands the soonest timer to the poll, where `us_internal_next_wakeup_ns` decides how long to wait.
+fn poll_and_drain_timers(
+    vm: &VirtualMachine,
+    state: &RuntimeState,
+    has_work: bool,
+    longest_wait_ms: Option<i64>,
+) {
+    let el = vm.event_loop();
+    let loop_ = el.uws_loop();
+
     // ── addons' uv_idle_t / uv_prepare_t ────────────────────────────────
     // Run them before reading `has_pending_immediate` because their callbacks can queue work.
     let uv_idle_started = state.uv_loop.before_poll(vm);
 
-    // Call `ctx.timer.getTimeout(..)` ONLY inside
-    // `if (loop.isActive())` — `get_timeout` has side effects (pops + fires
-    // due `WTFTimer` heap entries), so it must stay guarded by `is_active()`
-    // rather than running unconditionally.
-    {
+    // `get_timeout` has side effects (pops + fires due `WTFTimer` heap
+    // entries), so it must stay guarded by `is_active()`.
+    if loop_.is_active() {
         // Read `immediate_tasks` AFTER
         // `tickImmediateTasks` swaps `next_immediate_tasks` in, so this
-        // reflects next-tick immediates (queued during the drain above).
+        // reflects next-tick immediates (queued during the caller's drain).
         // A started idle handle keeps the poll from blocking, like in libuv.
-        // An immediate that just ran may have satisfied the condition the caller waits on.
-        let has_pending_immediate = has_yielded_tasks
-            || did_run_immediates
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
+        let has_pending_immediate = has_work || uv_idle_started || el.immediate_task_count() > 0 || el.has_pending_tasks()
+            // `tick()` ends with the 'unhandledRejection' listeners, which can queue microtasks and buffer writes.
+            || (vm.script_allowed()
+                && (el.deferred_tasks.may_have_unrun_tasks()
+                    || bun_jsc::cpp::Bun__hasJobsForCheckpoint(vm.global())));
+        // Before `get_timeout`: the first call arms the idle GC timer, and a
+        // timer armed after the poll deadline is computed is not in that deadline.
+        el.process_gc_timer();
+        trim_pipe_read_scratch(vm, loop_);
+        // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
+        // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
+        // and so is the hook: NOW_NS_UNKNOWN means it took none.
+        let mut now: Option<bun_core::Timespec> = None;
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout`: the first call arms the idle GC timer, and a
-            // timer armed after the poll deadline is computed is not in that deadline.
-            el.process_gc_timer();
-            trim_pipe_read_scratch(vm, loop_);
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+        let have_timeout =
+            (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
+        let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
+        // The GC timers that `get_timeout` fired can have run a finalizer that queued a task.
+        let longest_wait = if el.has_pending_tasks() {
+            Some(bun_core::Timespec::EPOCH)
         } else {
-            loop_.tick_without_idle();
-        }
+            longest_wait_ms.map(|ms| bun_core::Timespec::EPOCH.add_ms(ms))
+        };
+        let timeout = timer::All::soonest(have_timeout.then_some(timespec), longest_wait);
+        loop_.tick_with_timeout(timeout.as_ref(), now_ns);
+    } else {
+        loop_.tick_without_idle();
     }
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
     state.timer.drain_timers(vm);
-
-    vm.on_after_event_loop();
-    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
 }
 
 #[inline]
@@ -866,6 +887,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
 
+    let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
 
@@ -879,35 +901,9 @@ fn auto_tick_active(vm: &VirtualMachine) {
         vm.on_after_event_loop();
         return;
     };
-    state.timer.update_date_header_timer_if_necessary(loop_, vm);
 
-    let uv_idle_started = state.uv_loop.before_poll(vm);
-
-    {
-        let has_pending_immediate = has_yielded_tasks
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
-        let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout` — see the matching call in `auto_tick`.
-            el.process_gc_timer();
-            trim_pipe_read_scratch(vm, loop_);
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
-        } else {
-            loop_.tick_without_idle();
-        }
-    }
-
-    state.uv_loop.after_poll(vm);
-    state.timer.drain_timers(vm);
+    // An immediate that just ran may have settled the entry point's promise, which the caller checks.
+    poll_and_drain_timers(vm, state, has_yielded_tasks || did_run_immediates, None);
 
     vm.on_after_event_loop();
 }
@@ -2348,6 +2344,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
                     jsc_vm.source_mappings.put_mappings(
@@ -2355,6 +2356,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2368,11 +2370,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                     } else {
                         None
-                    };
-                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
-                        ModuleSystem::CommonJs
-                    } else {
-                        ModuleSystem::Esm
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
@@ -2472,7 +2469,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -3911,6 +3908,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = module_type_of(&lr.path, lr.package_json);
     let pkg_name: Option<&[u8]> = lr
         .package_json
@@ -4168,7 +4174,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4489,7 +4500,9 @@ pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
 /// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
 pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
     let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
-    let Some(file) = graph.and_then(|graph| graph.find_library(path)) else {
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
         return Ok(None);
     };
     let extension = bun_paths::extension(path);
@@ -4780,7 +4793,8 @@ fn make_or_find_private_folder(path: &[u8], uid: u32) -> bool {
 
 #[cfg(windows)]
 fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
-    bun_sys::windows::private_folder::make_or_find(path)
+    // Where others can make folders too, only a new one is taken.
+    bun_sys::windows::private_folder::make_or_find(path, !Fs::RealFS::is_tmpdir_closed())
 }
 
 /// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
@@ -4799,16 +4813,16 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
+    let tmpdir = Fs::RealFS::tmpdir_path();
     let persistent_folder =
-        bun_paths::Path::from_parts(&[Fs::RealFS::tmpdir_path(), name.as_bytes()]).to_vec();
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
     let per_process_folder = [
         &persistent_folder[..],
         format!("-{:x}", number_of_process()).as_bytes(),
     ]
     .concat();
     // A relative one is in the working directory, where a folder of ours can have any author.
-    let persistent_folder =
-        bun_paths::is_absolute(Fs::RealFS::tmpdir_path()).then_some(persistent_folder);
+    let persistent_folder = bun_paths::is_absolute(tmpdir).then_some(persistent_folder);
     let folder = persistent_folder
         .into_iter()
         .chain([per_process_folder])

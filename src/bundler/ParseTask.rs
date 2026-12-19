@@ -81,6 +81,7 @@ pub struct ParseTask<'a> {
     pub(crate) loader: Option<Loader>,
     /// Of the import that the file is loaded for.
     pub(crate) import_attributes: Option<bun_ast::ImportAttributes<'a>>,
+    pub(crate) plugin_data: Option<bun_resolver::PluginData>,
     /// The `resolveDir` that an onLoad callback returned.
     pub(crate) resolve_dir: Option<Box<[u8]>>,
     pub(crate) jsx: options::jsx::Pragma,
@@ -278,6 +279,7 @@ impl<'a> ParseTask<'a> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: resolve_result.plugin_data,
             resolve_dir: None,
         }
     }
@@ -322,6 +324,7 @@ impl Default for ParseTask<'_> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: None,
             resolve_dir: None,
         }
     }
@@ -492,7 +495,7 @@ export var __using = (stack, value, async) => {
     if (async) dispose = value[__asyncDispose]
     if (dispose == null) dispose = inner = value[__dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
-    if (async && inner) dispose = async () => { inner.call(value) }
+    if (async && inner) dispose = function() { try { inner.call(this) } catch (e) { return Promise.reject(e) } }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])
@@ -620,6 +623,7 @@ pub mod parse_worker {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: None,
             resolve_dir: None,
         };
         let source = Source {
@@ -1408,7 +1412,15 @@ pub mod parse_worker {
                     bump,
                     crate::encoded_file::byte_order_mark(loader),
                 ) {
-                    Ok(entry) => Ok(entry),
+                    Ok(mut entry) => {
+                        if loader == Loader::SqliteEmbedded
+                            && let Some(contents) =
+                                crate::aot::read_database_with_log(file_path.text, entry.contents)
+                        {
+                            entry.contents = bump.alloc_slice_copy(&contents);
+                        }
+                        Ok(entry)
+                    }
                     Err(e) => {
                         let source = Source::init_empty_file(
                             // `file_path.text`

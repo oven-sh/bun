@@ -176,6 +176,21 @@ impl<'a> Transpiler<'a> {
         unsafe { &mut *self.env }
     }
 
+    /// For a scan that inlines no environment variable, because no branch on one is dead:
+    /// ``require(`./config/${process.env.NODE_ENV}.js`)`` still has the path that a run loads.
+    pub fn define_node_env_in_specifiers(&mut self) {
+        let env = self.env_mut();
+        for name in [b"NODE_ENV".as_slice(), b"BUN_ENV"] {
+            let key = [b"process".as_slice(), b"env", name];
+            if let Some(value) = env.get(name)
+                && self.options.define.get(&key).is_none()
+            {
+                let data = defines::string_constant(value, self.arena);
+                self.options.define.insert_in_specifiers(&key, data);
+            }
+        }
+    }
+
     /// Per-worker / client-transpiler constructor.
     ///
     /// The prior bitwise
@@ -414,10 +429,7 @@ impl<'a> Transpiler<'a> {
     pub fn set_node_env_of_process(&mut self, requested: RequestedNodeEnv) {
         self.set_node_env(requested);
         if let Some(value) = self.options.env.node_env.value() {
-            let env = self.env_mut();
-            env.load_process();
-            env.map.put(b"NODE_ENV", value);
-            env.map.put(b"BUN_ENV", value);
+            self.env_mut().set_node_env(value);
         }
     }
 
@@ -1310,6 +1322,7 @@ impl<'a> Transpiler<'a> {
                     repl_mode: self.options.repl_mode,
                     lower_toml_datetimes: false,
                     is_entry_point: false,
+                    is_without_commonjs_wrapper: false,
                 };
 
                 opts.apply_ts_config(this_parse.ts_config);
@@ -2538,7 +2551,10 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Proto => {
                 // borrowck — `parse` consumes `&mut self`, so capture
                 // the option fields needed for `ParseOptions` first.
-                let jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                let mut jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                // Only ever off: React is not bundled, so it goes by the `NODE_ENV` that the output runs with
+                jsx.development &= self.options.forced_jsx_development()
+                    && self.options.env.node_env != options::ForceNodeEnv::Production;
                 let dirname_fd = resolve_result.dirname_fd;
                 let ts_config = resolve_result.ts_config;
                 // `MacroRemap` (StringArrayHashMap of StringArrayHashMap) has

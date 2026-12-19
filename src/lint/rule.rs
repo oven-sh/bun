@@ -799,13 +799,13 @@ pub(crate) const NAME_CLASSES: usize = 128;
 #[inline]
 pub(crate) const fn name_class(text: &[u8]) -> usize {
     let len = text.len();
-    if len == 0 {
+    let (Some(&first), Some(&last)) = (text.first(), text.last()) else {
         return 0;
-    }
-    let mixed = (text[0] as u32)
+    };
+    let mixed = (first as u32)
         .wrapping_mul(0x9E37_79B1)
         .wrapping_add((text[len / 2] as u32).wrapping_mul(0x85EB_CA77))
-        .wrapping_add((text[len - 1] as u32).wrapping_mul(0xC2B2_AE3D))
+        .wrapping_add((last as u32).wrapping_mul(0xC2B2_AE3D))
         .wrapping_add((len as u32).wrapping_mul(0x27D4_EB2F));
     (mixed >> (u32::BITS - NAME_CLASSES.trailing_zeros())) as usize
 }

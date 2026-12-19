@@ -16,6 +16,8 @@ Two `import` lines for one module make it harder to see what a file takes from i
 
 The rule compares the files that the paths resolve to, so `./utils` and `./utils.js` count as the same module. Each of the imports is reported.
 
+A package can use one declaration file for several modules. So two different paths of a package that only share a `.d.ts` file, like `svelte` and `svelte/store`, count as two modules. With an ESLint config they're reported, as `eslint-plugin-import` does with its TypeScript resolver, but `--fix` only merges the imports of the same path.
+
 A namespace import (`import * as`) can't be merged with named imports, so it's allowed next to one. The same goes for `import type` next to a value import.
 
 `--fix` merges the imports into the first one.

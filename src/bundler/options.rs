@@ -1929,7 +1929,7 @@ impl<'a> BundleOptions<'a> {
             // 4. user conditions
             opts.conditions = ESMConditions::init(
                 Target::default_conditions_map()[opts.target],
-                transform.allow_addons.unwrap_or(true),
+                opts.target.is_server_side() && transform.allow_addons.unwrap_or(true),
                 &transform
                     .conditions
                     .iter()

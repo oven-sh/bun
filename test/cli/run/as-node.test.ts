@@ -930,6 +930,57 @@ describe.concurrent("started as node", () => {
     expect(stdout.match(/<dir>.*?\.bin/g)).toEqual(["<dir>/a:b/node_modules/.bin"]);
   });
 
+  describe("a replaced module._compile()", () => {
+    // What pirates and append-transform do.
+    const hook = `globalThis.seen = [];
+      function addHook(extension, transform) {
+        const load = require.extensions[extension] ?? require.extensions[".js"];
+        require.extensions[extension] = (module, filename) => {
+          const compile = module._compile;
+          module._compile = text => {
+            seen.push(text);
+            return compile.call(module, transform(text), filename);
+          };
+          load(module, filename);
+        };
+      }`;
+
+    test.each([
+      ["a.js", `/* istanbul ignore next: é */\n\nexports.value   = +"@@";`, 42],
+      ["a.js", `exports.value = @@;`, 42],
+      ["a.js", `#!/usr/bin/env node\nexports.value = @@;`, 42],
+      ["a.js", `export const value = @@;`, 42],
+      ["a.js", `// @@\n\n\nexports.value = +/a\\.js:(\\d+)/.exec(new Error().stack)[1];`, 4],
+      ["a.ts", `const value: number = +"@@"; exports.value = value;`, 42],
+      ["a.other", `exports.value = @@;`, 42],
+    ])("gets %s as it is written: %j", async (name, text, value) => {
+      const main = `${hook}
+        const extension = require("path").extname("${name}");
+        addHook(extension, text => text.replace("@@", "@2"));
+        addHook(extension, text => text.replace("@2", "42"));
+        console.log(JSON.stringify([require("./${name}").value, seen]));`;
+      const { stdout, ...rest } = await node({ "main.js": main, [name]: text }, ["main.js"]);
+      expect(rest).toEqual({ stderr: "", exitCode: 0 });
+      const expected = [value, [text, text.replace("@@", "@2")]];
+      expect(stdout).toBe(JSON.stringify(expected).replaceAll("\\", "/") + "\n");
+    });
+
+    test("throws for a text that it leaves invalid, and is not given a file that --permission denies", async () => {
+      const files = {
+        "main.js": `${hook}
+          addHook(".js", text => text);
+          try { require.extensions[".js"](module, __dirname + "/a.js"); } catch (error) { console.log(error.code ?? error.name, seen); }`,
+        "a.js": "@@",
+      };
+      expect(
+        await Promise.all([node(files, ["main.js"]), node(files, ["--no-warnings", "--permission", "main.js"])]),
+      ).toEqual([
+        { stdout: "SyntaxError [ '@@' ]\n", stderr: "", exitCode: 0 },
+        { stdout: "ERR_ACCESS_DENIED []\n", stderr: "", exitCode: 0 },
+      ]);
+    });
+  });
+
   test("--env-file does not expand, and the last file wins", async () => {
     const files = { "a.env": "A=1\nB=$A\nC=a", "b.env": "A=2" };
     const args = ["--env-file=a.env", "--env-file-if-exists=b.env", "--env-file-if-exists=c.env"];

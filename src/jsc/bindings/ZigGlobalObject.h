@@ -682,6 +682,8 @@ public:
         const WTF::String& text;
         const WTF::String& key;
         CompileHookSource* outer;
+        // Set if `text` is the file as written, so that what the hook makes of it has yet to be transpiled.
+        std::optional<BunLoaderType> pendingLoader {};
     };
     CompileHookSource* m_compileHookSource = nullptr;
     // By filename, the CommonJS modules that ran while source maps were enabled: findSourceMap() answers for as long as the module lives.

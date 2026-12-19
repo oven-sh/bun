@@ -32,6 +32,9 @@
 #include "BunString.h"
 #include "ModuleHooks.h"
 #include "NodeRequireModule.h"
+#include <wtf/SetForScope.h>
+#include <wtf/FileSystem.h>
+#include "BunPermission.h"
 #include "BunProcess.h"
 #include "headers.h"
 
@@ -1092,6 +1095,14 @@ JSC_DEFINE_CUSTOM_SETTER(setterUnderscoreCompile,
     return true;
 }
 
+static Zig::GlobalObject::CompileHookSource* compileHookSourceOf(Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject)
+{
+    auto* given = globalObject->m_compileHookSource;
+    while (given && given->module != moduleObject)
+        given = given->outer;
+    return given;
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * globalObject, CallFrame* callframe))
 {
     auto* moduleObject = dynamicDowncast<JSCommonJSModule>(callframe->thisValue());
@@ -1111,15 +1122,18 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
 
     String wrappedString;
     auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(globalObject);
-    for (auto* given = zigGlobalObject->m_compileHookSource; given; given = given->outer) {
-        if (given->module != moduleObject)
-            continue;
+    if (auto* given = compileHookSourceOf(zigGlobalObject, moduleObject)) {
         // The hook changed the text: the module's own source map is not for what runs now.
         if (given->text != sourceString) {
             BunString key = Bun::toString(given->key);
             Bun__VM__forgetOwnSourceMap(bunVM(zigGlobalObject), &key);
         }
-        break;
+        if (auto loader = given->pendingLoader) {
+            CodeString contents { .string = Zig::toEncodedSlice(sourceString), .value = {}, .loader = *loader, .moduleType = 1, .isFromModuleHooks = false };
+            throwScope.release();
+            runBuiltinLoader(zigGlobalObject, moduleObject, filenameValue, given->key, *loader, &contents);
+            return JSValue::encode(jsUndefined());
+        }
     }
     // Behind the wrapper, a hashbang is a syntax error.
     if (sourceString.startsWith("#!"_s)) [[unlikely]]
@@ -2079,6 +2093,38 @@ void JSCommonJSModule::evaluate(
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
 
+static void callCompile(Zig::GlobalObject* globalObject, JSValue compileFunction, JSValue filename, Zig::GlobalObject::CompileHookSource given)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::CallData callData = JSC::getCallData(compileFunction);
+    if (callData.type == JSC::CallData::Type::None) {
+        throwTypeError(globalObject, scope, "module._compile is not a function"_s);
+        return;
+    }
+    SetForScope innermost(globalObject->m_compileHookSource, &given);
+
+    MarkedArgumentBuffer arguments;
+    arguments.append(jsString(vm, given.text));
+    arguments.append(filename);
+    scope.release();
+    JSC::profiledCall(globalObject, ProfilingReason::API, compileFunction, callData, given.module, arguments);
+}
+
+bool JSCommonJSModule::callOverriddenCompileWithTextOfFile(Zig::GlobalObject* globalObject, const WTF::String& key, JSValue keyJSString, BunLoaderType loader)
+{
+    // readEntireFile() does not ask the permission model.
+    if (!m_overriddenCompile || Bun__Permission__isEnabled() || !loadsTextFromDisk(globalObject) || globalObject->vm().hasCompiledCode())
+        return false;
+    auto bytes = FileSystem::readEntireFile(key);
+    if (!bytes || bytes->size() > WTF::String::MaxLength)
+        return false;
+    WTF::String text = WTF::String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(bytes->span()));
+    bytes.reset();
+    callCompile(globalObject, m_overriddenCompile.get(), keyJSString, { this, text, key, globalObject->m_compileHookSource, loader });
+    return true;
+}
+
 void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
     Zig::GlobalObject* globalObject,
     const WTF::String& key,
@@ -2086,13 +2132,9 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
     ResolvedSource& source)
 {
     if (JSValue compileFunction = this->m_overriddenCompile.get()) {
-        auto& vm = globalObject->vm();
-        auto scope = DECLARE_THROW_SCOPE(vm);
-        JSC::CallData callData = JSC::getCallData(compileFunction);
-        if (callData.type == JSC::CallData::Type::None) {
-            throwTypeError(globalObject, scope, "module._compile is not a function"_s);
-            return;
-        }
+        // The hook has had its turn: this is what it made of the file.
+        if (auto* given = compileHookSourceOf(globalObject, this); given && given->pendingLoader)
+            compileFunction = globalObject->modulePrototypeUnderscoreCompileFunction();
         WTF::String sourceString = source.source_code.transferToWTFString();
         // Remove the wrapper from the source string, since the transpiler has added it.
         auto trimStart = sourceString.find('\n');
@@ -2104,20 +2146,7 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
         } else {
             sourceStringWithoutWrapper = sourceString;
         }
-        RETURN_IF_EXCEPTION(scope, );
-
-        Zig::GlobalObject::CompileHookSource given { this, sourceStringWithoutWrapper, key, globalObject->m_compileHookSource };
-        globalObject->m_compileHookSource = &given;
-        auto restoreCompileHookSource = WTF::makeScopeExit([&] {
-            globalObject->m_compileHookSource = given.outer;
-        });
-
-        // _compile(source, filename)
-        MarkedArgumentBuffer arguments;
-        arguments.append(jsString(vm, sourceStringWithoutWrapper));
-        arguments.append(keyJSString);
-        JSC::profiledCall(globalObject, ProfilingReason::API, compileFunction, callData, this, arguments);
-        RETURN_IF_EXCEPTION(scope, );
+        callCompile(globalObject, compileFunction, keyJSString, { this, sourceStringWithoutWrapper, key, globalObject->m_compileHookSource });
         return;
     }
     this->evaluate(globalObject, key, source, false);

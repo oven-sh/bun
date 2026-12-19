@@ -863,14 +863,16 @@ impl<'p, 's> Checker<'p, 's> {
         #[cfg(feature = "baselines")]
         (self.emit_resolver_links.visibility).extend(&self.questions.visibility);
         self.emit_resolver_links.serialized_types = Default::default();
-        // All these queries run after everything is checked, so a cycle through here isn't reported as an error. With
-        // `noCheck` nothing is checked: they are the first to ask, as in TypeScript, and a cycle is one there too.
+        // All these queries run after everything is checked, so a cycle through here isn't reported as an error. A
+        // file that is not checked (`noCheck`, `// @ts-nocheck`) is different: they are the first to ask about it, as
+        // in TypeScript, and a cycle is one there too.
         let saved = self.relation_too_complex;
         let reported = self.reported.len();
-        let asks_first = files.options.no_check || self.is_asked_before_check();
+        let asks_first = files.skips_type_checking(file) || self.is_asked_before_check();
         if !asks_first {
             self.eager.push(self.stack.len());
         }
+        let emit_asked_first = std::mem::replace(&mut self.emit_asks_first, asks_first);
         let (text, found, isolated_declarations) = {
             let mut emit = DeclarationEmit::new(self, file);
             if writes {
@@ -885,6 +887,7 @@ impl<'p, 's> Checker<'p, 's> {
                 emit.tracker.isolated_declarations,
             )
         };
+        self.emit_asks_first = emit_asked_first;
         if !asks_first {
             self.eager.pop();
         }

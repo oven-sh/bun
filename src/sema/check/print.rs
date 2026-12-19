@@ -732,7 +732,8 @@ fn call_with_printer<'p>(
     print: &mut dyn FnMut(&mut Printer<'_, 'p, '_>),
 ) {
     let saved = checker.relation_too_complex;
-    let is_barrier = !std::mem::take(&mut checker.printing_closes_cycles);
+    let is_barrier =
+        !std::mem::take(&mut checker.printing_closes_cycles) && !checker.emit_asks_first;
     if is_barrier {
         checker.eager.push(checker.stack.len());
     }

@@ -1230,6 +1230,7 @@ impl<'s> Program<'s> {
             expressions_cached_with_errors_discarded: Vec::new(),
             starts_of_discarded_errors: Vec::new(),
             printing_closes_cycles: false,
+            emit_asks_first: false,
             printing_floors: Vec::new(),
             untyped_calls: Vec::new(),
             predicate_floors: Vec::new(),
@@ -3690,6 +3691,9 @@ pub struct Checker<'p, 's> {
     /// True if the next `with_printer` isn't a barrier for cycle detection, because it prints when
     /// and what tsgo prints.
     printing_closes_cycles: bool,
+    /// True while the declaration transformer emits a file that was not checked. No `with_printer` is a barrier for
+    /// cycle detection then: its queries are the first, so a cycle that they close is one.
+    emit_asks_first: bool,
     /// True if the last `enter` rejected the query because it's one of TypeScript's own resolutions and is in progress.
     found_cycle: bool,
     /// True if the frame popped by the last `leave` was in a cycle.

@@ -59,6 +59,15 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         &[]
     };
 
+    // Unlike in esbuild, only the entry point gets it: an imported file could replace the bundle's exports.
+    let output_module_ref = (c.options.output_format == Format::Cjs
+        && chunk.entry_point.is_entry_point())
+    .then(|| chunk.entry_point.source_index() as usize)
+    .filter(|&id| {
+        ast_flags_col[id].contains(AstFlags::USES_MODULE_REF) && all_flags[id].wrap != WrapKind::Cjs
+    })
+    .map(|id| module_ref_col[id]);
+
     let mut reserved_names =
         renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
     // Under the dev server each module reserves its own names (`run_nested_rename_task`).
@@ -205,6 +214,9 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         }
         top_level_symbols_all.extend_from_slice(&top_level_symbols);
         minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all);
+        if let Some(ref_) = output_module_ref {
+            minify_renamer.pin(symbols, ref_, b"module");
+        }
         if c.options.keep_names && c.options.output_format != Format::InternalBakeDev {
             let mut files = (files_in_order.iter())
                 .filter(|&&index| index != bun_ast::Index::RUNTIME.get())
@@ -223,6 +235,9 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     }
 
     let mut r = NumberRenamer::init(symbols, &reserved_names, files_in_order, c.renamer_rows);
+    if let Some(ref_) = output_module_ref {
+        r.give_reserved_name(symbols, ref_, b"module");
+    }
     // Bindings that cross chunks carry one bundle-wide name
     // (`assign_cross_chunk_names`); everything else is numbered around them.
     for &ref_ in js.exports_to_other_chunks.keys() {

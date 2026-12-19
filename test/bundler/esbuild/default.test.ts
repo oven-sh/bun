@@ -6065,6 +6065,63 @@ describe.concurrent("bundler", () => {
     },
     run: { stdout: "1 2" },
   });
+  for (const minifyIdentifiers of [false, true]) {
+    const suffix = minifyIdentifiers ? "Minified" : "";
+    for (const target of ["node", "bun"] as const) {
+      itBundled(`default/ModuleInESMEntryPoint${suffix}-${target}`, {
+        files: {
+          "/assign.js": `export const a = 1; module.exports = 1`,
+          "/callable.ts": `export default function f() { return 2 }; module.exports = f; module.exports.default = f`,
+          "/types.ts": `export interface A {}; module.exports = 3`,
+          "/member.ts": `export const a = 6; module.exports.b = 7`,
+          "/read.js": `export const loaded = typeof module.loaded`,
+          "/lazy.ts": `export const self = () => require('./lazy'); module.exports = 4`,
+          "/checked.ts": `export const a = 5; if (typeof module !== 'undefined') module.exports = {}`,
+        },
+        entryPoints: ["/assign.js", "/callable.ts", "/types.ts", "/member.ts", "/read.js", "/lazy.ts", "/checked.ts"],
+        runtimeFiles: {
+          "/test.cjs": /* js */ `
+            const load = name => require('./out/' + name + '.js')
+            console.log(load('assign'), load('callable')(), load('callable').default(), load('types'))
+            console.log(load('read').loaded, load('lazy'), load('checked').a, load('member').a, load('member').b)
+          `,
+        },
+        format: "cjs",
+        target,
+        minifyIdentifiers,
+        bundleWarnings: {
+          "/assign.js": [
+            'The CommonJS "module" variable does not exist in an ECMAScript module and may not work as expected',
+          ],
+        },
+        run: { file: "/test.cjs", runtime: target, stdout: "1 2 2 3\nboolean 4 5 6 7" },
+      });
+    }
+    itBundled(`default/ModuleInESMEntryPointIsNotShared${suffix}`, {
+      files: {
+        "/a.ts": `import './b'; import './dep/a'; import c from './c.js'; export const a = [c, typeof module.loaded]`,
+        "/b.ts": `export {}; try { module.exports = 'b' } catch {}`,
+        "/dep/a.ts": `export {}; try { module.exports = 'dep' } catch {}`,
+        "/c.js": `module.exports = 'c'`,
+      },
+      entryPoints: ["/a.ts", "/b.ts", "/c.js"],
+      runtimeFiles: { "/test.cjs": `console.log(JSON.stringify([require('./out/a.js'), require('./out/b.js')]))` },
+      format: "cjs",
+      minifyIdentifiers,
+      onAfterBundle(api) {
+        // Node.js looks for export names without regard to scopes.
+        api.expectFile("/out/a.js").not.toContain(`module.exports = "c"`);
+        api.expectFile("/out/c.js").not.toContain(`module.exports = "c"`);
+      },
+      run: { file: "/test.cjs", stdout: `[{"a":["c","boolean"]},"b"]` },
+    });
+  }
+  itBundled("default/NoModuleInESMEntryPointOfIIFE", {
+    files: { "/entry.ts": `export {}; try { module.exports = 1 } catch (e) { console.log(e.name) }` },
+    format: "iife",
+    outfile: "/out.cjs",
+    run: { stdout: "ReferenceError" },
+  });
   itBundled("default/WarnCommonJSExportsInESMBundle", {
     // GENERATED
     files: {

@@ -875,6 +875,15 @@ impl<'a> NumberRenamer<'a> {
         }
     }
 
+    /// `name` stays reserved. After `pin_top_level_symbol`, a nested scope could take it.
+    pub fn give_reserved_name(&mut self, symbols: &symbol::Map, ref_: Ref, name: &'static [u8]) {
+        debug_assert!(self.ids.contains_key(name));
+        let ref_ = symbols.follow(ref_);
+        if let Some(row) = self.row(ref_.source_index()) {
+            store_name(&mut self.names[row], ref_.inner_index(), NameStr::new(name));
+        }
+    }
+
     pub fn add_top_level_declared_symbols(
         &mut self,
         symbols: &symbol::Map,

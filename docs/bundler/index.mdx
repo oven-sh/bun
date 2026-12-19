@@ -458,6 +458,8 @@ If you set `target` to `"node"`, the bundle ends with a line that lists its expo
 0 && (module.exports = { add: null, version: null });
 ```
 
+If an entrypoint has an ES module `export` and also assigns `module.exports`, the assignment replaces the exports of the bundle. In an imported file with such an `export`, the assignment throws a `ReferenceError`. In both files, `typeof module` is `"undefined"`.
+
 #### format: "iife" - IIFE
 
 To build an IIFE bundle, set `format` to `"iife"`. Bun wraps the bundle in an immediately invoked function expression and does not support exposing its exports under a global name.

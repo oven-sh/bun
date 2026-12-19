@@ -7,6 +7,7 @@ use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
+use crate::parser::options::Format;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn declare_exports_and_module(&mut self) {
@@ -159,11 +160,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
-        // CommonJS that is written in TypeScript has "export" too, if only for its types.
-        if !TYPESCRIPT
-            && self.options.bundle
+        if self.options.bundle
             && let ExprData::EIdentifier(id) = operand.data
             && (id.ref_.eql(self.exports_ref) || id.ref_.eql(self.module_ref))
+            // CommonJS that is written in TypeScript has "export" too, if only for its types.
+            && (!TYPESCRIPT
+                // The check must not find the `module` that the linker gives an entry point.
+                || (id.ref_.eql(self.module_ref) && self.options.output_format == Format::Cjs))
             && self.why_es_module().is_some()
         {
             self.ignore_usage(id.ref_);

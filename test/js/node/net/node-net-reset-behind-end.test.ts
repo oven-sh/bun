@@ -151,7 +151,9 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
       },
     });
     p.peer.resetAndDestroy();
-    await until(p.hasLostConnection);
+    // With nothing left to read or write, a socket on Windows only hears of the reset from its next write.
+    if (isWindows) await once(p.peer, "close");
+    else await until(p.hasLostConnection);
     // An error would come within the next ticks.
     for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
     expect({ events: p.events, destroyed: p.client.destroyed }).toEqual({

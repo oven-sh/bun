@@ -106,6 +106,8 @@ describe("a kept slice from the end of a file that was shorter than it gets what
   const reads: Record<string, (tail: Blob, target: string) => Promise<string>> = {
     "text()": tail => tail.text(),
     "stream()": tail => Bun.readableStreamToText(tail.stream()),
+    "Response.body": tail => Bun.readableStreamToText(new Response(tail).body!),
+    "another Response of the body": tail => new Response(new Response(tail).body).text(),
     "Bun.write()": async (tail, target) => {
       await Bun.write(target, tail);
       return readFileSync(target, "utf8");
@@ -120,16 +122,21 @@ describe("a kept slice from the end of a file that was shorter than it gets what
     ["empty", ""],
     ["9 bytes long", "starting\n"],
   ])("a file that was %s", (_, start) => {
-    it.each(Object.entries(reads))("%s", async (_, read) => {
-      using dir = tempDir("bun-file-tail", { log: start });
-      const path = join(String(dir), "log");
-      const tail = Bun.file(path).slice(-20);
-      let log = start;
-      for (const line of ["line 1 of the log\n", "line 2 of the log\n", "line 3 of the log\n"]) {
-        appendFileSync(path, line);
-        log += line;
-        expect(await read(tail, path + ".copy")).toBe(log);
-      }
+    describe.each(["nothing", "exists()", "lastModified"])("%s asked before", asked => {
+      it.each(Object.entries(reads))("%s", async (_, read) => {
+        using dir = tempDir("bun-file-tail", { log: start });
+        const path = join(String(dir), "log");
+        const file = Bun.file(path);
+        if (asked === "exists()") expect(await file.exists()).toBe(true);
+        if (asked === "lastModified") expect(file.lastModified).toBeGreaterThan(0);
+        const tail = file.slice(-20);
+        let log = start;
+        for (const line of ["line 1 of the log\n", "line 2 of the log\n", "line 3 of the log\n"]) {
+          appendFileSync(path, line);
+          log += line;
+          expect(await read(tail, path + ".copy")).toBe(log);
+        }
+      });
     });
   });
 });

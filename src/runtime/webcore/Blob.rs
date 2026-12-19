@@ -1326,6 +1326,11 @@ impl BlobExt for Blob {
             }
         }
 
+        // More from the end than there is: that's the whole file, which can grow.
+        if relative_start == 0 && !end.is_number() && known_size == MAX_SIZE {
+            relative_end = i64::try_from(known_size).unwrap_or(i64::MAX);
+        }
+
         let mut blob_content_type = BlobContentType::default();
         if content_type.is_string() {
             let content_type_view = content_type.to_js_string_view(global_this)?;

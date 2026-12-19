@@ -203,10 +203,19 @@ enum Shape {
     GroupIndentFill,
 }
 
+/// What the items of a group in parentheses are, which says what comes after the last one.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ParenItems {
+    /// `($a + $b,)`: the one item of a list, which keeps its comma.
+    OneOfList,
+    /// `isSCSSMapItemNode`: they get a comma if each is on a line of its own.
+    OfScssMap,
+    Other,
+}
+
 /// How a group in parentheses is laid out.
 struct ParenLayout {
-    is_scss_map_item: bool,
-    is_list_of_one: bool,
+    items: ParenItems,
     /// Each item is on a line of its own.
     should_break: bool,
     should_dedent: bool,
@@ -1248,8 +1257,11 @@ impl<'a> Printer<'a, '_> {
         let should_dedent = is_configuration || is_key;
 
         ParenLayout {
-            is_scss_map_item,
-            is_list_of_one,
+            items: match (is_list_of_one, is_scss_map_item) {
+                (true, _) => ParenItems::OneOfList,
+                (false, true) => ParenItems::OfScssMap,
+                (false, false) => ParenItems::Other,
+            },
             should_break,
             should_dedent,
         }
@@ -1352,8 +1364,7 @@ impl<'a> Printer<'a, '_> {
                     .is_some_and(|value| value.eq_ignore_ascii_case(b"var"))
         });
         let ParenLayout {
-            is_scss_map_item,
-            is_list_of_one,
+            items,
             should_break,
             should_dedent,
         } = self.paren_layout(statement, node, self.index_in_comma_group);
@@ -1412,9 +1423,12 @@ impl<'a> Printer<'a, '_> {
             } else {
                 let is_only_comments = is_comment(child)
                     || (child.kind() == ValueKind::CommaGroup && child.groups().all(is_comment));
-                if is_list_of_one || (is_var && self.has_comma_before_closing_parenthesis(node)) {
+                if items == ParenItems::OneOfList
+                    || (is_var && self.has_comma_before_closing_parenthesis(node))
+                {
                     self.sink.token(",");
-                } else if !is_only_comments && self.trailing_comma && is_scss_map_item {
+                } else if !is_only_comments && self.trailing_comma && items == ParenItems::OfScssMap
+                {
                     self.sink.if_break(",");
                 }
             }

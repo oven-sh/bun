@@ -647,6 +647,47 @@ static String computeErrorInfoWithoutPrepareStackTrace(
     RELEASE_AND_RETURN(scope, Bun::formatStackTrace(vm, globalObject, lexicalGlobalObject, name, message, line, column, sourceURL, stackTrace, errorInstance, BunPositionSpace::Original));
 }
 
+// Whether a source map can apply to the frame.
+static bool prepareToRemap(Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, JSCStackFrame& visibleFrame, const String& sourceURL, ZigStackFrame& frame)
+{
+    const JSC::StackFrame& stackFrame = visibleFrame.stackFrame();
+    frame.position.line_zero_based = -1;
+    frame.position.column_zero_based = -1;
+    frame.position.byte_position = -1;
+
+    // When you use node:vm, the global object can be different on a
+    // per-frame basis. We should sourcemap the frames which are in Bun's
+    // global object, and not sourcemap the frames which are in a different
+    // global object.
+    JSGlobalObject* globalObjectForFrame = lexicalGlobalObject;
+
+    if (Zig::hasSourcePosition(stackFrame)) {
+        auto* callee = stackFrame.callee();
+        // https://github.com/oven-sh/bun/issues/17698
+        if (callee) {
+            if (auto* object = callee->getObject()) {
+                globalObjectForFrame = object->globalObject();
+            }
+        }
+    }
+
+    // A position recorded at build time is already the one in the original source.
+    bool isOriginalPosition = Zig::hasOriginalSourcePosition(stackFrame);
+
+    if (globalObjectForFrame == globalObject && !isOriginalPosition) {
+        if (JSCStackFrame::SourcePositions* sourcePositions = visibleFrame.getSourcePositions()) {
+            frame.position.line_zero_based = sourcePositions->line.zeroBasedInt();
+            frame.position.column_zero_based = sourcePositions->column.zeroBasedInt();
+        }
+
+        if (!sourceURL.isEmpty() && !isNodeVMModuleCode(stackFrame.codeBlock())) {
+            frame.source_url = Bun::toStringRef(sourceURL);
+            return true;
+        }
+    }
+    return false;
+}
+
 static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, Vector<StackFrame>& stackFrames, OrdinalNumber& line, OrdinalNumber& column, String& sourceURL, JSObject* errorObject, JSObject* prepareStackTrace)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -671,46 +712,9 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
     bool anyRemap = false;
 
     for (int i = 0; i < n; i++) {
-        ZigStackFrame& frame = remappedFrames[i];
-        JSCStackFrame& visibleFrame = stackTrace.at(i);
-        const JSC::StackFrame& stackFrame = visibleFrame.stackFrame();
-        sourceURLs[i] = Zig::sourceURL(vm, stackFrame);
-        didRemap[i] = false;
-        frame.position.line_zero_based = -1;
-        frame.position.column_zero_based = -1;
-        frame.position.byte_position = -1;
-
-        // When you use node:vm, the global object can be different on a
-        // per-frame basis. We should sourcemap the frames which are in Bun's
-        // global object, and not sourcemap the frames which are in a different
-        // global object.
-        JSGlobalObject* globalObjectForFrame = lexicalGlobalObject;
-
-        if (Zig::hasSourcePosition(stackFrame)) {
-            auto* callee = stackFrame.callee();
-            // https://github.com/oven-sh/bun/issues/17698
-            if (callee) {
-                if (auto* object = callee->getObject()) {
-                    globalObjectForFrame = object->globalObject();
-                }
-            }
-        }
-
-        // A position recorded at build time is already the one in the original source.
-        bool isOriginalPosition = Zig::hasOriginalSourcePosition(stackFrame);
-
-        if (globalObjectForFrame == globalObject && !isOriginalPosition) {
-            if (JSCStackFrame::SourcePositions* sourcePositions = visibleFrame.getSourcePositions()) {
-                frame.position.line_zero_based = sourcePositions->line.zeroBasedInt();
-                frame.position.column_zero_based = sourcePositions->column.zeroBasedInt();
-            }
-
-            if (!sourceURLs[i].isEmpty() && !isNodeVMModuleCode(stackFrame.codeBlock())) {
-                frame.source_url = Bun::toStringRef(sourceURLs[i]);
-                didRemap[i] = true;
-                anyRemap = true;
-            }
-        }
+        sourceURLs[i] = Zig::sourceURL(vm, stackTrace.at(i).stackFrame());
+        didRemap[i] = prepareToRemap(globalObject, lexicalGlobalObject, stackTrace.at(i), sourceURLs[i], remappedFrames[i]);
+        anyRemap |= didRemap[i];
     }
 
     if (anyRemap) {
@@ -1266,6 +1270,47 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     }
 
     return JSC::JSValue::encode(JSC::jsUndefined());
+}
+
+bool isPathInsideNodeModules(const String& path)
+{
+    return path.contains("/node_modules/"_s) || path.contains("\\node_modules\\"_s) || path.contains("/node_modules\\"_s) || path.contains("\\node_modules/"_s);
+}
+
+// IsInsideNodeModules in https://github.com/nodejs/node/blob/v26.12.1/src/node_util.cc
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsInsideNodeModules, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSValue limit = callFrame->argument(0);
+    // Nothing below allocates a cell, so the frames need no root.
+    Vector<StackFrame> frames;
+    JSCStackTrace::getFramesForCaller(vm, callFrame, globalObject, jsUndefined(), frames, limit.isUInt32() ? limit.asUInt32() : DEFAULT_ERROR_STACK_TRACE_LIMIT);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    auto isInternal = [](const String& path) { return path.startsWith("node:"_s) || path.startsWith("internal:"_s) || path == "native"_s; };
+    JSCStackTrace stackTrace = JSCStackTrace::fromExisting(vm, frames);
+    for (size_t i = 0; i < stackTrace.size(); i++) {
+        JSCStackFrame& frame = stackTrace.at(i);
+        if (frame.isNative() || (JSC::Options::useV8StackTraces() && !Zig::evalOrigin(frame.stackFrame()).isNull()))
+            continue;
+        String path = Zig::sourceURL(vm, frame.stackFrame());
+        // The source map of a bundle tells which of its code came from a package.
+        if (ZigStackFrame remapped; !isInternal(path) && prepareToRemap(globalObject, lexicalGlobalObject, frame, path, remapped)) {
+            Bun__remapStackFramePositions(globalObject->bunVM(), &remapped, 1, BunPositionSpace::Loaded);
+            if (String source = remapped.source_url.toWTFString(); !source.isEmpty() && source != path) {
+                // The source map of an executable has relative names.
+                if (source.startsWith("node_modules/"_s) || source.startsWith("node_modules\\"_s))
+                    return JSValue::encode(jsBoolean(true));
+                path = source;
+            }
+        }
+        if (!path.isEmpty() && !isInternal(path))
+            return JSValue::encode(jsBoolean(isPathInsideNodeModules(path)));
+    }
+    return JSValue::encode(jsBoolean(false));
 }
 
 } // namespace Bun

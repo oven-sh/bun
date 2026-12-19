@@ -53,7 +53,11 @@ function TCP() {
 }
 TCP.prototype = Object.getPrototypeOf($bindgen("node_net_binding.bind.ts", "newDetachedSocket")(false));
 
-const { isInsideNodeModules } = require("internal/shared");
+const isInsideNodeModules: (frameLimit?: number) => boolean = $newCppFunction(
+  "FormatStackTraceForJS.cpp",
+  "jsFunctionIsInsideNodeModules",
+  0,
+);
 
 function safeGetenv(name: string) {
   return process.env[name];

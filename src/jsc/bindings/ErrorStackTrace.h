@@ -108,6 +108,12 @@ public:
     SourcePositions* getSourcePositions();
 
     bool isWasmFrame() const { return m_isWasmFrame; }
+    bool isNative() const
+    {
+        if (m_isAOTCompiled)
+            return (!m_stackFrame->representsHostFunction() && m_stackFrame->isBuiltinFunction()) || !m_stackFrame->hasLineAndColumnInfo();
+        return !m_executable;
+    }
     bool isEval()
     {
         if (m_isAOTCompiled)
@@ -233,6 +239,8 @@ inline bool hasOriginalSourcePosition(const JSC::StackFrame& frame)
 JSC::FunctionExecutable* suspendedFunctionWithoutCode(const JSC::StackFrame&);
 inline bool hasSourcePosition(const JSC::StackFrame& frame) { return frame.hasLineAndColumnInfo() || suspendedFunctionWithoutCode(frame); }
 JSC::LineColumn lineAndColumn(const JSC::StackFrame&);
+// Null unless the frame is of evaluated code that has no `//# sourceURL`.
+String evalOrigin(const JSC::StackFrame&);
 
 String sourceURL(const JSC::SourceOrigin& origin);
 String sourceURL(JSC::SourceProvider* sourceProvider);

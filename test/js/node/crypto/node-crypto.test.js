@@ -2545,3 +2545,16 @@ it("getHashes() returns a new array each time", () => {
   expect(names).toContain("sha256");
   expect(crypto.getHashes()).toEqual(names);
 });
+
+describe.each([
+  ["Hash", () => crypto.createHash("sha256")],
+  ["Hmac", () => crypto.createHmac("sha256", "key")],
+])("%s#update takes the low byte of each character", (_, create) => {
+  it.each(["latin1", "binary", "ascii"])("%s", encoding => {
+    const everyByte = String.fromCharCode(...Array(256).keys());
+    for (const text of ["", "abc", everyByte, everyByte.slice(100, 200), "a\u0161\ud83d"]) {
+      const bytes = Uint8Array.from(text.split(""), character => character.charCodeAt(0));
+      expect(create().update(text, encoding).digest("hex")).toBe(create().update(bytes).digest("hex"));
+    }
+  });
+});

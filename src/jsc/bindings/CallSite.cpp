@@ -59,8 +59,8 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     const JSC::StackFrame& frame = stackFrame.stackFrame();
     bool isCompiled = frame.isCompiledFrame();
     bool isCompiledHostFunction = isCompiled && frame.representsHostFunction();
-    bool isCompiledHiddenBuiltin = isCompiled && !isCompiledHostFunction && frame.isBuiltinFunction();
 #if ENABLE(AOT)
+    bool isCompiledHiddenBuiltin = isCompiled && !isCompiledHostFunction && frame.isBuiltinFunction();
     if (isCompiled && !isStrictFrame && !isCompiledHiddenBuiltin && !isCompiledHostFunction) {
         isStrictFrame = JSC::AOT::FunctionDescription(frame.compiledFrame().function).isStrict();
     }
@@ -130,7 +130,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     if (stackFrame.isConstructor()) {
         m_flags |= static_cast<unsigned int>(Flags::IsConstructor);
     }
-    if (isCompiled ? isCompiledHiddenBuiltin || !frame.hasLineAndColumnInfo() : !executable && !m_promiseIndex) {
+    if (stackFrame.isNative() && !m_promiseIndex) {
         m_flags |= static_cast<unsigned int>(Flags::IsNative);
     }
     if (stackFrame.isAsync()) {

@@ -1779,6 +1779,13 @@ describe.concurrent("bun fmt", () => {
         'const f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<{ active: boolean }>`\n  color: red;\n`;\nconst f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<Active | Inactive>`\n  color: red;\n`;\nfoo(styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n  name: "aaaaaaa",\n})<{ active: boolean }>`\n  color: red;\n`);\nconst f = (x) => styled.div.withConfig({\n  shouldForwardProp: (p) => p !== "active",\n})<{ active: boolean }>`\n  color: red;\n`;\n',
       ],
       [
+        "a type argument that is wider than the line and cannot break",
+        "p.ts",
+        'const f = (x) => styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOn>`color: red;`;\nconst f = (x) => styled.button<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">`color: red;`;\nconst f = (x) => styled.button<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>`color: red;`;\nfoo(styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOnAndOn>`color: red;`);\n',
+        'const f = (\n  x,\n) => styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>`\n  color: red;\n`;\nfoo(\n  styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n    color: red;\n  `,\n);\n',
+        'const f = (\n  x,\n) => styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>`\n  color: red;\n`;\nfoo(\n  styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n    color: red;\n  `,\n);\n',
+      ],
+      [
         "a `${}` that breaks in a media query",
         "d.tsx",
         "const Text = styled.div`\n  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${\n    SECOND_BREAKPOINT - 1\n  }px) {\n    max-width: 380px;\n  }\n`;\n",
@@ -1887,6 +1894,26 @@ describe.concurrent("bun fmt", () => {
         "const f = (x) =>\n  styled.button<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    cccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
       ],
     ])("type arguments of a tag that don't fit on a line: %j", async (text, first, then) => {
+      expect(first).not.toBe(then);
+      const files = { ...oxfmt(), "a.ts": text, "b.ts": first, "c.ts": then };
+      const result = await format(files, [], { reads: ["a.ts", "b.ts", "c.ts"] });
+      expect(result.files).toEqual({ "a.ts": then, "b.ts": then, "c.ts": then });
+    });
+
+    // The same where the only line break between the tag and the backtick is in type arguments that are printed on one
+    // line: a comment behind them is no reason to move the template, since that line break isn't printed again.
+    test.each([
+      [
+        "const f = (x) => css<\n  A\n> /* c */ `\n  color: red;\n`;\n",
+        "const f = (x) =>\n  css<A> /* c */ `\n    color: red;\n  `;\n",
+        "const f = (x) => css<A> /* c */ `\n  color: red;\n`;\n",
+      ],
+      [
+        "foo(css<\n  A\n> /* c */ `color: red;`);\n",
+        "foo(\n  css<A> /* c */ `\n    color: red;\n  `,\n);\n",
+        "foo(css<A> /* c */ `\n  color: red;\n`);\n",
+      ],
+    ])("a line break in the type arguments of a tag with a comment behind them: %j", async (text, first, then) => {
       expect(first).not.toBe(then);
       const files = { ...oxfmt(), "a.ts": text, "b.ts": first, "c.ts": then };
       const result = await format(files, [], { reads: ["a.ts", "b.ts", "c.ts"] });

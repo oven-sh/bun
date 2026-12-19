@@ -714,7 +714,7 @@ impl<'a> AssignmentLike<'a> {
 }
 
 /// Something to format, paired with a span it doesn't know itself.
-pub(crate) struct WithSpan<T>(pub(crate) T, pub(crate) Span);
+struct WithSpan<T>(T, Span);
 
 impl<'a, T: Format<'a>> Format<'a> for WithSpan<T> {
     fn fmt(&self, f: &mut Formatter<'a>) {

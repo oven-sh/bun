@@ -7,7 +7,6 @@ use super::type_parameters::type_arguments;
 use crate::css::embed;
 use crate::cursor::with_node_marks_at;
 use crate::ir::width::string_width_as;
-use crate::js::utils::assignment_like::WithSpan;
 use crate::js::utils::call_expression::is_test_each_pattern;
 use crate::js::utils::tailwindcss::{
     InTailwindContext, context_of_function, has_white_space, sorted_template_text,
@@ -88,11 +87,11 @@ pub(crate) fn write_embedded_template_expression<'a>(
 /// break there for a comment and for type arguments that break. After any other line break, like the one in
 /// ``css⏎`a` ``, it keeps the template the next time, so only those count here.
 ///
-/// Type arguments that don't fit on a line break wherever they are, so oxfmt moves the template the second time it
-/// formats them, and what is printed here is that, the first time. Where they start on their line is known only of a
-/// tag that can't break, `css` or `styled.div`: it is measured with them. Behind any other tag, the arguments of a call
-/// for one, the printer decides, so type arguments that fit on a line of their own aren't known to break before they
-/// are printed: they take two runs here too.
+/// Type arguments that take more than one line on a line of their own do so wherever they are, so oxfmt moves the
+/// template the second time it formats them, and what is printed here is that, the first time. Where they start on
+/// their line is known only of a tag that can't break, `css` or `styled.div`: it is printed with them. Behind any
+/// other tag, the arguments of a call for one, the printer decides, so type arguments that fit on a line of their own
+/// aren't known to break before they are printed: they take two runs here too.
 pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
     if !f.options().flavor.is_oxfmt()
         || !matches!(
@@ -118,26 +117,25 @@ pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatte
     } {
         return false;
     }
+    let type_arguments_span = call.type_args().angle_brackets_span();
+    // The line break that is printed again with a comment is one behind the type arguments, not one in them.
+    let before_template = type_arguments_span.unwrap_or_else(|| tag.span());
     if !(f.comments().of_node(quasi.as_ast_nodes()).leading).is_empty()
-        && (f.source_text()).contains_newline(tag.span().between(quasi.span()))
+        && (f.source_text()).contains_newline(before_template.between(quasi.span()))
     {
         return true;
     }
-    let Some(span) = call.type_args().angle_brackets_span() else {
+    if type_arguments_span.is_none() {
         return false;
-    };
-    let type_arguments = type_arguments(call.type_args(), Node::Expr(e));
+    }
     // `a` and `a.b`: see `should_inline` in member_expression.rs.
     let tag_on_their_line = match tag.kind() {
         ExprKind::Ident(_) => Some(tag),
         ExprKind::Dot { obj, .. } if matches!(obj.kind(), ExprKind::Ident(_)) => Some(tag),
         _ => None,
     };
-    f.speculate_will_break(&WithSpan(type_arguments, span))
-        || f.speculate_flat_width_of_last_line(&format_args!(
-            tag_on_their_line,
-            type_arguments, "`"
-        )) > f.options().line_width.value()
+    let type_arguments = type_arguments(call.type_args(), Node::Expr(e));
+    f.speculate_breaks_on_its_own_line(&format_args!(tag_on_their_line, type_arguments, "`"))
 }
 
 /// `` tag`a${b}c` ``. Prettier's `printTaggedTemplateExpression`.

@@ -95,17 +95,13 @@ impl<'a> Formatter<'a> {
         will_break
     }
 
-    /// Formats `content` only to see how many columns its last line takes if nothing in it breaks that doesn't have
-    /// to. The comments in it aren't marked as printed.
-    pub(crate) fn speculate_flat_width_of_last_line(&mut self, content: &impl Format<'a>) -> u32 {
+    /// Formats and prints `content` only to see whether it takes more than one line where it has a whole line to itself.
+    /// If it does, it does anywhere. The comments in it aren't marked as printed.
+    pub(crate) fn speculate_breaks_on_its_own_line(&mut self, content: &impl Format<'a>) -> bool {
         let snapshot = self.comments().snapshot();
-        let text = self.print_to_text(&format_with(|f| f.write_without_soft_lines(content)));
+        let text = self.print_to_text(content);
         self.comments_mut().restore(snapshot);
-        let line = match bun_core::strings::last_index_of_char(&text, b'\n') {
-            Some(at) => &text[at + 1..],
-            None => &text[..],
-        };
-        crate::ir::width::string_width_as(line, self.options().flavor)
+        bun_core::strings::contains_char(&text, b'\n')
     }
 }
 

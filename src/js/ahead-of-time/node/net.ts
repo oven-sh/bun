@@ -530,6 +530,7 @@ interface UVErrnos {
   UV_EISCONN: number;
   UV_ENOBUFS: number;
   UV_ENOMEM: number;
+  UV_ENOTCONN: number;
   UV_EPIPE: number;
   UV_ETIMEDOUT: number;
 }

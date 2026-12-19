@@ -55,6 +55,29 @@ test.concurrent.skipIf(!hasTier).each(Object.entries(MODES))(
   900_000,
 );
 
+test.concurrent.skipIf(!hasTier).each(Object.entries(MODES))(
+  "a fatal error restores the terminal, %s",
+  async (_, flags) => {
+    using directory = scratch();
+    const [source, exe] = ["main.mjs", "exe"].map(directory.file);
+    await Bun.write(
+      source,
+      `process.stdin.setRawMode(true);
+    const rows = [];
+    while (rows.length < 1e6) rows.push(new Array(1000).fill(rows.length + 0.5));
+    console.log(rows[process.argv.length][0]);`,
+    );
+    expect(
+      await run([process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, ...flags], {}, 600),
+    ).toMatchObject({ code: 0 });
+    await using terminal = new Bun.Terminal({ data() {} });
+    const { localFlags } = terminal;
+    await using proc = Bun.spawn([exe], { terminal });
+    expect([await proc.exited, terminal.localFlags]).toEqual([70, localFlags]);
+  },
+  900_000,
+);
+
 const cases = PLACES.flatMap((place, k) => [
   ...OWNERS.map((owner, n) => programOf(owner, [], CALLERS[(n + k) % CALLERS.length], place)),
   ...DETOURS.map((detour, n) => programOf(OWNERS[(n + k) % 6], [detour], CALLERS[n % CALLERS.length], place)),

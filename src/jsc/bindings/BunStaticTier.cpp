@@ -204,6 +204,7 @@ template struct CounterOfAssertNoGC<&JSC::AssertNoGC::s_scopeReentryCount>;
 
 [[noreturn]] RARE void die(const char* message)
 {
+    Natives::Processes::finish();
     fprintf(stderr, "fatal: %s\n", message);
 #if ASAN_ENABLED
     if (STRESSING)

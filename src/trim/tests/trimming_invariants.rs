@@ -613,11 +613,9 @@ fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
     let only_when_named = bun_trim::features_retained_by_name();
     match cause {
         LoadsModuleByName => FeatureSet::from_features(&[Feature::DataFileLoaders]),
-        LoadsCodeWithoutJSAccess => FeatureSet::from_features(&[
-            Feature::NativeAddons,
-            Feature::RegExp,
-            Feature::RegExpFromString,
-        ]),
+        LoadsCodeWithoutJSAccess => {
+            FeatureSet::from_features(&[Feature::NativeAddons, Feature::RegExp])
+        }
         LoadsCodeByName => {
             let mut features = features_opened_by(EvaluatesText);
             features.union_with(&FeatureSet::from_features(&[

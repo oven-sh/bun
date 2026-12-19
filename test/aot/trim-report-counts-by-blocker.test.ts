@@ -28,7 +28,7 @@ async function report(name: string, text: string) {
 
 const fromOutside = `process.argv[2]`;
 const helloWorld = `console.log("hi");`;
-const everyBlocker = "dynamic-import eval native-code runtime-code";
+const everyBlocker = "dynamic-import eval native-code runtime-code shared-library";
 
 // What code that nobody sees at build time can use of the language without naming it. A new feature there is kept for all such code.
 const named = model.trimFeatures.filter(({ name }) => ["intl", "temporal", "webassembly", "inspector"].includes(name));
@@ -98,8 +98,29 @@ describe.concurrent("one reason to keep more", () => {
       languageAnd(105),
       "dynamic-import runtime-code",
     ],
-    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, allBut(57), everyBlocker],
+    [
+      "Bun.plugin",
+      "main.mjs",
+      `Bun.plugin({ name: "made up", setup() {} });`,
+      allBut(57),
+      "dynamic-import eval runtime-code shared-library",
+    ],
     ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, languageAnd(101), "native-code"],
+  ]);
+});
+
+// What dlopen, linkSymbols and CFunction of bun:ffi load is handed no napi_env and no napi_value. Of the language it keeps regular expressions alone, which end
+// the process where native code comes to them removed, and no locale. The other features are what the code of the loader in bun:ffi calls.
+// cc takes napi_env and napi_value, and keeps what a native addon keeps.
+describe.concurrent("a library that bun:ffi loads keeps less than a native addon", () => {
+  const loaded = (call: string) =>
+    `import { CFunction, cc, dlopen, linkSymbols, suffix } from "bun:ffi";\nconsole.log(${call});`;
+  eachRow([
+    ["an import that loads nothing", "main.mjs", loaded(`suffix`), 24, ""],
+    ["dlopen", "main.mjs", loaded(`dlopen("made-up", {})`), 29, "shared-library"],
+    ["linkSymbols", "main.mjs", loaded(`linkSymbols({})`), 29, "shared-library"],
+    ["CFunction", "main.mjs", loaded(`CFunction({ ptr: 0 })`), 29, "shared-library"],
+    ["cc", "main.mjs", loaded(`cc({ source: "made-up.c", symbols: {} })`), languageAnd(102), "native-code"],
   ]);
 });
 
@@ -159,7 +180,7 @@ describe.concurrent("an alias of the global object that a closure captures", () 
       "main.mjs",
       outer("key => typeof g[key]") + `console.log(outer()(${fromOutside}));`,
       languageAnd(122),
-      "dynamic-import eval native-code",
+      "dynamic-import eval native-code shared-library",
     ],
   ]);
 });
@@ -186,7 +207,7 @@ describe.concurrent("a key that may be a string keeps what the object leads to",
       "main.mjs",
       `function mark() {\n  const key = Symbol("made up");\n  return globalThis[key];\n}\nconsole.log(mark());`,
       languageAnd(120),
-      "dynamic-import eval native-code",
+      "dynamic-import eval native-code shared-library",
     ],
   ]);
 });

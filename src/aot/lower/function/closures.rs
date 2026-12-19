@@ -54,8 +54,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         arguments: EntryArguments<'_>,
     ) -> ValueId {
         let key = self.file.function_key(function);
-        super::header::complete_header(self.file, function);
-        let header = self.file.function_header(function);
+        let header = super::header::header_for_call(self.file, function);
         let flags = header.flags;
         let this_type = header.this_type;
         let parameters: SmallVec<[DeclaredType; 4]> = SmallVec::from_slice(&header.parameters);

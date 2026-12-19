@@ -55,6 +55,10 @@ foo(
   `,
 );
 
+const chainOfIndentedText = (a) => (b) => `
+  text
+  `;
+
 -------------------
 { printWidth: 100 }
 -------------------
@@ -111,5 +115,9 @@ foo(
     color: red;
   `,
 );
+
+const chainOfIndentedText = (a) => (b) => `
+  text
+  `;
 
 ===================== End =====================

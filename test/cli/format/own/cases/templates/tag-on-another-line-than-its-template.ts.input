@@ -45,3 +45,7 @@ const chainOnOneLine = (a) => (b) => css``;
 foo((a) => (b) => css`
   color: red;
 `);
+
+const chainOfIndentedText = (a) => (b) => `
+  text
+  `;

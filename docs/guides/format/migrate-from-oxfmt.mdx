@@ -55,7 +55,7 @@ All matched files use the correct format.
 Finished in 4ms on 3 files using 64 threads.
 ```
 
-If you're on a version of oxfmt before 0.72, a few files change once, like when you upgrade oxfmt.
+If you're on another version of oxfmt than 0.72, a few files change once, like when you change the version of oxfmt.
 
 ---
 
@@ -111,7 +111,7 @@ If `bun fmt` and oxfmt 0.72 print different code, that's a bug. [Open an issue](
 - **An invalid TOML file is left alone**, with a warning. oxfmt rewrites the parts it can read.
 - **A file that isn't valid UTF-8 is still formatted**, and the invalid bytes are kept. oxfmt exits with code `2`.
 - **A function's only parameter doesn't move on the second run.** When an object type in the return type doesn't fit on the line, oxfmt gives the parameter its own line, then joins `m(a: string): {` again the next time it runs. Bun prints the joined form the first time.
-- **Where oxfmt's output changes what a file means, Bun's differs.** That's rare. In TOML oxfmt joins the lines of an inline table with a comment, which comments out the rest of the table. Bun keeps one entry per line. In Markdown oxfmt joins a line that holds only a zero-width space with the line after it, which makes one paragraph of two, or a heading of a paragraph and the `---` below it. Bun keeps the line break. In Svelte oxfmt drops the comment in `{#if a /* b */}`, the space in `<hr />some <b>words</b>`, and an empty `{:catch}`, and it empties the `<script>` after a comment that mentions `<style>`. Bun keeps them.
+- **Where oxfmt's output changes what a file means, Bun's differs.** That's rare. In TOML oxfmt joins the lines of an inline table with a comment, which comments out the rest of the table. Bun keeps one entry per line. oxfmt prints no line break after a line that holds only a zero-width space. In Markdown that makes one paragraph of two, or a heading of a paragraph and the `---` below it, and in YAML it joins two documents. Bun keeps the line break. In Svelte oxfmt drops the comment in `{#if a /* b */}`, the space in `<hr />some <b>words</b>`, and an empty `{:catch}`, and it empties the `<script>` after a comment that mentions `<style>`. Bun keeps them.
 
 ---
 

@@ -1730,11 +1730,9 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ stderr: "", files: { "a.ts": printed.join("") }, exitCode: 0 });
   });
 
-  // Prettier 3.9.9 drops the parentheses around `a` and adds none. The line break in the comment then ends the `return` or
-  // the `yield`, and after `throw` it's a syntax error.
   // https://github.com/oven-sh/bun/issues/51263
   describe("with an oxfmt config, what oxfmt 0.72.0 prints", () => {
-    const oxfmt = { ".oxfmtrc.json": `{ "printWidth": 80 }\n` };
+    const oxfmt = (options = {}) => ({ ".oxfmtrc.json": JSON.stringify({ printWidth: 80, ...options }) });
 
     // Each row is what it's about, a file, its text, what oxfmt 0.72.0 prints for it and what Prettier 3.9.9 prints.
     test.each([
@@ -1758,6 +1756,13 @@ describe.concurrent("bun fmt", () => {
         "foo(styled(x)<{\n  d: number;\n}>`color: red;`);\nconst chain = (a) => (b) => css`\n  color: red;\n`;\nconst commented = (x) => css // c\n`color: red;`;\n",
         "foo(\n  styled(x)<{\n    d: number;\n  }>`\n    color: red;\n  `,\n);\nconst chain = (a) => (b) =>\n  css`\n    color: red;\n  `;\nconst commented = (x) =>\n  css // c\n  `\n    color: red;\n  `;\n",
         "foo(styled(x)<{\n  d: number;\n}>`\n  color: red;\n`);\nconst chain = (a) => (b) => css`\n  color: red;\n`;\nconst commented = (\n  x,\n) => css // c\n`\n  color: red;\n`;\n",
+      ],
+      [
+        "a comment after the tag of each language, and after a tag that is one of several arguments",
+        "i.ts",
+        "const b = (x) => gql // c\n`\n  query { a(b: ${x}) }\n`;\nconst c = (x) => md // c\n`\n  # a ${x}\n`;\nconst d = (x) => html // c\n`<div>${x}</div>`;\nconst g = (x) => graphql<{\n  a: 1;\n}>`\n  query { a }\n`;\nfoo(css // c\n`color: red;`);\nbar(1, css // c\n`color: red;`);\nbar(css // c\n`color: red;`, 1);\n",
+        "const b = (x) =>\n  gql // c\n  `\n  query { a(b: ${x}) }\n`;\nconst c = (x) => md // c\n`\n  # a ${x}\n`;\nconst d = (x) =>\n  html // c\n  `<div>${x}</div>`;\nconst g = (x) =>\n  graphql<{\n    a: 1;\n  }>`\n    query {\n      a\n    }\n  `;\nfoo(\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  1,\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  css // c\n  `\n    color: red;\n  `,\n  1,\n);\n",
+        "const b = (\n  x,\n) => gql // c\n`\n  query { a(b: ${x}) }\n`;\nconst c = (\n  x,\n) => md // c\n`\n  # a ${x}\n`;\nconst d = (x) =>\n  html // c\n  `<div>${x}</div>`;\nconst g = (x) => graphql<{\n  a: 1;\n}>`\n  query {\n    a\n  }\n`;\nfoo(\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  1,\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  css // c\n  `\n    color: red;\n  `,\n  1,\n);\n",
       ],
       [
         "a `${}` that breaks in a media query",
@@ -1788,19 +1793,87 @@ describe.concurrent("bun fmt", () => {
         "key: {\n    a: 1,\n    # first\n\n    # second\n  }\n",
       ],
       [
-        "a line of nothing but U+200B before a heading, before a list and at the end",
+        "the same in the front matter of Markdown and in a fence",
+        "j.md",
+        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\ntext\n\n```yaml\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n```\n",
+        "---\nkey: {\n    a: 1,\n    # first\n    # second\n  }\n---\n\ntext\n\n```yaml\nkey: {\n    a: 1,\n    # first\n    # second\n  }\n```\n",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\ntext\n\n```yaml\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n```\n",
+      ],
+      [
+        "the same in the front matter of a style sheet",
+        "k.scss",
+        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\na {\n  b: c;\n}\n",
+        "---\nkey: {\n    a: 1,\n    # first\n    # second\n  }\n---\n\na {\n  b: c;\n}\n",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\na {\n  b: c;\n}\n",
+      ],
+      [
+        "but not in the front matter of Handlebars, which oxfmt has Prettier format",
+        "l.hbs",
+        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\n<div></div>\n",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<div></div>",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<div></div>",
+      ],
+      [
+        "a line of nothing but U+200B before a block that ends a paragraph, and at the end",
         "h.md",
-        "\u200b\n\n## Heading\n\ntext\n\u200b\n\n- item\n\n\u200b\n",
-        "\u200b\n## Heading\n\ntext\n\u200b\n- item\n\n\u200b",
-        "\u200b\n\n## Heading\n\ntext\n\u200b\n\n- item\n\n\u200b\n",
+        "\u200b\n\n## Heading\n\ntext\n\u200b\n\n- item\n\n\u200b\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n\u200b\n\n$$\nx\n$$\n\n\u200b\n\n[^1]: note\n\n\u200b\n",
+        "\u200b\n## Heading\n\ntext\n\u200b\n- item\n\n\u200b\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\n\u200b\n$$\nx\n$$\n\n\u200b\n[^1]: note\n\n\u200b",
+        "\u200b\n\n## Heading\n\ntext\n\u200b\n\n- item\n\n\u200b\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\n\u200b\n\n$$\nx\n$$\n\n\u200b\n\n[^1]: note\n\n\u200b\n",
       ],
     ])("%s", async (_, name, text, byOxfmt, byPrettier) => {
       // What oxfmt has printed stays as it is.
       const printed = `printed.${name}`;
-      const result = await format({ ...oxfmt, [name]: text, [printed]: byOxfmt }, [], { reads: [name, printed] });
+      const files = { ...oxfmt(), [name]: text, [printed]: byOxfmt };
+      const result = await format(files, [], { reads: [name, printed] });
       expect(result.files).toEqual({ [name]: byOxfmt, [printed]: byOxfmt });
       expect(result.exitCode).toBe(0);
       expect((await format({ [name]: text }, [], { reads: [name] })).files).toEqual({ [name]: byPrettier });
+    });
+
+    // oxfmt keeps a template behind a `=>` unless the text has a line break between the tag and the backtick. Type
+    // arguments that are written on one line and don't fit break, so the template moves the second time. Each row is
+    // the text and what oxfmt 0.72.0 prints for it the first time and from then on.
+    test.each([
+      [
+        "const f = (x) => styled(x)<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`;\n",
+        "const f = (x) => styled(x)<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`;\n",
+        "const f = (x) =>\n  styled(x)<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
+      ],
+      [
+        "const u = (x) => css<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb | Ccccccccccccccccccccccccccccc>`color: red;`;\n",
+        "const u = (x) => css<\n  | Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n  | Ccccccccccccccccccccccccccccc\n>`\n  color: red;\n`;\n",
+        "const u = (x) =>\n  css<\n    | Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n    | Ccccccccccccccccccccccccccccc\n  >`\n    color: red;\n  `;\n",
+      ],
+      [
+        "const m = (x) => css<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, Cccccccccccccccccc>`color: red;`;\n",
+        "const m = (x) => css<\n  Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\n  Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,\n  Cccccccccccccccccc\n>`\n  color: red;\n`;\n",
+        "const m = (x) =>\n  css<\n    Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\n    Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,\n    Cccccccccccccccccc\n  >`\n    color: red;\n  `;\n",
+      ],
+    ])("type arguments of a tag that break for the width: %j", async (text, first, then) => {
+      const once = await format({ ...oxfmt(), "a.ts": text }, [], { reads: ["a.ts"] });
+      expect(once.files).toEqual({ "a.ts": first });
+      const twice = await format({ ...oxfmt(), "a.ts": first, "b.ts": then }, [], { reads: ["a.ts", "b.ts"] });
+      expect(twice.files).toEqual({ "a.ts": then, "b.ts": then });
+    });
+
+    test("a tag says nothing about the template if embeddedLanguageFormatting is off", async () => {
+      const text = "const f = (x) => styled(x)<{\n  d: number;\n}>`\n  color: red;\n`;\n";
+      const files = { ...oxfmt({ embeddedLanguageFormatting: "off" }), "a.ts": text };
+      expect((await format(files, [], { reads: ["a.ts"] })).files).toEqual({ "a.ts": text });
+    });
+
+    // Each row is a `proseWrap` and what oxfmt 0.72.0 prints with it.
+    test.each([
+      ["always", "\u200b\n## Heading\n\ntext \u200b\n\n## Heading\n\n\u200b"],
+      ["never", "\u200b\n## Heading\n\ntext \u200b\n\n## Heading\n\n\u200b"],
+    ])("a paragraph that is nothing but U+200B, with proseWrap %s", async (proseWrap, byOxfmt) => {
+      const files = {
+        ...oxfmt({ proseWrap }),
+        "a.md": "\u200b\n\n## Heading\n\ntext\n\u200b\n\n## Heading\n\n\u200b\n",
+        "b.md": byOxfmt,
+      };
+      const result = await format(files, [], { reads: ["a.md", "b.md"] });
+      expect(result.files).toEqual({ "a.md": byOxfmt, "b.md": byOxfmt });
     });
 
     // oxfmt's printer takes a line of nothing but U+200B for one that hasn't started and prints no line break after it.
@@ -1819,14 +1892,24 @@ describe.concurrent("bun fmt", () => {
         "Some paragraph.\n\u200b\nNext line of the same paragraph.\n\n\u200b\n## Heading\n",
         "Some paragraph.\n\u200bNext line of the same paragraph.\n\n\u200b\n## Heading\n",
       ],
+      ["\u200b\n\nTitle\n===\n", "\u200b\n\nTitle\n===\n", "\u200b\nTitle\n===\n"],
+      ["\u200b\n\nTitle\n---\n", "\u200b\n\nTitle\n---\n", "\u200b\nTitle\n---\n"],
+      ["\u200b\n\n-\n", "\u200b\n\n-\n", "\u200b\n-\n"],
+      ["\u200b\n\n1.\n", "\u200b\n\n1.\n", "\u200b\n1.\n"],
+      ["\u200b\n\n*\n* b\n", "\u200b\n\n-\n- b\n", "\u200b\n-\n- b\n"],
+      ["\u200b\n\n<!-- c -->\n", "\u200b\n\n<!-- c -->\n", "\u200b\n<!-- c -->\n"],
     ])("a line of nothing but U+200B that oxfmt joins with the next block: %j", async (before, after, byOxfmt) => {
-      expect(after).not.toBe(byOxfmt);
-      const result = await format({ ...oxfmt, "a.md": before, "b.md": after }, [], { reads: ["a.md", "b.md"] });
-      expect(result.files).toEqual({ "a.md": after, "b.md": after });
+      const files = { ...oxfmt(), "a.md": before, "b.md": after, "c.md": byOxfmt };
+      const result = await format(files, [], { reads: ["a.md", "b.md", "c.md"] });
+      expect(result.files).toMatchObject({ "a.md": after, "b.md": after });
+      // What oxfmt prints is read as something else, so it isn't printed as the text is.
+      expect(result.files["c.md"]).not.toBe(after);
       expect(result.exitCode).toBe(0);
     });
   });
 
+  // Prettier 3.9.9 drops the parentheses around `a` and adds none. The line break in the comment then ends the `return` or
+  // the `yield`, and after `throw` it's a syntax error.
   describe.each(["return", "throw", "yield"])(
     "a comment that spans lines at the start of the value after `%s`",
     keyword => {

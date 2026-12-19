@@ -142,6 +142,17 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     },
   );
 
+  test.each(["closed", "inference"])("an asset whose name has a directory, without %s", async mode => {
+    using cwd = tempDir("bun-static-engine", {
+      "main.js": 'import path from "./a.bin" with { type: "file" }; console.log(path, await Bun.file(path).text());',
+      "a.bin": "text",
+    });
+    const flags = ["--without", mode, "--asset-naming=files/[name].[ext]"];
+    expect(await build(String(cwd), "main.js", ...flags)).toMatchObject({ exitCode: 0 });
+    const expected = { stdout: "/$bunfs/root/files/a.bin text\n", stderr: "", exitCode: 0 };
+    expect(await run(String(cwd), cwd + "/main")).toEqual(expected);
+  });
+
   test("an import of a member that may be replaced, without the system library", async () => {
     using cwd = tempDir("bun-static-engine", {
       "main.js": `import { constants } from "node:fs";

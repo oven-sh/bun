@@ -667,7 +667,8 @@ async function buildEngine(
     await build(...copies, ...(given.assetNaming ? [`--asset-naming=${given.assetNaming}`] : []));
   }
   // The files above have their names already, but libraries need their paths, and two assets of workers may need their hashes.
-  if (libraries.length) await buildWithUsualNames();
+  const hasDirectories = given.assetNaming && files.keys().some(name => name.includes("/") && !name.endsWith(".node"));
+  if (libraries.length || hasDirectories) await buildWithUsualNames();
   else
     await build("--asset-naming=[name].[ext]").catch(error =>
       error.message.includes("TS100054") ? buildWithUsualNames() : Promise.reject(error),

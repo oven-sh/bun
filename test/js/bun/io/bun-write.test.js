@@ -695,6 +695,27 @@ const IS_UV_FS_COPYFILE_DISABLED =
       }
     });
 
+    it.skipIf(!isLinux)("a FIFO to a FIFO, twice with one Bun.file() that knows what it is", async () => {
+      using dir = tempDir("bun-write-fifo-to-fifo", {});
+      const [from, to] = ["from", "to"].map(name => join(String(dir), name));
+      mkfifo(from);
+      mkfifo(to);
+      const reader = fs.openSync(to, "r+");
+      try {
+        const target = Bun.file(to);
+        expect(await target.exists()).toBe(true);
+        for (const text of ["first", "second"]) {
+          const written = fs.promises.writeFile(from, text);
+          expect(await Bun.write(target, Bun.file(from))).toBe(text.length);
+          await written;
+          const bytes = Buffer.alloc(100);
+          expect(bytes.toString("utf8", 0, fs.readSync(reader, bytes))).toBe(text);
+        }
+      } finally {
+        fs.closeSync(reader);
+      }
+    });
+
     it.skipIf(!isLinux)("a FIFO that cannot be copied leaves the target as it is", async () => {
       using dir = tempDir("bun-write-unsupported-source", { "target": "important data" });
       const [fifo, target] = ["fifo", "target"].map(name => join(String(dir), name));

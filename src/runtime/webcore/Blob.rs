@@ -3855,7 +3855,7 @@ fn forget_size_of_file(blob: &Blob) {
     };
     if blob.is_file_slice.get()
         || file.pathlike.is_fd()
-        || (blob.size.get() == MAX_SIZE && file.seekable().is_none())
+        || (blob.size.get() == MAX_SIZE && file.seekable() != Some(true))
     {
         return;
     }

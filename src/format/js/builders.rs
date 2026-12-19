@@ -94,6 +94,16 @@ impl<'a> Formatter<'a> {
         self.comments_mut().restore(snapshot);
         will_break
     }
+
+    /// Formats `content` only to see how many columns it takes on one line. `None` if it can't be on one line. The
+    /// comments in it aren't marked as printed.
+    pub(crate) fn speculate_flat_width(&mut self, content: &impl Format<'a>) -> Option<u32> {
+        let snapshot = self.comments().snapshot();
+        let text = self.print_to_text(&format_with(|f| f.write_without_soft_lines(content)));
+        self.comments_mut().restore(snapshot);
+        (!bun_core::strings::contains_char(&text, b'\n'))
+            .then(|| crate::ir::width::string_width_as(&text, self.options().flavor))
+    }
 }
 
 impl<'a, Separator: Format<'a>> JoinBuilder<'_, 'a, Separator> {

@@ -85,8 +85,12 @@ pub(crate) fn write_embedded_template_expression<'a>(
 
 /// oxc's `embed_hug`, where it is `Some(false)` because of the tag: oxfmt doesn't keep a template with the tag of a
 /// language after a `=>` or a `(` if the source has a line break between the tag and the backtick. It prints a line
-/// break there only for a comment and for type arguments that break. After any other line break, like the one in
-/// ``css⏎`a` ``, it keeps the template the next time, so only those two count here.
+/// break there for a comment and for type arguments that break. After any other line break, like the one in
+/// ``css⏎`a` ``, it keeps the template the next time, so only those count here.
+///
+/// Type arguments break here if they have to: an object type that is broken in the source, or more than fits on a
+/// line. Those that fit on a line, but not behind what is before them, break in oxfmt after they were written on one
+/// line, and the template moves the next time. That is the same here: where they end is known when they are printed.
 pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
     if !f.options().flavor.is_oxfmt()
         || !matches!(
@@ -114,16 +118,16 @@ pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatte
     {
         return false;
     }
-    !f.comments()
-        .of_node(quasi.as_ast_nodes())
-        .leading
-        .is_empty()
-        || (call.type_args().angle_brackets_span()).is_some_and(|span| {
-            f.speculate_will_break(&WithSpan(
-                type_arguments(call.type_args(), Node::Expr(e)),
-                span,
-            ))
-        })
+    if !(f.comments().of_node(quasi.as_ast_nodes()).leading).is_empty() {
+        return true;
+    }
+    let Some(span) = call.type_args().angle_brackets_span() else {
+        return false;
+    };
+    let type_arguments = type_arguments(call.type_args(), Node::Expr(e));
+    f.speculate_will_break(&WithSpan(type_arguments, span))
+        || (f.speculate_flat_width(&format_args!(tag, type_arguments, "`")))
+            .is_none_or(|width| width > f.options().line_width.value())
 }
 
 /// `` tag`a${b}c` ``. Prettier's `printTaggedTemplateExpression`.

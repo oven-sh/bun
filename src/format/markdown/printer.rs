@@ -691,22 +691,21 @@ impl<'a> Printer<'a, '_> {
             || is_liquid_without_blank_line)
     }
 
-    /// True if what oxfmt's printer does after a line that is no columns wide applies to the paragraph `node`: a file of
-    /// Markdown whose lines are kept, and a paragraph at the top of it whose last line has only characters without a
-    /// width, like U+200B. The printer takes such a line for one that hasn't started, and prints no line break after
-    /// it.
+    /// True if what oxfmt's printer does after a line that is no columns wide applies to the paragraph `node`: a
+    /// paragraph at the top of a file of Markdown whose last line has only characters without a width, like U+200B. The
+    /// printer takes such a line for one that hasn't started, and prints no line break after it. Where the lines are
+    /// wrapped, only a paragraph that is nothing else is known to end with such a line.
     fn ends_with_zero_width_line(&self, node: &Node) -> bool {
         if node.kind != Kind::Paragraph
             || !self.options.flavor.is_oxfmt()
             || self.kind(node.parent) != Some(Kind::Root)
             || self.parser != Parser::Markdown
-            || self.options.prose_wrap != ProseWrap::Preserve
             || self.is_in_template
             || self.options.is_in_markdown
         {
             return false;
         }
-        let text = self.source(node).trim_ascii_end();
+        let text = self.source(node).trim_ascii();
         let width = |text: &[u8]| crate::ir::width::string_width_as(text, self.options.flavor);
         // The last character says no for every line that ends with a letter, before the line is measured.
         let Some((_, len)) = last_char(text).filter(|(last, _)| !last.is_ascii()) else {
@@ -715,16 +714,18 @@ impl<'a> Printer<'a, '_> {
         if width(&text[text.len() - len..]) != 0 {
             return false;
         }
-        let line = bun_core::strings::last_index_of_char(text, b'\n')
-            .map_or(text, |at| &text[at + 1..])
-            .trim_ascii_start();
+        let line = match bun_core::strings::last_index_of_char(text, b'\n') {
+            None => text,
+            Some(at) if self.options.prose_wrap == ProseWrap::Preserve => {
+                text[at + 1..].trim_ascii_start()
+            }
+            Some(_) => return false,
+        };
         width(line) == 0
     }
 
     /// After a line that is no columns wide, the empty line before the next block is one line break in oxfmt. That is
-    /// followed before a block that ends a paragraph wherever it starts: a heading with `#`, a block quote, a list, a
-    /// fence. Before any other block it isn't, because the paragraph would go on with the lines of that block (`---`
-    /// would make a heading of it), which oxfmt prints the next time.
+    /// followed before a block that ends a paragraph wherever it starts, so the blocks stay what they are.
     #[inline]
     fn zero_width_line_takes_the_empty_line(&self, id: NodeId, node: &Node) -> bool {
         self.options.flavor.is_oxfmt() && self.ends_paragraph_with_zero_width_line(id, node)
@@ -734,7 +735,6 @@ impl<'a> Printer<'a, '_> {
     fn ends_paragraph_with_zero_width_line(&self, id: NodeId, node: &Node) -> bool {
         let ends_paragraph = match node.kind {
             Kind::Heading => !self.is_setext_heading(node),
-            Kind::Blockquote => true,
             // Only a list that starts with 1 ends a paragraph, and none whose first item is empty.
             Kind::List => {
                 let first = node.first_child;
@@ -742,7 +742,42 @@ impl<'a> Printer<'a, '_> {
                     && (!node.ordered || ordered_item_info(self.original, self.tree, first).0 == 1)
             }
             Kind::Code => !is_indented_code(self.original, self.tree, id),
-            _ => false,
+            Kind::Blockquote
+            | Kind::Table
+            | Kind::Math
+            | Kind::Directive
+            | Kind::FootnoteDefinition => true,
+            // The paragraph would go on with the first line of these, or `---` would make a heading of it. Before
+            // HTML, oxfmt prints no line break at all the next time, which makes text of the tag.
+            Kind::Paragraph
+            | Kind::ThematicBreak
+            | Kind::Definition
+            | Kind::LiquidNode
+            | Kind::Html => false,
+            // What doesn't come after a paragraph of a file of Markdown.
+            Kind::Root
+            | Kind::FrontMatter
+            | Kind::ListItem
+            | Kind::TableRow
+            | Kind::TableCell
+            | Kind::Text
+            | Kind::Emphasis
+            | Kind::Strong
+            | Kind::Delete
+            | Kind::InlineCode
+            | Kind::Break
+            | Kind::Link
+            | Kind::Image
+            | Kind::LinkReference
+            | Kind::ImageReference
+            | Kind::FootnoteReference
+            | Kind::InlineMath
+            | Kind::WikiLink
+            | Kind::Import
+            | Kind::Export
+            | Kind::Jsx
+            | Kind::EsComment
+            | Kind::Sentence => false,
         };
         ends_paragraph
             && (self.node(node.previous))

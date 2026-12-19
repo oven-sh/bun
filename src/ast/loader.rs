@@ -412,3 +412,21 @@ pub enum SideEffects {
     // /// Removing the import would not call the plugin which is observable.
     // NoSideEffectsPureDataFromPlugin,
 }
+
+impl SideEffects {
+    /// What holds for a file when two of its imports disagree, in whichever order they come.
+    pub fn merged_with(self, other: SideEffects) -> SideEffects {
+        use SideEffects::*;
+        match (self, other) {
+            (it @ (NoSideEffectsEmptyAst | NoSideEffectsPureData), _)
+            | (_, it @ (NoSideEffectsEmptyAst | NoSideEffectsPureData))
+            | (it @ HasSideEffects, _)
+            | (_, it @ HasSideEffects)
+            | (it @ NoSideEffectsPlugin, _)
+            | (_, it @ NoSideEffectsPlugin)
+            | (it @ NoSideEffectsPackageJsonArray, _)
+            | (_, it @ NoSideEffectsPackageJsonArray)
+            | (it @ NoSideEffectsPackageJson, NoSideEffectsPackageJson) => it,
+        }
+    }
+}

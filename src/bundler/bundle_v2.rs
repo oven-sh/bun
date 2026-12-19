@@ -5621,6 +5621,8 @@ pub mod bv2_impl {
                 let _ = start.css_entry_points.ordered_remove(&entry_point);
             }
 
+            // It runs the code of the project, whose builds have their own scope.
+            let _global_ast_alloc = bun_alloc::ast_alloc::DetachAstHeap::new();
             let finalized = dev_server.finalize_bundle(
                 self,
                 DevServerOutput {

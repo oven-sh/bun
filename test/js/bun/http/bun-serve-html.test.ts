@@ -6,6 +6,7 @@ import {
   bunExe,
   bunRun,
   forEachLine,
+  isASAN,
   isDebug,
   isLinux,
   isWindows,
@@ -2897,3 +2898,50 @@ describe("import.meta.env in a page", () => {
     expect(await run(await read("false", undefined, app))).toBe("own undefined\nundefined\n");
   });
 });
+
+// The build of a save is freed, with all that its linker made for each name in the file.
+test.skipIf(isASAN)("the development server's memory does not grow with every save", async () => {
+  using dir = tempDir("dev-server-memory", {
+    "index.html": `<script type="module" src="./index.js"></script>`,
+    "index.js": `import "./names.js";`,
+    "names.js": "",
+    "serve.js": `
+      import index from "./index.html";
+      import { writeFileSync } from "node:fs";
+      const server = Bun.serve({ port: 0, development: { hmr: true }, routes: { "/": index } });
+      const html = await (await fetch(server.url)).text();
+      await (await fetch(new URL(html.match(/src="([^"]+)"/)[1], server.url))).text();
+
+      const updates = new WebSocket(new URL("/_bun/hmr", server.url).href.replace("http", "ws"));
+      let updated;
+      updates.binaryType = "arraybuffer";
+      updates.onmessage = ({ data }) => typeof data !== "string" && new Uint8Array(data)[0] === 117 && updated();
+      await new Promise(resolve => (updates.onopen = resolve));
+      updates.send("she");
+      const functions = Array.from({ length: 3000 }, (_, i) => "export function f" + i + "() {}").join("\\n");
+      const save = async times => {
+        for (let i = 0; i < times; i++) {
+          const { promise, resolve } = Promise.withResolvers();
+          updated = resolve;
+          writeFileSync(import.meta.dir + "/names.js", "export const save = " + Math.random() + ";\\n" + functions);
+          await promise;
+        }
+        Bun.gc(true);
+        return process.memoryUsage.rss() / 1024 / 1024;
+      };
+      const before = await save(60);
+      console.log("GROWTH", Math.round((await save(240)) - before));
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "serve.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(Number(stdout.match(/GROWTH (-?\d+)/)?.[1])).toBeLessThan(30);
+  expect(exitCode).toBe(0);
+}, 60_000);

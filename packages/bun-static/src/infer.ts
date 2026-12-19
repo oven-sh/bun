@@ -1131,7 +1131,7 @@ export class Inference {
         .map(inner)
         .reduce(join, NEVER);
     if (v.op === "call") return v.args.some(a => a.op === "pi" && isNever(inner(a))) ? NEVER : v.type;
-    if ((v.op !== "get" && v.op !== "ownValue") || base(v.args[1]) !== base(index)) return v.type;
+    if ((v.op !== "get" && v.op !== "ownValue") || v.dynamic || base(v.args[1]) !== base(index)) return v.type;
     let t = NEVER;
     let matched: Type | undefined;
     for (const arm of v.arms) {

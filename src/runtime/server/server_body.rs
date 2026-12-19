@@ -741,6 +741,7 @@ impl ServePlugins {
         if resolves_with_define && !result.is_undefined() {
             match read_plugin_define(global, result) {
                 Ok(define) => {
+                    bun_output::scoped_log!(Server, "plugins set {} define(s)", define.len());
                     let _ = self.define.set(define);
                 }
                 Err(err) => return self.handle_on_reject(global, global.take_exception(err)),

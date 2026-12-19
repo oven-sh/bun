@@ -246,6 +246,7 @@ impl DevServer {
         debug_assert!(self.current_bundle.is_none());
         let Some(server) = self.server else { return };
         let define = server.plugin_define();
+        bun_core::scoped_log!(DevServer, "apply {} plugin define(s)", define.len());
         for transpiler in self.transpilers_mut() {
             let (log, arena) = (transpiler.log(), transpiler.arena);
             for (key, value) in define {

@@ -234,6 +234,7 @@ describe("an Upgrade request with a body", () => {
           for await (const _ of req) break;
         },
       ],
+      ["stops reading with req.some()", async req => void (await req.some(() => true))],
       ["calls req.resume() and forgets the request", req => void req.resume()],
     ];
     describe.skipIf(isWindows && door === "unix").each(earlyWays)("a listener that %s", (_, letGo) => {
@@ -379,6 +380,21 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
   });
 
   // Not concurrent: an uncaught 'error' fails the test that is running.
+  test("is complete once its body has ended, also when its reader stopped early", async () => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.write(upgrade("Content-Length: 4") + "BO");
+    const [req, stream] = await once(server, "upgrade");
+    req.client = "of the application";
+    await req.on("error", () => {}).some(() => true);
+    client.write("DYtunnel");
+    const [chunk] = await once(stream, "data");
+    stream.end();
+    connection.read();
+    await connection.closed;
+    expect([String(chunk), req.complete]).toEqual(["tunnel", true]);
+  });
+
   test("a malformed chunk closes the connection, with no listener for 'error'", async () => {
     using connection = await open();
     const { server, client } = connection;

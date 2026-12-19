@@ -1465,7 +1465,7 @@ Server.prototype[kRealListen] = function (
           // Like Node 26, a body is parsed and delivered through req. The connection leaves HTTP behind it.
           if (hasBody) {
             socketHandle.leaveHttpAfterBody();
-            handle.ondata = onUpgradeBodyData.bind(http_req);
+            handle.ondata = onUpgradeBodyData.bind(http_req, socket);
             handle.notifyWhenReadParsed();
             return;
           }
@@ -1993,8 +1993,7 @@ Server.prototype[kLeaveHttp] = function (socket, req) {
   if (!req.complete) onDataIncomingMessage.$call(req, undefined, true, NodeHTTPResponseAbortEvent.none);
 };
 // The body of an accepted Upgrade request. Node parses the whole read before it emits 'upgrade': onConnectionClosed() emits it for a body that came with its head.
-function onUpgradeBodyData(this: any, chunk, isLast, event) {
-  const socket = this.socket;
+function onUpgradeBodyData(this: any, socket, chunk, isLast, event) {
   if (event === NodeHTTPResponseAbortEvent.readParsed) {
     if (!socket[kHandedOff]) emitUpgrade(socket, this, undefined);
     return;

@@ -38,6 +38,23 @@ test.concurrent.skipIf(!hasTier).each([
   }
 });
 
+test.concurrent.skipIf(!hasTier).each(["v.key", "v[3]"])("a store to %s of a primitive keeps nothing", async target => {
+  using directory = scratch();
+  const [source, exe] = ["main.mjs", "exe"].map(directory.file);
+  const cases = ["zero()", "new Map().missing", "typeof n", "n > 3"].map(
+    (primitive, k) => `function f${k}(n) {
+      const v = ${primitive};
+      let refused = 0;
+      while (n--) try { ${target} = { n }; } catch (error) { refused += error instanceof TypeError; }
+      return refused;
+    }
+    console.log(f${k}(50 * process.argv.length));`,
+  );
+  await Bun.write(source, `function zero() { return 0; }\n${cases.join("\n")}`);
+  await build(source, exe, "--without", "inference", "--check");
+  expect(await run([exe])).toEqual({ out: "100\n".repeat(cases.length), errors: "", code: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("who owns what", async () => {
   const cases = [
     ["n => read({ n })", "owned by the frame"],

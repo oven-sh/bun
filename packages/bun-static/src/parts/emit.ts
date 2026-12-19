@@ -3697,6 +3697,8 @@ export class PartEmitter {
       }
       case "set": {
         const [verb, key] = [i.x ? "define" : this.flow.lowering.fn.isSloppy ? "offer" : "set", nameIn(b)];
+        // A primitive keeps nothing, and drops.ts would follow the value into a fast path that is never taken.
+        if (!(a.type & OBJECT)) return void this.#stub(key === undefined ? `${verb}_computed` : verb, a, b, c);
         if (key === undefined)
           return void (i.x ? this.#stub("define_computed", a, b, c) : this.#setComputed(i, a, b, c, verb));
         if (!i.x && this.#useField(i, verb, a, b, c)) return;

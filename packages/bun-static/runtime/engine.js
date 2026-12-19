@@ -149,7 +149,8 @@ function bridge(roots, units, open) {
   function loaded(name, module) {
     if (/^(node:)?util(\/types)?$/.test(name)) Object.values(module.types ?? module).forEach(addTest);
     if (open && /^(node:)?vm$/.test(name))
-      for (const key of ["runInThisContext", "compileFunction", "createScript", "Script"]) addEvaluator(module[key]);
+      for (const key of ["runInThisContext", "compileFunction", "createScript", "Script", "SourceTextModule"])
+        addEvaluator(module[key]);
     if (open && /^(node:)?worker_threads$/.test(name)) addWeakUser(module.markAsUntransferable);
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);

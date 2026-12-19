@@ -17,6 +17,10 @@ class SourceProvider;
 #include <JavaScriptCore/SourceProvider.h>
 #include <JavaScriptCore/Structure.h>
 
+namespace Bun {
+class JSModuleGraph;
+}
+
 namespace Zig {
 
 class GlobalObject;
@@ -40,7 +44,9 @@ public:
         JSC::SourceProviderSourceType sourceType = JSC::SourceProviderSourceType::Module,
         bool isBuiltIn = false,
         // Of a CommonJS file. Unlike its source URL, the key has the query.
-        const WTF::String& moduleKey = WTF::String());
+        const WTF::String& moduleKey = WTF::String(),
+        // The graph that loads the CommonJS file, or null for the global object's loader.
+        Bun::JSModuleGraph* graph = nullptr);
     ~SourceProvider();
     unsigned hash() const override;
     StringView source() const override;

@@ -1780,3 +1780,45 @@ describe.concurrent("a CommonJS file that runs again under a query", () => {
     },
   );
 });
+
+// A Bun.ModuleGraph has a require cache of its own, and so has each test file with --isolate=modules. The import() makes another text
+// of the file than the require().
+test.concurrent.each([
+  [
+    "is imported after it ran, with --isolate=modules",
+    ["--isolate=modules"],
+    `callAll(require("./util.js")); await import(new URL("./util.js?again", import.meta.url).href);`,
+  ],
+  [
+    "runs in a Bun.ModuleGraph after it ran outside",
+    [],
+    `require("./util.js"); callAll(await new Bun.ModuleGraph().import("./util.js"));`,
+  ],
+  [
+    "runs outside after it ran in a Bun.ModuleGraph",
+    [],
+    `await new Bun.ModuleGraph().import("./util.js"); callAll(await import("./util.js"));`,
+  ],
+])("coverage of a CommonJS file that %s", async (_, flags, uses) => {
+  using dir = tempDir("coverage-graph", {
+    "util.js": `const { join } = require("path");\nfunction a() {\n  return join("a", "b");\n}\nfunction b() {\n  return 2;\n}\nmodule.exports = { a, b };\n`,
+    "a.test.mjs": `
+      import { test } from "bun:test";
+      import { createRequire } from "node:module";
+      const require = createRequire(import.meta.url);
+      const callAll = ({ a, b }) => [a(), b()];
+      test("loads", async () => { ${uses} });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage", ...flags],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith("util.js")) ?? "";
+  expect(row.split("|").map(cell => cell.trim())).toEqual(["util.js", "100.00", "100.00", ""]);
+  expect(exitCode).toBe(0);
+});

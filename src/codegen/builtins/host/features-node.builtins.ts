@@ -176,7 +176,10 @@ export default b.declarations(
       "setServerAppFlags",
       "setServerCustomOptions",
       "setServerMaxHeadersCount",
+      "traceClientRequest",
+      "traceClientResponse",
       "upgradeSocketToWebSocket",
+      "verboseFetchLevel",
     ),
   ),
 

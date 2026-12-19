@@ -145,16 +145,15 @@ await fetch("https://example.com", {
 ```
 
 ```txt
-[fetch] $ curl --http1.1 "https://example.com/" -X POST -H "content-type: application/json" -H "Connection: keep-alive" -H "User-Agent: Bun/1.3.3" -H "Accept: */*" -H "Host: example.com" -H "Accept-Encoding: gzip, deflate, br" --compressed -H "Content-Length: 13" --data-raw "{\"foo\":\"bar\"}"
+[fetch] $ curl --http1.1 "https://example.com/" -X POST -H "Content-Type: application/json" -H "Connection: keep-alive" -H "User-Agent: Bun/1.5.0" -H "Accept: */*" -H "Host: example.com" -H "Accept-Encoding: gzip, deflate, br, zstd" --compressed -H "Content-Length: 13" --data-raw "{\"foo\":\"bar\"}"
 [fetch] > HTTP/1.1 POST https://example.com/
-[fetch] > content-type: application/json
+[fetch] > Content-Type: application/json
 [fetch] > Connection: keep-alive
-[fetch] > User-Agent: Bun/1.3.3
+[fetch] > User-Agent: Bun/1.5.0
 [fetch] > Accept: */*
 [fetch] > Host: example.com
-[fetch] > Accept-Encoding: gzip, deflate, br
+[fetch] > Accept-Encoding: gzip, deflate, br, zstd
 [fetch] > Content-Length: 13
-
 [fetch] < 200 OK
 [fetch] < Accept-Ranges: bytes
 [fetch] < Cache-Control: max-age=604800
@@ -168,6 +167,12 @@ await fetch("https://example.com", {
 ```
 
 The lines with `[fetch] >` are the request from your local code, and the lines with `[fetch] <` are the response from the remote server.
+
+Bun prints the `[fetch]` tag only when stderr has colors. When stderr is a file or a pipe, the lines start with `curl`, `>` and `<`.
+
+Requests made with `node:http` and `node:https` are printed in the same format, with the headers that those modules send.
+
+The `>` lines show `[redacted]` in place of the credentials of an `Authorization` or `Proxy-Authorization` header. The `curl` command contains the `Authorization` header as it was sent, so that you can run it.
 
 To print without the `curl` command, set `BUN_CONFIG_VERBOSE_FETCH` to `true`.
 
@@ -185,14 +190,13 @@ await fetch("https://example.com", {
 
 ```txt
 [fetch] > HTTP/1.1 POST https://example.com/
-[fetch] > content-type: application/json
+[fetch] > Content-Type: application/json
 [fetch] > Connection: keep-alive
-[fetch] > User-Agent: Bun/1.3.3
+[fetch] > User-Agent: Bun/1.5.0
 [fetch] > Accept: */*
 [fetch] > Host: example.com
-[fetch] > Accept-Encoding: gzip, deflate, br
+[fetch] > Accept-Encoding: gzip, deflate, br, zstd
 [fetch] > Content-Length: 13
-
 [fetch] < 200 OK
 [fetch] < Accept-Ranges: bytes
 [fetch] < Cache-Control: max-age=604800

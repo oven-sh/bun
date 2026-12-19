@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 437c50fc13402d652cdc13bd6b786118a8a9237900a93c9083fe3b75ee9c0f67.
+// Written against that file with the SHA-256 bfeb38d60991641f47f271c8fcbe522a88084f66b5833373ba345b96e9909f4f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -359,6 +359,18 @@ const setMaxHTTPHeaderSize: (maxHeaderSize: number) => void = $bindgen(
   "setMaxHTTPHeaderSize",
 );
 const getMaxHTTPHeaderSize: () => number = $bindgen("node_http_binding.bind.ts", "getMaxHTTPHeaderSize");
+const verboseFetchLevel: () => number = $bindgen("node_http_binding.bind.ts", "verboseFetchLevel");
+const traceClientRequest: (
+  head: string,
+  origin: string,
+  firstChunk: string | ArrayBufferView,
+  insecure: boolean,
+  curl: boolean,
+) => void = $bindgen("node_http_binding.bind.ts", "traceClientRequest");
+const traceClientResponse: (statusCode: number, statusMessage: string, rawHeaders: string[]) => void = $bindgen(
+  "node_http_binding.bind.ts",
+  "traceClientResponse",
+);
 const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
@@ -734,5 +746,8 @@ export {
   takeBodyDataInFull,
   takeRequestTrailers,
   tlsSymbol,
+  traceClientRequest,
+  traceClientResponse,
   utcDate,
+  verboseFetchLevel,
 };

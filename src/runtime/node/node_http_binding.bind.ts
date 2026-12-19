@@ -12,6 +12,23 @@ export const setMaxHTTPHeaderSize = b.fn({
   args: { maxHeaderSize: b.usize.validateInteger(1, Number.MAX_SAFE_INTEGER) },
   rustPath: "bun_http::set_max_http_header_size",
 });
+/** What `fetch()` reads of `BUN_CONFIG_VERBOSE_FETCH` on this thread: 0 prints nothing, 1 the heads, 2 a curl command too. */
+export const verboseFetchLevel = b.fn({ returns: b.u8 });
+/** Prints a request of the `node:http` client as `fetch()` prints its own. `head` is the request line and the header fields, `origin` goes before a request target that starts with "/", and `firstChunk` is what was written with the head. */
+export const traceClientRequest = b.fn({
+  args: {
+    head: b.string.utf8,
+    origin: b.string.utf8,
+    firstChunk: b.bytes({ from: ["string", "buffer"] }),
+    insecure: b.bool,
+    curl: b.bool,
+  },
+  rustPath: "bun_http::trace_client_request",
+});
+/** The same for a response head. `rawHeaders` is names and values in turn. */
+export const traceClientResponse = b.fn({
+  args: { statusCode: b.u32, statusMessage: b.string.utf8, rawHeaders: b.array(b.string.utf8.owned) },
+});
 export const insecureHTTPParser = b.value({ returns: b.bool, rustPath: "bun_http::insecure_http_parser" });
 
 export const BunServer = b.union({ http: HTTPServer, https: HTTPSServer });

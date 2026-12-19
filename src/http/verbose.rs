@@ -8,7 +8,7 @@ use bun_core::output::enable_ansi_colors_stderr;
 use bun_core::{pretty_fmt, strings, write_pretty};
 use bun_http_types::ETag::Header;
 
-use crate::{Request, Response};
+use crate::Request;
 
 /// Starts every line of the trace. The `[fetch]` tag only shows when stderr has colors.
 pub(crate) fn trace_line_prefix() -> &'static str {
@@ -143,20 +143,115 @@ impl fmt::Display for StatusCodeFormatter {
     }
 }
 
-pub(crate) struct ResponseFormatter<'a>(pub(crate) &'a Response);
+pub(crate) struct ResponseFormatter<'a, H> {
+    pub(crate) status_code: u32,
+    pub(crate) status_text: &'a [u8],
+    pub(crate) headers: H,
+}
 
-impl fmt::Display for ResponseFormatter<'_> {
+impl<'h, H: Iterator<Item = Header<'h>> + Clone> fmt::Display for ResponseFormatter<'_, H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let prefix = trace_line_prefix();
         writeln!(
             f,
             "{prefix}< {} {}",
-            StatusCodeFormatter(self.0.status_code),
-            escape_control_chars(self.0.status_text()),
+            StatusCodeFormatter(self.status_code),
+            escape_control_chars(self.status_text),
         )?;
-        for header in self.0.headers.iter() {
+        for header in self.headers.clone() {
             writeln!(f, "{prefix}< {}", HeaderFormatter(header))?;
         }
         Ok(())
     }
+}
+
+/// The trace of a request that `node:http` wrote itself. `head` is the request line and the header fields as they
+/// went to the socket. `origin` comes before an origin-form request target. `first_chunk` is what was written with
+/// the head: the curl command has it as the body only if it is all that `Content-Length` announces.
+#[cold]
+pub fn trace_client_request(
+    head: &[u8],
+    origin: &[u8],
+    first_chunk: &[u8],
+    ignore_insecure: bool,
+    curl: bool,
+) {
+    let mut lines = strings::split(head, b"\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let (method, target) =
+        strings::split_once_char(request_line, b' ').unwrap_or((request_line, b""));
+    let target =
+        strings::rsplit_once_char(target, b' ').map_or(target, |(target, _version)| target);
+
+    let mut headers = Vec::new();
+    let mut content_length = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (name, value) = strings::split_once_char(line, b':').unwrap_or((line, b""));
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        if strings::eql_case_insensitive_ascii(name, b"content-length", true) {
+            content_length = bun_core::fmt::parse_decimal::<usize>(value);
+        }
+        headers.push(Header::new(name, value));
+    }
+
+    let origin_form = target.starts_with(b"/");
+    let absolute_form = !origin_form && strings::contains(target, b"://");
+    let url = if origin_form {
+        [origin, target].concat()
+    } else {
+        target.to_vec()
+    };
+    // curl takes a URL: it cannot send the target of a CONNECT, nor `*`.
+    if curl && (origin_form || absolute_form) {
+        // The command goes to the origin itself, which is not to get what was meant for a proxy.
+        let for_origin: Vec<Header> = headers
+            .iter()
+            .copied()
+            .filter(|header| {
+                !(absolute_form && strings::has_prefix_case_insensitive(header.name(), b"proxy-"))
+            })
+            .collect();
+        let body = if content_length == Some(first_chunk.len()) {
+            first_chunk
+        } else {
+            b""
+        };
+        crate::print_curl_command(
+            &Request {
+                method,
+                path: target,
+                headers: &for_origin,
+            },
+            &url,
+            ignore_insecure,
+            body,
+        );
+    }
+    crate::print_request_head(
+        crate::Protocol::Http1_1,
+        &Request {
+            method,
+            path: target,
+            headers: &headers,
+        },
+        &url,
+    );
+}
+
+/// The trace of a response head that `node:http` parsed.
+#[cold]
+pub fn trace_client_response<'a>(
+    status_code: u32,
+    status_text: &[u8],
+    headers: impl Iterator<Item = Header<'a>> + Clone,
+) {
+    bun_core::pretty_errorln!(
+        "{}",
+        ResponseFormatter {
+            status_code,
+            status_text,
+            headers,
+        }
+    );
+    bun_core::Output::flush();
 }

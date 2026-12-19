@@ -1,6 +1,10 @@
-//! `node:http`'s native binding: the server's options, and the `ws` package's server transport.
+//! `node:http`'s native binding: the server's options, the `ws` package's server transport, and the client's
+//! `BUN_CONFIG_VERBOSE_FETCH` trace.
 
+use bun_core::Utf8Bytes;
+use bun_http::ETag::Header;
 use bun_jsc::bindgen::{Callable, JsBytes, JsHeap, JsLocal, JsScope};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, JsResult};
 use bun_uws_sys::{Opcode, WebSocketBehavior};
 use bun_websocket::deflate::Params;
@@ -18,6 +22,27 @@ macro_rules! with_server {
             BunServer::Https($s) => $body,
         }
     };
+}
+
+pub(crate) fn verbose_fetch_level() -> u8 {
+    VirtualMachine::get().get_verbose_fetch() as u8
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the generated caller passes the Vec"
+)]
+pub(crate) fn trace_client_response(
+    status_code: u32,
+    status_message: &[u8],
+    raw_headers: Vec<Utf8Bytes<'static>>,
+) {
+    let headers = raw_headers
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[name, value]| Header::new(name, value));
+    bun_http::trace_client_response(status_code, status_message, headers);
 }
 
 pub(crate) fn set_server_app_flags(

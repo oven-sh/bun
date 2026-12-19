@@ -31,11 +31,15 @@ const {
   kProxyConfig,
   checkShouldUseProxy,
   kPerRequestCheckServerIdentity,
+  verboseFetchLevel,
+  traceClientRequest,
+  traceClientResponse,
 } = require("internal/http");
 const { validateInteger, validateBoolean, validateString, validateOneOf } = require("internal/validators");
 const { getTimerDuration } = require("internal/timers");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const finished = require("internal/streams/end-of-stream");
+const { isUint8Array } = require("node:util/types");
 
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
@@ -169,6 +173,77 @@ function traceClientResponseEnd(req) {
     req[kTraceRequestActive] = false;
     traceEvents.emitEvent("e", kHttpTraceCat, "http.client.request");
   }
+}
+
+// BUN_CONFIG_VERBOSE_FETCH prints a request and its responses in the format of fetch(). Node has no such trace.
+const kVerboseTrace = Symbol("kVerboseTrace");
+const kHeadNotSent = 0;
+const kHeadSent = 1;
+const kHeadPrinted = 2;
+
+function startVerboseTrace(req, level, port) {
+  let host = req.host;
+  if (host.includes(":") && host.charCodeAt(0) !== 91 /* '[' */) host = `[${host}]`;
+  const protocol = req.protocol;
+  req[kVerboseTrace] = {
+    __proto__: null,
+    curl: level === 2,
+    // What comes before the request target in the URL that is printed.
+    origin: `${protocol}//${host}${+port !== (protocol === "https:" ? 443 : 80) ? ":" + port : ""}`,
+    state: kHeadNotSent,
+    head: "",
+    firstChunk: "",
+    // A subclass can have a _send of its own.
+    send: req._send,
+  };
+  // On the request and not on the prototype: a request without the trace passes through no function more.
+  ObjectDefineProperty(req, "_send", {
+    __proto__: null,
+    value: sendAndTraceHead,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+function sendAndTraceHead(this: any, data, encoding, callback, byteLength) {
+  const trace = this[kVerboseTrace];
+  if (trace === undefined) return OutgoingMessage.prototype._send.$call(this, data, encoding, callback, byteLength);
+  const header = this._header;
+  const sendsHead = trace.state === kHeadNotSent && !this._headerSent && typeof header === "string";
+  const result = trace.send.$call(this, data, encoding, callback, byteLength);
+  if (sendsHead && this._headerSent) {
+    trace.state = kHeadSent;
+    trace.head = header;
+    if (trace.curl && (typeof data === "string" || isUint8Array(data))) trace.firstChunk = data;
+    const socket = this.socket;
+    // A request without a socket holds the head back until onSocketNT().
+    if (socket && socket._httpMessage === this) printHeadOnceConnected(this, socket);
+  }
+  return result;
+}
+
+// As fetch(), which prints a request when its head has gone to a connection: a connection that fails prints none.
+function printHeadOnceConnected(req, socket) {
+  if (socket.destroyed || !socket.writable) return;
+  if (socket.connecting || socket.secureConnecting) {
+    socket.once(socket.encrypted ? "secureConnect" : "connect", printTracedHead.bind(undefined, req, socket));
+  } else {
+    printTracedHead(req, socket);
+  }
+}
+
+function printTracedHead(req, socket) {
+  const trace = req[kVerboseTrace];
+  if (trace.state !== kHeadSent || socket._httpMessage !== req) return;
+  trace.state = kHeadPrinted;
+  // An agent can have rendered the head again since (http-proxy-agent), or have taken it away.
+  const rendered = req._header;
+  const head = typeof rendered === "string" ? rendered : trace.head;
+  const firstChunk = trace.firstChunk;
+  trace.head = trace.firstChunk = "";
+  const insecure = socket.encrypted === true && socket._rejectUnauthorized === false;
+  traceClientRequest(head, trace.origin, firstChunk, insecure, trace.curl);
 }
 
 function ClientRequest(input?, options?, cb?): void {
@@ -377,6 +452,10 @@ function ClientRequest(input?, options?, cb?): void {
       this.shouldKeepAlive = true;
     }
   }
+
+  // Before anything below can render the head and send it.
+  const verbose = verboseFetchLevel();
+  if (verbose !== 0) startVerboseTrace(this, verbose, port);
 
   const optionsHeaders = options.headers;
   const headersArray = ArrayIsArray(optionsHeaders);
@@ -810,6 +889,12 @@ function parserOnIncomingClient(res, shouldKeepAlive) {
   }
   req.res = res;
 
+  if (req[kVerboseTrace] !== undefined) {
+    // For a socket that never said that it connected.
+    printTracedHead(req, socket);
+    traceClientResponse(res.statusCode, res.statusMessage, res.rawHeaders);
+  }
+
   // Skip body and treat as Upgrade.
   if (res.upgrade) return 2;
 
@@ -1113,6 +1198,8 @@ function onSocketNT(req, socket, err) {
     destroyRequestOnSocketNT(req, socket, err || req[kError]);
   } else {
     tickOnSocket(req, socket);
+    const trace = req[kVerboseTrace];
+    if (trace !== undefined && trace.state === kHeadSent) printHeadOnceConnected(req, socket);
     req._flush();
   }
 }

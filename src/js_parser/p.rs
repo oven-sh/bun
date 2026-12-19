@@ -861,7 +861,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             match &tmpl.head {
                 js_ast::e::TemplateContents::Cooked(head) => {
-                    buf.extend_from_slice(head.string(self.arena));
+                    buf.extend_from_slice(head.flattened(self.arena).string(self.arena));
                 }
                 js_ast::e::TemplateContents::Raw(_) => return b"", // shouldn't happen post-visit but be safe
             }
@@ -869,7 +869,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 buf.push(0); // \x00 placeholder per interpolation
                 match &part.tail {
                     js_ast::e::TemplateContents::Cooked(tail) => {
-                        buf.extend_from_slice(tail.string(self.arena));
+                        buf.extend_from_slice(tail.flattened(self.arena).string(self.arena));
                     }
                     js_ast::e::TemplateContents::Raw(_) => return b"", // raw tail — treat as opaque
                 }
@@ -1622,7 +1622,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             arg.data
                 .e_string()
                 .expect("infallible: variant checked")
-                .string(self.arena),
+                .slice(self.arena),
         );
         self.import_records.items_mut()[import_record_index as usize]
             .flags

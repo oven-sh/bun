@@ -1129,7 +1129,10 @@ pub(crate) fn is_short_argument<'a>(
     let flavor = f.options().flavor;
     let is_short = |text: &[u8], budget: usize| is_short_text(text, budget, flavor);
     match node {
-        AstNodes::IdentifierReference(_) => is_short(argument.text(), threshold),
+        // A name is measured as it's printed: without escapes.
+        AstNodes::IdentifierReference(_) => {
+            matches!(argument.kind(), ExprKind::Ident(name) if is_short(name.bytes(), threshold))
+        }
         AstNodes::RegExpLiteral(_) => {
             matches!(argument.kind(), ExprKind::Regex(regex) if is_short(regex.pattern(), threshold))
         }
@@ -1146,10 +1149,9 @@ pub(crate) fn is_short_argument<'a>(
                 && is_short(raw, threshold)
         }),
         AstNodes::CallExpression(_) => argument.as_call_like().is_some_and(|call| {
-            let callee = call.callee();
+            let budget = threshold.saturating_sub(2);
             call.args().is_empty()
-                && matches!(callee.kind(), ExprKind::Ident(_))
-                && is_short(callee.text(), threshold.saturating_sub(2))
+                && matches!(call.callee().kind(), ExprKind::Ident(name) if is_short(name.bytes(), budget))
         }),
         AstNodes::ThisExpression(_)
         | AstNodes::NullLiteral(_)

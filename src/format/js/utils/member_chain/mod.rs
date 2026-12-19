@@ -142,9 +142,10 @@ impl<'a, 'b> MemberChain<'a, 'b> {
         let has_computed_property = first_member.is_computed_expression();
 
         if let [ChainMember::Node(node)] = self.head() {
-            match node.tag() {
-                ExprTag::Ident => {
-                    let name = node.text();
+            match node.kind() {
+                ExprKind::Ident(name) => {
+                    // The name as it's printed: without escapes.
+                    let name = name.bytes();
                     has_computed_property
                         || is_factory(name)
                         // A name that's shorter than the indentation: the `.` wouldn't even be to the right of it.
@@ -156,7 +157,7 @@ impl<'a, 'b> MemberChain<'a, 'b> {
                             )
                             && !is_whole_expression_in_html(f))
                 }
-                ExprTag::This => true,
+                ExprKind::This => true,
                 _ => false,
             }
         } else {

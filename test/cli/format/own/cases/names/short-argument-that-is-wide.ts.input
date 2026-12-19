@@ -35,3 +35,5 @@ someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
 someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing("กักักักักักักักักักั");
 someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing("aaaaaaaaaaaaaaaaa");
 someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing("aaaaaaaaaaaaaaaaaaa");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(\u0061bcdefghijklmnop);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(\u0061bcdefghijklmn());

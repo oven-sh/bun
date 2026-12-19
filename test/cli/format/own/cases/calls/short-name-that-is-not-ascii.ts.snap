@@ -28,6 +28,14 @@ zzz
   .bbbbbbbbbbbbbbbbbb()
   .cccccccccccccccccccc()
   .ddddddddddddddddd();
+古.object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+a.object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
 
 -------------------
 { printWidth: 100 }
@@ -38,5 +46,7 @@ zzz
 ééé.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
 z.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
 zzz.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+古.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+a.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
 
 ===================== End =====================

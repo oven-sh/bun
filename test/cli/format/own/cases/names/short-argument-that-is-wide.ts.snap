@@ -97,6 +97,10 @@ someVeryLongVariableNameForTheAssignmentTarget.someProperty =
 someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
   "aaaaaaaaaaaaaaaaaaa",
 );
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(abcdefghijklmnop);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(abcdefghijklmn());
 
 -------------------
 { printWidth: 100 }
@@ -178,5 +182,7 @@ someVeryLongVariableNameForTheAssignmentTarget.someProperty =
   translateTheThing("aaaaaaaaaaaaaaaaa");
 someVeryLongVariableNameForTheAssignmentTarget.someProperty =
   translateTheThing("aaaaaaaaaaaaaaaaaaa");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(abcdefghijklmnop);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(abcdefghijklmn());
 
 ===================== End =====================

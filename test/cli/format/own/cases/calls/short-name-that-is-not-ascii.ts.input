@@ -4,3 +4,5 @@
 ééé.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
 z.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
 zzz.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+\u{53E4}.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+\u0061.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();

@@ -1649,6 +1649,39 @@ describe.concurrent("bun fmt", () => {
     expect((await format({ ...config, ...columns }, ["--check", "a.ts"])).exitCode).toBe(0);
   });
 
+  // oxfmt measures with the `unicode-width` crate. Each row is a text and the columns that the crate gives it, which
+  // Prettier does not: a call that ends in column 80 stays, and one column more breaks it, in oxfmt 0.72.0 too.
+  test.each([
+    ["U+17D8, a Khmer sign", "\u17D8", 3],
+    ["U+17A4, a Khmer letter", "\u17A4", 2],
+    ["a digit before U+FE0F", "1\uFE0F", 2],
+    ["a keycap without U+FE0F", "#\u20E3", 1],
+    ["U+261D, an emoji that is text by default", "\u261D", 1],
+    ["U+261D before a joiner and an emoji", "\u261D\u200D\u{1F600}", 3],
+    ["U+2764 before a joiner and an emoji", "\u2764\u200D\u{1F525}", 3],
+  ])("with an oxfmt config, %s is as wide as in oxfmt", async (_, text, columns) => {
+    const call = (width: number) => `ff(a, "${Buffer.alloc(width - 10 - columns, "x")}${text}");\n`;
+    const broken = call(81).replace("ff(a, ", "ff(\n  a,\n  ").replace(");", ",\n);");
+    const files = { ".oxfmtrc.json": `{ "printWidth": 80 }`, "a.js": call(80) + call(81) };
+    const result = await format(files, [], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(call(80) + broken);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("--jsdoc measures a type in UTF-16 code units before it joins its lines", async () => {
+    // `é` as one character, and as `e` with U+0301: the same columns, 57 and 102 code units. oxfmt 0.75.0 prints the
+    // same with `jsdoc` and `printWidth: 80`. oxfmt 0.72.0 counts bytes and joins neither.
+    const comment = (literal: string) =>
+      `/**\n * @param {"${literal}"\n *   | "${literal}"\n *   | "${literal}"} a the thing\n */\n`;
+    const [composed, decomposed] = ["\u00E9".repeat(15), "e\u0301".repeat(15)];
+    const text = `${comment(composed)}function f(a) {}\n\n${comment(decomposed)}function g(a) {}\n`;
+    const joined = `/**\n * @param {"${composed}" | "${composed}" | "${composed}"} a The\n *   thing\n */\n`;
+    const kept = `/**\n * @param {"${decomposed}"\n *   | "${decomposed}"\n *   | "${decomposed}"} a\n *   the thing\n */\n`;
+    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(`${joined}function f(a) {}\n\n${kept}function g(a) {}\n`);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [

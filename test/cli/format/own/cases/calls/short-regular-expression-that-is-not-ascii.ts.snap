@@ -15,6 +15,34 @@ const h = text
 const i = text.replace(/[​-‍]a/g, "a").replace(/\s+/g, " ").trim();
 const j = text.replace(/abcde­/g, "a").replace(/\s+/g, " ").trim();
 const k = wrap(text.replace(/[à-ÿ]/g, "a").replace(/\s+/g, " "), other.trim());
+t.aa()
+  .bb()
+  .cc(/1️abcd/);
+t.aa().bb().cc(/1️abc/);
+t.aa().bb().cc(/#⃣abcx/);
+t.aa()
+  .bb()
+  .cc(/#⃣abcxx/);
+t.aa().bb().cc(/1️⃣abc/);
+t.aa()
+  .bb()
+  .cc(/1️⃣abcd/);
+t.aa()
+  .bb()
+  .cc(/៘៘/);
+t.aa().bb().cc(/៘ab/);
+t.aa().bb().cc(/ឤabc/);
+t.aa()
+  .bb()
+  .cc(/ឤabcd/);
+t.aa().bb().cc(/☝abcd/);
+t.aa()
+  .bb()
+  .cc(/☝abcde/);
+t.aa().bb().cc(/❤‍🔥ab/);
+t.aa()
+  .bb()
+  .cc(/❤‍🔥abc/);
 
 -------------------
 { printWidth: 100 }
@@ -33,5 +61,33 @@ const h = text
 const i = text.replace(/[​-‍]a/g, "a").replace(/\s+/g, " ").trim();
 const j = text.replace(/abcde­/g, "a").replace(/\s+/g, " ").trim();
 const k = wrap(text.replace(/[à-ÿ]/g, "a").replace(/\s+/g, " "), other.trim());
+t.aa()
+  .bb()
+  .cc(/1️abcd/);
+t.aa().bb().cc(/1️abc/);
+t.aa().bb().cc(/#⃣abcx/);
+t.aa()
+  .bb()
+  .cc(/#⃣abcxx/);
+t.aa().bb().cc(/1️⃣abc/);
+t.aa()
+  .bb()
+  .cc(/1️⃣abcd/);
+t.aa()
+  .bb()
+  .cc(/៘៘/);
+t.aa().bb().cc(/៘ab/);
+t.aa().bb().cc(/ឤabc/);
+t.aa()
+  .bb()
+  .cc(/ឤabcd/);
+t.aa().bb().cc(/☝abcd/);
+t.aa()
+  .bb()
+  .cc(/☝abcde/);
+t.aa().bb().cc(/❤‍🔥ab/);
+t.aa()
+  .bb()
+  .cc(/❤‍🔥abc/);
 
 ===================== End =====================

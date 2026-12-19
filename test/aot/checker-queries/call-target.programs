@@ -2099,10 +2099,10 @@ const f = async () => { for (async of []) {} };
 class C { async m() { for (async of []) {} } }
 function f() { for (async of []) {} }
 //// early-errors/await-and-yield.accepted.cjs
-// In sloppy mode code, outside of async functions and generators, await and yield are names.
+// In sloppy mode code, outside of async functions and generators, await and yield are names that may be declared.
 function f() { var await; var yield; }
 function f(await, yield) {}
-var yield = 1; yield;
+var yield = 1;
 //// early-errors/await-and-yield.accepted.js
 // await at the top level of a module and in async functions, yield in generators.
 await 1;
@@ -2113,6 +2113,12 @@ async function* g() { yield await 1; }
 class C { async m() { await 1; } }
 class C { static { (async () => { await 1; })(); } }
 function* g() { yield; }
+//// early-errors/await-and-yield.rejected.cjs
+// No expression of code that is compiled has await or yield as a name.
+var yield = 1; yield;
+function f(await) { return await; }
+function f() { var yield = 1; return yield + 1; }
+(await) => await;
 //// early-errors/await-and-yield.rejected.js
 // await and yield expressions outside of async and generator code or in parameters, and await and yield as names where they are reserved. The async arrow function is an argument, because bun run drops an unused one before JavaScriptCore reads it.
 function f() { await 1; }

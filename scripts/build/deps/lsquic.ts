@@ -245,6 +245,17 @@ export const lsquic: Dependency = {
     "patches/lsquic/client-not-tickable-until-created.patch",
     // HANDSHAKE_DONE calls ignore_init() first, as process_ack() does.
     "patches/lsquic/handshake-done-ignores-initial-packets.patch",
+    // The code of a CONNECTION_CLOSE was cut to 32 of its 62 bits, and the code 0
+    // of a STOP_SENDING went out as H3_NO_ERROR.
+    "patches/lsquic/wide-error-codes.patch",
+    // on_h3_settings() reports the peer's SETTINGS frame, and a server advertises
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL when es_h3_connect_protocol is set.
+    "patches/lsquic/h3-peer-settings.patch",
+    // lsquic_conn_local_transport_error() also reports an application error that
+    // fails the handshake, under the transport code that the peer gets for it.
+    "patches/lsquic/handshake-application-error.patch",
+    // lsquic_engine_verneg_count(), for endpoint.stats.versionNegotiationCount.
+    "patches/lsquic/verneg-count.patch",
     // lsquic_http1x_if.c includes the header of ls-hpack, a submodule for gQUIC,
     // only for the lsxpack_header.h behind it.
     "patches/lsquic/http1x-lsxpack-include.patch",
@@ -254,6 +265,9 @@ export const lsquic: Dependency = {
     "patches/lsquic/read-stops-on-filter-error.patch",
     // ci_destroy() marks the non-critical streams done before it destroys any.
     "patches/lsquic/streams-done-before-destroy.patch",
+    // As in Node, only a datagram that starts with a short header gets a
+    // stateless reset, not a handshake flight that the peer sends again.
+    "patches/lsquic/reset-short-header-datagram.patch",
   ],
 
   fetchDeps: ["lsqpack", "boringssl"],

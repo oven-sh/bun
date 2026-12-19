@@ -186,6 +186,7 @@ impl<'a> ReportFixture<'a> {
                 starts_workers_from_unseen_code: false,
                 names_bun_build: false,
                 can_reach_test_runner: false,
+                linked_module_features: Default::default(),
                 builtin_functions: Vec::new(),
             },
         }

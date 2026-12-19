@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import {
   brotliCompressSync,
@@ -239,7 +239,7 @@ describe("fetch compress option", () => {
         });
       },
     });
-    const big = crypto.getRandomValues(Buffer.alloc(600 * 1024));
+    const big = randomBytes(600 * 1024);
     const res = await fetch(server.url, {
       method: "POST",
       body: big,

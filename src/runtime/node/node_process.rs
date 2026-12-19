@@ -34,11 +34,11 @@ extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
     {
         return EncodedSlice::from_bytes(file.path.as_bytes()).to_js(global_object);
     }
-    let Ok(out) = bun_core::self_exe_path() else {
+    let Some(out) = crate::cli::node_options::exec_path() else {
         // if for any reason we are unable to get the executable path, we just return argv[0]
         return create_argv0(global_object);
     };
-    EncodedSlice::from_bytes(out.as_bytes()).to_js(global_object)
+    EncodedSlice::from_bytes(out).to_js(global_object)
 }
 
 /// A copy of an entry of a worker's `argv` or `execArgv`, which can become an atom.
@@ -52,6 +52,12 @@ pub(crate) fn worker_option_string(imp: &bun_core::SharedString) -> bun_core::St
     }
 }
 
+pub(crate) fn worker_option_args(options: &[bun_core::SharedString]) -> Vec<Vec<u8>> {
+    (options.iter())
+        .map(|word| worker_option_string(word).to_owned_slice())
+        .collect()
+}
+
 // ───────────────────────────── argv (C++ accessor wrappers) ─────────────────
 
 /// `process.stdout._handle.setBlocking(blocking)`. Like libuv's `uv_stream_set_blocking`, returns 0 or a negative errno.
@@ -59,6 +65,17 @@ pub(crate) fn set_stdio_blocking(fd: i32, blocking: bool) -> i32 {
     match bun_sys::update_nonblocking(bun_sys::Fd::from_crt(fd), !blocking) {
         Ok(()) => 0,
         Err(err) => -i32::from(err.errno),
+    }
+}
+
+pub(crate) fn active_resource_count(kind: u8) -> u32 {
+    use crate::node::fs::FsCompletion;
+    let timers = crate::jsc_hooks::timer_all();
+    match kind {
+        0 => FsCompletion::pending_callbacks(),
+        1 => FsCompletion::pending_promises(),
+        2 => (timers.active_timer_count.get() - timers.native_ref_count.get()).max(0) as u32,
+        _ => timers.immediate_ref_count.get().max(0) as u32,
     }
 }
 
@@ -151,6 +168,19 @@ pub(crate) fn append_to_file(path: &[u8], bytes: &[u8]) -> bool {
     }
 }
 
+/// 0, or the errno of the step that failed.
+// HOST_EXPORT(Bun__Node__writeFile, c)
+pub(crate) fn write_file(path: &[u8], bytes: &[u8]) -> core::ffi::c_int {
+    use bun_sys::{File, O};
+    let flags = O::TRUNC | O::WRONLY | O::CREAT | O::NOFOLLOW;
+    match File::openat(bun_sys::Fd::cwd(), path, flags, 0o600)
+        .and_then(|file| file.write_all(bytes))
+    {
+        Ok(()) => 0,
+        Err(err) => err.errno.into(),
+    }
+}
+
 // HOST_EXPORT(Bun__Node__getDisabledWarnings, c)
 pub(crate) fn disabled_warnings(global: &JSGlobalObject) -> JsResult<JSValue> {
     let Some(disabled) = crate::cli::Bun__Node__DisabledWarnings.get() else {
@@ -176,7 +206,6 @@ static Bun__version_with_sha: &[u8; VERSION_WITH_SHA_Z.len()] =
 static Bun__version_sha: &[u8; VERSION_SHA_Z.len()] = VERSION_SHA_Z.as_bytes().as_array().unwrap();
 
 mod _impl {
-    use bun_core::env_var;
     use bun_core::{EncodedSlice, String as BunString, strings};
     use bun_jsc::bun_string_jsc;
     use bun_jsc::{
@@ -218,13 +247,17 @@ mod _impl {
 
     // TODO: https://github.com/nodejs/node/blob/master/deps/uv/src/unix/darwin-proctitle.c
     #[unsafe(export_name = "Bun__Process__setTitle")]
-    extern "C" fn set_title(_global_object: *const JSGlobalObject, newvalue: &BunString) {
+    extern "C" fn set_title(_global_object: &JSGlobalObject, newvalue: &BunString) {
         // `to_owned_slice` is infallible (Vec<u8>).
         let new_title: Box<[u8]> = newvalue.to_owned_slice().into_boxed_slice();
 
         // Fails if the process has no console.
         #[cfg(windows)]
         let _ = bun_sys::windows::console_title::set(&new_title);
+        #[cfg(not(windows))]
+        if _global_object.bun_vm().worker_ref().is_none() {
+            bun_core::set_process_title(&new_title);
+        }
 
         // Assigning into the `Option<Box<[u8]>>` static drops the previous box.
         *crate::cli::Bun__Node__ProcessTitle.lock() = Some(new_title);
@@ -240,6 +273,16 @@ mod _impl {
         bun_jsc::to_js_host_fn_result(global_object, create_exec_argv(global_object))
     }
 
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__Process__createCommandLine(global_object: &JSGlobalObject) -> JSValue {
+        let arguments: Vec<BunString> =
+            bun_core::argv().iter().map(BunString::clone_utf8).collect();
+        bun_jsc::to_js_host_fn_result(
+            global_object,
+            bun_string_jsc::to_js_array(global_object, &arguments),
+        )
+    }
+
     fn create_exec_argv(global_object: &JSGlobalObject) -> JsResult<JSValue> {
         // SAFETY: `bun_vm()` returns the live per-thread VM for this global.
         let vm = global_object.bun_vm();
@@ -247,6 +290,13 @@ mod _impl {
         if let Some(worker) = vm.worker_ref() {
             // was explicitly overridden for the worker?
             if let Some(exec_argv) = worker.exec_argv() {
+                let words = super::worker_option_args(exec_argv);
+                let mut end = 0;
+                while let Some(word) = words.get(end).filter(|word| &word[..] != b"--") {
+                    let next = words.get(end + 1).map(Vec::as_slice);
+                    end += 1 + usize::from(crate::cli::node_options::takes_next_arg(word, next));
+                }
+                let exec_argv = &exec_argv[..end.min(exec_argv.len())];
                 let array =
                     JSValue::create_array_from_iter(global_object, exec_argv.iter(), |wtf| {
                         super::worker_option_string(wtf).into_js(global_object)
@@ -272,120 +322,38 @@ mod _impl {
         }
 
         // For compiled/standalone executables, execArgv should contain compile_exec_argv and BUN_OPTIONS.
-        // Use append_options_env for BUN_OPTIONS to correctly handle quoted values.
         if let Some(graph) = vm
             .standalone_module_graph
             .filter(|_| !crate::cli::run_compiled::runs_compiled_code())
         {
-            let compile_exec_argv = graph.compile_exec_argv;
-            let bun_options_argc = bun_core::bun_options_argc();
-            if !compile_exec_argv.is_empty() || bun_options_argc > 0 {
-                let mut args = Vec::<BunString>::new();
-
-                // Process BUN_OPTIONS first using append_options_env for proper quote handling.
-                // append_options_env inserts starting at index 1, so we need a placeholder.
-                if bun_options_argc > 0 {
-                    if let Some(opts) = env_var::BUN_OPTIONS.get() {
-                        args.push(BunString::EMPTY); // placeholder for insert-at-1
-                        bun_core::append_options_env::<BunString>(opts, &mut args);
-                        let _ = args.remove(0); // remove placeholder
-                    }
-                }
-
-                if !compile_exec_argv.is_empty() {
-                    for token in strings::tokenize_any(compile_exec_argv, b" \t\n\r") {
-                        args.push(BunString::clone_utf8(token));
-                    }
-                }
-
-                return bun_string_jsc::to_js_array(global_object, &args);
-            }
-            return JSValue::create_empty_array(global_object, 0);
+            let words = crate::cli::startup_options::standalone_exec_argv(graph.compile_exec_argv);
+            let args: Vec<_> = words
+                .iter()
+                .map(|word| BunString::clone_utf8(word))
+                .collect();
+            return bun_string_jsc::to_js_array(global_object, &args);
         }
-
-        let argv = bun_core::argv();
-        let mut args = Vec::<BunString>::with_capacity(argv.len().saturating_sub(1));
-
-        let mut seen_run = false;
-        let mut prev: Option<&[u8]> = None;
 
         // we re-parse the process argv to extract execArgv, since this is a very uncommon operation
         // it isn't worth doing this as a part of the CLI
-        let mut iter = argv.iter();
-        let _ = iter.next(); // skip argv[0]
-        for arg in iter {
-            // emulate `defer prev = arg` by setting at end of each iteration body
-            let arg: &[u8] = arg;
-
-            if arg.first() == Some(&b'-') {
-                // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
-                if arg != b"--runExternalCode"
+        let argv: Vec<&[u8]> = bun_core::argv().iter().collect();
+        let args: Vec<BunString> = crate::cli::node_options::collect_exec_argv(&argv)
+            .into_iter()
+            // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
+            .filter(|arg| {
+                *arg != b"--runExternalCode"
                     || crate::cli::check_command::command_runs_external_code()
-                {
-                    args.push(if arg.starts_with(b"--aot-graph-fd=") {
-                        BunString::static_("--debug-aot")
-                    } else if arg.starts_with(b"--aot-checked=") {
-                        BunString::static_("--aot")
-                    } else {
-                        BunString::clone_utf8(arg)
-                    });
+            })
+            .map(|arg| {
+                if arg.starts_with(b"--aot-graph-fd=") {
+                    BunString::static_("--debug-aot")
+                } else if arg.starts_with(b"--aot-checked=") {
+                    BunString::static_("--aot")
+                } else {
+                    BunString::clone_utf8(arg)
                 }
-                let is_value = prev.is_some_and(|flag| MAP.contains(flag));
-                prev = (!is_value).then_some(arg);
-                continue;
-            }
-
-            // A set of execArgv args consume an extra argument, so we do not want to
-            // confuse these with script names.
-            // Build the set lazily at runtime from the `AUTO_PARAMS` table:
-            // `--long` / `-s` for every param with a value.
-            static MAP: std::sync::LazyLock<bun_collections::StringSet> =
-                std::sync::LazyLock::new(|| {
-                    let mut set = bun_collections::StringSet::new();
-                    for param in crate::cli::arguments::AUTO_PARAMS.iter() {
-                        // An optional value is only ever written `--name=value`.
-                        if param.takes_value != bun_clap::Values::None
-                            && param.takes_value != bun_clap::Values::OneOptional
-                            && param.takes_value != bun_clap::Values::ManyOptional
-                        {
-                            if let Some(name) = param.names.long {
-                                let mut k = Vec::with_capacity(2 + name.len());
-                                k.extend_from_slice(b"--");
-                                k.extend_from_slice(name);
-                                set.insert(&k);
-                            }
-                            if let Some(name) = param.names.short {
-                                set.insert(&[b'-', name]);
-                            }
-                        }
-                    }
-                    // Node's whole-token aliases are not params, so they never
-                    // land above; an alias takes a value iff its target does.
-                    for (from, to) in crate::cli::arguments::NODE_SHORT_ALIASES {
-                        if set.contains(to) {
-                            set.insert(from);
-                        }
-                    }
-                    set
-                });
-
-            if let Some(p) = prev {
-                if MAP.contains(p) {
-                    args.push(BunString::clone_utf8(arg));
-                    prev = Some(arg);
-                    continue;
-                }
-            }
-
-            if !seen_run && arg == b"run" {
-                seen_run = true;
-                prev = Some(arg);
-                continue;
-            }
-
-            // we hit the script name
-            break;
-        }
+            })
+            .collect();
 
         bun_string_jsc::to_js_array(global_object, &args)
     }
@@ -413,9 +381,8 @@ mod _impl {
             // Even if they didn't type "bun", we still want to add it as argv[0]
             args_list.push(BunString::static_("bun"));
         } else {
-            let exe_path = bun_core::self_exe_path().ok();
-            args_list.push(match exe_path {
-                Some(str_) => BunString::clone_utf8(str_.as_bytes()),
+            args_list.push(match crate::cli::node_options::exec_path() {
+                Some(path) => BunString::clone_utf8(path),
                 None => BunString::static_("bun"),
             });
         }
@@ -608,7 +575,8 @@ mod _impl {
                 )
             }
             bun_sys::Result::Err(e) => {
-                let e = e.with_path_dest(&prev_cwd, slice.as_bytes());
+                let e =
+                    e.with_path_dest(bun_paths::without_trailing_sep(&prev_cwd), slice.as_bytes());
                 Err(global_object.throw_value(e.to_js(global_object)))
             }
         }
@@ -637,6 +605,10 @@ mod _impl {
             k.length()
         };
         buf1[len1] = 0;
+        // `=C:` is the working directory of a drive, which Node does not let a script write.
+        if buf1[0] == u16::from(b'=') && v.tag() != bun_core::Tag::Dead {
+            return;
+        }
 
         let str2: Option<&WStr> = if v.tag() != bun_core::Tag::Dead {
             Some('str_: {

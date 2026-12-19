@@ -45,6 +45,7 @@ src/lint/oxlint_help.txt text eol=lf
 src/lint/oxlint_messages.txt text eol=lf
 src/lint/plugins/n/data_names.txt text eol=lf
 src/lint/plugins/n/es_syntax_names.txt text eol=lf
+src/runtime/cli/node_options/v8_flags.txt text eol=lf
 src/sema/messages.txt text eol=lf
 
 *.lockb binary diff=lockb

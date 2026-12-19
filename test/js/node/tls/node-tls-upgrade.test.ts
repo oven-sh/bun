@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { spawn } from "child_process";
 import { EventEmitter, once } from "events";
-import { bunEnv, bunExe, tls as certs } from "harness";
+import { bunEnv, bunExe, tls as certs, isLinux } from "harness";
 import http from "http";
+import http2 from "http2";
 import net from "net";
 import { Duplex } from "stream";
 import tls from "tls";
@@ -262,6 +263,152 @@ test.each<[string, (raw: net.Socket, tlsSocket: tls.TLSSocket) => void]>([
     }
   },
 );
+
+// Only Linux delivers over loopback within the call that sends.
+test.skipIf(!isLinux).each<[string, (fn: () => void) => void]>([
+  ["in the tick of", fn => fn()],
+  ["a tick after", process.nextTick],
+])("the wrapped socket's destroySoon() %s the wrap sends no reset", async (_, schedule) => {
+  const raws: net.Socket[] = [];
+  const clients: net.Socket[] = [];
+  const server = net.createServer({ pauseOnConnect: true }, raw => raws.push(raw));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const write = (client: net.Socket) =>
+    new Promise((resolve, reject) =>
+      client.write(Buffer.alloc(17_000), error => (error ? reject(error) : resolve("written"))),
+    );
+  try {
+    // More than the loop reads of handshaking sockets in one turn.
+    for (let i = 0; i < 8; i++) {
+      clients.push(net.connect({ port, host: "127.0.0.1", allowHalfOpen: true }).on("error", () => {}));
+      await Promise.all([once(server, "connection"), write(clients[i])]);
+    }
+    for (const raw of raws) {
+      new tls.TLSSocket(raw, { isServer: true, ...certs }).on("error", () => {});
+      schedule(() => raw.destroySoon());
+    }
+    await Promise.all(raws.map(raw => once(raw, "close")));
+    expect(await Promise.all(clients.map(write))).toEqual(Array(8).fill("written"));
+  } finally {
+    closeAll(server, [...raws, ...clients]);
+  }
+});
+
+// A TCP connection. What is written to `wire` goes to `raw`, until hold().
+async function heldConnection(options: Partial<net.TcpNetConnectOpts> = {}) {
+  const server = net.createServer({ noDelay: true });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const raw = net.connect({ ...options, port, host: "127.0.0.1" });
+  const [[peer]] = await Promise.all([once(server, "connection"), once(raw, "connect")]);
+  let held: Buffer[] | undefined;
+  const wire = new Duplex({
+    read() {},
+    write(chunk, _, callback) {
+      if (held) held.push(chunk);
+      else peer.write(chunk);
+      callback();
+      this.emit("wrote");
+    },
+  });
+  peer.on("error", () => {}).on("data", chunk => wire.push(chunk));
+  return {
+    raw,
+    wire,
+    hold: () => void (held = []),
+    async destroyThenFlushAndReset() {
+      await new Promise(setImmediate);
+      raw.destroy();
+      peer.write(Buffer.concat(held!));
+      peer.resetAndDestroy();
+      await once(raw, "close");
+    },
+    [Symbol.dispose]: () => closeAll(server, [raw, peer]),
+  };
+}
+const wrapAsServer = (socket, options = {}) =>
+  new tls.TLSSocket(socket, { isServer: true, ...certs, ...options }).on("error", () => {});
+const wrapAsClient = (socket, options = {}) =>
+  tls.connect({ socket, servername: "localhost", rejectUnauthorized: false, ...options }).on("error", () => {});
+
+test("a ClientHello behind the wrapped socket's destroy() reaches no callback", async () => {
+  using connection = await heldConnection();
+  const names: string[] = [];
+  wrapAsServer(connection.raw, { SNICallback: name => names.push(name) });
+  connection.hold();
+  const wrote = once(connection.wire, "wrote");
+  wrapAsClient(connection.wire);
+  await wrote;
+  await connection.destroyThenFlushAndReset();
+  expect(names).toEqual([]);
+});
+
+test("a handshake does not finish behind the wrapped socket's destroy()", async () => {
+  using connection = await heldConnection();
+  const events: string[] = [];
+  wrapAsServer(connection.raw).on("secure", () => events.push("secure"));
+  connection.wire.once("wrote", connection.hold);
+  const client = wrapAsClient(connection.wire);
+  await once(client, "secureConnect");
+  await new Promise(resolve => client.write("request", resolve));
+  await connection.destroyThenFlushAndReset();
+  expect(events).toEqual([]);
+});
+
+test.each([
+  ["server", wrapAsServer, wrapAsClient, {}],
+  ["client", wrapAsClient, wrapAsServer, {}],
+  ["client over onread", wrapAsClient, wrapAsServer, { onread: { buffer: Buffer.alloc(64), callback: () => true } }],
+])("a %s gets no data behind the wrapped socket's destroy()", async (_, wrapOver, peerOver, options) => {
+  using connection = await heldConnection(options);
+  const chunks: string[] = [];
+  const wrap = wrapOver(connection.raw).on("data", chunk => chunks.push(`${chunk}`));
+  const peer = peerOver(connection.wire);
+  peer.write("first");
+  await once(wrap, "data");
+  connection.hold();
+  await new Promise(resolve => peer.write("second", resolve));
+  await connection.destroyThenFlushAndReset();
+  expect(chunks).toEqual(["first"]);
+});
+
+test("the wrapped socket's destroy() in a 'data' listener leaves neither data nor 'end'", async () => {
+  using connection = await heldConnection();
+  const events: string[] = [];
+  const wrap = wrapAsServer(connection.raw);
+  const client = wrapAsClient(connection.wire);
+  await once(wrap, "secure");
+  wrap.on("data", chunk => events.push(`${chunk}`)).on("end", () => events.push("end"));
+  wrap.once("data", () => {
+    connection.raw.destroy();
+    client.end("second");
+  });
+  client.write("first");
+  await once(connection.raw, "close");
+  expect(events).toEqual(["first"]);
+});
+
+test("an HTTP/2 request behind the wrapped socket's destroy() is not served", async () => {
+  using connection = await heldConnection();
+  const paths: string[] = [];
+  const server = http2.createSecureServer(certs, request => paths.push(request.url));
+  server.emit("connection", connection.raw);
+  const client = wrapAsClient(connection.wire, { ALPNProtocols: ["h2"] });
+  const session = http2.connect("https://localhost", { createConnection: () => client }).on("error", () => {});
+  try {
+    session.request({ ":path": "/first" }).on("error", () => {});
+    await once(server, "request");
+    connection.hold();
+    const wrote = once(connection.wire, "wrote");
+    session.request({ ":path": "/second" }).on("error", () => {});
+    await wrote;
+    await connection.destroyThenFlushAndReset();
+    expect(paths).toEqual(["/first"]);
+  } finally {
+    session.destroy();
+  }
+});
 
 // The takeover lands between end() and the shutdown that end() deferred.
 test.each(["connected", "connecting"])(

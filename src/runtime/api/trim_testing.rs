@@ -39,6 +39,7 @@ pub(crate) fn trim_executable(
         UsedFeatures {
             names_bun_build: used_features.contains(&Feature::Bundler),
             can_reach_test_runner: used_features.contains(&Feature::Test),
+            linked_module_features: Default::default(),
             // The caller lists features, not the functions that the program comes to.
             features: (used_features.into_iter())
                 .chain([Feature::BuiltinFunctions])

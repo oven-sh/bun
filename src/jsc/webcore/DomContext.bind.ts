@@ -51,5 +51,6 @@ export const DomContext = b.native({
     clearRegistryOfModuleGraph: { args: { graph: b.any }, ...heap },
     clearRequireCacheOfModuleGraph: { args: { graph: b.any }, ...js },
     closeDatabasesOfModuleGraph: { args: { identifier: b.u32 } },
+    releaseWebLocks: { args: { identifier: b.u32 } },
   },
 });

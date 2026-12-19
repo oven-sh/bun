@@ -98,6 +98,8 @@ pub struct AotBuild {
     pub engine: EngineResult,
     /// `Compilation::starts_workers_from_unseen_code`
     pub starts_workers_from_unseen_code: bool,
+    /// `UsedFeatures::linked_module_features`
+    pub linked_module_features: bun_removable_features::FeatureSet,
     pub entry_points: Vec<AotEntryPoint>,
     pub root_directory: Vec<u8>,
     /// The paths of `modules` start here.

@@ -262,6 +262,7 @@ impl Walker<'_, '_> {
         }
     }
 
+    #[optimize(speed)]
     fn visit_variables(&mut self, list: Span<VarDeclId>, place: DeclaredIn, context: Context) {
         for id in list.iter() {
             let declaration = self.hir[id];

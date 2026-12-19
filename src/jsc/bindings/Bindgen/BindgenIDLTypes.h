@@ -127,6 +127,7 @@ struct IDLStrictUTF8String : WebCore::IDLType<JSStringUTF8View> {
 struct IDLLooseUTF8String : IDLStrictUTF8String {};
 // The values IDLStrictUTF8String takes, as the WTF::String.
 struct IDLStrictStringOrStringObject : WebCore::IDLDOMString {};
+struct IDLStrictUSVString : WebCore::IDLDOMString {};
 
 // Bytes that C++ passes to Rust. Nothing converts a JS value to it.
 struct IDLByteSpan : WebCore::IDLType<std::span<const uint8_t>> {};

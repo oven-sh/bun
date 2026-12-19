@@ -339,6 +339,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 }
 
+#[optimize(speed)]
 pub(super) fn find_locked_builtin(
     file: &FileLowering<'_, '_, '_, '_>,
     callee: ExprId,

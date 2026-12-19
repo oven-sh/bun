@@ -2,6 +2,7 @@
 
 #if ENABLE(AOT)
 
+#include "BunString.h"
 #include "GeneratedTextDecoder.h"
 #include "GeneratedTextEncoder.h"
 #include <JavaScriptCore/JSCInlines.h>
@@ -198,7 +199,7 @@ template<typename CharacterType>
 static JSC::JSString* tryCreateString(JSC::VM& vm, std::span<const CharacterType> characters)
 {
     std::span<CharacterType> copy;
-    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(characters.size(), copy);
+    RefPtr<StringImpl> impl = tryCreateUninitializedStringForBytes(characters.size(), copy);
     if (!impl) [[unlikely]]
         return nullptr;
     memcpy(copy.data(), characters.data(), characters.size_bytes());
@@ -239,7 +240,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         if (!WTF::charactersAreAllLatin1(decoded))
             return tryCreateString(vm, decoded);
         std::span<Latin1Character> narrow;
-        RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, narrow);
+        RefPtr<StringImpl> impl = tryCreateUninitializedStringForBytes(length, narrow);
         if (!impl) [[unlikely]]
             return nullptr;
         StringImpl::copyCharacters(narrow, decoded);
@@ -251,7 +252,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
     size_t length = simdutf::utf16_length_from_utf8(characters, bytes.size());
     if (!hasLeadByteAboveLatin1(bytes)) {
         std::span<Latin1Character> narrow;
-        RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, narrow);
+        RefPtr<StringImpl> impl = tryCreateUninitializedStringForBytes(length, narrow);
         if (!impl) [[unlikely]]
             return nullptr;
         size_t written = simdutf::convert_valid_utf8_to_latin1(characters, bytes.size(), reinterpret_cast<char*>(narrow.data()));
@@ -259,7 +260,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         return JSC::jsString(vm, String(impl.releaseNonNull()));
     }
     std::span<char16_t> units;
-    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, units);
+    RefPtr<StringImpl> impl = tryCreateUninitializedStringForBytes(length, units);
     if (!impl) [[unlikely]]
         return nullptr;
     size_t written = simdutf::convert_valid_utf8_to_utf16le(characters, bytes.size(), units.data());

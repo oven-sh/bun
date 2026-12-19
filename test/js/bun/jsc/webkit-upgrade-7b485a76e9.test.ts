@@ -37,7 +37,7 @@ describe("WebKit 7b485a76e9 upgrade", () => {
       (TypeError as any).stackTraceLimit = 1;
       expect(depth()).toBe(3);
       Error.stackTraceLimit = NaN;
-      expect(new Error("x").stack).toBeUndefined();
+      expect(new Error("x").stack).toBe("Error: x");
     } finally {
       delete (TypeError as any).stackTraceLimit;
       Object.defineProperty(Error, "stackTraceLimit", descriptor);
@@ -149,9 +149,9 @@ describe("WebKit 7b485a76e9 upgrade", () => {
     }
     const frames = [...stack.matchAll(/positions\.js:(\d+):(\d+)/g)].map(m => [Number(m[1]), Number(m[2])]);
     expect(frames).toEqual([
-      [6, 37],
-      [4, 15],
-      [7, 6],
+      [6, 28],
+      [4, 10],
+      [7, 1],
     ]);
 
     // lineOffset and columnOffset move the first line. columnOffset does not move later lines.
@@ -164,8 +164,8 @@ describe("WebKit 7b485a76e9 upgrade", () => {
           .at(-1);
       }
     };
-    expect(offsetFrames("throw new Error('first line')")).toEqual([11, 21]);
-    expect(offsetFrames("\nthrow new Error('second line')")).toEqual([12, 16]);
+    expect(offsetFrames("throw new Error('first line')")).toEqual([11, 12]);
+    expect(offsetFrames("\nthrow new Error('second line')")).toEqual([12, 7]);
   });
 
   test("an error from a class field initializer is reported where the constructor starts (c76c52f5b1)", () => {
@@ -175,7 +175,7 @@ describe("WebKit 7b485a76e9 upgrade", () => {
       "const config = null;",
       "class Client {",
       "  endpoint = config.url;", //   line 3: throws
-      "  constructor(retries) {", //   line 4: the frame of the constructor, at the parenthesis
+      "  constructor(retries) {", //   line 4: the frame of the constructor
       "    this.retries = retries;",
       "    this.ready = true;", //     line 6: the last statement
       "  }",
@@ -190,7 +190,7 @@ describe("WebKit 7b485a76e9 upgrade", () => {
     }
     // A debug build also shows the frame of the initializer, so look for the constructor by name.
     const frame = /at new Client \(fields\.js:(\d+):(\d+)\)/.exec(stack);
-    expect(frame?.slice(1).map(Number)).toEqual([4, 14]);
+    expect(frame?.slice(1).map(Number)).toEqual([4, 3]);
   });
 
   test("a source knows where its lines start once it is parsed (c76c52f5b1)", () => {
@@ -229,7 +229,7 @@ describe("WebKit 7b485a76e9 upgrade", () => {
       if (length >= probe.length && (i % 3 === 1 || i % 64 <= 1 || i % 64 === 63 || i % 5 === 1)) {
         const before = random(length - probe.length + 1);
         text += fill(before, " ") + probe + fill(length - probe.length - before, " ") + end;
-        marks.push(`("p${i}")`);
+        marks.push(`new Error("p${i}")`);
       } else text += (length >= 4 ? "/*" + fill(length - 4, "c") + "*/" : fill(length, " ")) + end;
     }
     text += "probes";

@@ -30,6 +30,9 @@
  */
 
 #include "BunString.h"
+#include "ModuleHooks.h"
+#include "NodeRequireModule.h"
+#include "BunProcess.h"
 #include "headers.h"
 
 #include "JavaScriptCore/CallData.h"
@@ -157,6 +160,10 @@ static bool tryFastEnumeration(VM& vm, JSObject* object, const Invocable<void(Un
 extern "C" bool Bun__VM__specifierIsEvalEntryPoint(void*, EncodedJSValue);
 extern "C" void Bun__VM__setEntryPointEvalResultCJS(void*, EncodedJSValue);
 extern "C" void Bun__VM__noteCommonJSEvaluation(void*, EncodedJSValue);
+// Whether it is the entry point.
+extern "C" bool Bun__VM__didEvaluateCommonJSModule(void*, EncodedJSValue filename, bool threw);
+void drainNextTickQueueAfterMicrotask(JSC::VM&);
+extern "C" bool Bun__VM__reportCommonJSEntryPointException(void*, EncodedJSValue filename, EncodedJSValue exception);
 
 // The module a require() function is bound to.
 static JSCommonJSModule* requirerOf(JSValue require)
@@ -245,6 +252,10 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
         innermostRunningFile = runningFile.requirer;
     });
     SourceCode code = WTF::move(moduleObject->sourceCode);
+    if (code.provider() && Bun__VM__sourceMapsSupport(globalObject->bunVM()).enabled) [[unlikely]] {
+        if (const String& url = code.provider()->sourceURL(); !url.isEmpty())
+            globalObject->m_commonJSModulesWithSourceMapsEnabled.set(url, JSC::Weak<JSObject>(moduleObject));
+    }
     // JSC's code cache has the unlinked code of a source it has seen. Optimized JIT code belongs to a linked
     // CodeBlock, and evaluating the source again links another wrapper. So a graph calls the wrapper that
     // an earlier graph of its shape linked, if the text is still the same.
@@ -278,8 +289,10 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     if (auto* id = moduleObject->m_id.get(); id && id->length() == 1) [[unlikely]] {
         auto view = id->view(globalObject);
         RETURN_IF_EXCEPTION(scope, false);
-        if (view == "."_s)
+        if (view == "."_s) {
             Bun__VM__noteCommonJSEvaluation(globalObject->bunVM(), JSValue::encode(filename));
+            RETURN_IF_EXCEPTION(scope, false);
+        }
     }
 
     JSFunction* resolveFunction = nullptr;
@@ -395,11 +408,17 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     initializeModuleObject();
     RETURN_IF_EXCEPTION(scope, false);
 
+    JSValue specialRequire;
+    if (globalObject->moduleHooks()) [[unlikely]] {
+        specialRequire = callSpecialRequireHook(globalObject, requireFunction, filename);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
     MarkedArgumentBuffer args;
     auto exports = moduleObject->exportsObject();
     RETURN_IF_EXCEPTION(scope, false);
     args.append(exports); // exports
-    args.append(requireFunction); // require
+    args.append(specialRequire ? specialRequire : requireFunction); // require
     args.append(moduleObject); // module
     args.append(filename); // filename
     args.append(dirname); // dirname
@@ -421,8 +440,19 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     //
     //    fn(exports, require, module, __filename, __dirname) { /* code */ }(exports, require, module, __filename, __dirname)
     //
+    moduleObject->isExecuting = true;
     JSC::profiledCall(globalObject, ProfilingReason::API, fn, callData, moduleObject, args);
+    moduleObject->isExecuting = false;
     RETURN_IF_EXCEPTION(scope, false);
+    if (Bun__pretendsToBeNode) [[unlikely]] {
+        JSValue exportsAtLoad = moduleObject->exportsObject();
+        RETURN_IF_EXCEPTION(scope, false);
+        moduleObject->m_exportsAtLoad.set(vm, moduleObject, exportsAtLoad);
+    }
+    if (moduleObject->wasRequiredInCycle) [[unlikely]] {
+        didLoadModuleInCycle(globalObject, moduleObject);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
     noteModuleLoadedForLint(globalObject, filename, moduleObject);
     RETURN_IF_EXCEPTION(scope, false);
 
@@ -505,6 +535,10 @@ bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (this->hasEvaluated || this->sourceCode.isNull()) {
+        if (requireModuleMode() == RequireModule::LikeNode && !this->hasEvaluated) [[unlikely]] {
+            didFindESModuleInRequireCache(globalObject, this);
+            RETURN_IF_EXCEPTION(scope, false);
+        }
         return true;
     }
 
@@ -559,6 +593,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule, (JSGlobalObject * lex
     if (referrer && Bun::hasCompiledModules()) [[unlikely]]
         Bun::noteRequirerOfLoadedModule(globalObject, referrer, moduleObject);
 
+    if (Bun__pretendsToBeNode && moduleObject->isExecuting && !vm.hasCompiledCode()) [[unlikely]] {
+        didRequireInCycle(globalObject, moduleObject);
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
+
     moduleObject->load(vm, globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
 
@@ -578,6 +617,9 @@ JSC_DEFINE_HOST_FUNCTION(requireResolvePathsFunction, (JSGlobalObject * globalOb
 
     auto requestStr = request.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    // It is never looked up in a folder.
+    if (requestStr.startsWith("node:"_s))
+        return JSC::JSValue::encode(JSC::jsNull());
     // A builtin name is short, so a request whose UTF-8 form does not fit in a buffer is not one.
     if (auto utf8 = UTF8View::tryCreate(requestStr)) {
         auto span = utf8->span();
@@ -784,10 +826,14 @@ JSC_DEFINE_CUSTOM_GETTER(getterPath, (JSC::JSGlobalObject * globalObject, JSC::E
     return JSValue::encode(thisObject->m_dirname.get());
 }
 
+extern "C" bool Bun__VM__isPreload(void*, const BunString* key);
+
 JSC_DEFINE_CUSTOM_GETTER(getterParent, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    emitModuleParentDeprecationWarning(defaultGlobalObject(globalObject));
+    RETURN_IF_EXCEPTION(scope, {});
 
     JSCommonJSModule* thisObject = dynamicDowncast<JSCommonJSModule>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
@@ -809,6 +855,23 @@ JSC_DEFINE_CUSTOM_GETTER(getterParent, (JSC::JSGlobalObject * globalObject, JSC:
         if (auto* parent = dynamicDowncast<JSCommonJSModule>(parentOfCompiledModule))
             thisObject->setParent(vm, parent);
         return JSValue::encode(parentOfCompiledModule);
+    }
+
+    if (thisObject->isPreload) {
+        auto* parent = JSCommonJSModule::create(defaultGlobalObject(globalObject), "internal/preload"_s, constructEmptyObject(globalObject), false, jsNull());
+        RETURN_IF_EXCEPTION(scope, {});
+        JSValue cwdValue = getCachedCwd(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        String cwdString = cwdValue.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        BunString cwd = Bun::toString(cwdString);
+        JSValue paths = JSValue::decode(Resolver__nodeModulePathsJSValue(&cwd, globalObject, false));
+        RETURN_IF_EXCEPTION(scope, {});
+        parent->m_paths.set(vm, parent, paths);
+        parent->m_filename.set(vm, parent, jsNull());
+        parent->putDirect(vm, builtinNames(vm).requirePublicName(), defaultGlobalObject(globalObject)->getDirect(vm, builtinNames(vm).overridableRequirePrivateName()), PropertyAttribute::DontEnum | 0);
+        thisObject->m_overriddenParent.set(vm, thisObject, parent);
+        return JSValue::encode(parent);
     }
 
     // initialize parent by checking if it is the main module. we do this lazily because most people
@@ -909,6 +972,13 @@ JSC_DEFINE_CUSTOM_GETTER(getterChildren, (JSC::JSGlobalObject * globalObject, JS
     return JSValue::encode(mod->m_childrenValue.get());
 }
 
+extern "C" bool Bun__VM__isInPreload(void*);
+
+JSC_DEFINE_CUSTOM_GETTER(getterIsPreloading, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName))
+{
+    return JSValue::encode(jsBoolean(Bun__VM__isInPreload(bunVM(globalObject))));
+}
+
 JSC_DEFINE_CUSTOM_GETTER(getterLoaded, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
     JSCommonJSModule* thisObject = dynamicDowncast<JSCommonJSModule>(JSValue::decode(thisValue));
@@ -965,6 +1035,10 @@ JSC_DEFINE_CUSTOM_SETTER(setterParent,
     JSCommonJSModule* thisObject = dynamicDowncast<JSCommonJSModule>(JSValue::decode(thisValue));
     if (!thisObject)
         return false;
+
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    emitModuleParentDeprecationWarning(defaultGlobalObject(globalObject));
+    RETURN_IF_EXCEPTION(scope, false);
 
     JSValue decodedValue = JSValue::decode(value);
     thisObject->m_isParentStored = true;
@@ -1037,6 +1111,16 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
 
     String wrappedString;
     auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(globalObject);
+    for (auto* given = zigGlobalObject->m_compileHookSource; given; given = given->outer) {
+        if (given->module != moduleObject)
+            continue;
+        // The hook changed the text: the module's own source map is not for what runs now.
+        if (given->text != sourceString) {
+            BunString key = Bun::toString(given->key);
+            Bun__VM__forgetOwnSourceMap(bunVM(zigGlobalObject), &key);
+        }
+        break;
+    }
     if (zigGlobalObject->hasOverriddenModuleWrapper) [[unlikely]] {
         wrappedString = makeString(
             zigGlobalObject->m_moduleWrapperStart,
@@ -1077,6 +1161,7 @@ static const struct HashTableValue JSCommonJSModulePrototypeTableValues[] = {
     { "children"_s, static_cast<unsigned>(PropertyAttribute::CustomAccessor | PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, getterChildren, setterChildren } },
     { "filename"_s, static_cast<unsigned>(PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, getterFilename, setterFilename } },
     { "id"_s, static_cast<unsigned>(PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, getterId, setterId } },
+    { "isPreloading"_s, static_cast<unsigned>(PropertyAttribute::CustomAccessor | PropertyAttribute::DontEnum | PropertyAttribute::ReadOnly), NoIntrinsic, { HashTableValue::GetterSetterType, getterIsPreloading, 0 } },
     { "loaded"_s, static_cast<unsigned>(PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, getterLoaded, setterLoaded } },
     { "parent"_s, static_cast<unsigned>(PropertyAttribute::CustomAccessor | PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, getterParent, setterParent } },
     { "path"_s, static_cast<unsigned>(PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, getterPath, setterPath } },
@@ -1266,6 +1351,30 @@ JSCommonJSModule* JSCommonJSModule::create(
     return JSCommonJSModule::create(globalObject, requireMapKey, exportsObject, hasEvaluated, parent);
 }
 
+WTF::Vector<WTF::String> JSCommonJSModule::parentFilenames()
+{
+    WTF::Vector<WTF::String> filenames;
+    WTF::HashSet<JSCommonJSModule*> seen { this };
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm());
+    auto getParentModule = [&](JSCommonJSModule* module) -> JSCommonJSModule* {
+        if (module->m_parent || module->m_isParentStored)
+            return module->m_parent.get();
+        JSObject* parent = Bun::parentOfCompiledModule(module);
+        if (scope.exception()) [[unlikely]] {
+            (void)scope.tryClearException();
+            return nullptr;
+        }
+        return dynamicDowncast<JSCommonJSModule>(parent);
+    };
+    for (auto* parent = getParentModule(this); parent && seen.add(parent).isNewEntry; parent = getParentModule(parent)) {
+        auto* filename = dynamicDowncast<JSString>(parent->filename());
+        if (!filename)
+            break;
+        filenames.append(filename->tryGetValue().data);
+    }
+    return filenames;
+}
+
 void JSCommonJSModule::addChild(JSC::VM& vm, JSCommonJSModule* child)
 {
     // The search takes no lock: only the JS thread writes m_children, and the GC marker thread only reads it.
@@ -1402,6 +1511,12 @@ void populateESMExports(
     bool needsToAssignDefault = true;
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    if (requireModuleMode() == RequireModule::LikeNode || Bun__pretendsToBeNode) [[unlikely]] {
+        ignoreESModuleAnnotation |= requireModuleMode() == RequireModule::LikeNode;
+        exportNames.append(Identifier::fromString(vm, "module.exports"_s));
+        exportValues.append(result);
+    }
+
     if (auto* exports = result.getObject()) {
         bool hasESModuleMarker = false;
         if (!ignoreESModuleAnnotation) {
@@ -1436,6 +1551,15 @@ void populateESMExports(
             exportValues.append(value);
         });
 
+        // The `get` trap of a Proxy runs in getPropertySlot(), ahead of where a getter does.
+        auto exportUndefinedIfTrapThrew = [&](const Identifier& property) {
+            if (!scope.exception() || exports->type() != ProxyObjectType || !scope.tryClearException())
+                return false;
+            exportNames.append(property);
+            exportValues.append(jsUndefined());
+            return true;
+        };
+
         if (hasESModuleMarker) {
             if (!didFastEnumeration) {
                 JSC::PropertyNameArrayBuilder properties(vm, JSC::PropertyNameMode::Strings, JSC::PrivateSymbolMode::Exclude);
@@ -1452,6 +1576,10 @@ void populateESMExports(
 
                     JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
                     auto has = exports->getPropertySlot(globalObject, property, slot);
+                    if (exportUndefinedIfTrapThrew(property)) [[unlikely]] {
+                        needsToAssignDefault = needsToAssignDefault && property != vm.propertyNames->defaultKeyword;
+                        continue;
+                    }
                     RETURN_IF_EXCEPTION(scope, );
                     if (!has) continue;
 
@@ -1495,6 +1623,8 @@ void populateESMExports(
 
                 JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
                 auto has = exports->getPropertySlot(globalObject, property, slot);
+                if (exportUndefinedIfTrapThrew(property)) [[unlikely]]
+                    continue;
                 RETURN_IF_EXCEPTION(scope, );
                 if (!has) continue;
 
@@ -1577,6 +1707,7 @@ void JSCommonJSModule::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.appendHidden(thisObject->m_overriddenParent);
     visitor.appendHidden(thisObject->m_overriddenCompile);
     visitor.appendHidden(thisObject->m_childrenValue);
+    visitor.append(thisObject->m_exportsAtLoad);
     visitor.append(thisObject->m_moduleGraph);
     {
         WTF::Locker locker { thisObject->cellLock() };
@@ -1711,6 +1842,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireCommonJS, (JSGlobalObject * lexicalGlo
                 }
             }
         }
+    }
+
+    if (requireModuleMode() == RequireModule::Disabled) [[unlikely]] {
+        willRequireWithESMDisabled(globalObject, specifier, referrer);
+        REQUIRE_CJS_RETURN_IF_EXCEPTION;
     }
 
     // An ES module of an executable runs here. A stack that is taken meanwhile lists the function that loads an ES module from disk.
@@ -1885,6 +2021,12 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
         }
         RETURN_IF_EXCEPTION(scope, );
 
+        Zig::GlobalObject::CompileHookSource given { this, sourceStringWithoutWrapper, key, globalObject->m_compileHookSource };
+        globalObject->m_compileHookSource = &given;
+        auto restoreCompileHookSource = WTF::makeScopeExit([&] {
+            globalObject->m_compileHookSource = given.outer;
+        });
+
         // _compile(source, filename)
         MarkedArgumentBuffer arguments;
         arguments.append(jsString(vm, sourceStringWithoutWrapper));
@@ -1932,6 +2074,13 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
     return moduleObject;
 }
 
+static bool isProcessEntryPoint(Zig::GlobalObject* globalObject, JSMap* requireMap, const String& sourceURL, const BunString& key)
+{
+    const String& entryPoint = globalObject->entryPointKey;
+    bool isFirstModule = entryPoint.isNull() ? requireMap->size() == 0 : entryPoint == sourceURL;
+    return (isFirstModule || (!isBunTest && Bun__VM__isMainModule(globalObject->bunVM(), &key))) && !hasLoadedCompiledCommonJSModule(globalObject);
+}
+
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
     JSModuleGraph* graph,
@@ -1963,119 +2112,147 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
 // The module is the entry for the record's key in the require cache of the loader that fetched
 // it: `graph`'s, or the global object's.
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, bool ignoreESModuleAnnotation, Ref<JSC::SourceProvider>&& sourceProvider)
+static JSObject* generateCommonJSModuleExports(JSC::JSGlobalObject* lexicalGlobalObject, JSModuleGraph* graph, const JSC::Identifier& moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues, bool mayBeLazy, RefPtr<JSC::SourceProvider> provider, bool ignoreESModuleAnnotation, JSCommonJSModule*& runningModule)
 {
+    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSValue keyValue = identifierToJSValue(vm, moduleKey);
+    if (auto& keys = keysOfFileURLsOf(globalObject, graph); !keys.isEmpty()) [[unlikely]] {
+        const WTF::String& key = moduleKey.string();
+        if (auto found = keys.find(key); found != keys.end()) {
+            keyValue = JSC::jsString(vm, key.left(found->value.pathLength));
+            found->value.hasRun = true;
+        }
+    }
+    // Nothing evaluates in a disposed Bun.ModuleGraph: a module that had not run yet never does.
+    // (The graph's loader, which is evaluating this, keeps the graph alive.)
+    Bun::throwIfModuleGraphDisposed(globalObject, scope, graph);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    // The loader reaches this from its pipeline, which carries no async context:
+    // the module's code runs in its graph's (what it opens is the graph's).
+    ModuleGraphContextScope graphContext(globalObject, graph);
+    JSMap* requireMap = requireMapOf(globalObject, graph);
+    JSValue entry = requireMap->get(globalObject, keyValue);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
+    auto* dataOfTypedRequire = dynamicDowncast<JSCommonJSModule>(entry);
+    if (dataOfTypedRequire && dataOfTypedRequire->holdsDataOfTypedRequire) [[unlikely]]
+        entry = jsUndefined();
+    else
+        dataOfTypedRequire = nullptr;
+
+    if (runningModule && !dynamicDowncast<JSCommonJSModule>(entry)) [[unlikely]]
+        entry = runningModule;
+
+    // The loader can have the text of several files before the first of them runs, and that one may delete this one from
+    // require.cache, or replace it. If its require() of this one threw, the import gets an empty namespace.
+    bool runsAnew = !dynamicDowncast<JSCommonJSModule>(entry) && provider;
+    bool keepsEntry = dataOfTypedRequire || isReplacedByProgram(globalObject, entry);
+    if (runsAnew && !dataOfTypedRequire) [[unlikely]] {
+        if (JSMap* files = filesThatThrew(vm, requireMap)) {
+            runsAnew = !files->remove(globalObject, keyValue);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+        }
+    }
+    if (runsAnew) [[unlikely]] {
+        JSString* filename = keyValue.toString(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        auto* moduleObject = createModuleObjectForImport(globalObject, graph, entry, filename, filename, provider.releaseNonNull());
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
+        entry = moduleObject;
+        if (dataOfTypedRequire) {
+            requireMap->set(globalObject, keyValue, dataOfTypedRequire);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+        }
+    }
+
+    if (entry) {
+        if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
+            if (!moduleObject->hasEvaluated) {
+                JSC::EnsureStillAliveScope keepAlive(moduleObject);
+                runningModule = moduleObject;
+                auto fileEnds = WTF::makeScopeExit([&] { runningModule = nullptr; });
+                FileOfLoaderScope fileOfLoader(globalObject, graph);
+                if (JSObject* hook = globalObject->diagnosticsHook(DiagnosticsHook::ModuleRequire); hook && !moduleObject->sourceCode.isNull()) [[unlikely]] {
+                    MarkedArgumentBuffer arguments;
+                    arguments.append(moduleObject);
+                    arguments.append(moduleObject->m_filename.get());
+                    JSC::call(globalObject, hook, JSC::getCallData(hook), jsUndefined(), arguments);
+                } else {
+                    evaluateCommonJSModuleOnce(
+                        vm,
+                        globalObject,
+                        moduleObject,
+                        moduleObject->m_dirname.get(),
+                        moduleObject->m_filename.get());
+                }
+                if (auto exception = scope.exception()) {
+                    if (vm.hasPendingTerminationException()) [[unlikely]]
+                        return nullptr;
+                    (void)scope.tryClearException();
+
+                    // On error, remove the module from the require map
+                    // so that it can be re-evaluated on the next require.
+                    if (!keepsEntry)
+                        JSC__JSMap__remove(requireMap, globalObject, JSValue::encode(moduleObject->filename()));
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+
+                    bool reported = !graph && Bun__VM__reportCommonJSEntryPointException(globalObject->bunVM(), JSValue::encode(moduleObject->m_filename.get()), JSValue::encode(exception));
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+                    Bun__VM__didEvaluateCommonJSModule(globalObject->bunVM(), JSValue::encode(moduleObject->m_filename.get()), true);
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+                    if (!reported) {
+                        scope.throwException(globalObject, exception);
+                        return nullptr;
+                    }
+                    if (Bun__pretendsToBeNode) [[unlikely]]
+                        drainNextTickQueueAfterMicrotask(vm);
+                } else {
+                    bool isEntryPoint = Bun__VM__didEvaluateCommonJSModule(globalObject->bunVM(), JSValue::encode(moduleObject->m_filename.get()), false);
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+                    // Node.js runs these outside of a microtask.
+                    if (Bun__pretendsToBeNode && (isEntryPoint || moduleObject->isPreload)) [[unlikely]]
+                        drainNextTickQueueAfterMicrotask(vm);
+                }
+            }
+
+            JSValue exports = moduleObject->m_exportsAtLoad.get();
+            moduleObject->m_exportsAtLoad.clear();
+            if (!exports)
+                exports = moduleObject->exportsObject();
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            populateESMExports(globalObject, exports, exportNames, exportValues, moduleObject->ignoreESModuleAnnotation, mayBeLazy);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            for (size_t i = 0; i < exportValues.size(); ++i) {
+                if (!exportValues.at(i)) [[unlikely]]
+                    return exports.getObject();
+            }
+        }
+    } else {
+        // require map was cleared of the entry
+    }
+    return nullptr;
+}
+
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, JSCommonJSModule* moduleObject, Ref<JSC::SourceProvider>&& sourceProvider)
+{
+    JSC::SourceProvider* pendingSource = moduleObject->holdsDataOfTypedRequire ? sourceProvider.ptr() : moduleObject->sourceCode.provider();
+    // The modules that a graph imports run in the order of the imports, and not in the one in which they were read.
+    if (Bun__pretendsToBeNode && !graph && !moduleObject->isPreload && moduleObject->m_id.get()->length() != 1 && pendingSource && !moduleObject->vm().hasCompiledCode()) [[unlikely]] {
+        return JSC::SourceCode(JSC::SyntheticSourceProvider::createDeferred(
+            [provider = Ref { *pendingSource }, ignoreESModuleAnnotation = moduleObject->ignoreESModuleAnnotation, runningModule = static_cast<JSCommonJSModule*>(nullptr)](JSC::JSGlobalObject* lexicalGlobalObject, JSC::Identifier moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) mutable {
+                generateCommonJSModuleExports(lexicalGlobalObject, nullptr, moduleKey, exportNames, exportValues, false, provider.ptr(), ignoreESModuleAnnotation, runningModule);
+            },
+            sourceOrigin,
+            sourceURL));
+    }
     return JSC::SourceCode(
         JSC::SyntheticSourceProvider::createWithLazyExports(
-            [graph = JSC::Weak<JSModuleGraph>(graph), ignoreESModuleAnnotation, sourceProvider = RefPtr<JSC::SourceProvider>(WTF::move(sourceProvider)), runningModule = static_cast<JSCommonJSModule*>(nullptr)](JSC::JSGlobalObject* lexicalGlobalObject,
-                const JSC::Identifier& moduleKey,
-                Vector<JSC::Identifier, 4>& exportNames,
-                JSC::MarkedArgumentBuffer& exportValues) mutable -> JSObject* {
-                auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-                auto& vm = JSC::getVM(globalObject);
-                auto scope = DECLARE_THROW_SCOPE(vm);
-                RefPtr<JSC::SourceProvider> provider = WTF::move(sourceProvider);
-
-                JSValue keyValue = identifierToJSValue(vm, moduleKey);
-                if (auto& keys = keysOfFileURLsOf(globalObject, graph.get()); !keys.isEmpty()) [[unlikely]] {
-                    const WTF::String& key = moduleKey.string();
-                    if (auto found = keys.find(key); found != keys.end()) {
-                        keyValue = JSC::jsString(vm, key.left(found->value.pathLength));
-                        found->value.hasRun = true;
-                    }
-                }
-                // Nothing evaluates in a disposed Bun.ModuleGraph: a module that had not run yet never does.
-                // (The graph's loader, which is evaluating this, keeps the graph alive.)
-                Bun::throwIfModuleGraphDisposed(globalObject, scope, graph.get());
-                RETURN_IF_EXCEPTION(scope, nullptr);
-                // The loader reaches this from its pipeline, which carries no async context:
-                // the module's code runs in its graph's (what it opens is the graph's).
-                ModuleGraphContextScope graphContext(globalObject, graph.get());
-                JSMap* requireMap = requireMapOf(globalObject, graph.get());
-                JSValue entry = requireMap->get(globalObject, keyValue);
-                RETURN_IF_EXCEPTION(scope, nullptr);
-
-                auto* dataOfTypedRequire = dynamicDowncast<JSCommonJSModule>(entry);
-                if (dataOfTypedRequire && dataOfTypedRequire->holdsDataOfTypedRequire) [[unlikely]]
-                    entry = jsUndefined();
-                else
-                    dataOfTypedRequire = nullptr;
-
-                if (runningModule && !dynamicDowncast<JSCommonJSModule>(entry)) [[unlikely]]
-                    entry = runningModule;
-
-                // The loader can have the text of several files before the first of them runs, and that one may delete this one from
-                // require.cache, or replace it. If its require() of this one threw, the import gets an empty namespace.
-                bool runsAnew = !dynamicDowncast<JSCommonJSModule>(entry) && provider;
-                bool keepsEntry = dataOfTypedRequire || isReplacedByProgram(globalObject, entry);
-                if (runsAnew && !dataOfTypedRequire) [[unlikely]] {
-                    if (JSMap* files = filesThatThrew(vm, requireMap)) {
-                        runsAnew = !files->remove(globalObject, keyValue);
-                        RETURN_IF_EXCEPTION(scope, nullptr);
-                    }
-                }
-                if (runsAnew) [[unlikely]] {
-                    JSString* filename = keyValue.toString(globalObject);
-                    RETURN_IF_EXCEPTION(scope, nullptr);
-                    auto* moduleObject = createModuleObjectForImport(globalObject, graph.get(), entry, filename, filename, provider.releaseNonNull());
-                    RETURN_IF_EXCEPTION(scope, nullptr);
-                    moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
-                    entry = moduleObject;
-                    if (dataOfTypedRequire) {
-                        requireMap->set(globalObject, keyValue, dataOfTypedRequire);
-                        RETURN_IF_EXCEPTION(scope, nullptr);
-                    }
-                }
-
-                if (entry) {
-                    if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
-                        if (!moduleObject->hasEvaluated) {
-                            JSC::EnsureStillAliveScope keepAlive(moduleObject);
-                            runningModule = moduleObject;
-                            auto fileEnds = WTF::makeScopeExit([&] { runningModule = nullptr; });
-                            FileOfLoaderScope fileOfLoader(globalObject, graph.get());
-                            if (JSObject* hook = globalObject->diagnosticsHook(DiagnosticsHook::ModuleRequire); hook && !moduleObject->sourceCode.isNull()) [[unlikely]] {
-                                MarkedArgumentBuffer arguments;
-                                arguments.append(moduleObject);
-                                arguments.append(moduleObject->m_filename.get());
-                                JSC::call(globalObject, hook, JSC::getCallData(hook), jsUndefined(), arguments);
-                            } else {
-                                evaluateCommonJSModuleOnce(
-                                    vm,
-                                    globalObject,
-                                    moduleObject,
-                                    moduleObject->m_dirname.get(),
-                                    moduleObject->m_filename.get());
-                            }
-                            if (auto exception = scope.exception()) {
-                                if (vm.hasPendingTerminationException()) [[unlikely]]
-                                    return nullptr;
-                                (void)scope.tryClearException();
-
-                                // On error, remove the module from the require map
-                                // so that it can be re-evaluated on the next require.
-                                if (!keepsEntry)
-                                    JSC__JSMap__remove(requireMap, globalObject, JSValue::encode(moduleObject->filename()));
-                                RETURN_IF_EXCEPTION(scope, nullptr);
-
-                                scope.throwException(globalObject, exception);
-                                return nullptr;
-                            }
-                        }
-
-                        JSValue exports = moduleObject->exportsObject();
-                        RETURN_IF_EXCEPTION(scope, nullptr);
-                        populateESMExports(globalObject, exports, exportNames, exportValues, moduleObject->ignoreESModuleAnnotation, true);
-                        RETURN_IF_EXCEPTION(scope, nullptr);
-                        for (size_t i = 0; i < exportValues.size(); ++i) {
-                            if (!exportValues.at(i)) [[unlikely]]
-                                return exports.getObject();
-                        }
-                    }
-                } else {
-                    // require map was cleared of the entry
-                }
-                return nullptr;
+            [graph = JSC::Weak<JSModuleGraph>(graph), ignoreESModuleAnnotation = moduleObject->ignoreESModuleAnnotation, sourceProvider = RefPtr<JSC::SourceProvider>(WTF::move(sourceProvider)), runningModule = static_cast<JSCommonJSModule*>(nullptr)](JSC::JSGlobalObject* globalObject, const JSC::Identifier& moduleKey, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) mutable -> JSObject* {
+                return generateCommonJSModuleExports(globalObject, graph.get(), moduleKey, exportNames, exportValues, true, WTF::move(sourceProvider), ignoreESModuleAnnotation, runningModule);
             },
             sourceOrigin,
             sourceURL));
@@ -2114,18 +2291,21 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     if (!moduleObject) {
         JSString* filename = requireMapKey;
         // The process's entry point is module "."; a graph has no such module.
-        if (!graph && requireMap->size() == 0 && !hasLoadedCompiledCommonJSModule(globalObject)) {
+        BunString key = Bun::toString(sourceURL);
+        bool isPreload = !graph && Bun__VM__isPreload(globalObject->bunVM(), &key);
+        if (!graph && !isPreload && isProcessEntryPoint(globalObject, requireMap, sourceURL, key)) {
             requireMapKey = JSC::jsString(vm, WTF::String("."_s));
         }
 
         moduleObject = createModuleObjectForImport(globalObject, graph, entry, requireMapKey, filename, sourceProvider.copyRef());
         RETURN_IF_EXCEPTION(scope, {});
+        moduleObject->isPreload = isPreload;
     }
 
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
     moduleObject->isAwaitedByImport = true;
 
-    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, ignoreESModuleAnnotation, WTF::move(sourceProvider));
+    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, moduleObject, WTF::move(sourceProvider));
 }
 
 JSObject* JSCommonJSModule::createBoundRequireFunction(VM& vm, JSGlobalObject* lexicalGlobalObject, const WTF::String& pathString, JSModuleGraph* graph, JSCommonJSModule* requestingModule)

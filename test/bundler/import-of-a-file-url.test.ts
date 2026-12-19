@@ -55,7 +55,8 @@ describe.concurrent("a file URL in an import", () => {
       expect(built).toEqual({ ...built, stderr: expect.not.stringContaining("error"), exitCode: 0 });
     }
     const ran = await run([...command], project);
-    expect(ran).toEqual({ stdout: "1 1 2 2 data outside beside common\n", stderr: "", exitCode: 0 });
+    // At run time a fragment makes a module of its own, as in Node.js.
+    expect(ran).toEqual({ stdout: `1 1 2 ${flags ? 2 : 3} data outside beside common\n`, stderr: "", exitCode: 0 });
   });
 
   test("the bundle needs none of the files", async () => {

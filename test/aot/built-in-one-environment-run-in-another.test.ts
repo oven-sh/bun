@@ -6,6 +6,8 @@ import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { basename, join } from "path";
+import { withoutFeatures } from "../bundler/compile-trim-features";
+import { without } from "./harness/capabilities";
 import { built, slot, spawned, told, unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
 
@@ -110,8 +112,10 @@ console.log({ a: { b: { c: 1 } } });
     "build/.env.production": "PUBLIC_MODE=.env.$BUN_ENV\n",
     "build/development.toml": `[define]\n"process.env.NODE_ENV" = "'development'"\n`,
     "build/api.ts": `await Bun.build({ entrypoints: ["main.jsx"], ...JSON.parse(process.argv[2]) });`,
+    "build/env.js": "console.log(process.env.FROM_FILE, process.env.PUBLIC_MODE);",
     "run/.env": "FROM_FILE=.env\n",
     "run/named.env": "FROM_FILE=named.env\n",
+    "run/other.env": "PUBLIC_MODE=other.env\n",
     "run/bunfig.toml": "[console]\ndepth = 1\n",
   };
   const withBunfig = "{\n  a: {\n    b: [Object ...],\n  },\n}\n";
@@ -157,6 +161,18 @@ console.log({ a: { b: { c: 1 } } });
     slot(async () => {
       const command = (executable: string) => ["compile", ...flags, "main.jsx", "--outfile", executable];
       expect(await printed(env, command)).toEqual({ stdout, exitCode: 0 });
+    }),
+  );
+
+  test.skipIf(!!without("--trim support")).each([
+    ["--env-file", "undefined other.env\n"],
+    ["--env-file-if-exists", ".env other.env\n"],
+  ])("bun compile --trim --compile-autoload-dotenv with %s", (option, stdout) =>
+    slot(async () => {
+      const flags = ["--trim", "--compile-autoload-dotenv", `--compile-exec-argv=${option}=other.env`];
+      flags.push(...withoutFeatures(["FileResolution"]));
+      const command = (executable: string) => ["compile", ...flags, "env.js", "--outfile", executable];
+      expect(await printed({}, command)).toEqual({ stdout, exitCode: 0 });
     }),
   );
 

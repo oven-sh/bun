@@ -61,6 +61,9 @@ enum class NameIs : uint8_t {
 
 JSC::Identifier toIdentifier(JSC::VM&, const EncodedSlice&, NameIs);
 
+// The structure that adding an ordinary data property leads to. Null if there is none yet.
+JSC::Structure* existingTransitionLatin1(JSC::VM&, JSC::Structure*, std::span<const Latin1Character> name);
+
 // Whether `getIteratorResult` runs `get(value)` on a result whose `done` is true. IteratorStepValue never does.
 enum class IteratorDoneValue : uint8_t {
     Read,

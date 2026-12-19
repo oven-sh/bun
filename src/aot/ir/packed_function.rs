@@ -22,6 +22,7 @@ fn push_type(declared: DeclaredType, words: &mut Vec<u32>) {
     words.extend([ty.to_word(), optional_id_to_word(site), flags.0]);
 }
 
+#[optimize(speed)]
 fn read_type(words: &mut WordReader<'_>) -> DeclaredType {
     DeclaredType {
         ty: words.next_id(),

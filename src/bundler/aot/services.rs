@@ -784,6 +784,12 @@ impl SourceProvider for BundlerServices {
                 } else {
                     LoadKind::Import
                 },
+                reason: match failure {
+                    CodeFailure::InvalidModuleSpecifier => Status::InvalidModuleSpecifier,
+                    CodeFailure::InvalidPackageTarget => Status::InvalidPackageTarget,
+                    CodeFailure::InvalidPackageConfiguration => Status::InvalidPackageConfiguration,
+                    _ => Status::PackagePathNotExported,
+                },
             });
         }
         found

@@ -31,6 +31,8 @@ Listening:
 Inspect in browser:
   https://debug.bun.sh/#localhost:6499/0tqxs9exrgrm
 --------------------- Bun Inspector ---------------------
+Debugger listening on ws://127.0.0.1:6499/eac650ac-b173-4b10-b7a6-8fc6dd6f44ab
+For help, see: https://nodejs.org/learn/getting-started/debugging
 ```
 
 ### `--inspect-brk`
@@ -111,6 +113,12 @@ What each button does:
   ![Bun debugger execution
   controls](https://github-production-user-asset-6210df.s3.amazonaws.com/3084745/261510346-6a94441c-75d3-413a-99a7-efa62365f83d.png)
 </Frame>
+
+### Chrome DevTools Protocol
+
+The `Debugger listening on` URL speaks the protocol of `node --inspect`. Clients find it at `/json/list` when the inspector listens on a loopback address. `--inspect-publish-uid=stderr` turns that list off. Bun translates the protocol for JavaScriptCore, so [some commands are missing](/runtime/nodejs-compat#node-inspector).
+
+`bun inspect <file>` starts the command-line debugger of `node inspect`.
 
 ### Visual Studio Code Debugger
 
@@ -212,6 +220,30 @@ await fetch("https://example.com", {
 Bun transpiles every file, which could leave stack traces pointing at the transpiled output. To avoid this, Bun generates and serves sourcemapped files for every file it transpiles. When you see a stack trace in the console, you can click on the file path and land in the original source code, even though it was written in TypeScript or JSX, or has some other transformation applied.
 
 Bun loads sourcemaps both at runtime when it transpiles files on-demand, and when you use `bun build` to precompile files ahead of time.
+
+### Source maps of files that another tool built
+
+A file that another tool built, such as `tsc`, can name its own source map in a `//# sourceMappingURL=` comment. By default, Bun ignores that source map. With `--enable-source-maps`, or after `process.setSourceMapsEnabled(true)` or `module.setSourceMapsSupport(true)`, `Error.stack` and the errors that Bun prints point at the original source, for the files that load from then on. Bun reads a source map when a stack trace first needs it.
+
+```sh
+bun --enable-source-maps dist/index.js
+```
+
+The switch works as in Node.js, with these differences:
+
+- Bun maps the position that it reports in the loaded file. That position can have another column than the one Node.js reports, and sometimes another line. In a minified bundle, that position can map to another source file than the one Node.js reports.
+- A mapped stack frame keeps the function name of the loaded file, unless Bun [runs as `node`](/runtime/nodejs-compat#running-as-node).
+- A frame on a line that the source map has no mapping for stays in the loaded file.
+- When nothing has the text of the original source, Bun prints no source lines above the error. Node.js prints the line of the loaded file, and so does Bun when it runs as `node`.
+- The code coverage and the test locations of `bun test` keep the positions of the loaded file.
+- Code from `eval` and `new Function` is not mapped.
+- Bun does not map a module that a `require.extensions` handler compiles itself with `module._compile()`.
+- Bun maps a module from a plugin's `onLoad` through an inline source map only when the path of the module is a file path.
+- Bun does not read an index map (a source map with `sections`).
+- A module that an `import()` reaches through a static import gets the switch as it is when Bun loads that module, not as it was at the `import()` call.
+- A garbage collection can read a source map before your program reads a stack. If you change a source map while the program runs, the change can apply from another moment than in Node.js.
+- A file that `bun build --target=bun` built keeps the positions that its own build gave it, with or without the switch. So does a [standalone executable](/compiler/executables). Bun maps any other built file like a file from another tool, also the output of `bun build --target=node` and a file that an executable loads from the disk.
+- `--no-enable-source-maps` has no effect.
 
 ### Syntax-highlighted source code preview
 

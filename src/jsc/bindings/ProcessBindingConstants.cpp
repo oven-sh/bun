@@ -646,6 +646,14 @@ static JSValue processBindingConstantsGetOs(VM& vm, JSObject* bindingObject)
     return osObj;
 }
 
+static JSValue processBindingConstantsGetInternal(VM& vm, JSObject* bindingObject)
+{
+    auto object = JSC::constructEmptyObject(vm, bindingObject->globalObject()->nullPrototypeObjectStructure());
+    Bun::putDirectNamed(vm, object, "EXTENSIONLESS_FORMAT_JAVASCRIPT"_s, jsNumber(0));
+    Bun::putDirectNamed(vm, object, "EXTENSIONLESS_FORMAT_WASM"_s, jsNumber(1));
+    return object;
+}
+
 static JSValue processBindingConstantsGetTrace(VM& vm, JSObject* bindingObject)
 {
     auto globalObject = bindingObject->globalObject();
@@ -748,15 +756,21 @@ static JSValue processBindingConstantsGetFs(VM& vm, JSObject* bindingObject)
 #endif
 #ifdef O_SYNC
         { "O_SYNC", static_cast<double>(O_SYNC) },
+#elif OS(WINDOWS)
+        { "O_SYNC", static_cast<double>(0x08000000) },
 #endif
 #ifdef O_DSYNC
         { "O_DSYNC", static_cast<double>(O_DSYNC) },
+#elif OS(WINDOWS)
+        { "O_DSYNC", static_cast<double>(0x04000000) },
 #endif
 #ifdef O_SYMLINK
         { "O_SYMLINK", static_cast<double>(O_SYMLINK) },
 #endif
 #ifdef O_DIRECT
         { "O_DIRECT", static_cast<double>(O_DIRECT) },
+#elif OS(WINDOWS)
+        { "O_DIRECT", static_cast<double>(0x02000000) },
 #endif
 #ifdef O_NONBLOCK
         { "O_NONBLOCK", static_cast<double>(O_NONBLOCK) },
@@ -815,8 +829,6 @@ static JSValue processBindingConstantsGetFs(VM& vm, JSObject* bindingObject)
         { "COPYFILE_FICLONE", static_cast<double>(2) },
         { "UV_FS_COPYFILE_FICLONE_FORCE", static_cast<double>(4) },
         { "COPYFILE_FICLONE_FORCE", static_cast<double>(4) },
-        { "EXTENSIONLESS_FORMAT_JAVASCRIPT", static_cast<double>(0) },
-        { "EXTENSIONLESS_FORMAT_WASM", static_cast<double>(1) },
         { nullptr, 0 },
     };
     putNumericConstants(vm, object, kConstants7);
@@ -1234,6 +1246,7 @@ static JSValue processBindingConstantsGetZlib(VM& vm, JSObject* bindingObject)
     crypto         processBindingConstantsGetCrypto            PropertyCallback
     zlib           processBindingConstantsGetZlib              PropertyCallback
     trace          processBindingConstantsGetTrace             PropertyCallback
+    internal       processBindingConstantsGetInternal          PropertyCallback
 @end
 */
 #include "ProcessBindingConstants.lut.h"

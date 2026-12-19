@@ -47,6 +47,7 @@ impl PartialOrd for BindingRef {
 
 impl BindingRef {
     #[inline(never)]
+    #[optimize(speed)]
     fn compare_with_slot(&self, other: &BindingRef) -> Ordering {
         match (self, other) {
             (BindingRef::Symbol(symbol), BindingRef::Symbol(other)) => symbol.cmp(other),

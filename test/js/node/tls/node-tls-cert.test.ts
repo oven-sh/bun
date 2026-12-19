@@ -295,7 +295,7 @@ it("Fail to complete client's chain.", async () => {
     });
     expect.unreachable();
   } catch (err: any) {
-    expect(err.code).toBe("UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+    expect(err.code).toBe("ECONNRESET");
   }
 });
 
@@ -344,7 +344,7 @@ it("rejects an unverifiable client certificate by default when requestCert is tr
     ]);
     expect(outcome).toBe("closed");
 
-    expect(clientError?.code).toBe("UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+    expect(clientError?.code).toBe("ECONNRESET");
     expect(secureConnections).toHaveLength(0);
     expect(handled).toHaveLength(0);
 
@@ -412,9 +412,8 @@ it("client sees a hard error, not a clean close, when the server rejects its cer
     await closed.promise;
     // The server sends neither its Finished nor an alert: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1214-L1232
     expect(events).toEqual(["error ECONNRESET", "close true"]);
-    // Bun reports the certificate check to 'tlsClientError', Node how the connection ended.
     const [err] = await refused;
-    expect(err.code).toBe(process.versions.bun ? "DEPTH_ZERO_SELF_SIGNED_CERT" : "ECONNRESET");
+    expect(err.code).toBe("ECONNRESET");
   } finally {
     server.close();
   }
@@ -883,7 +882,7 @@ describe("tls ciphers should work", () => {
 
   it("default ciphers should match expected", () => {
     expect(tls.DEFAULT_CIPHERS).toBe(
-      "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA",
+      "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA",
     );
   });
 });
@@ -1024,6 +1023,114 @@ describe("expired or not-yet-valid CA in the trust set", () => {
       ).toBe(expected);
     });
   }
+
+  describe("a time error does not hide what else is wrong", () => {
+    /** The same certificate with one bit of its signature flipped. */
+    function forged(name: string) {
+      const der = Buffer.from(new X509Certificate(F[name]).raw);
+      der[der.length - 1] ^= 1;
+      return new X509Certificate(der).toString();
+    }
+
+    /** The verdict of the side that has `trust`. The other has no `ca`, from which it would complete its chain. */
+    async function authorizationError(side: "client" | "server", cert: string, trust: object) {
+      const sender = { key: leafKey, cert, rejectUnauthorized: false };
+      const verifier = { key: leafKey, cert: F.leaf, rejectUnauthorized: false, ...trust };
+      const server = tls.createServer(side === "server" ? { ...verifier, requestCert: true } : sender);
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const accepted = once(server, "secureConnection");
+      const { port } = server.address() as AddressInfo;
+      const client = tls.connect({
+        ...(side === "client" ? verifier : sender),
+        host: "127.0.0.1",
+        port,
+        servername: "localhost",
+      });
+      try {
+        const [[peer]] = await Promise.all([accepted, once(client, "secureConnect")]);
+        return (side === "client" ? client : peer).authorizationError;
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    }
+
+    // [name, peer sends, trusted, extras]
+    const forgeries: [string, string, string[], object][] = [
+      ["intermediate under an expired root", F.leaf + forged("int-valid"), ["root-expired"], {}],
+      ["expired intermediate under an expired root", F.leaf + forged("int-expired"), ["root-expired"], {}],
+      ["expired intermediate under a valid root", F.leaf + forged("int-expired"), ["root"], {}],
+      [
+        "cross-signature of an expired root",
+        F.leaf + F["int-valid"] + forged("root-cross-by-oldroot"),
+        ["oldroot-expired"],
+        {},
+      ],
+      ["leaf under an expired intermediate", forged("leaf"), ["root", "int-expired"], {}],
+      ["leaf under an intermediate that is not valid yet", forged("leaf"), ["root", "int-future"], {}],
+      ["leaf under an expired intermediate without its root", forged("leaf"), ["int-expired"], {}],
+      [
+        "leaf under an expired intermediate, partial chains allowed",
+        forged("leaf"),
+        ["int-expired"],
+        { allowPartialTrustChain: true },
+      ],
+    ];
+
+    it.each(forgeries)("forged %s", async (_name, cert, trusted, extra) => {
+      const ca = trusted.map(n => F[n]);
+      expect({
+        client: await authorizationError("client", cert, { ca, ...extra }),
+        server: await authorizationError("server", cert, { ca, ...extra }),
+        rejecting: await connect(cert, ca, extra),
+      }).toEqual({
+        client: "CERT_SIGNATURE_FAILURE",
+        server: "CERT_SIGNATURE_FAILURE",
+        rejecting: "CERT_SIGNATURE_FAILURE",
+      });
+    });
+
+    it("fetch and Bun.connect", async () => {
+      const server = tls.createServer({ key: leafKey, cert: F.leaf + forged("int-valid") });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const { port } = server.address() as AddressInfo;
+      const options = { ca: F["root-expired"], serverName: "localhost" };
+      try {
+        const handshake = Promise.withResolvers<string>();
+        using _socket = await Bun.connect({
+          hostname: "127.0.0.1",
+          port,
+          tls: { ...options, rejectUnauthorized: false },
+          socket: {
+            data() {},
+            handshake: (_socket, _ok, error) => handshake.resolve(String((error as NodeJS.ErrnoException)?.code)),
+            close: () => handshake.reject(new Error("closed before the handshake")),
+          },
+        });
+        expect({
+          connect: await handshake.promise,
+          fetch: await fetch(`https://127.0.0.1:${port}/`, { tls: options }).catch(error => error.code),
+        }).toEqual({ connect: "CERT_SIGNATURE_FAILURE", fetch: "CERT_SIGNATURE_FAILURE" });
+      } finally {
+        server.close();
+      }
+    });
+
+    it("a self-signed certificate with the name of an expired one and another key", async () => {
+      const spki = (name: string) => new X509Certificate(F[name]).publicKey.export({ type: "spki", format: "der" });
+      const der = Buffer.from(new X509Certificate(F.root).raw);
+      der.set(spki("leaf"), der.indexOf(spki("root")));
+      // keyUsage: digitalSignature next to keyCertSign and cRLSign, so that it can sign a handshake.
+      der[der.indexOf(Buffer.from("0404030201", "hex")) + 5] |= 0x80;
+      expect(await connect(new X509Certificate(der).toString(), [F["root-expired"]])).toBe(
+        "DEPTH_ZERO_SELF_SIGNED_CERT",
+      );
+    });
+
+    it("a name constraint of an expired intermediate", async () => {
+      expect(await connect(F.leaf, [F.root, F["int-constrained-expired"]])).toBe("UNSPECIFIED");
+    });
+  });
 
   it("a CA with a malformed validity field is rejected when the context is created, not ignored", () => {
     const der = Buffer.from(F["int-valid"].replace(/-----[^\n]+-----|\s/g, ""), "base64");

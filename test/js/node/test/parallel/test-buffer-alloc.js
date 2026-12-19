@@ -13,8 +13,7 @@ const {
 // internal limits should be updated if this fails.
 assert.throws(
   () => new Uint8Array(kMaxLength + 1),
-  // JSC throws "Out of memory" here instead of V8's "Invalid typed array length: ...".
-  { name: 'RangeError', message: `Out of memory` },
+  { message: `Invalid typed array length: ${kMaxLength + 1}` },
 );
 
 const b = Buffer.allocUnsafe(1024);

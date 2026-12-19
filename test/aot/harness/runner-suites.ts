@@ -124,7 +124,7 @@ function hold(title: string, preloaded: string, list: string, parts: string[]) {
           known
             .filter(line => line.startsWith(mark + suite + ": "))
             .map(line => line.slice(mark.length + suite.length + 2))
-            .filter(name => of === 1 || ran.has(name));
+            .filter(name => (of === 1 ? !lines.includes("(skip) " + name) : ran.has(name)));
         const saidBefore = (result: string) => {
           const end = lines.indexOf(result);
           return lines.slice(lines.findLastIndex((line, at) => at < end && /^\((?:pass|fail)\) /.test(line)) + 1, end);

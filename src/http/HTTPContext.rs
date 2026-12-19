@@ -5,7 +5,7 @@ use core::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::http_thread::InitOpts as HTTPThreadInitOpts;
-use crate::internal_state::TransportEnd;
+use crate::internal_state::{TransportEnd, WaitingFor};
 use crate::request_trace::Endpoints;
 use crate::ssl_config::{self, SSLConfig};
 use crate::{
@@ -363,6 +363,12 @@ impl<const SSL: bool> HTTPContext<SSL> {
         // SAFETY: every HTTP-thread socket has one word of ext, which holds an `ActiveSocket`.
         // uSockets frees a closed socket only between two ticks.
         (socket.ext::<ActiveSocketSlot>()).map(|slot| unsafe { &(*slot).0 })
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn is_pooled(socket: HTTPSocket<SSL>) -> bool {
+        Self::ext_slot(&socket)
+            .is_some_and(|slot| Self::get_tagged(slot.get()).is::<PooledSocket<SSL>>())
     }
 
     #[inline]
@@ -1320,8 +1326,8 @@ impl<const SSL: bool> Handler<SSL> {
             // handshake completed but we may have ssl errors
             client.flags.did_have_handshaking_error = handshake_error.error_no != 0;
             if handshake_success {
-                // only reject the connection if reject_unauthorized == true
-                if client.flags.reject_unauthorized && client.flags.did_have_handshaking_error {
+                let rejects_unauthorized = client.socket_rejects_unauthorized();
+                if rejects_unauthorized && client.flags.did_have_handshaking_error {
                     return client.close_and_fail::<SSL>(
                         get_cert_error_from_no(handshake_error.error_no),
                         socket,
@@ -1335,7 +1341,11 @@ impl<const SSL: bool> Handler<SSL> {
                 ) {
                     return Continue(());
                 }
-                if client.wants_server_identity_check() {
+                // An approval names only the request: a second one would release its next hop.
+                if client.state.flags.waiting_for == Some(WaitingFor::CertCheck) {
+                    return Continue(());
+                }
+                if rejects_unauthorized || client.wants_server_identity_check() {
                     // SAFETY: the native handle on a TLS socket is `*mut SSL`,
                     // live and non-null after the handshake completes.
                     let ssl = unsafe {
@@ -1345,7 +1355,7 @@ impl<const SSL: bool> Handler<SSL> {
                             .cast::<bun_boringssl_sys::SSL>()
                     };
                     client.check_server_identity::<SSL>(socket, ssl, true)?;
-                    if client.flags.reject_unauthorized {
+                    if rejects_unauthorized {
                         // Peer chain + hostname verified: let the session sink
                         // flush its pending TLS 1.2 ticket (parked before this
                         // dispatch) and cache later TLS 1.3 tickets directly.

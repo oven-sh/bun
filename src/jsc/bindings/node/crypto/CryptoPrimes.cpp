@@ -149,7 +149,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCheckPrime, (JSC::JSGlobalObject * lexicalGlobalObjec
         }
     }
 
-    NodeCryptoJob::schedule<CheckPrimeJobCtx>(lexicalGlobalObject, callback, WTF::move(candidate), checks);
+    NodeCryptoJob::schedule<CheckPrimeJobCtx>(lexicalGlobalObject, AsyncHooksEvent::CheckPrimeRequest, callback, WTF::move(candidate), checks);
 
     return JSValue::encode(jsUndefined());
 }
@@ -342,7 +342,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGeneratePrime, (JSC::JSGlobalObject * lexicalGlobalOb
         return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "could not generate prime"_s);
     }
 
-    NodeCryptoJob::schedule<GeneratePrimeJobCtx>(lexicalGlobalObject, callback, size, safe, WTF::move(prime), WTF::move(add), WTF::move(rem), bigint);
+    NodeCryptoJob::schedule<GeneratePrimeJobCtx>(lexicalGlobalObject, AsyncHooksEvent::RandomPrimeRequest, callback, size, safe, WTF::move(prime), WTF::move(add), WTF::move(rem), bigint);
 
     return JSValue::encode(jsUndefined());
 }

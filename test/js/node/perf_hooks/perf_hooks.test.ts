@@ -12,6 +12,15 @@ test("stubs", () => {
   expect(perf.performance.eventLoopUtilization()).toBeObject();
 });
 
+test("markResourceTiming() needs no receiver", () => {
+  const { markResourceTiming } = performance as any;
+  const url = "http://localhost/no-receiver";
+  const entry = markResourceTiming({ startTime: 1, endTime: 3 }, url, "fetch", globalThis, "", {}, 200);
+  expect([entry.name, entry.duration]).toEqual([url, 2]);
+  expect(performance.getEntriesByName(url).map(entry => entry.entryType)).toEqual(["resource"]);
+  performance.clearResourceTimings();
+});
+
 // Buckets are allocated 4 KB at a time, when a value is first recorded in them.
 const chunk = 4096;
 // With the default options, a value in each of the 88 chunks: 360 KB.
@@ -182,8 +191,11 @@ test("doesn't throw", () => {
   expect(() => performance.getEntriesByType("measure")).not.toThrow();
   expect(() => performance.now()).not.toThrow();
   expect(() => performance.timeOrigin).not.toThrow();
+});
+
+test("markResourceTiming() needs its arguments", () => {
   // @ts-expect-error
-  expect(() => performance.markResourceTiming()).not.toThrow();
+  expect(() => performance.markResourceTiming()).toThrow(expect.objectContaining({ code: "ERR_INTERNAL_ASSERTION" }));
 });
 
 // Node coerces the name via `${name}` for mark/clearMarks/clearMeasures, so a
@@ -252,9 +264,9 @@ test("timerify is exposed on both performance and as a top-level export (Node v2
   expect(perf.timerify).toBeFunction();
 });
 
-// Captured from the real node v26.3.0 binary:
+// Captured from the real node v26.12.1 binary:
 // `node -p "Object.keys(require('perf_hooks')).sort()"`.
-test("export surface matches Node v26.3.0", () => {
+test("export surface matches Node v26.12.1", () => {
   const nodeExports = [
     "Performance",
     "PerformanceEntry",
@@ -265,7 +277,9 @@ test("export surface matches Node v26.3.0", () => {
     "PerformanceResourceTiming",
     "constants",
     "createHistogram",
+    "createSlidingWindowHistogram",
     "eventLoopUtilization",
+    "importHistogram",
     "monitorEventLoopDelay",
     "performance",
     "timerify",

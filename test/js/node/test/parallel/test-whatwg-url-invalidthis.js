@@ -11,7 +11,7 @@ const assert = require('assert');
 ].forEach((i) => {
   assert.throws(() => Reflect.apply(URL.prototype[i], [], {}), {
     name: 'TypeError',
-    message: /Can only call URL\.[a-zA-Z]+ on instances of URL/
+    message: /Receiver must be an instance of class/,
   });
 });
 
@@ -21,12 +21,12 @@ const assert = require('assert');
 ].forEach((i) => {
   assert.throws(() => Reflect.get(URL.prototype, i, {}), {
     name: 'TypeError',
-    message: /can only be used on instances of URL/
+    message: /Receiver must be an instance of class/,
   });
 
   assert.throws(() => Reflect.set(URL.prototype, i, null, {}), {
     name: 'TypeError',
-    message: /can only be used on instances of URL/,
+    message: /Cannot read private member/,
   });
 });
 
@@ -42,12 +42,12 @@ const assert = require('assert');
 ].forEach((i) => {
   assert.throws(() => Reflect.get(URL.prototype, i, {}), {
     name: 'TypeError',
-    message: /can only be used on instances of URL/,
+    message: /Cannot read private member/,
   });
 
   assert.throws(() => Reflect.set(URL.prototype, i, null, {}), {
     name: 'TypeError',
-    message: /can only be used on instances of URL/,
+    message: /Cannot read private member/,
   });
 });
 
@@ -57,6 +57,6 @@ const assert = require('assert');
 ].forEach((i) => {
   assert.throws(() => Reflect.get(URL.prototype, i, {}), {
     name: 'TypeError',
-    message: /can only be used on instances of URL/,
+    message: /Cannot read private member/,
   });
 });

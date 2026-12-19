@@ -143,7 +143,7 @@ extern "C" bool JSC__JSObject__isMarkedAsUntransferable(JSObject* object, JSGlob
 extern "C" bool JSC__JSObject__isOrdinaryData(JSObject* object, JSGlobalObject* globalObject)
 {
     const ClassInfo* info = object->classInfo();
-    if (info == JSFinalObject::info() || info == Zig::NapiPrototype::info() || info == ObjectPrototype::info() || isProcessEnvClassInfo(info) || AOT::PropertyWalk::isCompiledObject(object))
+    if (info == JSFinalObject::info() || info == Zig::NapiPrototype::info() || info == ObjectPrototype::info() || isProcessEnv(globalObject, object) || AOT::PropertyWalk::isCompiledObject(object))
         return true;
     VM& vm = globalObject->vm();
     if (!vm.hasCompiledCode()) [[likely]]
@@ -270,14 +270,14 @@ extern "C" EncodedJSValue JSC__JSObject__prototype(JSObject* object, JSGlobalObj
     return JSValue::encode(object->getPrototype(globalObject));
 }
 
-extern "C" EncodedJSValue JSC__JSObject__iteratorMethod(JSObject* object, JSGlobalObject* globalObject)
+extern "C" EncodedJSValue JSC__JSObject__iteratorProperty(JSObject* object, JSGlobalObject* globalObject)
 {
 #if ENABLE(AOT)
     if (AOT::PropertyWalk::isCompiledObject(object) && AOT::PropertyWalk::isKnownNotToBeIterable(object))
         return {};
 #endif
-    JSValue method = iteratorMethod(globalObject, object);
-    return method.isUndefined() ? EncodedJSValue {} : JSValue::encode(method);
+    JSValue property = object->get(globalObject, globalObject->vm().propertyNames->iteratorSymbol);
+    return property.isUndefinedOrNull() ? EncodedJSValue {} : JSValue::encode(property);
 }
 
 extern "C" void JSC__JSObject__putToStringTag(JSObject* object, JSGlobalObject* globalObject, JSString* tag, bool isWritable)
@@ -376,6 +376,14 @@ extern "C" EncodedJSValue JSC__JSObject__getOption(JSObject* object, JSGlobalObj
 {
     VM& vm = globalObject->vm();
     auto value = JSValue::encode(getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, toIdentifier(vm, name, NameIs::Common)));
+    return value == JSValue::ValueDeleted ? EncodedJSValue {} : value;
+}
+
+extern "C" EncodedJSValue JSC__JSObject__getOptionByRegisteredSymbol(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name)
+{
+    VM& vm = globalObject->vm();
+    auto key = Identifier::fromUid(vm.symbolRegistry().symbolForKey(Zig::toStringCopy(name)));
+    auto value = JSValue::encode(getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, key));
     return value == JSValue::ValueDeleted ? EncodedJSValue {} : value;
 }
 

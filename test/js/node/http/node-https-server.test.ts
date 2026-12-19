@@ -115,6 +115,10 @@ test("https.Server extends tls.Server, not http.Server", () => {
     "Symbol(kClusterFauxListen)",
     "Symbol(kForeignListener)",
     "Symbol(kRealListen)",
+    "Symbol(messaging_deserialize_symbol)",
+    "Symbol(messaging_transfer_list_symbol)",
+    "Symbol(messaging_transfer_symbol)",
+    "_setupWorker",
     "getsockname",
   ]);
 });
@@ -227,6 +231,17 @@ console.log(typeof server.listen, typeof server.close, server.listening);
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr }).toEqual({ stdout: "function function false\n", stderr: "" });
   expect(exitCode).toBe(0);
+});
+
+test("the other built-in modules load with a polluted Object.prototype", async () => {
+  const script = `
+const names = require("node:module").builtinModules.filter(name => !name.includes(":"));
+Object.prototype.get = function () {};
+Object.prototype.set = function () {};
+for (const name of names) require(name);
+console.log("loaded");
+`;
+  expect(await bunRun(["--no-warnings", "-e", script])).toSpawn("loaded");
 });
 
 test("loading node:https does not load node:tls until Server is read", async () => {
@@ -362,14 +377,23 @@ describe.concurrent("a listening https.Server emits the events of a tls.Server",
     async who => {
       const labels: string[] = [];
       const onLine = (line: Buffer) => void labels.push(line.toString("latin1").split(" ")[0]);
-      await using server = https.createServer(validCert, (_req, res) => res.end());
-      if (who === "socket") server.on("connection", socket => socket.on("keylog", onLine));
-      else server.on("keylog", onLine);
+      // 'connection' has the TCP socket. This is where the TLSSocket shows up ahead of the first line.
+      function ALPNCallback(this: tls.TLSSocket) {
+        if (who === "socket") this.on("keylog", onLine);
+        return "http/1.1";
+      }
+      await using server = https.createServer({ ...validCert, ALPNCallback }, (_req, res) => res.end());
+      if (who !== "socket") server.on("keylog", onLine);
       if (who.includes("emit")) {
         const emit = server.emit;
         server.emit = ((...args: any[]) => void emit.apply(server, args as any)) as any;
       }
-      const client = tls.connect({ port: await listen(server), host: "127.0.0.1", ca: validCert.cert });
+      const client = tls.connect({
+        port: await listen(server),
+        host: "127.0.0.1",
+        ca: validCert.cert,
+        ALPNProtocols: ["http/1.1"],
+      });
       client.resume().write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
       await once(client, "close");
       expect(labels.sort()).toEqual([
@@ -732,7 +756,7 @@ describe("https.createServer forwards every TLS server option", () => {
   });
 });
 
-// Node needs the listener, so it answers only where it gets called. Here the server has always answered.
+// Node needs the listener, so it answers only where it gets called. Here it also answers in the cases below.
 describe.concurrent.each([
   ["http", "connection"],
   ["https", "connection"],
@@ -786,6 +810,7 @@ describe.concurrent.each([
 });
 
 test.concurrent.each(["http", "https"])("an %s server answers after a prepended listener threw", async protocol => {
+  const event = protocol === "https" ? "secureConnection" : "connection";
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -793,7 +818,7 @@ test.concurrent.each(["http", "https"])("an %s server answers after a prepended 
       `const module = require("node:${protocol}");
       process.on("uncaughtException", err => console.log(err.message));
       const server = module.createServer(${protocol === "https" ? JSON.stringify(validCert) : "{}"}, (req, res) => res.end("ok"));
-      for (const event of ["connection", "secureConnection"]) server.prependListener(event, () => { throw new Error(event); });
+      server.prependListener("${event}", () => { throw new Error("${event}"); });
       server.listen(0, "127.0.0.1", () => {
         module.get({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false, agent: false }, res => {
           res.on("data", chunk => console.log(String(chunk))).on("end", () => server.close());
@@ -806,7 +831,76 @@ test.concurrent.each(["http", "https"])("an %s server answers after a prepended 
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: protocol === "https" ? "connection\nsecureConnection\nok\n" : "connection\nok\n",
+    stdout: `${event}\nok\n`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent.each([
+  ["request", ""],
+  ["upgrade", "Connection: upgrade\r\nUpgrade: x\r\n"],
+])("a connection that an https server's own listener got late emits no '%s' behind end()", async (event, headers) => {
+  const urls: unknown[] = [];
+  await using server = https.createServer(validCert, req => (urls.push(req.url), req.socket.end()));
+  if (event === "upgrade") server.on("upgrade", (req, socket) => (urls.push(req.url), socket.destroy()));
+  const [own] = server.listeners("connection");
+  server.removeAllListeners("connection").on("connection", socket => setImmediate(() => own.call(server, socket)));
+  const client = tls.connect({ port: await listen(server), host: "127.0.0.1", rejectUnauthorized: false });
+  client.write(`GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n${headers}\r\n`);
+  client.on("error", () => {}).resume();
+  await new Promise(resolve => client.once("close", resolve));
+  expect(urls).toEqual(["/1"]);
+});
+
+test.concurrent.each([
+  ["http", () => http.createServer()],
+  ["https", () => https.createServer(validCert)],
+])(
+  "a connection that an %s server's own listener got late keeps the settings of listen({ tls })",
+  async (_, create) => {
+    await using server = create();
+    const [own] = server.listeners("connection");
+    server.removeAllListeners("connection").on("connection", socket => setImmediate(() => own.call(server, socket)));
+    server.listen({ port: 0, host: "127.0.0.1", tls: { ...validCert, requestCert: true } } as net.ListenOptions);
+    await once(server, "listening");
+    const { port } = server.address() as net.AddressInfo;
+    const client = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {});
+    const outcome = await new Promise(resolve => {
+      server.on("secureConnection", socket => resolve((socket.destroy(), "secureConnection")));
+      server.on("clientError", (error: NodeJS.ErrnoException, socket) => resolve((socket.destroy(), error.code)));
+    });
+    client.destroy();
+    expect(outcome).toBe("ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE");
+  },
+);
+
+test.concurrent("an https server starts no handshake after a prepended 'connection' listener threw", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const https = require("node:https");
+      process.on("uncaughtException", err => console.log(err.message));
+      const server = https.createServer(${JSON.stringify(validCert)}, (req, res) => res.end("ok"));
+      server.prependListener("connection", socket => {
+        socket.once("data", bytes => (console.log("record type", bytes[0]), socket.destroy()));
+        throw new Error("connection");
+      });
+      server.on("tlsClientError", err => console.log(err.code));
+      server.listen(0, "127.0.0.1", () => {
+        https.get({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false, agent: false }, res => {
+          res.on("data", chunk => console.log(String(chunk)));
+        }).on("error", () => {}).on("close", () => server.close());
+      });`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "connection\nrecord type 22\n",
     stderr: "",
     exitCode: 0,
   });
@@ -2177,6 +2271,52 @@ describe("https.Server reads its TLS options the way Node does", () => {
   });
 });
 
+test("a request on a kept-alive connection refreshes the timeout of the 'connection' socket", async () => {
+  let refreshed = 0;
+  const server = https.createServer(validCert, (request, response) => response.end(String(refreshed)));
+  server.on("connection", socket => {
+    const { _unrefTimer } = socket;
+    socket._unrefTimer = function () {
+      refreshed++;
+      return _unrefTimer.call(this);
+    };
+  });
+  const port = await listen(server);
+  const agent = new https.Agent({ keepAlive: true, maxSockets: 1, rejectUnauthorized: false });
+  try {
+    let body = "";
+    for (let i = 0; i < 2; i++) {
+      refreshed = 0;
+      const [response] = await once(https.get({ port, host: "127.0.0.1", agent }), "response");
+      body = Buffer.concat(await response.toArray()).toString();
+    }
+    expect(body).toBe("1");
+  } finally {
+    agent.destroy();
+    server.close();
+  }
+});
+
+test("a socket that 'connect' got can be emitted as 'connection' on its own server", async () => {
+  const server = https.createServer(validCert, (request, response) => response.end("inner"));
+  server.on("connect", (request, socket) => {
+    socket.write("HTTP/1.1 200 OK\r\n\r\n");
+    server.emit("connection", socket);
+  });
+  const port = await listen(server);
+  const outer = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+  try {
+    outer.write("CONNECT a:1 HTTP/1.1\r\nHost: a\r\n\r\n");
+    await once(outer, "data");
+    const inner = tls.connect({ socket: outer, rejectUnauthorized: false });
+    inner.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    expect(Buffer.concat(await inner.toArray()).toString()).toEndWith("inner");
+  } finally {
+    outer.destroy();
+    server.close();
+  }
+});
+
 describe.concurrent("pskCallback", () => {
   const keys: Record<string, Buffer> = { alice: Buffer.alloc(16, 1), bob: Buffer.alloc(16, 2) };
   const suites = { ciphers: "PSK", maxVersion: "TLSv1.2" } as const;
@@ -2274,7 +2414,7 @@ describe.concurrent("pskCallback", () => {
       "ECONNRESET",
     ],
     ["destroy()", { pskCallback: socket => (socket.destroy(), keys.alice) }, "ECONNRESET", "ECONNRESET"],
-    ["requestCert", { requestCert: true }, "UNABLE_TO_GET_ISSUER_CERT", "ECONNRESET"],
+    ["requestCert", { requestCert: true }, "ECONNRESET", "ECONNRESET"],
     [
       "a hint that is too long",
       { pskIdentityHint: Buffer.alloc(257, "a").toString() },
@@ -2291,7 +2431,10 @@ describe.concurrent("pskCallback", () => {
     using served = await serve(options);
     const refused = once(served.server, "tlsClientError");
     expect(await served.get({ ...clientDefaults, pskCallback: as("alice"), agent: false })).toBe(clientCode);
-    expect((await refused)[0].code).toBe(serverCode);
+    const [error, socket] = await refused;
+    expect(error.code).toBe(serverCode);
+    // As in Node, the reason is on the socket.
+    if ("requestCert" in options) expect(socket.authorizationError).toBe("UNABLE_TO_GET_ISSUER_CERT");
   });
 
   test("a throw in the client's callback fails the request", async () => {

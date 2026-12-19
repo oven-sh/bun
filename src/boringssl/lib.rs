@@ -160,8 +160,11 @@ pub(crate) unsafe extern "C" fn OPENSSL_system_realloc(
 /// `ptr` must be null or a live block from `OPENSSL_system_malloc`/`realloc`.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn OPENSSL_system_free(ptr: *mut c_void) {
-    // SAFETY: as for OPENSSL_system_realloc; the default allocator accepts NULL.
-    unsafe { bun_alloc::default_alloc::free(ptr) }
+    // Every `SSL_read` and `SSL_write` frees a null buffer, and null is the allocator's slow path.
+    if !ptr.is_null() {
+        // SAFETY: as for OPENSSL_system_realloc.
+        unsafe { bun_alloc::default_alloc::free(ptr) }
+    }
 }
 
 /// Strips a single trailing `.` (the DNS root label). Mirrors Node.js
@@ -511,7 +514,7 @@ fn set_peer(name: &[u8], out_peer: Option<&mut MaybeUninit<bun_core::String>>) {
 /// Returns `1` (match), `0` (no match) or `-2` (invalid `host`). On match,
 /// `*out_peer` receives the matched certificate name.
 #[unsafe(no_mangle)]
-extern "C" fn Bun__X509__checkHost(
+pub extern "C" fn Bun__X509__checkHost(
     x509: Option<&boring::X509>,
     host: FfiSlice<'_>,
     flags: u32,

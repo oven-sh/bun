@@ -28,7 +28,6 @@
 
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAlgorithmAesKeyParams.h"
 #include "CryptoKeyAES.h"
 #include <variant>
 
@@ -38,11 +37,6 @@ namespace CryptoAlgorithmAES_KWInternal {
 static constexpr auto ALG128 = "A128KW"_s;
 static constexpr auto ALG192 = "A192KW"_s;
 static constexpr auto ALG256 = "A256KW"_s;
-}
-
-static inline bool usagesAreInvalidForCryptoAlgorithmAES_KW(CryptoKeyUsageBitmap usages)
-{
-    return usages & (CryptoKeyUsageSign | CryptoKeyUsageVerify | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageKemMask);
 }
 
 Ref<CryptoAlgorithm> CryptoAlgorithmAES_KW::create()
@@ -57,12 +51,7 @@ CryptoAlgorithmIdentifier CryptoAlgorithmAES_KW::identifier() const
 
 void CryptoAlgorithmAES_KW::generateKey(const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    if (usagesAreInvalidForCryptoAlgorithmAES_KW(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for an AES key"_s);
-        return;
-    }
-
-    auto result = CryptoKeyAES::generate(CryptoAlgorithmIdentifier::AES_KW, downcast<CryptoAlgorithmAesKeyParams>(parameters).length, extractable, usages);
+    auto result = CryptoKeyAES::generate(CryptoAlgorithmIdentifier::AES_KW, std::get<CryptoAlgorithmAesKeyParams>(parameters.dictionary).length, extractable, usages);
     if (!result) {
         exceptionCallback(OperationError, ""_s);
         return;
@@ -75,12 +64,8 @@ void CryptoAlgorithmAES_KW::importKey(CryptoKeyFormat format, KeyData&& data, co
 {
     using namespace CryptoAlgorithmAES_KWInternal;
 
-    if (usagesAreInvalidForCryptoAlgorithmAES_KW(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for an AES key"_s);
-        return;
-    }
-
     RefPtr<CryptoKeyAES> result;
+    bool algMismatch = false;
     switch (format) {
     case CryptoKeyFormat::RawSecret:
     case CryptoKeyFormat::Raw:
@@ -96,8 +81,7 @@ void CryptoAlgorithmAES_KW::importKey(CryptoKeyFormat format, KeyData&& data, co
             case CryptoKeyAES::s_length256:
                 return alg.isNull() || alg == ALG256;
             }
-            return false;
-        });
+            return false; }, &algMismatch);
         break;
     }
     default:
@@ -105,7 +89,7 @@ void CryptoAlgorithmAES_KW::importKey(CryptoKeyFormat format, KeyData&& data, co
         return;
     }
     if (!result) {
-        exceptionCallback(DataError, ""_s);
+        exceptionCallback(DataError, algMismatch ? "JWK \"alg\" does not match the requested algorithm"_s : "Invalid key length"_s);
         return;
     }
 

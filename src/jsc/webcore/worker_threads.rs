@@ -1,18 +1,20 @@
 //! What script in a worker has to reach its parent, and the native part of `node:worker_threads`.
 
-use bun_core::SharedString;
+use bun_core::{SharedString, String as BunString};
 
 use super::broadcast_channel::BroadcastChannelRef;
 use super::envelope::Envelope;
 use super::global_scope::GlobalScope;
-use super::message_port::MessagePortRef;
+use super::message_port::{MessagePort, MessagePortRef};
+use super::structured_clone::port_of;
 use super::transfer_list;
-use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope, Result};
+use super::worker::Worker;
+use crate::bindgen::{Callable, IntoError as _, JsHeap, JsLocal, JsScope, Result};
 use crate::generated_bindgen::message_port::{
     js_BroadcastChannel, js_MessageChannel, js_MessagePort,
 };
 use crate::generated_bindgen::worker::{self as generated, MessageFromPort, js_Worker};
-use crate::virtual_machine::VirtualMachine;
+use crate::virtual_machine::{MainEntryPoint, VirtualMachine};
 use crate::web_worker::WorkerKind;
 use crate::{JSFunction, JSHostFn, JSMap, JSObject, JsResult, MarkedList, WeakDomContext};
 
@@ -28,7 +30,7 @@ pub(crate) fn post_message<'a>(
         Envelope::new(cx, message, None)
     } else {
         MarkedList::scope(|list| {
-            transfer_list::read_for_global_scope(cx, options, list)?;
+            transfer_list::read_for_worker(cx, options, list)?;
             Result::Ok(Envelope::new(
                 cx,
                 message,
@@ -48,10 +50,10 @@ fn element<'a>(cx: &mut JsScope<'a>, array: JsLocal<'a>, index: u32) -> JsResult
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
     let worker = VirtualMachine::get().worker_ref();
-    let heap = &cx.heap;
+    let context = WeakDomContext::of_realm(&cx.heap);
     let pair = worker.and_then(|it| it.mailbox.take_data());
-    let pair = pair.map(|it| it.into_value(heap, &WeakDomContext::of_realm(heap)));
-    let pair = pair.transpose().map_err(|it| it.into_error(heap))?;
+    let pair = pair.map(|it| it.into_value(cx, &context));
+    let pair = pair.transpose().map_err(|it| it.into_error(&cx.heap))?;
     let [worker_data, environment_data] = match pair {
         Some(pair) => [element(cx, pair, 0)?, element(cx, pair, 1)?],
         None => [JsLocal::NULL; 2],
@@ -120,27 +122,83 @@ pub(crate) fn node_worker_constructor<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
     js_Worker::constructor(heap)
 }
 
-pub(crate) fn receive_message_on_port<'a>(
+pub(crate) fn configure<'a>(
     heap: &JsHeap<'a>,
+    runs_script: bool,
+    preloads: Vec<BunString>,
+    report_error: JsLocal<'a, Callable>,
+) {
+    let vm = VirtualMachine::get();
+    if runs_script {
+        vm.main_entry_point.set(MainEntryPoint::NodeWorker);
+    }
+    let preloads = preloads.into_iter().map(|it| it.to_owned_slice().into());
+    vm.preload.with_mut(|list| list.extend(preloads));
+    GlobalScope::set_error_reporter(heap, report_error);
+}
+
+pub(crate) fn add_unmanaged_fd(fd: u32) -> bool {
+    let worker = VirtualMachine::get().worker_ref();
+    worker.is_some_and(|it| it.unmanaged_fds.lock().insert(fd, ()).is_none())
+}
+
+pub(crate) fn remove_unmanaged_fd(fd: u32) -> bool {
+    let worker = VirtualMachine::get().worker_ref();
+    worker.is_some_and(|it| it.unmanaged_fds.lock().swap_remove(&fd))
+}
+
+pub(crate) fn worker_without_script<'a>(
+    heap: &JsHeap<'a>,
+    url: &BunString,
+) -> Result<'a, JsLocal<'a>> {
+    Ok(Worker::without_script(heap, url)?.as_value().as_value())
+}
+
+pub(crate) fn transfer_port<'a>(
+    heap: &JsHeap<'a>,
+    port: Option<JsLocal<'a, JSObject>>,
+) -> JsLocal<'a> {
+    let port = port.and_then(|it| port_of(heap, it));
+    let Some(port) = port.filter(|it| !it.payload_guard().is_gone()) else {
+        return JsLocal::UNDEFINED;
+    };
+    let end = MessagePort::disentangle(port, heap).into_end();
+    let port = MessagePort::create(heap, &WeakDomContext::current(heap), end);
+    port.as_value().as_value()
+}
+
+pub(crate) fn move_port_to_vm_context<'a>(
+    heap: &JsHeap<'a>,
+    port: JsLocal<'a>,
+    wrap: JsLocal<'a, Callable>,
+    emit: JsLocal<'a, Callable>,
+) {
+    if let Some(port) = port.as_wrapper() {
+        MessagePort::move_to_vm_context(port, heap, [wrap, emit]);
+    }
+}
+
+pub(crate) fn receive_message_on_port<'a>(
+    cx: &mut JsScope<'a>,
     port: Option<JsLocal<'a>>,
 ) -> Result<'a, JsLocal<'a>> {
     let Some(value) = port else {
-        return Err(heap.type_error(format_args!("receiveMessageOnPort needs 1 argument")));
+        let message = format_args!("receiveMessageOnPort needs 1 argument");
+        return Err(cx.heap.type_error(message));
     };
-    if let Some(port) = value.as_wrapper::<MessagePortRef>() {
-        return match port.payload_guard().receive(heap) {
-            Some(Ok(message)) => MessageFromPort { message }.into_js(heap),
-            Some(Err(failure)) => Err(failure.into_error(heap)),
-            None => Ok(JsLocal::UNDEFINED),
-        };
+    let message = if let Some(port) = value.downcast().and_then(|it| port_of(&cx.heap, it)) {
+        MessagePort::receive(port, cx)
+    } else if let Some(channel) = value.as_wrapper::<BroadcastChannelRef>() {
+        channel.payload_guard().receive(cx)
+    } else {
+        return Err(cx.heap.invalid_arguments(format_args!(
+            "The \"port\" argument must be a MessagePort instance"
+        )));
+    };
+    match message.transpose()? {
+        Some(message) => MessageFromPort { message }.into_js(&cx.heap),
+        None => Ok(JsLocal::UNDEFINED),
     }
-    // TODO: support broadcast channels
-    if value.as_wrapper::<BroadcastChannelRef>().is_some() {
-        return Ok(JsLocal::UNDEFINED);
-    }
-    Err(heap.invalid_arguments(format_args!(
-        "The \"port\" argument must be a MessagePort instance"
-    )))
 }
 
 pub(crate) fn is_message_port_active(port: JsLocal<'_>) -> bool {

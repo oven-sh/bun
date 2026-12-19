@@ -11,7 +11,14 @@ import { connect as connectTLS } from "node:tls";
 import { getSystemErrorName } from "node:util";
 import { join } from "path";
 import { isRefused } from "../../../_util/until-refused";
-import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
+import {
+  encodeFrames,
+  frames,
+  padding,
+  requestFields,
+  tamperingRelay,
+  type Frame,
+} from "../../node/quic/tampering-relay";
 
 // Native HTTP/3 fetch wrapper. Every request in this file forces
 // `protocol: "http3"` so a regression that silently falls back to TCP
@@ -222,8 +229,14 @@ function serveFixture(dir: string, { http1 = true } = {}) {
 }
 
 // The test needs a machine where nearly all UDP ports are taken: a network namespace with a hundred ports.
-const canUnshare = isLinux && Bun.spawnSync(["sh", "-c", "unshare -Urn true"], { stderr: "ignore" }).success;
-test.skipIf(!canUnshare)("port 0 finds the port that is free for TCP and UDP", async () => {
+// A container has /proc/sys read-only. Its root can mount a /proc of its own.
+const unshare = ["unshare -Urn", "unshare -n --mount-proc"].find(
+  command =>
+    isLinux &&
+    Bun.spawnSync(["sh", "-c", `${command} test -w /proc/sys/net/ipv4/ip_local_port_range`], { stderr: "ignore" })
+      .success,
+);
+test.skipIf(!unshare)("port 0 finds the port that is free for TCP and UDP", async () => {
   using dir = tempDir("serve-http3-free-port", {
     "server.mjs": `
       import { writeFileSync } from "node:fs";
@@ -238,7 +251,7 @@ test.skipIf(!canUnshare)("port 0 finds the port that is free for TCP and UDP", a
     `,
   });
   await using proc = Bun.spawn({
-    cmd: ["unshare", "-Urn", bunExe(), "server.mjs"],
+    cmd: [...unshare!.split(" "), bunExe(), "server.mjs"],
     cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
@@ -1576,6 +1589,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       servername: "localhost",
       verifyPeer: "manual",
       transportParams: { maxIdleTimeout: 5 },
+      truncatedReads: "ignore",
       onerror() {},
       ongoaway: () => goaway.resolve(),
     } as SessionOptions);
@@ -2549,6 +2563,74 @@ describe("Bun.serve HTTP/3 request validation", () => {
       "[::1]:3000?q": "200 /index",
       "example.com:8443": "200 https://example.com:8443/index",
     });
+  });
+
+  const request = requestFields;
+  const [method, scheme, path, authority] = request;
+
+  /** What the handler read of the bytes on stream 0. A request on another stream tells that it never ran. */
+  async function bodyReadByHandler(parts: Frame[]) {
+    const read = Promise.withResolvers<string>();
+    let hasRun = false;
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      async fetch(req) {
+        if (req.method === "GET") {
+          if (!hasRun) read.resolve("not run");
+          return new Response();
+        }
+        hasRun = true;
+        read.resolve(await req.text().catch(error => error.name));
+        return new Response();
+      },
+    });
+    using relay = await tamperingRelay(server.port!);
+    await using endpoint = new QuicEndpoint();
+    const client = await connect(`127.0.0.1:${relay.port}`, {
+      endpoint,
+      verifyPeer: "manual",
+      keylog: true,
+      onkeylog: relay.keylog,
+      onerror() {},
+    } as SessionOptions);
+    client.closed.catch(() => {});
+    try {
+      await client.opened;
+      relay.sendStream("server", 0, encodeFrames(parts));
+      relay.sendStream("server", 4, encodeFrames([[[":method", "GET"], scheme, path, authority]]));
+      return await read.promise;
+    } finally {
+      client.destroy();
+    }
+  }
+
+  test.each([
+    ["trailers", "abc", [request, "data", [["x", "y"]]]],
+    ["data after the trailers", "AbortError", [request, [["x", "y"]], "data"]],
+    ["data before and after the trailers", "AbortError", [request, "data", [["x", "y"]], "data"]],
+    ["two trailer sections", "AbortError", [request, "data", [["x", "y"]], [["x", "z"]]]],
+  ] as [string, string, Frame[]][])("the body of a request with %s: %s", async (_, expected, parts) => {
+    expect(await bodyReadByHandler(parts)).toBe(expected);
+  });
+
+  test.each([
+    ["te: trailers", "abc", [[...request, ["te", "trailers"]], "data"]],
+    ["transfer-encoding", "not run", [[...request, ["transfer-encoding", "chunked"]], "data"]],
+    ["connection", "not run", [[...request, ["connection", "close"]], "data"]],
+    ["te: gzip", "not run", [[...request, ["te", "gzip"]], "data"]],
+    ["two paths", "not run", [[...request, [":path", "/other"]], "data"]],
+    ["two lengths", "not run", [[...request, ["content-length", "3"], ["content-length", "3"]], "data"]],
+    ["a late pseudo-header", "not run", [[method, scheme, path, ["x", "1"], authority], "data"]],
+    ["user information in host", "not run", [[method, scheme, path, ["host", "u@b"]], "data"]],
+    ["an empty host", "not run", [[...request, ["host", ""]], "data"]],
+    ["a host after an empty one", "not run", [[method, scheme, path, ["host", ""], ["host", "b"]], "data"]],
+    ["too many trailers", "AbortError", [request, "data", [...padding(250), ["connection", "close"]]]],
+    ["a pseudo-header in the trailers", "AbortError", [request, "data", [path]]],
+  ] as [string, string, Frame[]][])("the handler of a request with %s: %s", async (_, expected, parts) => {
+    expect(await bodyReadByHandler(parts)).toBe(expected);
   });
 
   // A QPACK decoder failure closes the connection, so the held response only completes if the block decoded.

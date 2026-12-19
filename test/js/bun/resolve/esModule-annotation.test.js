@@ -80,6 +80,14 @@ describe("CJS exports the ESM wrapper cannot enumerate", () => {
     });
     await expect(import(join(String(dir), "mod.cjs"))).rejects.toThrow("ownKeys trap");
   });
+
+  test("a getter that throws behind a Proxy is an undefined export, as without one", async () => {
+    using dir = tempDir("cjs-proxy-getter-throws", {
+      "mod.cjs": `module.exports = new Proxy({ a: 1, get b() { throw new Error("getter"); }, c: 3 }, {});`,
+    });
+    const { a, b, c } = await import(join(String(dir), "mod.cjs"));
+    expect({ a, b, c }).toStrictEqual({ a: 1, b: undefined, c: 3 });
+  });
 });
 
 describe("__esModule defined as a getter", () => {

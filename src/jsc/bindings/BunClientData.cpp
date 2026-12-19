@@ -26,6 +26,8 @@
 #include "ConsoleObject.h"
 #include "StrongRootBlock.h"
 #include "IsolatedModuleCache.h"
+#include "GCPerformanceEntries.h"
+#include "DOMExceptionBinding.h"
 
 namespace WebCore {
 using namespace JSC;
@@ -120,6 +122,9 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 
     vm->clientData = clientData; // ~VM deletes this pointer.
     clientData->m_normalWorld = DOMWrapperWorld::create(*vm);
+    // A worker does it with its own limits, before it runs script.
+    if (workerKind == WorkerKind::None)
+        Bun::applyResourceLimits(*vm, {});
 
     vm->heap.addMarkingConstraint(makeUnique<WebCore::DOMGCOutputConstraint>(*vm, clientData->heapData()));
 
@@ -173,6 +178,14 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
             JSC::SetRootMarkReasonScope rootScope(visitor, JSC::RootMarkReason::StrongHandles);
             clientData->commonStrings.visit(visitor);
             clientData->schemaStrings.visit(visitor);
+        })),
+        JSC::ConstraintVolatility::GreyedByExecution));
+
+    vm->heap.addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>(
+        "Bdw"_s, "Bun deferred work"_s,
+        MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([clientData](auto& visitor) {
+            JSC::SetRootMarkReasonScope rootScope(visitor, JSC::RootMarkReason::StrongHandles);
+            clientData->deferredWorkTimer.visitRealmsWithImminentWork(visitor);
         })),
         JSC::ConstraintVolatility::GreyedByExecution));
 
@@ -268,9 +281,10 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
     deleteSubspaceTable<JSC::GCClient::IsoSubspace>(this);
 }
 
-void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope)
+void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope collectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
+    Bun::reconcileDOMExceptionStacksAtGCEnd(vm, collectionScope);
     m_cloneStructures.fill({});
 
     auto clearIfDead = [&](JSC::Structure*& structure) {

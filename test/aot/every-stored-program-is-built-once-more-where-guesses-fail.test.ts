@@ -152,6 +152,7 @@ test("another exit code in a way that is not compared fails it all the same", as
   expect({ way: ways?.["under --aot-erase-types"], exitCode }).toEqual({ way: "fail", exitCode: 1 });
 }, 120_000);
 
+// The loop counts down: under this fault `<` takes one more turn, and `!==` never ends and fills the memory.
 test("a stop in a way that is not compared fails it all the same", async () => {
   const { ways, exitCode } = await waysUnder(
     "// Flags: --aot-testing=TreatEqualIntegersAsLess\n// Prints what goes by the copy that runs: nothing, for the test\n",
@@ -160,8 +161,8 @@ function tally(low: number, add: number, step: number, by: number, turns: number
   const out: unknown[] = [];
   const divisor = (by & 7) + 1;
   let held: number | undefined = undefined;
-  // With the fault that the flag plants the first condition never ends the loop.
-  for (let turn = 0; turn !== turns && turn < 100; turn++) {
+  for (let left = turns; left > 0; left--) {
+    const turn = turns - left;
     if (held !== undefined && -1 < held && held <= 1000) out.push((held / divisor) | 0);
     else out.push("none");
     held = (low | 0) + ((add + turn * step) | 0);
@@ -171,7 +172,10 @@ function tally(low: number, add: number, step: number, by: number, turns: number
 console.log(tally(given[0]!, given[1]!, given[2]!, given[3]!, given[4]!).join(" "));
 `,
   );
-  expect({ way: ways?.["under --aot-harden=proof-checks"], exitCode }).toEqual({ way: "fail", exitCode: 1 });
+  expect({ ways, exitCode }).toMatchObject({
+    ways: { compiled: "pass", "under --aot-harden=proof-checks": "fail" },
+    exitCode: 1,
+  });
 }, 120_000);
 
 test("the lines by which something of a stored program is not compared or not built are these, and a new one is written here too", async () => {

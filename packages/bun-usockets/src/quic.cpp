@@ -18,6 +18,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string_view>
 #ifndef _WIN32
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -177,6 +178,8 @@ struct us_quic_stream_s : us_allocated_t {
     us_quic_socket_context_t *ctx;
     std::unique_ptr<struct us_quic_hset> hset;
     int fin_delivered;
+    /* Header blocks so far, without 1xx responses. The second is the trailer section, which ends the message. */
+    int sections;
     /* Set by us_quic_flush_from_on_write, cleared by on_write. */
     int flush_on_write;
     /* ext follows */
@@ -816,12 +819,22 @@ static lsquic_stream_ctx_t *us_quic_on_new_stream(void *if_ctx, lsquic_stream_t 
     return (lsquic_stream_ctx_t *) s.release();
 }
 
+static int us_quic_hset_is_interim(const struct us_quic_hset *h) {
+    if (!h->count) return 0;
+    const struct us_quic_header_t &first = h->headers[0];
+    return std::string_view{first.name, first.name_len} == ":status" && first.value_len == 3 && first.value[0] == '1';
+}
+
 /* Hands the next header block lsquic has decoded to on_stream_headers.
- * Returns 1 for a block, 0 for none, -1 if on_stream_headers closed the stream. */
+ * Returns 1 for a block, 0 for none, -1 if the stream was closed. */
 static int us_quic_deliver_hset(lsquic_stream_t *stream, us_quic_stream_t *s) {
     std::unique_ptr<struct us_quic_hset> hset{(struct us_quic_hset *) lsquic_stream_get_hset(stream)};
     if (!hset) return 0;
     us_quic_hset_finalize(hset.get());
+    if ((s->sections || !s->ctx->is_client || !us_quic_hset_is_interim(hset.get())) && ++s->sections > 2) {
+        us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
+        return -1;
+    }
     s->hset = std::move(hset);
     if (s->ctx->on_stream_headers) s->ctx->on_stream_headers(s);
     return s->stream ? 1 : -1;
@@ -838,6 +851,7 @@ static void us_quic_on_read(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
         /* lsquic queues each HEADERS block (1xx, the final response, trailers). Until it's claimed, a read fails and sets no errno. */
         if ((delivered = us_quic_deliver_hset(stream, s)) < 0) return;
         r = lsquic_stream_read(stream, ctx->read_buf.get(), US_QUIC_READ_BUF);
+        if (r > 0 && s->sections > 1) return us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
         if (r > 0 && ctx->on_stream_data)
             ctx->on_stream_data(s, ctx->read_buf.get(), (unsigned int) r, 0);
         if (!s->stream) return;

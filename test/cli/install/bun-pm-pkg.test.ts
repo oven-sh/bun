@@ -22,8 +22,8 @@ async function runPmPkg(args: string[], cwd: string, expectSuccess = true) {
   return { output: stdout, error: stderr, code: exitCode };
 }
 
-const readPkg = (dir: string) => Bun.file(join(dir, "package.json")).json();
-const readRaw = (dir: string) => Bun.file(join(dir, "package.json")).text();
+const readPkg = (dir: string) => Bun.file(join(String(dir), "package.json")).json();
+const readRaw = (dir: string) => Bun.file(join(String(dir), "package.json")).text();
 const pretty = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 
 function createTestPackageJson(overrides = {}) {
@@ -533,7 +533,7 @@ describe.concurrent("bun pm pkg", () => {
       using dir = makeTestDir();
       await runPmPkg(["set", "version=1.0.1"], dir);
 
-      const modifiedContent = await Bun.file(join(dir, "package.json")).text();
+      const modifiedContent = await Bun.file(join(String(dir), "package.json")).text();
       expect(modifiedContent).toContain('  "version": "1.0.1"');
       expect(JSON.parse(modifiedContent).version).toBe("1.0.1");
     });
@@ -559,7 +559,7 @@ describe.concurrent("bun pm pkg", () => {
       expect(error).toBe("");
       expect(code).toBe(0);
 
-      const content = await Bun.file(join(dir, "package.json")).text();
+      const content = await Bun.file(join(String(dir), "package.json")).text();
       expect(content).toContain('"port": 10000');
       expect(content).toContain('"timeout": 1000');
       expect(content).toContain('"big": 160000');
@@ -986,7 +986,7 @@ describe.concurrent("bun pm pkg", () => {
         }),
       });
 
-      const pkgDir = join(workspaceDir, "packages", "pkg-a");
+      const pkgDir = join(String(workspaceDir), "packages", "pkg-a");
       const { output, code } = await runPmPkg(["get", "name"], pkgDir);
       expect(output.trim()).toBe('"@workspace/pkg-a"');
       expect(code).toBe(0);
@@ -1007,7 +1007,7 @@ describe.concurrent("bun pm pkg", () => {
         }),
       });
 
-      const pkgDir = join(workspaceDir, "packages", "pkg-a");
+      const pkgDir = join(String(workspaceDir), "packages", "pkg-a");
       const { code } = await runPmPkg(["set", "description=Updated Package A"], pkgDir);
       expect(code).toBe(0);
 
@@ -1036,8 +1036,8 @@ describe.concurrent("bun pm pkg", () => {
       expect(code).toBe(0);
 
       expect((await readPkg(workspaceDir)).version).toBe("1.0.1");
-      expect((await readPkg(join(workspaceDir, "packages", "pkg-a"))).version).toBe("1.0.0");
-      expect((await readPkg(join(workspaceDir, "packages", "pkg-b"))).version).toBe("2.0.0");
+      expect((await readPkg(join(String(workspaceDir), "packages", "pkg-a"))).version).toBe("1.0.0");
+      expect((await readPkg(join(String(workspaceDir), "packages", "pkg-b"))).version).toBe("2.0.0");
     });
   });
 
@@ -1047,7 +1047,7 @@ describe.concurrent("bun pm pkg", () => {
         "package.json": JSON.stringify({ name: "root-package", version: "1.0.0" }, null, 2),
       });
 
-      const deepPath = join(dir, "src", "components", "ui", "buttons", "primary");
+      const deepPath = join(String(dir), "src", "components", "ui", "buttons", "primary");
       mkdirSync(deepPath, { recursive: true });
 
       const { output, code } = await runPmPkg(["get", "name"], deepPath);
@@ -1060,7 +1060,7 @@ describe.concurrent("bun pm pkg", () => {
         "package.json": JSON.stringify({ name: "root-package", version: "1.0.0" }, null, 2),
       });
 
-      const uiDir = join(dir, "packages", "ui");
+      const uiDir = join(String(dir), "packages", "ui");
       mkdirSync(uiDir, { recursive: true });
       writeFileSync(join(uiDir, "package.json"), JSON.stringify({ name: "ui-package", version: "2.0.0" }, null, 2));
 
@@ -1088,7 +1088,7 @@ describe.concurrent("bun pm pkg", () => {
       });
 
       const [inside, withCwd] = await Promise.all([
-        runPmPkg(["get", "name"], join(dir, "w\\d"), false),
+        runPmPkg(["get", "name"], join(String(dir), "w\\d"), false),
         runPmPkg(["get", "name", "--cwd", "w\\d"], dir, false),
       ]);
 
@@ -1103,7 +1103,7 @@ describe.concurrent("bun pm pkg", () => {
         "package.json": JSON.stringify({ name: "my-project", version: "1.0.0", scripts: { test: "jest" } }, null, 2),
       });
 
-      const deepDir = join(dir, "src", "utils", "helpers", "string");
+      const deepDir = join(String(dir), "src", "utils", "helpers", "string");
       mkdirSync(deepDir, { recursive: true });
 
       const { code: setCode } = await runPmPkg(["set", "scripts.build=webpack"], deepDir);
@@ -1414,10 +1414,10 @@ describe.concurrent("bun pm pkg", () => {
         ),
       });
 
-      const beforeContent = await Bun.file(join(goodDir, "package.json")).text();
+      const beforeContent = await Bun.file(join(String(goodDir), "package.json")).text();
       const { code } = await runPmPkg(["fix"], goodDir);
       expect(code).toBe(0);
-      expect(await Bun.file(join(goodDir, "package.json")).text()).toBe(beforeContent);
+      expect(await Bun.file(join(String(goodDir), "package.json")).text()).toBe(beforeContent);
     });
 
     it("should handle package.json with existing bin files", async () => {
@@ -1448,7 +1448,7 @@ describe.concurrent("bun pm pkg", () => {
           "w\\d/bin/real.js": "",
         });
 
-        const { error, code } = await runPmPkg(["fix"], join(dir, "w\\d"), false);
+        const { error, code } = await runPmPkg(["fix"], join(String(dir), "w\\d"), false);
         expect(error).toBe("warn: No bin file found at bin\\missing.js\n");
         expect(code).toBe(0);
       },
@@ -1465,7 +1465,7 @@ describe.concurrent("bun pm pkg", () => {
         "shared/real.js": "",
       });
 
-      const { error, code } = await runPmPkg(["fix"], join(dir, "p"), false);
+      const { error, code } = await runPmPkg(["fix"], join(String(dir), "p"), false);
       expect(error).toBe("warn: No bin file found at /pm-pkg-bin/real.js\n");
       expect(code).toBe(0);
     });

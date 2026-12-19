@@ -248,12 +248,33 @@ function setInterval(after = 1, value?, options: TimerOptions = {}) {
   }
 }
 
+const kScheduler = Symbol("kScheduler");
+
+class Scheduler {
+  constructor() {
+    throw $ERR_ILLEGAL_CONSTRUCTOR();
+  }
+
+  yield() {
+    if (!this[kScheduler]) throw $ERR_INVALID_THIS("Scheduler");
+    return setImmediate();
+  }
+
+  wait(delay, options?) {
+    if (!this[kScheduler]) throw $ERR_INVALID_THIS("Scheduler");
+    return setTimeout(delay, undefined, options);
+  }
+}
+
 export default {
   setTimeout,
   setImmediate,
   setInterval,
-  scheduler: {
-    wait: (delay, options) => setTimeout(delay, undefined, options),
-    yield: setImmediate,
-  },
+  scheduler: Reflect.construct(
+    function (this: object) {
+      this[kScheduler] = true;
+    },
+    [],
+    Scheduler,
+  ) as Scheduler,
 };

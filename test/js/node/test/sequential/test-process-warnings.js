@@ -32,6 +32,5 @@ execFile(node, traceWarn, common.mustCall((er, stdout, stderr) => {
   assert.strictEqual(er, null);
   assert.strictEqual(stdout, '');
   assert.match(stderr, warningMessage);
-  // Bun's stack frames have no V8-style "Object.<anonymous>" receiver prefix.
-  assert.match(stderr, /at .+warnings\.js:3:9/);
+  assert.match(stderr, /at Object\.<anonymous>\s\(.+warnings\.js:3:9\)/);
 }));

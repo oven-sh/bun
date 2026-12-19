@@ -144,6 +144,7 @@ pub enum Tag {
     /// An N-API addon's `uv_timer_t`.
     UvTimer,
     WorkerWaitsForRoom,
+    DtlsSession,
 }
 
 impl Tag {
@@ -184,7 +185,8 @@ impl Tag {
             | Tag::FakeTimersTick
             | Tag::ViWait
             | Tag::UvTimer
-            | Tag::WorkerWaitsForRoom => false,
+            | Tag::WorkerWaitsForRoom
+            | Tag::DtlsSession => false,
         }
     }
 }

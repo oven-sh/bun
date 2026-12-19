@@ -386,6 +386,7 @@ impl FragmentBuilder {
         self.atoms_first_met.push(atom);
     }
 
+    #[optimize(speed)]
     pub(crate) fn declare_function(&mut self, key: FunctionKey) -> FunctionId {
         self.function_keys.declare(key, self.visit).0
     }

@@ -48,7 +48,7 @@ struct Http3Request {
             }
             case Field::Authority: authority = value; break;
             case Field::Host:
-                if (!host.empty()) return;
+                if (!host.empty() || value.empty()) return;
                 host = value;
                 break;
             case Field::ContentLength:
@@ -74,10 +74,9 @@ struct Http3Request {
             for (unsigned char c : fullUrl) if (c <= 0x20) return;
         }
         /* :authority has no userinfo, and a Host field either repeats it or stands in for it. */
-        if (authority.find('@') != std::string_view::npos) return;
         if (authority.empty()) authority = host;
         else if (!host.empty() && host != authority) return;
-        if (authority.empty()) return;
+        if (authority.empty() || authority.find('@') != std::string_view::npos) return;
         /* We own no writable buffer, so lowercase into a per-request scratch. */
         size_t n = getMethod().size();
         for (size_t i = 0; i < n; i++) {
@@ -92,6 +91,8 @@ struct Http3Request {
         for (size_t i = 0; i < count; i++) {
             std::string_view name{list[i].name, list[i].name_len};
             if (!validFieldName(name) || name[0] == ':' || !validFieldValue({list[i].value, list[i].value_len})) return false;
+            Field field = classify(list[i].qpack_index, name);
+            if (field == Field::ContentLength || field == Field::ConnectionSpecific) return false;
         }
         return true;
     }

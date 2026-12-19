@@ -9,6 +9,7 @@ static_assert(sizeof(BasicBlockRange) == 24 && offsetof(BasicBlockRange, m_hasEx
 extern "C" bool CodeCoverage__withBlocksAndFunctions(
     JSC::VM* vmPtr,
     JSC::SourceID sourceID,
+    bool withGaps,
     void* ctx,
     void (*blockCallback)(void* ctx, FfiSlice<JSC::BasicBlockRange> ranges, size_t functionOffset))
 {
@@ -16,7 +17,7 @@ extern "C" bool CodeCoverage__withBlocksAndFunctions(
     VM& vm = *vmPtr;
 
     auto basicBlocks = vm.controlFlowProfiler()->getBasicBlocksForSourceIDWithoutFunctionRange(
-        sourceID, vm);
+        sourceID, vm, withGaps ? ControlFlowProfiler::Gaps::With : ControlFlowProfiler::Gaps::Without);
 
     if (basicBlocks.isEmpty()) {
         blockCallback(ctx, {}, 0);

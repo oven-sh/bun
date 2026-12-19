@@ -17,7 +17,6 @@ for (let i = 0; i < 1000000; i++) {
 }
 
 async function main() {
-  console.log(gcUntil);
   await gcUntil('RSS should go down', () => {
     const after = process.memoryUsage.rss();
     if (common.isASan) {

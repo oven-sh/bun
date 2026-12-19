@@ -47,6 +47,8 @@ public:
     unsigned detachesParserAfterRead : 1 = 0;
     /* Set by onClose() for the peerEnded / closeError getters: the peer's FIN, the error of a failed read. */
     unsigned peer_ended : 1 = 0;
+    /* Set by onClose(). A socket that is shut down gets no writable event for its last bytes. */
+    unsigned drainedAtClose : 1 = 0;
     int closeReadError = 0;
     /* req.socket._handle, a NewSocket<SSL> in src/runtime/socket/node_http_socket.rs. This holds the connection's ref on it. */
     void* m_socketHandle = nullptr;
@@ -95,6 +97,8 @@ public:
     void detachParserAfterRead();
     void detachParserIfDue();
 
+    /* socket.end() or destroy() waits behind unsent bytes: the request in flight gets its body, and no other is dispatched. */
+    void refuseRequests();
     /* socket.end(): true when uWS will shut down later, after the buffered response. */
     bool shutdownAfterResponseDrains();
     /* socket.end() with nothing left to send: the FIN goes out now and the reads stay armed, so that the peer's FIN closes the socket. */

@@ -233,6 +233,7 @@ fn parse_params<'a>(
     map: JsLocal<'a, JSMap>,
     mut rest: EncodedSlice<'_>,
 ) -> Result<'a, ()> {
+    rest = rest.trim_end_matches(is_whitespace);
     while rest.len > 0 {
         rest = rest.trim_start_matches(is_whitespace);
         let name = rest.trunc(rest.count_while(|it| !matches!(it, 0x3b | 0x3d)));
@@ -246,6 +247,7 @@ fn parse_params<'a>(
             let inside = rest.substring(1);
             let value = inside.trunc(length_before_closing_quote(inside));
             rest = inside.substring(value.len + 1);
+            rest = rest.substring(rest.index_of_ascii(b';').unwrap_or(rest.len));
             value
         } else {
             let value = rest.trunc(rest.index_of_ascii(b';').unwrap_or(rest.len));
@@ -282,6 +284,16 @@ fn give_map<'a>(params: Params<'a>, heap: &JsHeap<'a>) -> Params<'a> {
     params
 }
 
+fn to_lowercase<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, Text<'a>> {
+    let view = name.view(heap)?;
+    if !view.to_encoded_slice().has_ascii_uppercase() {
+        return Ok(name);
+    }
+    Ok(heap.adopt_string(WTFString::try_copy_ascii_lowercase(
+        view.to_encoded_slice(),
+    )?))
+}
+
 impl MIMEParams {
     pub(crate) fn constructor<'a>(
         heap: &JsHeap<'a>,
@@ -299,7 +311,8 @@ impl MIMEParams {
         this: Params<'a>,
         cx: &mut JsScope<'a>,
         name: Text<'a>,
-    ) -> JsResult<JsLocal<'a>> {
+    ) -> Result<'a, JsLocal<'a>> {
+        let name = to_lowercase(&cx.heap, name)?;
         let value = map_of(this, &cx.heap).get(&cx.heap, name.as_value())?;
         Ok(if value.is_undefined() {
             JsLocal::NULL
@@ -313,7 +326,8 @@ impl MIMEParams {
         this: Params<'a>,
         cx: &mut JsScope<'a>,
         name: Text<'a>,
-    ) -> JsResult<bool> {
+    ) -> Result<'a, bool> {
+        let name = to_lowercase(&cx.heap, name)?;
         let value = map_of(this, &cx.heap).get(&cx.heap, name.as_value())?;
         Ok(!value.is_undefined())
     }
@@ -326,6 +340,7 @@ impl MIMEParams {
         value: Text<'a>,
     ) -> Result<'a, ()> {
         let heap = &cx.heap;
+        let name = to_lowercase(heap, name)?;
         let (name_text, value_text) = (name.view(heap)?, value.view(heap)?);
         let (name_text, value_text) = (name_text.to_encoded_slice(), value_text.to_encoded_slice());
         require_token(heap, "parameter name", name_text, name_text)?;
@@ -346,9 +361,10 @@ impl MIMEParams {
         this: Params<'a>,
         cx: &mut JsScope<'a>,
         name: Text<'a>,
-    ) -> JsResult<()> {
+    ) -> Result<'a, ()> {
         let heap = &cx.heap;
-        map_of(this, heap).remove(heap, name.as_value()).map(drop)
+        map_of(this, heap).remove(heap, to_lowercase(heap, name)?.as_value())?;
+        Ok(())
     }
 
     pub(crate) fn to_js_string<'a>(
@@ -418,35 +434,66 @@ fn set_part<'a>(part: &Part, heap: &JsHeap<'a>, name: &str, value: Text<'a>) -> 
     Ok(heap.release(part.replace(Some(value.try_into_ascii_lowercase()?)))?)
 }
 
-impl MIMEType {
-    pub(crate) fn constructor<'a>(
-        cx: &mut JsScope<'a>,
-        structure: JsStructure<'a, Self>,
-        input: JsLocal<'a>,
-    ) -> Result<'a, JsWrapper<'a, Self>> {
-        let input = input.to_string(cx)?.view(&cx.heap)?;
-        let (heap, input) = (&cx.heap, input.to_encoded_slice());
-        let rest = input.trim_start_matches(is_whitespace);
-        let Some((type_, rest)) = rest.split_once_ascii(b'/') else {
-            return Err(invalid_syntax(
-                heap,
-                "type",
-                input,
-                first_outside(&TOKEN, rest),
-            ));
-        };
-        require_token(heap, "type", input, type_)?;
-        let (subtype, rest) = (rest.split_once_ascii(b';')).unwrap_or((rest, EncodedSlice::EMPTY));
-        let subtype = subtype.trim_end_matches(is_whitespace);
-        require_token(heap, "subtype", input, subtype)?;
+/// The type, the subtype and the parameters, or the name and the text of the part that is invalid.
+fn split(
+    input: EncodedSlice<'_>,
+) -> core::result::Result<[EncodedSlice<'_>; 3], (&'static str, EncodedSlice<'_>)> {
+    let rest = input.trim_start_matches(is_whitespace);
+    let (type_, rest) = rest.split_once_ascii(b'/').ok_or(("type", rest))?;
+    if !is_token(type_) {
+        return Err(("type", type_));
+    }
+    let (subtype, rest) = (rest.split_once_ascii(b';')).unwrap_or((rest, EncodedSlice::EMPTY));
+    let subtype = subtype.trim_end_matches(is_whitespace);
+    if !is_token(subtype) {
+        return Err(("subtype", subtype));
+    }
+    Ok([type_, subtype, rest])
+}
 
+impl MIMEType {
+    fn create<'a>(
+        heap: &JsHeap<'a>,
+        structure: Option<JsStructure<'a, Self>>,
+        [type_, subtype, rest]: [EncodedSlice<'_>; 3],
+    ) -> Result<'a, JsWrapper<'a, Self>> {
         let params = give_map(MIMEParams.into_js(heap), heap);
         parse_params(heap, map_of(params, heap), rest)?;
         let type_ = Cell::new(Some(WTFString::try_copy_ascii_lowercase(type_)?));
         let subtype = Cell::new(Some(WTFString::try_copy_ascii_lowercase(subtype)?));
-        let this = structure.create(heap, Self { type_, subtype });
+        let this = match structure {
+            Some(structure) => structure.create(heap, Self { type_, subtype }),
+            None => Self { type_, subtype }.into_js(heap),
+        };
         js_MIMEType::set_params(this, heap, params);
         Ok(this)
+    }
+
+    pub(crate) fn constructor<'a>(
+        cx: &mut JsScope<'a>,
+        structure: JsStructure<'a, Self>,
+        input: JsLocal<'a>,
+        parsed: JsLocal<'a>,
+    ) -> Result<'a, JsWrapper<'a, Self>> {
+        let input = input.to_string(cx)?.view(&cx.heap)?;
+        let (heap, input) = (&cx.heap, input.to_encoded_slice());
+        if !parsed.is_undefined_or_null() {
+            let message = format_args!("Illegal constructor");
+            return Err(heap.error_with_code(ErrorCode::ERR_ILLEGAL_CONSTRUCTOR, message));
+        }
+        let parts = split(input).map_err(|(part, text)| {
+            invalid_syntax(heap, part, input, first_outside(&TOKEN, text))
+        })?;
+        Self::create(heap, Some(structure), parts)
+    }
+
+    pub(crate) fn parse<'a>(
+        heap: &JsHeap<'a>,
+        input: Text<'a>,
+    ) -> Result<'a, Option<JsWrapper<'a, Self>>> {
+        let input = input.view(heap)?;
+        let parts = split(input.to_encoded_slice()).ok();
+        parts.map(|it| Self::create(heap, None, it)).transpose()
     }
 
     pub(crate) fn call<'a>(heap: &JsHeap<'a>) -> Result<'a, ()> {

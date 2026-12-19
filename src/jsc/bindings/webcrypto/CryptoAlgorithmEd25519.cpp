@@ -30,7 +30,6 @@
 
 #include "CryptoKeyOKP.h"
 #include <JavaScriptCore/JSCJSValueInlines.h>
-#include <wtf/CrossThreadCopier.h>
 
 // -- BUN --
 #include <openssl/curve25519.h>
@@ -84,11 +83,6 @@ Ref<CryptoAlgorithm> CryptoAlgorithmEd25519::create()
 
 void CryptoAlgorithmEd25519::generateKey(const CryptoAlgorithmParameters&, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    if (usages & (CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageWrapKey | CryptoKeyUsageUnwrapKey | CryptoKeyUsageKemMask)) {
-        exceptionCallback(SyntaxError, ""_s);
-        return;
-    }
-
     auto result = CryptoKeyOKP::generatePair(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, extractable, usages);
     if (result.hasException()) {
         exceptionCallback(result.releaseException().code(), ""_s);
@@ -137,14 +131,6 @@ void CryptoAlgorithmEd25519::importKey(CryptoKeyFormat format, KeyData&& data, c
         return;
     case CryptoKeyFormat::Jwk: {
         JsonWebKey key = WTF::move(std::get<JsonWebKey>(data));
-        if (usages && ((!key.d.isNull() && (usages ^ CryptoKeyUsageSign)) || (key.d.isNull() && (usages ^ CryptoKeyUsageVerify)))) {
-            exceptionCallback(SyntaxError, "Unsupported key usage for an Ed25519 key"_s);
-            return;
-        }
-        if (usages && !key.use.isNull() && key.use != "sig"_s) {
-            exceptionCallback(DataError, "Invalid JWK \"use\" Parameter"_s);
-            return;
-        }
         // RFC 8037: "crv" names the curve, and "alg" — when present — is either the
         // curve name or "EdDSA".
         if (!key.crv.isNull() && key.crv != "Ed25519"_s) {
@@ -159,24 +145,12 @@ void CryptoAlgorithmEd25519::importKey(CryptoKeyFormat format, KeyData&& data, c
         break;
     }
     case CryptoKeyFormat::Raw:
-        if (usages && (usages ^ CryptoKeyUsageVerify)) {
-            exceptionCallback(SyntaxError, "Unsupported key usage for an Ed25519 key"_s);
-            return;
-        }
         result = CryptoKeyOKP::importRaw(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages);
         break;
     case CryptoKeyFormat::Spki:
-        if (usages && (usages ^ CryptoKeyUsageVerify)) {
-            exceptionCallback(SyntaxError, "Unsupported key usage for an Ed25519 key"_s);
-            return;
-        }
         result = CryptoKeyOKP::importSpki(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages, &keyTypeMismatch);
         break;
     case CryptoKeyFormat::Pkcs8:
-        if (usages && (usages ^ CryptoKeyUsageSign)) {
-            exceptionCallback(SyntaxError, "Unsupported key usage for an Ed25519 key"_s);
-            return;
-        }
         result = CryptoKeyOKP::importPkcs8(CryptoAlgorithmIdentifier::Ed25519, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(std::get<Vector<uint8_t>>(data)), extractable, usages, &keyTypeMismatch);
         break;
     }

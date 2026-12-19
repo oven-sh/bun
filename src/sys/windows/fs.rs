@@ -187,6 +187,7 @@ fn create_file(
     nt_path: &NtPath,
     params: &open_flags::CreateParams,
 ) -> Result<OwnedHandle, Win32Error> {
+    let sharing_mode = if params.is_shared { FILE_SHARE } else { 0 };
     if let Some(console) = path_syntax::to_console_path(nt_path.full_name()) {
         let disposition = match params.disposition {
             w::FILE_CREATE => w::CREATE_NEW,
@@ -195,7 +196,7 @@ fn create_file(
             _ => w::OPEN_EXISTING,
         };
         let flags = w::FILE_FLAG_BACKUP_SEMANTICS | params.attributes;
-        return super::CreateFileW(console, params.access, FILE_SHARE, disposition, flags);
+        return super::CreateFileW(console, params.access, sharing_mode, disposition, flags);
     }
     let (root, name) = nt_path.root_and_name();
     let options = NtCreateFileOptions {
@@ -203,7 +204,7 @@ fn create_file(
         disposition: params.disposition,
         options: params.options,
         attributes: params.attributes,
-        sharing_mode: FILE_SHARE,
+        sharing_mode,
     };
     NtCreateFile(root, name, options).map_err(|status| match status {
         NTSTATUS::OBJECT_NAME_COLLISION if params.disposition != w::FILE_CREATE => WIN32_EISDIR,
@@ -237,6 +238,9 @@ fn into_crt_fd(file: OwnedHandle) -> Result<Fd, Win32Error> {
 
 /// Returns a CRT descriptor.
 pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
+    let pinned = crate::permission::pin_at(Fd::cwd(), path.as_bytes());
+    let path = pinned.as_deref().unwrap_or(path);
+    crate::permission::check_open(Fd::cwd(), path.as_bytes(), flags)?;
     let result = resolve_nt_path_to_open(path).and_then(|nt_path| {
         let params = open_flags::translate(flags, mode & !current_umask())
             .ok_or(Win32Error::INVALID_PARAMETER)?;

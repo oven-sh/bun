@@ -96,8 +96,10 @@ test("fails if not provided a resource", async () => {
 
 test("aborted resolves every waiter on the same signal with undefined", async () => {
   const ac = new AbortController();
-  const first = aborted(ac.signal, {});
-  const second = aborted(ac.signal, {});
+  // A listener is gone once its resource is collected.
+  const resources = [{}, {}];
+  const first = aborted(ac.signal, resources[0]);
+  const second = aborted(ac.signal, resources[1]);
   expect([first, second]).toEqual([expect.any(Promise), expect.any(Promise)]);
   expect(getEventListeners(ac.signal, "abort")).toHaveLength(2);
   ac.abort();
@@ -105,6 +107,7 @@ test("aborted resolves every waiter on the same signal with undefined", async ()
   ac.abort();
   expect(await Promise.all([first, second])).toEqual([undefined, undefined]);
   expect(getEventListeners(ac.signal, "abort")).toHaveLength(0);
+  expect(resources).toHaveLength(2);
 });
 
 test("aborted does not hand its internal settle function to a patched Function.prototype.bind", () => {
@@ -120,4 +123,17 @@ test("aborted does not hand its internal settle function to a patched Function.p
     Function.prototype.bind = originalBind;
   }
   expect(receivers).toEqual([]);
+});
+
+test("aborted resolves for signals that only it observes", async () => {
+  const resource = {};
+  const ac = new AbortController();
+  const waiters = Array.from({ length: 20 }, (_, i) =>
+    aborted(i & 1 ? AbortSignal.timeout(20) : AbortSignal.any([ac.signal]), resource),
+  );
+  await new Promise(resolve => setImmediate(resolve));
+  Bun.gc(true);
+  ac.abort();
+  expect(await Promise.all(waiters)).toHaveLength(20);
+  expect(resource).toEqual({});
 });

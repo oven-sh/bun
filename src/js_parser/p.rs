@@ -372,6 +372,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
     pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
+    /// Strip-mode span recorder for `module.stripTypeScriptTypes` (see
+    /// `crate::ts_strip`). `None` for every normal parse, so recording sites
+    /// cost one null check when the feature is off.
+    pub ts_strip: Option<Box<crate::ts_strip::Recorder>>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -8342,6 +8346,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             has_commonjs_export_names: self.has_commonjs_export_names,
 
             hashbang: hashbang.into(),
+            source_mapping_url: self
+                .lexer
+                .source_mapping_url
+                .map_or(bun_ast::Range::NONE, |url| url.range),
             trivia: self.take_trivia(),
             export_default_alias_of_import: self.export_default_alias_of_import,
             const_values,
@@ -8597,6 +8605,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             reported_stack_overflow: core::cell::Cell::new(false),
             ts_infer_constraint_backtracks: Vec::new(),
             ts_conditional_arrow_attempts: Vec::new(),
+            ts_strip: None,
             arena,
             then_catch_chain: ThenCatchChain {
                 next_target: null_expr_data(),

@@ -184,6 +184,11 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
         return Bun::ERR::CRYPTO_HASH_FINALIZED(scope, globalObject);
     }
 
+    // A stream reports the failure through its callback.
+    auto updateFailed = [&] {
+        return callFrame->argument(3).isFalse() ? JSValue::encode(jsBoolean(false)) : Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
+    };
+
     JSC::JSValue inputValue = callFrame->argument(1);
     JSValue encodingValue = callFrame->argument(2);
 
@@ -208,7 +213,7 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
 
         if (encoding == WebCore::BufferEncodingType::utf8) {
             if (!updateWithUTF8(*hash, inputView)) {
-                return Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
+                return updateFailed();
             }
             return JSValue::encode(hashWrapper);
         }
@@ -219,13 +224,13 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
         auto* convertedView = dynamicDowncast<JSC::JSArrayBufferView>(converted);
 
         if (!hash->update(std::span { reinterpret_cast<const uint8_t*>(convertedView->vector()), convertedView->byteLength() })) {
-            return Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
+            return updateFailed();
         }
 
         return JSValue::encode(hashWrapper);
     } else if (auto* view = dynamicDowncast<JSArrayBufferView>(inputValue)) {
         if (!hash->update(view->span())) {
-            return Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
+            return updateFailed();
         }
 
         return JSValue::encode(hashWrapper);
@@ -430,22 +435,8 @@ JSC_DEFINE_HOST_FUNCTION(constructHash, (JSC::JSGlobalObject * globalObject, JSC
     JSC::VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto* zigGlobalObject = defaultGlobalObject(globalObject);
-    JSC::Structure* structure = zigGlobalObject->m_JSHashClassStructure.get(zigGlobalObject);
-
-    // Handle new target
-    JSC::JSValue newTarget = callFrame->newTarget();
-    if (zigGlobalObject->m_JSHashClassStructure.constructor(zigGlobalObject) != newTarget) [[unlikely]] {
-        if (!newTarget) {
-            throwTypeError(globalObject, scope, "Class constructor Hash cannot be invoked without 'new'"_s);
-            return {};
-        }
-
-        auto* functionGlobalObject = defaultGlobalObject(getFunctionRealm(globalObject, newTarget.getObject()));
-        RETURN_IF_EXCEPTION(scope, {});
-        structure = InternalFunction::createSubclassStructure(globalObject, newTarget.getObject(), functionGlobalObject->m_JSHashClassStructure.get(functionGlobalObject));
-        RETURN_IF_EXCEPTION(scope, {});
-    }
+    JSC::Structure* structure = structureForNewTarget(globalObject, callFrame->newTarget(), &Zig::GlobalObject::m_JSHashClassStructure);
+    RETURN_IF_EXCEPTION(scope, {});
 
     JSValue algorithmOrHashInstanceValue = callFrame->argument(0);
     ncrypto::ClearErrorOnReturn clearErrorOnReturn;

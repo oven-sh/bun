@@ -5,6 +5,7 @@
 //! plus the local helper shims (`bun_paths` value-dispatch joins,
 //! `bun_sys` dir-open wrappers, `FdExt`) and threadlocal scratch buffers.
 
+use crate::node_error::Refusal;
 use crate::{is_package_path, is_package_path_not_absolute};
 
 use core::cell::{OnceCell, UnsafeCell};
@@ -456,6 +457,10 @@ pub struct Resolver<'a> {
     /// This is set to false for the runtime. The runtime should choose "main"
     /// over "module" in package.json
     pub prefer_module_field: bool,
+    /// Resolves what this process runs, not what it builds.
+    pub is_for_runtime: bool,
+    /// The entry points of `Bun.build()` are not the main module of the process that calls it.
+    pub ignores_preserve_symlinks_main: bool,
 
     /// This is an array of paths to resolve against. Used for passing an
     /// object '{ paths: string[] }' to `require` and `resolve`; This field
@@ -481,6 +486,10 @@ pub struct Resolver<'a> {
 
     /// Why "exports" or "imports" led to no file: the first time since this was last `None`.
     pub esm_failure: Option<EsmFailure>,
+
+    pub findings: crate::node_error::Findings,
+
+    pub(crate) failed_to_read_package_json: bool,
 }
 
 /// Differs once an entry was added to a folder or removed from it.
@@ -584,6 +593,8 @@ impl<'a> Resolver<'a> {
             mutex: from.mutex,
             dir_cache: from.dir_cache,
             prefer_module_field: from.prefer_module_field,
+            is_for_runtime: from.is_for_runtime,
+            ignores_preserve_symlinks_main: from.ignores_preserve_symlinks_main,
             // Transient per-resolve scratch (only set for `require(..., {paths})`);
             // never carried across worker init.
             custom_dir_paths: None,
@@ -593,6 +604,8 @@ impl<'a> Resolver<'a> {
             folder_versions: bun_collections::StringHashMap::new(),
             stated_jsx: from.stated_jsx,
             esm_failure: None,
+            findings: Default::default(),
+            failed_to_read_package_json: false,
         }
     }
 
@@ -749,6 +762,7 @@ impl<'a> Resolver<'a> {
         // this, we could implement point 1
         if self.standalone_module_graph.is_some()
             || bun_removable_features::is_removed(bun_removable_features::Feature::Install)
+            || !bun_core::env_var::is_trusted()
         {
             return false;
         }
@@ -785,6 +799,8 @@ impl<'a> Resolver<'a> {
             standalone_module_graph: None,
             outfile_of_build: None,
             prefer_module_field: true,
+            is_for_runtime: false,
+            ignores_preserve_symlinks_main: false,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
@@ -792,6 +808,8 @@ impl<'a> Resolver<'a> {
             folder_versions: bun_collections::StringHashMap::new(),
             stated_jsx: StatedJsx::default(),
             esm_failure: None,
+            findings: Default::default(),
+            failed_to_read_package_json: false,
         }
     }
 
@@ -1064,7 +1082,7 @@ impl<'a> Resolver<'a> {
             {
                 match look(ast::ImportKind::Dynamic) {
                     PackageLookup::Found(_) if graph.compiled_program().is_some() => {
-                        PackageLookup::Hidden
+                        PackageLookup::Refused(crate::package_json::Status::ModuleNotFound)
                     }
                     converted => converted,
                 }
@@ -1137,9 +1155,24 @@ impl<'a> Resolver<'a> {
                 let found = Self::result_of_module_in_executable(file_name, kind);
                 Some(ResultUnion::Success(found))
             }
-            PackageLookup::Hidden => Some(ResultUnion::NotFound),
             PackageLookup::Unknown => None,
+            refused => Some(self.refuse(refused)),
         }
+    }
+
+    fn refuse(&mut self, refused: PackageLookup) -> ResultUnion<'static> {
+        let status = match refused {
+            PackageLookup::Refused(reason) => reason,
+            _ => crate::package_json::Status::PackagePathNotExported,
+        };
+        self.esm_failure.get_or_insert_with(|| EsmFailure {
+            resolution: crate::package_json::Resolution {
+                status,
+                ..Default::default()
+            },
+            lookup: None,
+        });
+        ResultUnion::NotFound
     }
 
     /// Where the disk is asked for what is looked for from `folder`. A folder of the executable stands for one on disk, as it does for a module that imports.
@@ -1147,6 +1180,7 @@ impl<'a> Resolver<'a> {
         let graph = (self.standalone_module_graph).filter(|graph| {
             graph.compiled_program().is_some()
                 && ::bun_options_types::standalone_path::is_bun_standalone_file_path(folder)
+                && bun_core::env_var::is_trusted()
         });
         let Some(graph) = graph else {
             return std::borrow::Cow::Borrowed(folder);
@@ -1319,6 +1353,7 @@ impl<'a> Resolver<'a> {
                     this.opts.target,
                     HardcodedAliasCfg {
                         rewrite_jest_for_tests: this.opts.rewrite_jest_for_tests,
+                        is_for_runtime: this.is_for_runtime,
                     },
                 )
                 // Node's `--expose-internals`.
@@ -1486,6 +1521,9 @@ impl<'a> Resolver<'a> {
         let source_dir_with_drive;
         let importer_directory: Vec<u8>;
         let mut looks_beside_source = false;
+        let avoids_working_directory = !bun_core::env_var::is_trusted()
+            && this.custom_dir_paths.is_none()
+            && !bun_paths::is_absolute(import_path);
         let source_dir_normalized: &[u8] = 'brk: {
             if let Some(graph) = this.standalone_module_graph {
                 let specifier_is_embedded_path =
@@ -1499,8 +1537,8 @@ impl<'a> Resolver<'a> {
                     true => PackageLookup::Unknown,
                     false => this.look_in_executable(source_dir, import_path, kind),
                 };
-                if embedded == PackageLookup::Hidden {
-                    return ResultUnion::NotFound;
+                if let PackageLookup::Hidden | PackageLookup::Refused(_) = embedded {
+                    return this.refuse(embedded);
                 }
                 if let PackageLookup::Found(file_name) = embedded {
                     return ResultUnion::Success(Self::result_of_module_in_executable(
@@ -1511,6 +1549,7 @@ impl<'a> Resolver<'a> {
                     || ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir)
                 {
                     if specifier_is_embedded_path
+                        || avoids_working_directory
                         || this.looks_in_executable_alone(source_dir, import_path)
                     {
                         return ResultUnion::NotFound;
@@ -1532,6 +1571,10 @@ impl<'a> Resolver<'a> {
                     }
                     break 'brk top_level_dir;
                 }
+            }
+
+            if avoids_working_directory && !bun_paths::is_absolute(source_dir) {
+                return ResultUnion::NotFound;
             }
 
             // Fail now if there is no directory to resolve in. This can happen for
@@ -1785,7 +1828,15 @@ impl<'a> Resolver<'a> {
                 && let Some(query) = dir.get_entry(self.generation, name.filename)
             {
                 let symlink_path = query.entry().symlink(self.rfs(), self.store_fd);
-                if !symlink_path.is_empty() {
+                let is_preserved = match kind.is_entry_point() {
+                    true => {
+                        !self.ignores_preserve_symlinks_main
+                            && bun_core::node_module_flags::PRESERVE_SYMLINKS_MAIN
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                    }
+                    false => self.opts.preserve_symlinks,
+                };
+                if !symlink_path.is_empty() && !is_preserved {
                     path.set_realpath(symlink_path);
                     if !result.file_fd.is_valid() {
                         result.file_fd = query.entry().fd();
@@ -1798,7 +1849,8 @@ impl<'a> Resolver<'a> {
                             bstr::BStr::new(symlink_path)
                         ));
                     }
-                } else if !dir.abs_real_path.is_empty()
+                } else if !is_preserved
+                    && !dir.abs_real_path.is_empty()
                     // When the directory is a symlink, we don't need to call getFdPath.
                     && let Some(real_path) =
                         Fs::join_dir_entry(dir.abs_real_path, query.entry().base())
@@ -1988,7 +2040,9 @@ impl<'a> Resolver<'a> {
             }
 
             // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
-            if self.opts.load_tsconfig_json
+            // For an entry point, a preload or a Worker, that is the file in the working directory.
+            if bun_core::env_var::is_trusted()
+                && self.opts.load_tsconfig_json
                 && let Ok(Some(dir_info)) = self.dir_info_cached(source_dir)
             {
                 let mut res = MatchResult::default();
@@ -2497,6 +2551,9 @@ impl<'a> Resolver<'a> {
     /// For a file that was not found at `path`: whether the folders that lead there from `source_dir` can have changed since they were
     /// read. Then they are busted. Both paths are absolute and normalized.
     pub fn bust_dir_cache_of_new_file(&mut self, source_dir: &[u8], path: &[u8]) -> bool {
+        if strings::contains_char(path, 0) {
+            return false;
+        }
         // `./hello` can be `./hello/index.js`.
         let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
         let mut busted = self.bust_dir_cache_of_new_main_file(path);
@@ -2518,6 +2575,9 @@ impl<'a> Resolver<'a> {
 
     /// The same for a file of an installed package, whose configuration files are read only once while its folder stays the same.
     fn bust_dir_cache_of_new_file_of_package(&mut self, package: &[u8], path: &[u8]) -> bool {
+        if strings::contains_char(path, 0) {
+            return false;
+        }
         let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
         let mut busted = is_folder.unwrap_or(false) && self.bust_dir_cache_if_changed(path);
         for folder in bun_paths::ancestors(path).skip(1) {
@@ -2543,11 +2603,16 @@ impl<'a> Resolver<'a> {
 
     /// The same for the file that "exports" or "imports" led to in the last lookup.
     pub fn bust_dir_cache_of_new_target(&mut self) -> bool {
-        let Some(failure) = self.esm_failure.take() else {
+        // Not taken: an executable gets the code of its error from it.
+        let Some(EsmFailure {
+            resolution,
+            lookup: Some((package_json, _)),
+        }) = &self.esm_failure
+        else {
             return false;
         };
-        let target = bun_paths::without_leading_sep(&failure.resolution.path);
-        let Some(package) = bun_paths::dirname(failure.package_json.source.path.text) else {
+        let target = bun_paths::without_leading_sep(&resolution.path);
+        let Some(package) = bun_paths::dirname(package_json.source.path.text) else {
             return false;
         };
         if target.is_empty() {
@@ -3604,10 +3669,17 @@ impl<'a> Resolver<'a> {
             out,
         );
         if !status.is_success() {
+            self.findings.refusal.get_or_insert_with(|| {
+                let map = match key.starts_with(b"#") {
+                    true => &package_json.imports,
+                    false => &package_json.exports,
+                };
+                let path = package_json.source.path.text;
+                Box::new(Refusal::new(&esm_resolution, path, map.as_ref(), key))
+            });
             self.esm_failure.get_or_insert_with(|| EsmFailure {
                 resolution: esm_resolution,
-                package_json,
-                key: key.into(),
+                lookup: Some((package_json, key.into())),
             });
         }
         status
@@ -3910,6 +3982,9 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
     ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+        if strings::contains_char(file, 0) {
+            return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT));
+        }
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
         let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
@@ -4108,6 +4183,12 @@ impl<'a> Resolver<'a> {
         input_path: &[u8],
         top_result: allocators::OnceResult<DirInfo::DirInfo>,
     ) -> crate::CrateResult<Option<DirInfoRef>> {
+        // It can come from a package.json or a tsconfig.json, and `open()` would stop there.
+        if strings::contains_char(input_path, 0) {
+            self.dir_cache.mark_not_found(&top_result);
+            return Ok(None);
+        }
+
         let dir_info_uncached_path_buf = bufs!(dir_info_uncached_path);
 
         let mut i: usize = 1;
@@ -4601,7 +4682,7 @@ impl<'a> Resolver<'a> {
         // across the subsequent `&mut self` calls would be aliased-&mut UB, so
         // the `ESModule` is constructed as a temporary whose
         // borrow of `self.debug_logs` ends as soon as `resolve_imports` returns.
-        let esm_resolution = ESModule {
+        let mut esm_resolution = ESModule {
             conditions: match kind {
                 ast::ImportKind::Require | ast::ImportKind::RequireResolve => {
                     &this.opts.conditions.require
@@ -4631,7 +4712,10 @@ impl<'a> Resolver<'a> {
                 if let Some(alias) = HardcodedAlias::get(
                     &esm_resolution.path,
                     this.opts.target,
-                    HardcodedAliasCfg::default(),
+                    HardcodedAliasCfg {
+                        rewrite_jest_for_tests: false,
+                        is_for_runtime: this.is_for_runtime,
+                    },
                 ) {
                     *out = MatchResult {
                         path_pair: PathPair {
@@ -4645,7 +4729,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            return this.load_node_modules(
+            let status = this.load_node_modules(
                 &esm_resolution.path,
                 kind,
                 dir_info,
@@ -4653,6 +4737,14 @@ impl<'a> Resolver<'a> {
                 WrittenIn::ImportsField,
                 out,
             );
+            // Unless it is a URL, it names a package.
+            if !matches!(status, MatchStatus::NotFound)
+                || !strings::contains_char(&esm_resolution.path, b':')
+            {
+                this.findings.import_targets_package = true;
+                return status;
+            }
+            esm_resolution.status = crate::package_json::Status::InvalidPackageTarget;
         }
 
         this.handle_esm_resolution(
@@ -5021,6 +5113,9 @@ impl<'a> Resolver<'a> {
             }
         };
         let mut package_json: Option<&'static PackageJSON> = None;
+        if (dir_info.flags).contains(DirInfo::Flags::HasUnreadablePackageJson) {
+            this.findings.folder_with_unreadable_package_json = Some(dir_info.abs_path);
+        }
 
         // Try using the main field(s) from "package.json"
         if let Some(pkg_json) = dir_info.package_json {
@@ -5183,9 +5278,14 @@ impl<'a> Resolver<'a> {
             .is_success()
         {
             out.package_json = out.package_json.or(package_json);
+            if kind.is_common_js() {
+                this.findings.package_with_invalid_main =
+                    package_json.filter(|it| !it.main().is_empty());
+            }
             return MatchStatus::Success;
         }
 
+        (this.findings.folder_without_entry_point).get_or_insert(dir_info);
         MatchStatus::NotFound
     }
 
@@ -5583,6 +5683,11 @@ impl<'a> Resolver<'a> {
                         )
                     };
 
+                    info.flags.set_present(
+                        DirInfo::Flags::HasUnreadablePackageJson,
+                        core::mem::take(&mut self.failed_to_read_package_json),
+                    );
+
                     if let Some(pkg) = info.package_json {
                         if pkg.browser_map.count() > 0 {
                             info.flags.insert(DirInfo::Flag::IsBrowserScope);
@@ -5833,7 +5938,9 @@ impl<'a> Resolver<'a> {
         }
         let mut path = bun_paths::Path::from(self.opts.tsconfig_override.as_deref()?);
         // As for `tsc -p`, and for the type check.
-        if bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false) {
+        if !strings::contains_char(path.as_bytes(), 0)
+            && bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false)
+        {
             path.resolve_in_place(&[b"tsconfig.json"]);
         }
         self.load_tsconfig(&path, FD::INVALID).ok().flatten()

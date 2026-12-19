@@ -9,7 +9,7 @@ use super::{
     feature_of,
 };
 use crate::builtins::id::{BuiltinId, Feature};
-use crate::builtins::table;
+use crate::builtins::{RuntimeModule, table};
 use crate::ir::generated::{FeatureUseKind, LocaleUseKind, UnseenCodeCause as EngineCause};
 
 pub fn used_features(result: &EngineResult) -> UsedFeatures {
@@ -79,6 +79,7 @@ fn from_records(
         starts_workers_from_unseen_code: true,
         names_bun_build: features.iter().any(names_bun_build),
         can_reach_test_runner: !unseen.is_empty() || features.iter().any(leads_to_test_runner),
+        linked_module_features: FeatureSet::EMPTY,
         builtin_functions,
     }
 }
@@ -106,6 +107,17 @@ fn leads_to_test_runner(record: &FeatureUseRecord) -> bool {
     );
     let hangs_under_no_name = |builtin| table::text_of(builtin).starts_with('%');
     is_named || !builtin_of(record.builtin).is_some_and(hangs_under_no_name)
+}
+
+/// The value of `UsedFeatures::linked_module_features` when `modules` are linked.
+pub fn linked_module_features(modules: impl IntoIterator<Item = RuntimeModule>) -> FeatureSet {
+    let owned_feature = |module| match module {
+        RuntimeModule::BunSqlite | RuntimeModule::NodeSqlite => Some(Feature::Sqlite),
+        RuntimeModule::NodeDtls => Some(Feature::NodeDtls),
+        RuntimeModule::NodeQuic => Some(Feature::NodeQuic),
+        _ => None,
+    };
+    modules.into_iter().filter_map(owned_feature).collect()
 }
 
 fn cause_of(cause: EngineCause) -> UnseenCodeCause {

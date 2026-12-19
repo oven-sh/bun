@@ -285,7 +285,7 @@ wrapper-hidden-from = [
     "JSValue::call", "JSValue::call_for_running_script", "JSValue::call_next_tick*", "JSValue::put",
     "napi_value::create", "JSGlobalObject::queue_microtask*",
     "JSGlobalObject::create_aggregate_error", "JSPromise::resolve", "AnyPromise::resolve",
-    "!VirtualMachine::uncaught_exception", "!VirtualMachine::run_error_handler",
+    "!VirtualMachine::uncaught_exception*", "!VirtualMachine::run_error_handler",
     "!VirtualMachine::print_error*", "!JSGlobalObject::throw_value", "!JSPromise::reject*",
     "!Formatter::format", "!Formatter::print_as", "!console_object::format2",
 ]

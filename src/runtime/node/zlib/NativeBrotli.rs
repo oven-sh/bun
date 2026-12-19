@@ -6,6 +6,13 @@ use crate::node::node_zlib_binding::{NodeMode, Z_BUF_ERROR};
 
 // ─── type defs (real) ─────────────────────────────────────────────────────
 
+/// What `reset()` gives the next decoder.
+#[derive(Default)]
+struct NextDecoder {
+    dictionary: Vec<u8>,
+    params: [u32; 2],
+}
+
 enum Codec {
     Encoder {
         state: Option<Box<Encoder>>,
@@ -13,6 +20,7 @@ enum Codec {
     },
     Decoder {
         state: Option<Box<Decoder>>,
+        next: NextDecoder,
         needs_input: bool,
         /// Outlives `reset()`, like in node.
         error: Option<DecodeError>,
@@ -229,6 +237,7 @@ mod _impl {
                 } else {
                     Codec::Decoder {
                         state: None,
+                        next: NextDecoder::default(),
                         needs_input: false,
                         error: None,
                     }
@@ -244,7 +253,7 @@ mod _impl {
         fn init(&mut self, dictionary: &[u8]) -> Result<(), Error> {
             // Mirrors node's Init(): free the previous instance and dictionary
             // before building new ones. `init` is JS-reachable twice on one
-            // handle, and ResetStream() lands here with no dictionary.
+            // handle, and `reset()` lands here when the handle has no instance.
             self.free_state();
             self.quality = bun_brotli::MAX_QUALITY.cast_unsigned();
             self.has_dictionary = !dictionary.is_empty();
@@ -255,8 +264,13 @@ mod _impl {
                     let message = c"Failed to prepare brotli dictionary";
                     *state = Some(encoder.ok_or_else(|| error(message))?);
                 }
-                Codec::Decoder { state, .. } => {
-                    let decoder = Decoder::with_dictionary(dictionary).map(Box::new);
+                Codec::Decoder { state, next, .. } => {
+                    *next = NextDecoder::default();
+                    let decoder = Decoder::with_dictionary(dictionary).and_then(|decoder| {
+                        next.dictionary.try_reserve_exact(dictionary.len()).ok()?;
+                        next.dictionary.extend_from_slice(dictionary);
+                        Some(Box::new(decoder))
+                    });
                     let message = c"Failed to attach brotli dictionary";
                     *state = Some(decoder.ok_or_else(|| error(message))?);
                 }
@@ -274,8 +288,16 @@ mod _impl {
                     state: Some(it), ..
                 } => it.set_parameter(key, value),
                 Codec::Decoder {
-                    state: Some(it), ..
-                } => it.set_parameter(key, value),
+                    state: Some(it),
+                    next,
+                    ..
+                } => {
+                    let is_set = it.set_parameter(key, value);
+                    if is_set && let Some(kept) = next.params.get_mut(key as usize) {
+                        *kept = value;
+                    }
+                    is_set
+                }
                 Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => {
                     unreachable!()
                 }
@@ -357,14 +379,32 @@ mod _impl {
             }
         }
 
+        /// https://github.com/nodejs/node/blob/v26.12.1/src/node_zlib.cc#L1579-L1693
         fn reset(&mut self, dropped: Unseen) -> Result<(), Error> {
             if let Codec::Decoder { error, .. } = &mut self.codec {
                 error.take_if(|_| dropped.error);
             }
-            // Matches node's `BrotliContext::ResetStream()`, which calls `Init()`
-            // with its default (empty) dictionary — a reset drops the dictionary.
-            // `init` frees the previous state and dictionary itself.
-            self.init(&[])
+            match &mut self.codec {
+                Codec::Encoder {
+                    state: Some(it), ..
+                } => it.reset_session(),
+                Codec::Decoder {
+                    state: Some(_),
+                    next,
+                    ..
+                } => {
+                    let NextDecoder { dictionary, params } = core::mem::take(next);
+                    self.init(&dictionary)?;
+                    for (key, value) in (0..).zip(params) {
+                        self.set_params(key, value);
+                    }
+                }
+                // Node's `ResetStream()` makes an instance here, too.
+                Codec::Encoder { state: None, .. } | Codec::Decoder { state: None, .. } => {
+                    return self.init(&[]);
+                }
+            }
+            Ok(())
         }
 
         fn flush_value_is_valid(flush: u32) -> bool {
@@ -395,6 +435,7 @@ mod _impl {
                     state: Some(decoder),
                     needs_input,
                     error,
+                    ..
                 } => {
                     let result = decoder.decompress(&mut input, out.reborrow());
                     *needs_input = result == Ok(DecodeStatus::NeedsInput);

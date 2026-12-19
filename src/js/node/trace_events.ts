@@ -5,8 +5,6 @@ if (!Bun.isMainThread) {
 
 const agent = require("internal/trace_events");
 
-const ObjectDefineProperty = Object.defineProperty;
-
 const kMaxTracingCount = 10;
 // Strong refs: enabled Tracing objects must keep their categories enabled
 // even when the user drops every reference (GC must not disable them).
@@ -18,18 +16,12 @@ class Tracing {
 
   constructor(categories: string[]) {
     this.#categories = categories;
-    // `enabled` and `categories` are own enumerable (read-only) properties
-    // rather than prototype getters so util.inspect renders instances the way
-    // node does: `[Tracing]` at the depth cut and
-    // `Tracing { enabled: false, categories: '...' }` otherwise.
-    setOwnProperty(this, "enabled", false);
-    setOwnProperty(this, "categories", categories.join(","));
   }
 
   enable() {
     if (this.#enabled) return;
+    if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("fs.write", agent.getFilePath());
     this.#enabled = true;
-    setOwnProperty(this, "enabled", true);
     agent.enableCategories(this.#categories);
     enabledTracingObjects.$add(this);
     if (enabledTracingObjects.size > kMaxTracingCount) {
@@ -43,19 +35,23 @@ class Tracing {
   disable() {
     if (!this.#enabled) return;
     this.#enabled = false;
-    setOwnProperty(this, "enabled", false);
     agent.disableCategories(this.#categories);
     enabledTracingObjects.$delete(this);
   }
-}
 
-function setOwnProperty(tracing: Tracing, name: string, value: boolean | string): void {
-  ObjectDefineProperty(tracing, name, {
-    value,
-    writable: false,
-    enumerable: true,
-    configurable: true,
-  });
+  get enabled() {
+    return this.#enabled;
+  }
+
+  get categories() {
+    return this.#categories.join(",");
+  }
+
+  [Symbol.for("nodejs.util.inspect.custom")](depth: number) {
+    if (typeof depth === "number" && depth < 0) return this;
+    const { format } = require("internal/util/inspect");
+    return `Tracing ${format({ enabled: this.enabled, categories: this.categories })}`;
+  }
 }
 
 function createTracing(options: { categories: string[] }): Tracing {

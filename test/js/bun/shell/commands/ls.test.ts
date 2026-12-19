@@ -75,7 +75,8 @@ describe.concurrent("bunshell ls", () => {
         }
         expected.push(`bin-${i}`);
       }
-      using dir = tempDir("ls-node_modules", files);
+      using temp = tempDir("ls-node_modules", files);
+      const dir = String(temp);
       mkdirSync(join(dir, "node_modules/.bin"));
       for (let i = 0; i < 200; i++) symlinkSync(`../package-${i}/index.js`, join(dir, `node_modules/.bin/bin-${i}`));
 

@@ -749,6 +749,10 @@ pub(crate) fn tick_queue_with_count(
                 Some(entered)
             }
         };
+        // That one may have no module to hand over, and then it is no callback.
+        if task.tag() != task_tag::RuntimeTranspilerStore {
+            el.will_run_callback();
+        }
         match run_task(task, el, vm, global) {
             Ok(RunTaskResult::Continue) => {}
             Ok(RunTaskResult::EarlyReturn) => {
@@ -1282,6 +1286,14 @@ pub(crate) unsafe fn fire_timer(
                 Ok(())
             }
         ),
+        EventLoopTimerTag::DtlsSession => {
+            feature_timer_arm!(
+                [NodeDtls],
+                crate::node::dtls::Session,
+                timer,
+                |c, _now, _vm| RefPtr::init_ref(c).on_timer()
+            )
+        }
         EventLoopTimerTag::SubprocessTimeout => {
             feature_timer_arm!([Spawn], Subprocess, event_loop_timer, |c, _now, _vm| {
                 (*c).timeout_callback()

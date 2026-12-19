@@ -631,7 +631,8 @@ describe.concurrent("WebKit fc50d56f0c upgrade", () => {
         uncaughtCases.filter(([, , pausesIn]) => pausesIn.length).map(([name, , pausesIn]) => [name, pausesIn]),
       ),
       stdout: "done\n",
-      stderr: "",
+      // The address for a client of Node's protocol follows the banner.
+      stderr: expect.stringMatching(/^Debugger listening on ws:\S+\nFor help, see: \S+\n$/),
       exit: 0,
     });
   });

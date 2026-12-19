@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-for (const name of ["appendFileSync", "chmodSync", "closeSync", "fstatSync", "statSync"]) {
+for (const name of ["appendFileSync", "chmodSync", "closeSync", "fstatSync", "fsyncSync", "openSync", "statSync", "unlinkSync"]) {
   const it = fs[name];
   console.log(
     name,
@@ -9,7 +9,8 @@ for (const name of ["appendFileSync", "chmodSync", "closeSync", "fstatSync", "st
     it.length,
     "prototype" in it,
     Object.getOwnPropertyNames(it).join(),
-    it.toString(),
+    // It is written in JavaScript, for `flush`. An executable holds no source text.
+    name === "appendFileSync" || it.toString(),
     Object.getPrototypeOf(it) === Function.prototype,
   );
 }
@@ -39,4 +40,6 @@ for (const call of [
   }
 }
 console.log(statSync(join(folder, "none"), { throwIfNoEntry: false }));
+appendFileSync(file, " three", { flush: true });
+console.log(fs.readFileSync(file, "utf8"), fs.unlinkSync(file), fs.existsSync(file));
 fs.rmSync(folder, { recursive: true });

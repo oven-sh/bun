@@ -115,7 +115,7 @@ describe("AbortError shape matches node", () => {
   it("setTimeout with an already aborted signal", async () => {
     const signal = AbortSignal.abort();
     expect(await shapeOf(setTimeout(10, undefined, { signal }))).toEqual(nodeAbortError(signal));
-    expect(signal.reason.message).toBe("The operation was aborted.");
+    expect(signal.reason.message).toBe("This operation was aborted");
   });
 
   it("setTimeout aborted while pending", async () => {

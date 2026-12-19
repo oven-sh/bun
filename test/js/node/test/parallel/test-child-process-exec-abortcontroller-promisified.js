@@ -1,5 +1,3 @@
-// Modified to allow the abort error to have a 'stack' property
-
 'use strict';
 const common = require('../common');
 const assert = require('assert');
@@ -12,24 +10,11 @@ const invalidArgTypeError = {
   name: 'TypeError'
 };
 
-const waitCommand = common.isWindows ?
-  // `"` is forbidden for Windows paths, no need for escaping.
-  `"${process.execPath}" -e "setInterval(()=>{}, 99)"` :
-  'sleep 2m';
+// `pause` is a cmd.exe builtin, so killing the shell kills the whole tree.
+// Running an executable here would leave it orphaned.
+const waitCommand = common.isWindows ? 'pause' : 'sleep 2m';
 
-if(typeof Bun !== "undefined") {
-  const ac = new AbortController();
-  const signal = ac.signal;
-  const promise = execPromisifed(waitCommand, { signal });
-  promise.catch(common.mustCall(e => {
-    assert.equal(e.name, 'AbortError');
-    assert.ok(e.cause instanceof DOMException);
-    assert.equal(e.cause.name, 'AbortError');
-    assert.equal(e.cause.message, 'The operation was aborted.');
-    assert.equal(e.cause.code, 20);
-  }));
-  ac.abort();
-}else{
+{
   const ac = new AbortController();
   const signal = ac.signal;
   const promise = execPromisifed(waitCommand, { signal });

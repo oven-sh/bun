@@ -177,7 +177,12 @@ describe.concurrent("import of a file URL with a query", () => {
         inFragment.url, emptyQuery === (await import("./module.mjs")),
       ]));
     `;
-    expect(await run(main)).toEqual(["<root>/a%20b/%C3%A4%E6%97%A5.mjs?name=x+y%26z", true, "<root>/module.mjs", true]);
+    expect(await run(main)).toEqual([
+      "<root>/a%20b/%C3%A4%E6%97%A5.mjs?name=x+y%26z",
+      true,
+      "<root>/module.mjs#a?b",
+      true,
+    ]);
   });
 
   test("JSON", async () => {
@@ -460,7 +465,7 @@ describe.concurrent("import of a file URL with a query", () => {
         import { expect, mock, test } from "bun:test";
         import { pathToFileURL } from "url";
         const url = pathToFileURL(import.meta.dirname + "/module.mjs").href;
-        test.each(["", "?1"])("mocks %j", async query => {
+        test.each(["", "?1", "?2#x"])("mocks %j", async query => {
           mock.module(url + query, () => ({ url: "mock" + query }));
           expect((await import(url + query)).url).toBe("mock" + query);
           expect((await import("./module.mjs" + query)).url).toBe("mock" + query);
@@ -475,7 +480,7 @@ describe.concurrent("import of a file URL with a query", () => {
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 2 pass");
+    expect(stderr).toContain(" 3 pass");
     expect(exitCode).toBe(0);
   });
 });

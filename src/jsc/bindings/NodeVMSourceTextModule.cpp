@@ -101,13 +101,14 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
         clampOffsetForSource(OrdinalNumber::fromZeroBasedInt(lineOffset), sourceText.length()),
         clampOffsetForSource(OrdinalNumber::fromZeroBasedInt(columnOffset), sourceText.length()));
 
-    Ref<StringSourceProvider> sourceProvider = StringSourceProvider::create(WTF::move(sourceText), sourceOrigin, String {}, SourceTaintedOrigin::Untainted, startPosition, SourceProviderSourceType::Module);
+    WTF::String identifier = identifierValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
+    Ref<StringSourceProvider> sourceProvider = StringSourceProvider::create(WTF::move(sourceText), sourceOrigin, String { identifier }, SourceTaintedOrigin::Untainted, startPosition, SourceProviderSourceType::Module);
 
     SourceCode sourceCode(WTF::move(sourceProvider));
 
     auto* zigGlobalObject = defaultGlobalObject(globalObject);
-    WTF::String identifier = identifierValue.toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
     NodeVMSourceTextModule* ptr = new (NotNull, allocateCell<NodeVMSourceTextModule>(vm)) NodeVMSourceTextModule(
         vm, zigGlobalObject->NodeVMSourceTextModuleStructure(), WTF::move(identifier), contextValue,
         WTF::move(sourceCode), moduleWrapper, initializeImportMeta);
@@ -167,6 +168,7 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
     JSModuleLoader* loader = moduleLoader(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
     ModuleAnalyzer analyzer(globalObject, loader, Identifier::fromString(vm, m_identifier), m_sourceCode, AllFeatures);
+    analyzer.includeAttributesInRequestNames();
 
     RETURN_IF_EXCEPTION(scope, nullptr);
     ASSERT(node != nullptr);
@@ -178,6 +180,15 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
         return nullptr;
     }
     return *result;
+}
+
+static Vector<RefPtr<UniquedStringImpl>> sortedAttributeKeys(const AbstractModuleRecord::ModuleRequest& request)
+{
+    if (!request.m_attributes)
+        return {};
+    auto keys = copyToVector(request.m_attributes->attributes().keys());
+    std::ranges::sort(keys, [](auto& a, auto& b) { return codePointCompareLessThan(StringView { a.get() }, StringView { b.get() }); });
+    return keys;
 }
 
 JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
@@ -209,90 +220,29 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
     const auto& builtinNames = WebCore::clientData(vm)->builtinNames();
     const Identifier& specifierIdentifier = builtinNames.specifierPublicName();
     const Identifier& attributesIdentifier = builtinNames.attributesPublicName();
-    const Identifier& hostDefinedImportTypeIdentifier = builtinNames.hostDefinedImportTypePublicName();
-
-    // JSC dedupes the requests of each phase by specifier and type and keeps the first declaration's, so a declaration's position isn't its request's index.
-    std::array<ModuleMap<ImportAttributesListNode*>, static_cast<unsigned>(JSC::ModulePhase::Source) + 1> attributesLists;
-    for (StatementNode* statement = node->statements()->firstStatement(); statement; statement = statement->next()) {
-        if (!statement->isModuleDeclarationNode() || !static_cast<ModuleDeclarationNode*>(statement)->isImportDeclarationNode())
-            continue;
-        auto* importDeclaration = static_cast<ImportDeclarationNode*>(statement);
-        ImportAttributesListNode* attributesList = importDeclaration->attributesList();
-        auto type = ScriptFetchParameters::Type::JavaScript;
-        if (attributesList) {
-            for (auto [key, value] : attributesList->attributes()) {
-                if (key == vm.propertyNames->type.impl())
-                    type = ScriptFetchParameters::parseType(value).value_or(type);
-            }
-        }
-        // The node keeps its phase to itself. Each binding of a declaration has that phase, and a declaration without bindings is an evaluation phase import.
-        auto phase = JSC::ModulePhase::Evaluation;
-        if (const auto& specifiers = importDeclaration->specifierList()->specifiers(); !specifiers.isEmpty()) {
-            if (auto importEntry = moduleRecord->tryGetImportEntry(specifiers.first()->localName()))
-                phase = importEntry->phase;
-        }
-        attributesLists[static_cast<unsigned>(phase)].add(ModuleMapKey { importDeclaration->moduleName()->moduleName(), type }, attributesList);
-    }
 
     for (unsigned i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
+        String specifier = ModuleAnalyzer::specifierFromRequestName(request.m_specifier);
 
-        JSString* specifierValue = JSC::jsString(vm, request.m_specifier.string());
-
-        JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
-        requestObject->putDirect(vm, specifierIdentifier, specifierValue);
-
-        WTF::String attributesTypeString = "unknown"_str;
+        JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
+        requestObject->putDirect(vm, specifierIdentifier, JSC::jsString(vm, specifier));
+        Bun::putDirectNamed(vm, requestObject, "key"_s, JSC::jsString(vm, request.m_specifier.string()));
 
         WTF::HashMap<WTF::String, WTF::String> attributeMap;
-        JSObject* attributesObject = constructEmptyObject(globalObject);
-
+        JSObject* attributesObject = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
         if (request.m_attributes) {
-            JSValue attributesType {};
-            switch (request.m_attributes->type()) {
-                using AttributeType = decltype(request.m_attributes->type());
-                using enum AttributeType;
-            case None:
-                attributesTypeString = "none"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
-                break;
-            case JavaScript:
-                attributesTypeString = "javascript"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
-                break;
-            case WebAssembly:
-                attributesTypeString = "webassembly"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
-                break;
-            case JSON:
-                attributesTypeString = "json"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
-                break;
-            default:
-                attributesType = JSC::jsNumber(static_cast<uint8_t>(request.m_attributes->type()));
-                break;
-            }
-
-            attributeMap.set("type"_s, WTF::move(attributesTypeString));
-            Bun::putDirectNamed(vm, attributesObject, "type"_s, attributesType);
-
-            if (const String& hostDefinedImportType = request.m_attributes->hostDefinedImportType(); !hostDefinedImportType.isEmpty()) {
-                attributesObject->putDirect(vm, hostDefinedImportTypeIdentifier, JSC::jsString(vm, hostDefinedImportType));
-                attributeMap.set("hostDefinedImportType"_s, hostDefinedImportType);
-            }
-        }
-
-        if (ImportAttributesListNode* attributesList = attributesLists[static_cast<unsigned>(request.m_phase)].get(ModuleMapKey { request.m_specifier.impl(), request.m_attributes ? request.m_attributes->type() : ScriptFetchParameters::Type::JavaScript })) {
-            for (auto [key, value] : attributesList->attributes()) {
-                attributeMap.set(String(key), String(value));
-                attributesObject->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, key), JSC::jsString(vm, String(value)));
+            for (auto& key : sortedAttributeKeys(request)) {
+                String value = request.m_attributes->attributes().get(key);
+                attributesObject->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, key.get()), JSC::jsString(vm, value));
                 RETURN_IF_EXCEPTION(scope, {});
+                attributeMap.set(String(key.get()), WTF::move(value));
             }
         }
 
         requestObject->putDirect(vm, attributesIdentifier, attributesObject);
         Bun::putDirectNamed(vm, requestObject, "phase"_s, JSC::jsNontrivialString(vm, importPhaseName(request.m_phase)));
-        addModuleRequest({ request.m_specifier.string(), WTF::move(attributeMap), request.m_phase });
+        addModuleRequest({ WTF::move(specifier), WTF::move(attributeMap), request.m_phase });
         requestsArray->putDirectIndex(globalObject, i, requestObject);
         RETURN_IF_EXCEPTION(scope, {});
     }
@@ -317,20 +267,12 @@ AbstractModuleRecord* NodeVMSourceTextModule::moduleRecord(JSGlobalObject* globa
 // How Node names what a request asks for: the specifier, and the attributes that select the module.
 static void appendModuleCacheKey(MessageBuilder& message, const AbstractModuleRecord::ModuleRequest& request)
 {
-    message.append("ModuleCacheKey(\""_s, request.m_specifier.string(), "\""_s);
-    switch (request.type()) {
-    case ScriptFetchParameters::Type::JSON:
-        message.append(", {type: json}"_s);
-        break;
-    case ScriptFetchParameters::Type::WebAssembly:
-        message.append(", {type: webassembly}"_s);
-        break;
-    case ScriptFetchParameters::Type::HostDefined:
-        message.append(", {type: "_s, request.m_attributes->hostDefinedImportType(), "}"_s);
-        break;
-    default:
-        break;
-    }
+    message.append("ModuleCacheKey(\""_s, ModuleAnalyzer::specifierFromRequestName(request.m_specifier), "\""_s);
+    auto keys = sortedAttributeKeys(request);
+    for (auto& key : keys)
+        message.append(key == keys.first() ? ", {"_s : ", "_s, String(key.get()), ": "_s, request.m_attributes->attributes().get(key));
+    if (!keys.isEmpty())
+        message.append("}"_s);
     message.append(")"_s);
 }
 
@@ -479,7 +421,7 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
 // linear import chain has graph depth proportional to its length, and we must
 // not add an unguarded native recursion that would overflow the stack before
 // record->link()'s own isSafeToRecurse() guard throws a catchable RangeError.
-static bool isModuleGraphLinked(AbstractModuleRecord* root, String& missingSpecifier)
+static bool checkModuleGraphIsLinked(JSGlobalObject* globalObject, ThrowScope& scope, AbstractModuleRecord* root)
 {
     WTF::HashSet<AbstractModuleRecord*> visited;
     WTF::Vector<AbstractModuleRecord*, 16> worklist;
@@ -501,7 +443,9 @@ static bool isModuleGraphLinked(AbstractModuleRecord* root, String& missingSpeci
             }
             auto iter = loaded.find(JSC::ModuleMapKey { request.m_specifier.impl(), request.type() });
             if (iter == loaded.end()) {
-                missingSpecifier = request.m_specifier.string();
+                MessageBuilder message;
+                message.append("request for '"_s, ModuleAnalyzer::specifierFromRequestName(request.m_specifier), "' can not be resolved on module '"_s, record->moduleKey().string(), "' that is not linked"_s);
+                throwError(globalObject, scope, ErrorCode::ERR_VM_MODULE_LINK_FAILURE, message);
                 return false;
             }
             if (AbstractModuleRecord* dependency = iter->value.m_module.get(); dependency && isWalked)
@@ -581,14 +525,8 @@ JSValue NodeVMSourceTextModule::instantiate(JSGlobalObject* globalObject)
     if (nodeVmGlobalObject)
         globalObject = nodeVmGlobalObject;
 
-    String missingSpecifier;
-    if (!isModuleGraphLinked(record, missingSpecifier)) {
-        // The specifier comes from the module's source, so from JS.
-        MessageBuilder message;
-        message.append("request for '"_s, missingSpecifier, "' is not in cache"_s);
-        throwError(globalObject, scope, ErrorCode::ERR_VM_MODULE_LINK_FAILURE, message);
+    if (!checkModuleGraphIsLinked(globalObject, scope, record))
         return {};
-    }
 
     // A record that never went through link() (e.g. a module with no
     // dependencies instantiated directly) is still Status::New; record->link

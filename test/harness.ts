@@ -37,6 +37,30 @@ export const isRoot = process.getuid?.() === 0;
  * fit in one, which code taking a path from the user has to report rather than overflow the buffer.
  */
 export const MAX_PATH_BYTES = isWindows ? 32767 * 3 + 1 : isLinux || isAndroid ? 4096 : 1024;
+/** macOS does not count a change to a group that the caller is in as setgid (`leave_sugid_clear` in XNU's kern_exec.c). */
+const secondGroup = isMacOS ? undefined : process.getgroups?.().find(group => group !== process.getgid!());
+/** A group that this user can give to a file, and that is not the group of this process. */
+const otherGroup = isRoot ? 65534 : secondGroup;
+/** Whether `makeSetgid()` has an effect: not without a second group, on a `nosuid` mount or under `no_new_privs`. */
+export function canMakeSetgid(): boolean {
+  const systemId = which("id");
+  if (otherGroup === undefined || !systemId) return false;
+  using dir = tempDir("setgid-probe", {});
+  const id = join(String(dir), "id");
+  try {
+    fs.copyFileSync(systemId, id);
+    makeSetgid(id);
+    return spawnSync({ cmd: [id, "-g"] }).stdout.toString() === otherGroup + "\n";
+  } catch {
+    // A user namespace can list a group that it does not map.
+    return false;
+  }
+}
+/** The program at `path` then runs with a group that whoever starts it does not run with. */
+export function makeSetgid(path: string) {
+  fs.chownSync(path, process.getuid!(), otherGroup!);
+  fs.chmodSync(path, 0o2755);
+}
 export const isIntelMacOS = isMacOS && process.arch === "x64";
 export const isArm64 = process.arch === "arm64";
 export const isDebug = Bun.version.includes("debug");
@@ -768,7 +792,6 @@ const isHeldByEndingProcess = (error: any) => isWindows && (error?.code === "EBU
 
 class DisposableString extends String {
   [Symbol.dispose]() {
-    // `rmSync` does not act on `maxRetries`.
     const deadline = Date.now() + 5000;
     while (true) {
       try {
@@ -938,7 +961,7 @@ export function unprivilegedSpawnOptions(dir: string): { uid?: number; gid?: num
   try {
     fs.chownSync(dir, NOBODY, NOBODY);
     for (const entry of fs.readdirSync(dir, { recursive: true, encoding: "utf8" })) {
-      fs.lchownSync(join(dir, entry), NOBODY, NOBODY);
+      fs.lchownSync(join(String(dir), entry), NOBODY, NOBODY);
     }
     const tmp = fs.realpathSync(temporaryFolderThatInstalls());
     for (let parent = dirname(fs.realpathSync(dir)); parent !== dirname(parent); parent = dirname(parent)) {
@@ -1001,6 +1024,51 @@ export async function bunRun(
     exitCode,
     signalCode: proc.signalCode,
   };
+}
+
+/**
+ * Runs `source`, which calls `boom()` where nothing catches it. `boom()` queues work and throws. As in Node.js, only
+ * 'exit' listeners may run after that: a process that goes on prints more and exits with 3.
+ */
+export async function expectToEndAtThrow(
+  source: string,
+  { file = "index.cjs", stdout = "exit 1 1", exitCode = 1 } = {},
+) {
+  using dir = tempDir("ends-at-throw", {
+    [file]: `
+      function boom() {
+        process.on("exit", code => console.log("exit", code, process.exitCode));
+        process.nextTick(() => console.log("tick"));
+        setImmediate(() => console.log("immediate"));
+        setInterval(() => process.exit(3), 0);
+        throw new Error("boom");
+      }
+      ${source}`,
+  });
+  expect(await bunRun(join(String(dir), file))).toEqual({
+    stdout,
+    stderr: expect.stringContaining("error: boom"),
+    exitCode,
+    signalCode: null,
+  });
+}
+
+/**
+ * Runs `script` with a one-page `WebAssembly.Memory` as `memory`. `grow()` frees its block and gives that to others, which
+ * fill it with "A".
+ */
+export function bunRunWithWasmMemory(script: string, env?: Record<string, string>) {
+  const preamble = `
+    const newMemory = () => new WebAssembly.Memory({ initial: 1, maximum: 9 });
+    const memory = newMemory();
+    const claimed = [];
+    function grow() {
+      memory.grow(2);
+      for (let i = 0; i < 4; i++) claimed.push(new Uint8Array(newMemory().buffer).fill(0x41));
+    }
+  `;
+  // Without fast memory, `grow()` moves the block on every platform.
+  return bunRun(["-e", preamble + script], { BUN_JSC_useWasmFastMemory: "0", ...env });
 }
 
 export function bunTest(file: string, env?: Record<string, string>) {
@@ -2323,8 +2391,9 @@ export function assertManifestsPopulated(absCachePath: string, registryUrl: stri
 // Bun.gc would take the async path, whose conservative scan can land on a
 // stack state that pins dead objects forever under gc()-polling loops.
 Object.defineProperty(globalThis, "gc", {
-  value: function gc(force = true) {
-    return Bun.gc(force);
+  value: function gc(force: boolean | { execution?: string } = true) {
+    if (typeof force === "object" && force?.execution === "async") return Promise.resolve(void Bun.gc(true));
+    return Bun.gc(!!force);
   },
   writable: true,
   enumerable: false,

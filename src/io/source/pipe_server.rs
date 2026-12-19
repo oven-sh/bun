@@ -52,21 +52,29 @@ enum PreviousInstance {
     Broken { _file: Rc<OverlappedFile> },
 }
 
+fn create_first_instance(path: &[u16]) -> sys::Result<OwnedHandle> {
+    named_pipe::create_instance(WStr::from_slice_with_nul(path), true).map_err(|err| match err {
+        Win32Error::ACCESS_DENIED => sys::Error::from_code(E::EADDRINUSE, Tag::listen),
+        Win32Error::PATH_NOT_FOUND | Win32Error::INVALID_NAME => {
+            sys::Error::from_code(E::EACCES, Tag::listen)
+        }
+        err => sys::Error::from_win32(err, Tag::listen),
+    })
+}
+
 impl PipeServer {
+    /// Nothing else can listen on `name` while the handle is open.
+    pub fn reserve(name: &[u8]) -> sys::Result<OwnedHandle> {
+        create_first_instance(&resolve_pipe_path(name, Tag::listen)?)
+    }
+
     pub fn listen(
         port: &Rc<Port>,
         name: &[u8],
         on_connection: impl Fn(Pipe) + 'static,
     ) -> sys::Result<PipeServer> {
         let path = resolve_pipe_path(name, Tag::listen)?;
-        let first_instance = named_pipe::create_instance(WStr::from_slice_with_nul(&path), true);
-        let first_instance = first_instance.map_err(|err| match err {
-            Win32Error::ACCESS_DENIED => sys::Error::from_code(E::EADDRINUSE, Tag::listen),
-            Win32Error::PATH_NOT_FOUND | Win32Error::INVALID_NAME => {
-                sys::Error::from_code(E::EACCES, Tag::listen)
-            }
-            err => sys::Error::from_win32(err, Tag::listen),
-        })?;
+        let first_instance = create_first_instance(&path)?;
         let server = Rc::new(Server {
             port: Rc::clone(port),
             path,

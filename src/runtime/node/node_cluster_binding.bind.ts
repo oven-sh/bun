@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import * as table from "../../codegen/builtins/lib.ts";
 import { Subprocess } from "../api/bun/subprocess.bind.ts";
 
 export default b.module({ rustPath: "crate::node::node_cluster_binding" });
@@ -17,14 +18,28 @@ export const BindAddress = b.union({ text: b.string.utf8, ignored: b.any });
 export const BoundHandle = b.dictionary({ fd: b.u64, port: b.i32 });
 /** A negative errno when nothing was bound. */
 export const BindResult = b.union({ errno: b.i32, handle: BoundHandle });
+/** `isShared`: several processes are going to listen on it. */
 export const clusterRawBind = b.fn({
-  args: { addressType: BindAddressType, address: BindAddress, port: b.f64, flags: b.i32 },
+  args: { addressType: BindAddressType, address: BindAddress, port: b.f64, flags: b.i32, isShared: b.bool },
   returns: BindResult,
   capability: "js",
   throws: true,
+  runsOnlyOperandCode: true,
 });
 export const clusterValidateFd = b.fn({ args: { fd: b.f64, wantDgram: b.bool }, returns: b.i32 });
+export const isUnconnectedStream = b.fn({ args: { fd: b.f64 }, returns: b.bool });
 export const clusterCloseHandle = b.fn({ args: { fd: b.f64 } });
+/** Windows only. The `HANDLE` that holds the name of a pipe, or a negative errno. */
+export const reserveNamedPipe = b.fn({ args: { path: b.string.utf8 }, returns: b.f64, capability: "js", throws: true });
+export const releaseNamedPipe = b.fn({ args: { handle: b.f64 } });
+/** `{ address, family, port }`, or undefined for what is no IP socket. */
+export const clusterSockName = b.fn({
+  args: { fd: b.f64 },
+  returns: b.any.returning(table.union(table.plainData.fresh, table.undefined).spec),
+  capability: "js",
+  throws: true,
+  runsOnlyOperandCode: true,
+});
 
 /** `process[kHandle]` of a `cluster.Worker`, which takes any object as its process. */
 const processHandle = Subprocess.otherAsNull;

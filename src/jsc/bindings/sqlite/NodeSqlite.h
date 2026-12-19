@@ -58,7 +58,6 @@ static constexpr size_t kNodeSqliteLimitCount = 11;
 // reach into the other cell; both hold a ref to this record and communicate
 // through it instead.
 //   handle      — the native session; null once freed (by either side)
-//   dbGone      — deleteTrackedSessions() freed the handle
 //   inUse       — a sqlite3session_changeset/patchset is on the C stack for
 //                 this handle (it re-enters the authorizer via its internal
 //                 SAVEPOINT/SELECT). session.close()/Symbol.dispose throw
@@ -74,7 +73,6 @@ struct NodeSqliteSessionRecord : public WTF::RefCounted<NodeSqliteSessionRecord>
 
     // Until it is freed the database holds a ref, so the wrapper's is never the last.
     SqlitePtr<sqlite3_session> handle;
-    bool dbGone { false };
     bool inUse { false };
 };
 
@@ -153,13 +151,14 @@ public:
     void setEnableLoadExtension(bool v) { m_enableLoadExtension = v; }
 
     const DatabaseSyncOpenConfiguration& config() const { return m_config; }
+    DatabaseSyncOpenConfiguration& config() { return m_config; }
 
     void trackSession(Ref<NodeSqliteSessionRecord>&& record) { m_sessions.append(WTF::move(record)); }
     void untrackSession(NodeSqliteSessionRecord* record)
     {
         m_sessions.removeFirstMatching([&](auto& r) { return r.ptr() == record; });
     }
-    // Free every tracked sqlite3_session* and mark its record dbGone.
+    // Free every tracked sqlite3_session*.
     // Called from finishDeferredClose() and from deserialize() after a successful
     // schema swap — Session wrappers observe "the database freed my handle"
     // through the shared record, never by touching this cell.
@@ -182,14 +181,31 @@ public:
     SqliteCallbackRoots m_callbacks;
 
     // Incremented for the duration of any native call that may re-enter JS.
-    // close()/deserialize()/process-exit consult it. Node permits re-entrant
-    // close(), so closeInternal() runs when busy but leaves the connection
-    // until the outermost BusyScope unwinds: one of its statements may be
-    // stepping, and from an authorizer callback during prepare() close_v2
-    // would free the handle under the parser's feet.
+    // close()/deserialize()/process-exit consult it. The getter of an option
+    // may call close(), so closeInternal() runs when busy but leaves the
+    // connection until the outermost BusyScope unwinds.
     bool isBusy() const { return m_busyDepth > 0; }
-    // A subscriber of the `sqlite.db.query` diagnostics channel is running.
-    bool isPublishing() const { return m_isPublishing; }
+    // SQLite called script: a user function, the authorizer, a virtual table, a callback of
+    // applyChangeset() or a subscriber of the `sqlite.db.query` diagnostics channel.
+    bool isInCallback() const { return m_callbackDepth > 0; }
+    bool isInAuthorizer() const { return m_isInAuthorizer; }
+    struct CallbackScope {
+        WTF_MAKE_NONCOPYABLE(CallbackScope);
+
+    public:
+        explicit CallbackScope(JSDatabaseSync* db)
+            : db(db)
+        {
+            ++db->m_callbackDepth;
+        }
+        ~CallbackScope() { --db->m_callbackDepth; }
+        JSDatabaseSync* db;
+    };
+    bool m_isInAuthorizer = false;
+    // The next thing to authorize is the ATTACH of sqlite3_deserialize(), which opens no file.
+    bool m_isAboutToDeserialize = false;
+    // The pending exception is from the return() of a virtual table's iterator, which SQLite was not told of.
+    bool m_didCleanupThrow = false;
     struct BusyScope {
         JSDatabaseSync* db;
         // The statement that the call is made on, if any: close() leaves it alone.
@@ -223,6 +239,7 @@ private:
     // The handle between closeInternal() and finishDeferredClose().
     SqlitePtr<sqlite3> m_deferredClose;
     unsigned m_busyDepth = 0;
+    unsigned m_callbackDepth = 0;
     // Not roots. A cell on the list has not run its destructor: a statement's
     // unlinks it, and the database's unlinks whatever is left.
     WTF::SentinelLinkedList<JSStatementSync, WTF::BasicRawSentinelNode<JSStatementSync>> m_statements;
@@ -241,7 +258,6 @@ private:
     WTF::Vector<FinishedQuery> m_finishedQueries;
     bool m_isTraced = false;
     bool m_isFinalizingStatements = false;
-    bool m_isPublishing = false;
     bool m_enableLoadExtension = false;
 };
 
@@ -383,8 +399,7 @@ public:
     // semantics. Returns false and throws on failure.
     bool bindParams(JSC::JSGlobalObject*, JSC::ThrowScope&, JSC::CallFrame*);
     // Single-value JS → sqlite3_bind_* conversion with Node's validation
-    // (int32 fast path, BigInt round-trip overflow check, undefined
-    // rejected). Public so SQLTagStore can reuse the one canonical
+    // (BigInt round-trip overflow check). Public so SQLTagStore can reuse the one canonical
     // JS→SQLite bridge instead of maintaining a drifted copy.
     bool bindValue(JSC::JSGlobalObject*, JSC::ThrowScope&, int index, JSC::JSValue);
 
@@ -399,6 +414,7 @@ public:
     // cell. Built on the first step() that yields columns, rebuilt when the
     // names change. Null: the rows of this statement take the generic path.
     JSC::Structure* ensureRowStructure(JSC::JSGlobalObject*);
+    void didResetReprepareCount() { m_rowColumnNames.invalidate(); }
     // Per-result-column index into the structure's inline slots.
     // Duplicate column names share the first occurrence's slot so the
     // later column overwrites it — last-wins, matching Node's V8
@@ -455,6 +471,7 @@ inline JSDatabaseSync::BusyScope::~BusyScope()
     if (!db) return;
     if (--db->m_busyDepth == 0) {
         queriesOfOuterScopes = 0;
+        db->m_didCleanupThrow = false;
         if (db->m_deferredClose) [[unlikely]]
             db->finishDeferredClose();
     }
@@ -641,11 +658,7 @@ public:
     sqlite3_session* session() const { return m_record->handle.get(); }
     NodeSqliteSessionRecord* record() const { return m_record.ptr(); }
     JSDatabaseSync* database() const { return m_database.get(); }
-    // True once the owning database has freed this session's handle out
-    // from under the wrapper — close(), close()+open(), a successful
-    // deserialize() (record->dbGone) — or is currently
-    // closed. Distinct from session() == nullptr, which also covers an
-    // explicit session.close().
+    // The owning database is closed.
     bool isStale() const;
     void deleteSession();
 

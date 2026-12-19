@@ -28,6 +28,12 @@ module.exports = {
   validateInteger: (number, least = Number.MIN_SAFE_INTEGER, most = Number.MAX_SAFE_INTEGER) => whole(number, least, most),
   validateInt32: (number, least = -(2 ** 31), most = 2 ** 31 - 1) => whole(number, least, most),
   validateUint32: (number, positive) => whole(number, positive ? 1 : 0, 2 ** 32 - 1),
+  // validateHistogramOptions() in lib/internal/histogram.js
+  validateHighestOfHistogram(number, lowest) {
+    const answer = whole(number, 1, Number.MAX_SAFE_INTEGER);
+    const least = 2n * BigInt(lowest);
+    return answer === "inside" && BigInt(number) < least ? `>= 2 * options.lowest (${least}n)` : answer;
+  },
   // What is no number at all lies outside of every range that has an end.
   validateNumber(number, least, most) {
     const row = ends(least, most);

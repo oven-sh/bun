@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, tempDirWithBunTypes as tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { unsupported } from "../../aot/harness/commands";
 import { run } from "../../aot/harness/run";
@@ -499,3 +499,23 @@ describe.skipIf(!supported)("bun test --aot", () => {
     expect(exitCode).toBe(1);
   });
 });
+
+test.skipIf(!supported || isWindows)(
+  "reads a relative --preload and --env-file with BUN_UNTRUSTED_CALLER set",
+  async () => {
+    using cwd = tempDir("untrusted-aot-test", {
+      ".env": "FROM_FILE=1",
+      "preload.ts": `console.log("preload");`,
+      "a.test.ts": `import { test } from "bun:test"; test("a", () => console.log(process.env.FROM_FILE));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--aot", "--preload", "./preload.ts", "--env-file=.env"],
+      cwd: String(cwd),
+      env: { ...bunEnv, BUN_UNTRUSTED_CALLER: "4294967294:0" },
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toEndWith("preload\n1\n");
+    expect(exitCode).toBe(0);
+  },
+);

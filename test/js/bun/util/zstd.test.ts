@@ -10,6 +10,7 @@ import {
 } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, libcPathForDlopen, rss, tls } from "harness";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http2 from "node:http2";
@@ -2224,4 +2225,18 @@ describe("zstd levels 1 to 5 adapt to the kind of data", () => {
     expect(zlib.zstdDecompressSync(compressed).equals(Buffer.concat(Array(6).fill(part)))).toBe(true);
     expect(compressed.length).toBeLessThan(500_000);
   });
+});
+
+it("the data in a view without an ArrayBuffer outlives a transfer", async () => {
+  const data = Buffer.from(randomBytes(2 ** 21).toString("hex"));
+  function withFreedInput(bytes: Uint8Array, call: (view: Uint8Array) => Promise<Buffer>) {
+    const view = new Uint8Array(bytes);
+    const done = call(view);
+    view.buffer.transfer(0);
+    const others = Array.from({ length: 4 }, () => new Uint8Array(bytes.length).fill(0x53));
+    expect([view.length, others.length]).toEqual([bytes.length, 4]);
+    return done;
+  }
+  const compressed = await withFreedInput(data, zstdCompress);
+  expect((await withFreedInput(compressed, zstdDecompress)).equals(data)).toBe(true);
 });

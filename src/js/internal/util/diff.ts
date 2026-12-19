@@ -1,4 +1,4 @@
-const { validateString } = require("internal/validators");
+const { validateString, validateStringArray } = require("internal/validators");
 
 const diffNumbers: (actual: Uint32Array, expected: Uint32Array) => number[] = $bindgen(
   "node_util_binding.bind.ts",
@@ -6,11 +6,8 @@ const diffNumbers: (actual: Uint32Array, expected: Uint32Array) => number[] = $b
 );
 
 function validateInput(value, name) {
-  if (!$isJSArray(value)) {
-    validateString(value, name);
-    return;
-  }
-  for (let i = 0; i < value.length; i++) validateString(value[i], `${name}[${i}]`);
+  if ($isJSArray(value)) validateStringArray(value, name);
+  else validateString(value, name);
 }
 
 // About four times what `nativeDiff` takes.
@@ -22,6 +19,9 @@ const STEPS_PER_ITEM = 32;
 function myersDiff(actual, expected) {
   const actualLength = actual.length;
   const expectedLength = expected.length;
+  if (actualLength + expectedLength > 2 ** 31 - 1) {
+    throw $ERR_OUT_OF_RANGE("myersDiff input size", "< 2^31", actualLength + expectedLength);
+  }
   let previous = new Int32Array(1);
   let previousLow = 1;
   const trace = [previous];
@@ -130,4 +130,4 @@ function diff(actual, expected) {
   return myersDiff(actual, expected);
 }
 
-export default { diff };
+export default { diff, myersDiff };

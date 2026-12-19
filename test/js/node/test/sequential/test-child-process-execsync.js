@@ -41,11 +41,11 @@ if (common.isWindows) {
 // Verify that stderr is not accessed when a bad shell is used
 assert.throws(
   function() { execSync('exit -1', { shell: 'bad_shell' }); },
-  /spawnSync bad_shell ENOENT|Executable not found in \$PATH: "bad_shell"/
+  /spawnSync bad_shell ENOENT/
 );
 assert.throws(
   function() { execFileSync('exit -1', { shell: 'bad_shell' }); },
-  /spawnSync bad_shell ENOENT|Executable not found in \$PATH: "bad_shell"/
+  /spawnSync bad_shell ENOENT/
 );
 
 let caught = false;
@@ -55,7 +55,6 @@ try {
   const cmd = `"${common.isWindows ? process.execPath : '$NODE'}" -e "setTimeout(function(){}, ${SLEEP});"`;
   ret = execSync(cmd, { env: { ...process.env, NODE: process.execPath }, timeout: TIMER });
 } catch (e) {
-  const end = Date.now() - start;
   caught = true;
   assert.strictEqual(getSystemErrorName(e.errno), 'ETIMEDOUT');
   err = e;
@@ -70,7 +69,7 @@ try {
 
 assert.throws(function() {
   execSync('iamabadcommand');
-}, /Command failed: iamabadcommand|iamabadcommand: command not found/);
+}, /Command failed: iamabadcommand/);
 
 const msg = 'foobar';
 const msgBuf = Buffer.from(`${msg}\n`);
@@ -144,19 +143,18 @@ const args = [
 
     assert(err instanceof Error);
     assert.strictEqual(err.message, msg);
-    console.log(err);
     assert.strictEqual(err.status, 1);
     assert.strictEqual(typeof err.pid, 'number');
     spawnSyncKeys
       .filter((key) => key !== 'pid')
-      .forEach((key) => {
+      .forEach(common.mustCallAtLeast((key) => {
         assert.deepStrictEqual(err[key], spawnSyncResult[key]);
-      });
+      }));
     return true;
   });
 }
 
 // Verify the shell option works properly
 execFileSync(`"${common.isWindows ? process.execPath : '$NODE'}"`, [], {
-  encoding: 'utf8', shell: true, env
+  encoding: 'utf8', shell: true, env,
 });

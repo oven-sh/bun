@@ -8,7 +8,7 @@ const expected = [
   isWindows
     ? "errno Error open Unknown system error -2 orig Unknown system error -2 -2 open"
     : "errno Error open ENOENT orig ENOENT -2 open",
-  "keys _errnoException,_extend,callbackify,convertProcessSignalToExitCode,debug,debuglog,deprecate,format,styleText,formatWithOptions,getCallSites,getSystemErrorMap,getSystemErrorName,getSystemErrorMessage,inherits,inspect,isDeepStrictEqual,promisify,setTraceSigInt,stripVTControlCharacters,toUSVString,aborted,types,parseEnv,parseArgs,TextDecoder,TextEncoder,MIMEType,MIMEParams,diff,isArray,isBoolean,isBuffer,isNull,isNullOrUndefined,isNumber,isString,isSymbol,isUndefined,isRegExp,isObject,isDate,isError,isFunction,isPrimitive,log",
+  "keys _errnoException,_exceptionWithHostPort,_extend,callbackify,convertProcessSignalToExitCode,debug,debuglog,deprecate,format,styleText,formatWithOptions,getCallSites,getSystemErrorMap,getSystemErrorName,getSystemErrorMessage,inherits,inspect,isDeepStrictEqual,isPartialDeepStrictEqual,markPromiseAsHandled,promisify,setTraceSigInt,stripVTControlCharacters,toUSVString,transferableAbortSignal,transferableAbortController,aborted,types,parseEnv,parseArgs,TextDecoder,TextEncoder,MIMEType,MIMEParams,diff,debounce,throttle,isArray,isBoolean,isBuffer,isNull,isNullOrUndefined,isNumber,isString,isSymbol,isUndefined,isRegExp,isObject,isDate,isError,isFunction,isPrimitive,log",
   "descriptor true true",
   'format a:1.5:{"b":1} \u001b[33m1\u001b[39m x',
   "buffer 176",
@@ -16,7 +16,7 @@ const expected = [
   'style "\\u001b[31mx\\u001b[39m" "y"',
   "style error ERR_INVALID_ARG_TYPE",
   "style error ERR_INVALID_ARG_VALUE",
-  "set mine true 7",
+  "set mine true 8",
   "derived [ false, 'number' ]",
   isWindows ? "globSync [ 'a.txt', 'd\\\\b.txt' ]" : "globSync [ 'a.txt', 'd/b.txt' ]",
   isWindows ? "glob [ 'a.txt', 'd\\\\b.txt' ]" : "glob [ 'a.txt', 'd/b.txt' ]",
@@ -39,7 +39,7 @@ const expected = [
   " ",
   "h2 Http2Stream {",
   "  id: '<pe h",
-  "debuglog enabled undefined",
+  "debuglog enabled false",
 ];
 
 test("members of modules that are loaded late", async () => {

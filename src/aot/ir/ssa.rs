@@ -229,6 +229,7 @@ impl SsaState {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn record_definition_block(&mut self, variable: LocalVariable, block: BlockId) {
         let state = &mut self.variables[variable.0 as usize];
         if state.are_definitions_ordered {
@@ -546,6 +547,7 @@ impl SsaState {
         }
     }
 
+    #[optimize(speed)]
     fn ancestor_at(&self, mut block: BlockId, depth: u32) -> Option<BlockId> {
         loop {
             let dominator = self.states[block.index()].dominator?;
@@ -561,6 +563,7 @@ impl SsaState {
         }
     }
 
+    #[optimize(speed)]
     fn lowest_common_ancestor(&self, a: BlockId, b: BlockId) -> Option<BlockId> {
         let depth_a = self.states[a.index()].dominator?.depth;
         let depth_b = self.states[b.index()].dominator?.depth;
@@ -637,6 +640,7 @@ impl SsaState {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn find_link_below(&self, block: BlockId, predecessors: &[BlockId]) -> DominatorLink {
         let mut parent = None;
         let mut is_first = true;
@@ -694,6 +698,7 @@ impl SsaState {
         state.is_sealed && state.predecessors.is_empty()
     }
 
+    #[optimize(speed)]
     fn unique_predecessors(&self, block: BlockId) -> Predecessors {
         let mut predecessors = Predecessors::new();
         let mut is_sorted = true;
@@ -755,6 +760,7 @@ fn lay_in_order(items: &mut [ValueId], order: &[(u32, u32)]) {
 }
 
 impl FunctionBuilder {
+    #[optimize(speed)]
     pub fn write_variable(&mut self, variable: LocalVariable, value: ValueId) {
         if self.must_split_before_store(variable) {
             self.split_current_block();
@@ -772,6 +778,7 @@ impl FunctionBuilder {
         self.define_variable(variable, value);
     }
 
+    #[optimize(speed)]
     fn define_variable(&mut self, variable: LocalVariable, value: ValueId) {
         let (block, is_open) = (self.current_block, self.is_open());
         self.ssa.definitions.insert(block, variable, value);
@@ -920,6 +927,7 @@ impl FunctionBuilder {
         }
     }
 
+    #[optimize(speed)]
     pub fn seal(&mut self, block: BlockId) {
         let state = &mut self.ssa.states[block.index()];
         if state.is_sealed {
@@ -1024,6 +1032,7 @@ impl FunctionBuilder {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn read_variable_in(&mut self, variable: LocalVariable, block: BlockId) -> ValueId {
         if let Some(value) = self.ssa.find_dominating_store(variable, block) {
             return value;
@@ -1176,6 +1185,7 @@ impl FunctionBuilder {
         parameter
     }
 
+    #[optimize(speed)]
     fn add_variable_parameter(&mut self, variable: LocalVariable, block: BlockId) -> ValueId {
         let pending = &self.blocks[block.index()];
         debug_assert!(
@@ -1246,6 +1256,7 @@ impl FunctionBuilder {
         true
     }
 
+    #[optimize(speed)]
     fn append_argument(&mut self, predecessor: BlockId, block: BlockId, value: ValueId) {
         let (ssa, listed_values) = (&mut self.ssa, &mut self.listed_values);
         let predecessor = &mut self.blocks[predecessor.index()];

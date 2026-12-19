@@ -222,6 +222,7 @@ fn default_lets_nothing_be_removed() {
         starts_workers_from_unseen_code: true,
         names_bun_build: false,
         can_reach_test_runner: true,
+        linked_module_features: FeatureSet::EMPTY,
         builtin_functions: Vec::new(),
     };
     assert_eq!(features_of(&[use_of_word(ABSENT_WORD)]), expected);
@@ -320,9 +321,18 @@ fn no_record_gives_empty_list_and_no_cause() {
         starts_workers_from_unseen_code: true,
         names_bun_build: false,
         can_reach_test_runner: false,
+        linked_module_features: FeatureSet::EMPTY,
         builtin_functions: Vec::new(),
     };
     assert_eq!(features_of(&[]), expected);
+}
+
+#[test]
+fn every_module_owned_feature_has_a_module() {
+    assert_eq!(
+        linked_module_features(RuntimeModule::ALL),
+        Feature::all_owned_by_builtin_modules()
+    );
 }
 
 #[test]
@@ -429,6 +439,7 @@ fn result_with_image_gives_its_records() {
         starts_workers_from_unseen_code: true,
         names_bun_build: false,
         can_reach_test_runner: true,
+        linked_module_features: FeatureSet::EMPTY,
         builtin_functions: Vec::new(),
     };
     assert_eq!(used_features_of_result(b"image"), expected);

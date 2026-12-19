@@ -95,6 +95,7 @@ pub struct ExternalBodies {
 unsafe impl Send for ExternalBodies {}
 
 impl ExternalBodies {
+    #[optimize(speed)]
     pub(super) fn take_from(
         lists: &mut [FunctionsOfUnit],
         functions: LinkedFunctions,

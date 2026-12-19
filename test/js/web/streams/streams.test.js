@@ -2378,7 +2378,10 @@ describe("ReadableStream for a File that fails to open", () => {
       const closed = await reader.closed.catch(e => e);
       reader.releaseLock();
       const { promise: fromWeb, resolve } = Promise.withResolvers();
-      Readable.fromWeb(stream).on("error", resolve).on("end", resolve).on("close", resolve).resume();
+      // As in Node, Readable.fromWeb() keeps its stream locked, so it gets one of its own.
+      const second = makeStream();
+      const thrownBySecond = await Promise.try(consume, second).catch(e => e);
+      Readable.fromWeb(second).on("error", resolve).on("end", resolve).on("close", resolve).resume();
       expect({
         read: read === thrown,
         closed: closed === thrown,
@@ -2388,7 +2391,7 @@ describe("ReadableStream for a File that fails to open", () => {
           error => error,
         ),
         finished: (await new Promise(done => finished(stream, done))) === thrown,
-        "Readable.fromWeb": (await fromWeb) === thrown,
+        "Readable.fromWeb": (await fromWeb) === thrownBySecond,
         "tee()":
           (await stream
             .tee()[1]

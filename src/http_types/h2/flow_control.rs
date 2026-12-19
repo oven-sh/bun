@@ -89,6 +89,20 @@ impl RecvWindow {
     pub fn grow(&mut self, delta: i64) {
         self.size += delta;
     }
+
+    /// The size, with what the peer was given before the window shrank and has not used.
+    pub fn advertised(&self) -> i64 {
+        self.size - self.consumed.min(0)
+    }
+
+    /// Returns the increment to send. A window shrinks by giving less back than the peer used.
+    pub fn resize(&mut self, size: u32) -> u32 {
+        let delta = i64::from(size) - self.size;
+        self.size += delta;
+        let kept = delta.min((-self.consumed).max(0));
+        self.consumed += kept;
+        (delta - kept) as u32
+    }
 }
 
 #[cfg(test)]

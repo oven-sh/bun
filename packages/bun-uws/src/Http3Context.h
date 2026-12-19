@@ -42,7 +42,7 @@ struct Http3Context {
              * onAborted/userData and dispatch the handler a second time.
              * state is 0 only before the first reset() on this stream. */
             if (rd->state != 0) {
-                if (!Http3Request::validTrailers(us_quic_stream_header(s, 0), us_quic_stream_header_count(s))) {
+                if (us_quic_stream_headers_too_large(s) || !Http3Request::validTrailers(us_quic_stream_header(s, 0), us_quic_stream_header_count(s))) {
                     rd->inStream = nullptr;
                     us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
                 }

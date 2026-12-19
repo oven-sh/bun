@@ -1,0 +1,123 @@
+--- a/include/lsquic.h
++++ b/include/lsquic.h
+@@ -308,6 +308,12 @@
+      */
+     void (*on_origin)(lsquic_conn_t *c, const unsigned char *chunk,
+                                                         size_t len, int fin);
++    /**
++     * The peer's HTTP/3 SETTINGS frame arrived.  bun addition.
++     */
++    void (*on_h3_settings)(lsquic_conn_t *c, uint64_t max_field_section_size,
++            uint64_t qpack_max_table_capacity, uint64_t qpack_blocked_streams,
++            int enable_connect_protocol, int h3_datagram);
+ };
+ 
+ struct ssl_ctx_st;
+@@ -1321,8 +1327,8 @@
+     double          es_sreset_rate;
+ 
+     /**
+-     * bun: HTTP/3 SETTINGS_ENABLE_CONNECT_PROTOCOL — currently only
+-     * participates in the 0-RTT early-data context.
++     * bun: HTTP/3 SETTINGS_ENABLE_CONNECT_PROTOCOL.  A server
++     * advertises it, and it is part of the 0-RTT early-data context.
+      */
+     int             es_h3_connect_protocol;
+ 
+--- a/src/liblsquic/lsquic_full_conn_ietf.c
++++ b/src/liblsquic/lsquic_full_conn_ietf.c
+@@ -473,6 +473,8 @@
+                     qpack_blocked_streams;
+         /* bun: peer's SETTINGS_H3_DATAGRAM (0x33); 0 unless received. */
+         uint64_t    h3_datagram;
++        uint64_t    max_field_section_size,
++                    enable_connect_protocol;
+     }                           ifc_peer_hq_settings;
+     struct dcid_elem           *ifc_dces[MAX_IETF_CONN_DCIDS];
+     TAILQ_HEAD(, dcid_elem)     ifc_to_retire;
+@@ -1308,6 +1310,8 @@
+     conn->ifc_peer_hq_settings.header_table_size     = HQ_DF_QPACK_MAX_TABLE_CAPACITY;
+     conn->ifc_peer_hq_settings.qpack_blocked_streams = HQ_DF_QPACK_BLOCKED_STREAMS;
+     conn->ifc_peer_hq_settings.h3_datagram           = 0;
++    conn->ifc_peer_hq_settings.max_field_section_size = (1ULL << 62) - 1;
++    conn->ifc_peer_hq_settings.enable_connect_protocol = 0;
+ 
+     conn->ifc_flags = flags | IFC_FIRST_TICK;
+     conn->ifc_max_ack_packno[PNS_INIT] = IQUIC_INVALID_PACKNO;
+@@ -3904,7 +3908,8 @@
+                 conn->ifc_settings->es_max_header_list_size, dyn_table_size,
+                 max_risked_streams, conn->ifc_flags & IFC_SERVER,
+                 conn->ifc_settings->es_datagrams
+-                    && conn->ifc_settings->es_h3_datagram /* bun */
++                    && conn->ifc_settings->es_h3_datagram /* bun */,
++                conn->ifc_settings->es_h3_connect_protocol
+ #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+                 ,
+                 conn->ifc_settings->es_webtransport_server,
+@@ -9578,6 +9583,13 @@
+         queue_streams_blocked_frame(conn, SD_UNI);
+         LSQ_DEBUG("cannot create QPACK encoder stream due to unidir limit");
+     }
++    if (conn->ifc_enpub->enp_stream_if->on_h3_settings)
++        conn->ifc_enpub->enp_stream_if->on_h3_settings(&conn->ifc_conn,
++            conn->ifc_peer_hq_settings.max_field_section_size,
++            conn->ifc_peer_hq_settings.header_table_size,
++            conn->ifc_peer_hq_settings.qpack_blocked_streams,
++            conn->ifc_peer_hq_settings.enable_connect_protocol != 0,
++            conn->ifc_peer_hq_settings.h3_datagram != 0);
+     maybe_create_delayed_streams(conn);
+     maybe_create_delayed_uni_streams(conn); /* bun */
+ }
+@@ -9601,6 +9613,10 @@
+     case HQSID_MAX_HEADER_LIST_SIZE:
+         LSQ_DEBUG("Peer's SETTINGS_MAX_HEADER_LIST_SIZE=%"PRIu64"; "
+                                                         "we ignore it", value);
++        conn->ifc_peer_hq_settings.max_field_section_size = value;
++        break;
++    case 0x8: /* bun: SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220) */
++        conn->ifc_peer_hq_settings.enable_connect_protocol = value;
+         break;
+     case 0x33: /* bun: SETTINGS_H3_DATAGRAM (RFC 9297) */
+         LSQ_DEBUG("Peer's SETTINGS_H3_DATAGRAM=%"PRIu64, value);
+--- a/src/liblsquic/lsquic_hcso_writer.c
++++ b/src/liblsquic/lsquic_hcso_writer.c
+@@ -122,7 +122,8 @@
+                         unsigned max_header_list_size,
+                         unsigned dyn_table_size, unsigned max_risked_streams,
+                         int is_server,
+-                        int h3_datagram /* bun */
++                        int h3_datagram /* bun */,
++                        int connect_protocol
+ #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+                         , int webtransport_server,
+                         unsigned max_webtransport_server_streams
+@@ -198,6 +199,17 @@
+         p += 1 << bits;
+         bits = vint_val2bits(1);
+         vint_write(p, 1, bits, 1 << bits);
++        p += 1 << bits;
++    }
++
++    if (is_server && connect_protocol)
++    {
++        /* bun: SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (RFC 9220) */
++        bits = hcso_setting_type2bits(writer, 0x8);
++        vint_write(p, 0x8, bits, 1 << bits);
++        p += 1 << bits;
++        bits = vint_val2bits(1);
++        vint_write(p, 1, bits, 1 << bits);
+         p += 1 << bits;
+     }
+ 
+--- a/src/liblsquic/lsquic_hcso_writer.h
++++ b/src/liblsquic/lsquic_hcso_writer.h
+@@ -24,7 +24,8 @@
+ int
+ lsquic_hcso_write_settings (struct hcso_writer *,
+                             unsigned, unsigned, unsigned, int,
+-                            int /* bun: advertise SETTINGS_H3_DATAGRAM=1 */
++                            int /* bun: advertise SETTINGS_H3_DATAGRAM=1 */,
++                            int /* SETTINGS_ENABLE_CONNECT_PROTOCOL=1 */
+ #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+                             ,int, unsigned
+ #endif

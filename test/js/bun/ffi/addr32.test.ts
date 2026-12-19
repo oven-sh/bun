@@ -7,7 +7,7 @@ import { isLinux, tempDir } from "../../../harness";
 // Only runs on Linux because that is where we can most reliably allocate a 32-bit pointer.
 test.skipIf(!isLinux)("can use addresses encoded as int32s", async () => {
   using dir = tempDir("addr32", {});
-  const library = join(dir, "libaddr32.so");
+  const library = join(String(dir), "libaddr32.so");
   const compiler = Bun.spawn(["cc", "-shared", "-o", library, "addr32.c"], {
     cwd: __dirname,
   });

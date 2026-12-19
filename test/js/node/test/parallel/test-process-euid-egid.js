@@ -3,6 +3,8 @@
 const common = require('../common');
 const assert = require('assert');
 
+const { isMainThread } = require('worker_threads');
+
 if (common.isWindows) {
   assert.strictEqual(process.geteuid, undefined);
   assert.strictEqual(process.getegid, undefined);
@@ -11,14 +13,15 @@ if (common.isWindows) {
   return;
 }
 
-if (!common.isMainThread)
+if (!isMainThread) {
   return;
+}
 
 assert.throws(() => {
   process.seteuid({});
 }, {
   code: 'ERR_INVALID_ARG_TYPE',
-  message: 'The "id" argument must be of type number or string. ' +
+  message: 'The "id" argument must be one of type number or string. ' +
     'Received an instance of Object'
 });
 
@@ -41,11 +44,11 @@ if (process.getuid() !== 0) {
 
   assert.throws(() => {
     process.setegid('nobody');
-  }, /(?:EPERM: .+|Group identifier does not exist: nobody)$/);
+  }, /(?:EPERM, .+|Group identifier does not exist: nobody)$/);
 
   assert.throws(() => {
     process.seteuid('nobody');
-  }, /(?:EPERM: .+|User identifier does not exist: nobody)$/);
+  }, /^Error: (?:EPERM, .+|User identifier does not exist: nobody)$/);
 
   return;
 }

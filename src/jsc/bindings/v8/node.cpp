@@ -1,5 +1,6 @@
 #include "node.h"
 #include "V8HandleScope.h"
+#include "ErrorCode.h"
 
 #include "JavaScriptCore/ArgList.h"
 #include "JavaScriptCore/CallData.h"
@@ -108,22 +109,21 @@ void node_module_register(void* opaque_mod)
     globalObject->napiModuleRegisterCallCount++;
 }
 
-void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, JSObject* object)
+void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, addon_initializer_func initializer, JSObject* object)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto keyStr = WTF::String::fromUTF8(mod->nm_modname);
+    bool runsInitializer = !mod || mod->nm_version != REPORTED_NODEJS_ABI_VERSION;
 
-    if (mod->nm_version != REPORTED_NODEJS_ABI_VERSION) {
-        auto* error = JSC::createError(globalObject,
+    if (runsInitializer && !initializer) {
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_DLOPEN_FAILED,
             WTF::makeString("The module '"_s,
-                keyStr,
+                WTF::String::fromUTF8(mod->nm_modname),
                 "' was compiled against a different Node.js ABI version using NODE_MODULE_VERSION "_s,
                 mod->nm_version,
                 ". This version of Bun requires NODE_MODULE_VERSION "_s,
                 REPORTED_NODEJS_ABI_VERSION,
                 ". Please try re-compiling or re-installing the module."_s));
-        JSC::throwException(globalObject, scope, error);
         return;
     }
 
@@ -144,13 +144,14 @@ void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, J
     Local<Object> exports = hs.createLocal<Object>(vm, *strongExportsObject);
     Local<Value> module = hs.createLocal<Value>(vm, object);
     Local<Context> context = isolate->GetCurrentContext();
-    if (mod->nm_context_register_func) {
+    if (runsInitializer) {
+        initializer(exports, module, context);
+    } else if (mod->nm_context_register_func) {
         mod->nm_context_register_func(exports, module, context, mod->nm_priv);
     } else if (mod->nm_register_func) {
         mod->nm_register_func(exports, module, mod->nm_priv);
     } else {
-        auto* error = JSC::createError(globalObject, WTF::makeString("The module '"_s, keyStr, "' has no declared entry point."_s));
-        JSC::throwException(globalObject, scope, error);
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_DLOPEN_FAILED, WTF::makeString("The module '"_s, WTF::String::fromUTF8(mod->nm_modname), "' has no declared entry point."_s));
         return;
     }
 

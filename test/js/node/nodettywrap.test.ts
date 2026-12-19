@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows } from "harness";
 import { isatty } from "node:tty";
 
 test("process.binding('tty_wrap')", () => {
@@ -50,4 +51,39 @@ test("process.binding('tty_wrap')", () => {
     expect(() => new tty(0)).toThrow();
     console.warn("warn: Skipping tty tests because stdin is not a tty");
   }
+});
+
+async function inTerminal(script: string, input: string) {
+  let output = "";
+  let sent = false;
+  await using terminal = new Bun.Terminal({
+    data(terminal, chunk) {
+      output += Buffer.from(chunk).toString();
+      if (!sent && output.includes("ready")) {
+        sent = true;
+        terminal.write(input);
+      }
+      if (output.includes("done")) done.resolve();
+    },
+  });
+  const done = Promise.withResolvers<void>();
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, terminal });
+  const exitCode = await proc.exited;
+  if (exitCode === 0) await done.promise;
+  return { lines: output.split(/\r?\n/).filter(Boolean), exitCode };
+}
+
+test.skipIf(isWindows)("setRawMode() takes 'raw' and 'io'", async () => {
+  const result = await inTerminal(
+    `const seen = [process.stdin.rawMode];
+     for (const mode of ["io", "raw", false, true, 0]) seen.push(process.stdin.setRawMode(mode).rawMode, process.stdin.isRaw);
+     try { process.stdin.setRawMode("cooked"); } catch (error) { seen.push(error.code); }
+     console.log(JSON.stringify(seen));
+     console.log("done");`,
+    "",
+  );
+  expect(result).toEqual({
+    lines: ['[false,"io",true,"raw",true,false,false,"raw",true,false,false,"ERR_INVALID_ARG_VALUE"]', "done"],
+    exitCode: 0,
+  });
 });

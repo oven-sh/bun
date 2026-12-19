@@ -1,6 +1,6 @@
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "bun";
 import { describe, expect, it, spyOn } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, expectToEndAtThrow, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
 import * as buffer from "node:buffer";
 import { randomFillSync, randomUUID } from "node:crypto";
@@ -144,6 +144,12 @@ describe("zlib", () => {
       gzip.end();
       await new Promise(done => gzip.flush("none", done));
     }
+  });
+
+  it("a stream has an own _rejectGarbageAfterEnd only if the option is set", () => {
+    expect(Object.keys(zlib.createGunzip())).not.toContain("_rejectGarbageAfterEnd");
+    expect(Object.keys(zlib.createGunzip({ rejectGarbageAfterEnd: false }))).not.toContain("_rejectGarbageAfterEnd");
+    expect(Object.keys(zlib.createGunzip({ rejectGarbageAfterEnd: true }))).toContain("_rejectGarbageAfterEnd");
   });
 
   describe('library: "libdeflate"', () => {
@@ -2193,6 +2199,11 @@ describe("deflate finds the matches", () => {
   });
 });
 
+it.concurrent.each([`on("data", boom).end("hello")`, `resume().write("hello", boom)`])(
+  "an uncaught throw in the callback ends the process: %s",
+  call => expectToEndAtThrow(`require("zlib").createGzip().${call};`),
+);
+
 it.skipIf(isWindows)("streams leave nothing but long work to the thread pool", async () => {
   async function fixture() {
     const [fs, zlib] = [require("node:fs"), require("node:zlib")];
@@ -2395,4 +2406,29 @@ describe.concurrent("the callback of a convenience method", () => {
     });
     expect(await promise).toBe(true);
   });
+});
+
+it.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer outlives a transfer", async () => {
+  using dir = tempDir("zlib-held-data", {});
+  const fifos = ["1", "2"].map(name => resolve(String(dir), name));
+  fifos.forEach(fifo => mkfifo(fifo));
+  const script = `
+    // Both threads of the pool read a FIFO until its writer closes. It opens once the reader is there.
+    const fs = require("node:fs"), zlib = require("node:zlib"), size = 2 ** 20;
+    const writers = ${JSON.stringify(fifos)}.map(name => (fs.readFile(name, () => {}), fs.openSync(name, "w")));
+    const view = Buffer.allocUnsafeSlow(size).fill(0x41);
+    const gzip = zlib.createGzip().end(view);
+    view.buffer.transfer(0);
+    const others = Array.from({ length: 16 }, () => new Uint8Array(size).fill(0x53));
+    writers.forEach(fd => fs.closeSync(fd));
+    const output = zlib.gunzipSync(Buffer.concat(await gzip.toArray()));
+    console.log(view.buffer.detached, others.length, output.equals(Buffer.alloc(size, 0x41)));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false 16 true\n", stderr: "", exitCode: 0 });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { watch, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync, withVmTimeout } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, tempDir, tmpdirSync, withVmTimeout } from "harness";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -113,14 +113,14 @@ describe("AbortSignal", () => {
     const ac = new AbortController();
     ac.abort();
     expect(ac.signal.reason).toBeInstanceOf(DOMException);
-    expect(fmt(ac.signal.reason)).toEqual(fmt(new DOMException("The operation was aborted.", "AbortError")));
+    expect(fmt(ac.signal.reason)).toEqual(fmt(new DOMException("This operation was aborted", "AbortError")));
     expect(ac.signal.reason.code).toBe(20);
   });
   test(".signal.reason should be a DOMException for timeout", async () => {
     const ac = AbortSignal.timeout(0);
     await Bun.sleep(10);
     expect(ac.reason).toBeInstanceOf(DOMException);
-    expect(fmt(ac.reason)).toEqual(fmt(new DOMException("The operation timed out.", "TimeoutError")));
+    expect(fmt(ac.reason)).toEqual(fmt(new DOMException("The operation was aborted due to timeout", "TimeoutError")));
     expect(ac.reason.code).toBe(23);
   });
 
@@ -345,6 +345,48 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
   });
 });
 
+test("a timeout signal that only a Request holds has its default reason after a collection", async () => {
+  const src = `
+    const collect = async () => (await new Promise(resolve => setImmediate(resolve)), Bun.gc(true));
+    const requests = Array.from(
+      { length: 32 },
+      () => new Request("http://localhost/", { signal: AbortSignal.timeout(300) }),
+    );
+    const fence = AbortSignal.timeout(400);
+    await collect();
+    await new Promise(resolve => fence.addEventListener("abort", resolve));
+    await collect();
+    console.log(await fetch(requests[0]).catch(String));
+    console.log([...new Set(requests.map(request => String(request.signal.reason)))].join());
+  `;
+  const timedOut = "TimeoutError: The operation was aborted due to timeout";
+  expect(await bunRun(["-e", src])).toSpawn(`${timedOut}\n${timedOut}`);
+});
+
+test("a signal that only a Request holds has its default reason after every collection", async () => {
+  const src = `
+    const make = follow => Array.from({ length: 32 }, () => {
+      const controller = new AbortController();
+      const request = new Request("http://localhost/", { signal: follow(controller) });
+      controller.abort();
+      return request;
+    });
+    const lists = [
+      make(controller => controller.signal),
+      make(controller => AbortSignal.any([controller.signal])),
+      make(() => AbortSignal.any([AbortSignal.abort()])),
+    ];
+    const reasons = new Set();
+    for (let round = 0; round < 3; round++) {
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+      for (const request of lists.flat()) reasons.add(await fetch(request).catch(String));
+    }
+    console.log([...reasons].join());
+  `;
+  expect(await bunRun(["-e", src])).toSpawn("AbortError: This operation was aborted");
+});
+
 test("a listener that is added to a dependent signal while its source is aborted is called", async () => {
   const controller = new AbortController();
   const requests = Array.from(
@@ -505,4 +547,30 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
       server.stop(true);`);
     expect(result).toEqual({ lines: ["close", "close", "ERR_SCRIPT_EXECUTION_TIMEOUT"], stderr: "", exitCode: 0 });
   });
+});
+
+test("the reason of AbortSignal.timeout() has its stack in front of later properties", async () => {
+  const signal = AbortSignal.timeout(1);
+  await new Promise(resolve => (signal.onabort = resolve));
+  signal.reason.a = 1;
+  expect(Reflect.ownKeys(signal.reason)).toEqual(["stack", "a"]);
+});
+
+test("AbortSignal.any() goes through an array as its iterator does", () => {
+  const element = AbortSignal.abort("element");
+  function* iterator() {
+    yield AbortSignal.abort("iterator");
+  }
+  class Derived extends Array {}
+  Object.assign(Derived.prototype, { [Symbol.iterator]: iterator });
+  const grows = Object.defineProperty([] as AbortSignal[], 0, {
+    get: () => (grows.push(element), new AbortController().signal),
+  });
+
+  const arrays = [[element], Object.assign([element], { [Symbol.iterator]: iterator }), Derived.of(element), grows];
+  expect(arrays.map(it => AbortSignal.any(it).reason)).toEqual(["element", "iterator", "iterator", "element"]);
+  expect(() => AbortSignal.any([element, , element] as any)).toThrow("signals[1] is not of type AbortSignal.");
+  expect(() => AbortSignal.any(Object.assign([element], { [Symbol.iterator]: undefined }))).toThrow(
+    "signals cannot be converted to sequence.",
+  );
 });

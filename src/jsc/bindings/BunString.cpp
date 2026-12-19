@@ -91,7 +91,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUT
         }
         // WTF::String(span) crashes if the allocation fails, and the caller controls the length.
         std::span<Latin1Character> characters;
-        auto impl = WTF::StringImpl::tryCreateUninitialized(length, characters);
+        auto impl = Bun::tryCreateUninitializedStringForBytes(length, characters);
         if (!impl) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return {};
@@ -330,6 +330,31 @@ BunString toStringView(StringView view)
     };
 }
 
+template<typename CharacterType>
+static RefPtr<WTF::StringImpl> tryCreateUninitializedExternal(size_t length, std::span<CharacterType>& characters)
+{
+    if (!WTF::StringImpl::isValidLength<CharacterType>(length)) [[unlikely]]
+        return nullptr;
+    // StringImplMalloc: the characters lie among bytes.
+    auto* data = static_cast<CharacterType*>(WTF::StringImplMalloc::tryMalloc(length * sizeof(CharacterType)));
+    if (!data) [[unlikely]]
+        return nullptr;
+    characters = { data, length };
+    return WTF::ExternalStringImpl::create(std::span<const CharacterType> { characters }, nullptr, [](void*, void* buffer, unsigned) {
+        WTF::StringImplMalloc::free(buffer);
+    });
+}
+
+RefPtr<WTF::StringImpl> tryCreateUninitializedExternalString(size_t length, std::span<Latin1Character>& characters)
+{
+    return tryCreateUninitializedExternal(length, characters);
+}
+
+RefPtr<WTF::StringImpl> tryCreateUninitializedExternalString(size_t length, std::span<char16_t>& characters)
+{
+    return tryCreateUninitializedExternal(length, characters);
+}
+
 // An isolated copy still gets handed to (possibly several) receiving threads —
 // BroadcastChannel fans a single message out to N contexts, each
 // of which deserializes the same stored string — so the copy needs the same
@@ -408,7 +433,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__fromUTF16Unitialized(siz
 {
     ASSERT(length > 0);
     std::span<char16_t> ptr;
-    auto impl = WTF::StringImpl::tryCreateUninitialized(length, ptr);
+    auto impl = Bun::tryCreateUninitializedStringForBytes(length, ptr);
     if (!impl) [[unlikely]] {
         return uninitializedStringFailure<char16_t>(length);
     }
@@ -419,7 +444,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__fromLatin1Unitialized(si
 {
     ASSERT(length > 0);
     std::span<Latin1Character> ptr;
-    auto impl = WTF::StringImpl::tryCreateUninitialized(length, ptr);
+    auto impl = Bun::tryCreateUninitializedStringForBytes(length, ptr);
     if (!impl) [[unlikely]] {
         return uninitializedStringFailure<Latin1Character>(length);
     }
@@ -432,7 +457,7 @@ extern "C" BunString BunString__fromUTF8(const char* bytes, size_t length)
     if (simdutf::validate_utf8(bytes, length)) {
         size_t u16Length = simdutf::utf16_length_from_utf8(bytes, length);
         std::span<char16_t> ptr;
-        auto impl = WTF::StringImpl::tryCreateUninitialized(u16Length, ptr);
+        auto impl = Bun::tryCreateUninitializedStringForBytes(u16Length, ptr);
         if (!impl) [[unlikely]] {
             return uninitializedStringFailure<char16_t>(u16Length);
         }
@@ -452,7 +477,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__fromLatin1(const char* b
 {
     ASSERT(length > 0);
     std::span<Latin1Character> ptr;
-    auto impl = WTF::StringImpl::tryCreateUninitialized(length, ptr);
+    auto impl = Bun::tryCreateUninitializedStringForBytes(length, ptr);
     if (!impl) [[unlikely]] {
         return uninitializedStringFailure<Latin1Character>(length);
     }
@@ -467,7 +492,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__fromUTF16ToLatin1(const 
     ASSERT_WITH_MESSAGE(simdutf::validate_utf16le(bytes, length), "This function only accepts ascii UTF16 strings");
     size_t outLength = simdutf::latin1_length_from_utf16(length);
     std::span<Latin1Character> ptr;
-    auto impl = WTF::StringImpl::tryCreateUninitialized(outLength, ptr);
+    auto impl = Bun::tryCreateUninitializedStringForBytes(outLength, ptr);
     if (!impl) [[unlikely]] {
         return uninitializedStringFailure<Latin1Character>(outLength);
     }
@@ -481,7 +506,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__fromUTF16(const char16_t
 {
     ASSERT(length > 0);
     std::span<char16_t> ptr;
-    auto impl = WTF::StringImpl::tryCreateUninitialized(length, ptr);
+    auto impl = Bun::tryCreateUninitializedStringForBytes(length, ptr);
     if (!impl) [[unlikely]] {
         return uninitializedStringFailure<char16_t>(length);
     }

@@ -570,6 +570,9 @@ fn merge_tsconfig_jsx_into(tsconfig: &TSConfigJSON, out: &mut crate::options_imp
 impl<'a> Transpiler<'a> {
     /// Configures JSX, decorators and class fields from the top-level directory's `tsconfig.json`.
     pub fn configure_from_tsconfig(&mut self) {
+        if !bun_core::env_var::is_trusted() {
+            return;
+        }
         // Most of the time, this will already be cached
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
@@ -656,7 +659,9 @@ impl<'a> Transpiler<'a> {
                 }
 
                 // `new Bun.Transpiler()` in an executable gets here, in any directory of the user.
-                let loads_default_files = !skip_default_env && self.options.env.files.is_empty();
+                let loads_default_files = !skip_default_env
+                    && (self.options.env.files.is_empty()
+                        || self.options.env.files_extend_defaults);
                 let dir_is_needed = loads_default_files || self.resolver.opts.load_tsconfig_json;
 
                 // Load the project root for .env file discovery. If the cwd
@@ -671,7 +676,9 @@ impl<'a> Transpiler<'a> {
                     };
 
                     self.note_stated_jsx(dir_info);
-                    if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
+                    if bun_core::env_var::is_trusted()
+                        && let Some(tsconfig) = self.resolver.tsconfig_json(dir_info)
+                    {
                         self.options.jsx = tsconfig.merge_jsx_under(
                             &self.resolver.stated_jsx,
                             core::mem::take(&mut self.options.jsx),
@@ -706,7 +713,7 @@ impl<'a> Transpiler<'a> {
                 } else {
                     dot_env::DotEnvFileSuffix::Development
                 };
-                env.load(&dir, &env_files, suffix, skip_default_env)?;
+                env.load(&dir, &env_files, suffix, !loads_default_files)?;
             }
             DotEnvBehavior::disable => {
                 env.load_process();
@@ -1241,7 +1248,7 @@ impl<'a> Transpiler<'a> {
         if source.contents.is_empty()
             || (source.contents.len() < 33 && strings::trim(&source.contents, b"\n\r ").is_empty())
         {
-            if !loader.handles_empty_file() {
+            if !loader.handles_empty_file() && !this_parse.set_breakpoint_on_first_line {
                 return Some(ParseResult::empty_with(arena, source.clone(), loader));
             }
         }
@@ -1254,7 +1261,7 @@ impl<'a> Transpiler<'a> {
                 if !DATA_ONLY =>
             {
                 // wasm magic number
-                if source.is_web_assembly() {
+                if source.is_web_assembly() && !bun_core::node_module_flags::pretends_to_be_node() {
                     return Some(ParseResult::empty_with(
                         arena,
                         source.clone(),
@@ -2592,6 +2599,7 @@ impl<'a> Transpiler<'a> {
                             &mut result,
                             &origin,
                             import_path_format,
+                            false,
                         )?;
                     } else {
                         crate::Linker::link::<false, true>(
@@ -2601,6 +2609,7 @@ impl<'a> Transpiler<'a> {
                             &mut result,
                             &origin,
                             import_path_format,
+                            false,
                         )?;
                     }
                 }

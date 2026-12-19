@@ -1503,6 +1503,8 @@ fn is_written_accessor_descriptor(hir: &hir::File<'_>, descriptor: ExprId) -> bo
                     return false;
                 }
             }
+            known::__proto__
+                if property.kind == PropKind::Init && matches!(value, ExprKind::Null) => {}
             _ => return false,
         }
     }

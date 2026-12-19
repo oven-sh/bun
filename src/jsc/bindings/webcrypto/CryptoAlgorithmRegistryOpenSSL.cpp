@@ -53,6 +53,7 @@
 #include "CryptoAlgorithmSHA512.h"
 #include "CryptoAlgorithmSHA3.h"
 #include "CryptoAlgorithmX25519.h"
+#include "CryptoAlgorithmXOF.h"
 
 namespace WebCore {
 
@@ -89,6 +90,10 @@ NEVER_INLINE void CryptoAlgorithmRegistry::platformRegisterAlgorithms()
     registerAlgorithm<CryptoAlgorithmMLDSA87>();
     registerAlgorithm<CryptoAlgorithmMLKEM768>();
     registerAlgorithm<CryptoAlgorithmMLKEM1024>();
+    registerAlgorithm("TurboSHAKE128"_s, CryptoAlgorithmIdentifier::TurboSHAKE128, CryptoAlgorithmXOF::create<CryptoAlgorithmIdentifier::TurboSHAKE128>);
+    registerAlgorithm("TurboSHAKE256"_s, CryptoAlgorithmIdentifier::TurboSHAKE256, CryptoAlgorithmXOF::create<CryptoAlgorithmIdentifier::TurboSHAKE256>);
+    registerAlgorithm("KT128"_s, CryptoAlgorithmIdentifier::KT128, CryptoAlgorithmXOF::create<CryptoAlgorithmIdentifier::KT128>);
+    registerAlgorithm("KT256"_s, CryptoAlgorithmIdentifier::KT256, CryptoAlgorithmXOF::create<CryptoAlgorithmIdentifier::KT256>);
 }
 
 } // namespace WebCore

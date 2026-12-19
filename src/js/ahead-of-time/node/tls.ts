@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 103cc991e9c94212307b8270a155bda7b2f7a0a2b7c4332ec875be97e3affc87.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -21,34 +21,57 @@ const firstFlightBeforeFin: (socket: $Node.SocketHandle | null) => void = $bindg
   "socket_body.bind.ts",
   "firstFlightBeforeFin",
 );
-const { throwNotImplemented, kInternalAssertionSuffix } = require("internal/shared");
+const { throwNotImplemented, kEmptyObject, kInternalAssertionSuffix, readOption } = require("internal/shared");
 const { idnaToASCII } = require("internal/url");
 const {
   throwOnInvalidTLSArray,
   nativeCiphersAndVersions,
   normalizePemKeyOption,
+  packCertificateCompression,
   processPfxOptions,
   readPskOptions,
+  askPskCallback,
+  isValidPskIdentityHint,
   readSecureContextOptions,
   stripTls13CipherNames,
   validateSecureContextOptions,
   SSL_OP_CIPHER_SERVER_PREFERENCE,
   hasStreamMethods,
+  applyAssignedVerifyMode,
+  getAssignedVerifyMode,
+  getSessionForReuse,
+  wrapSessionState,
 } = require("internal/tls");
 const {
   validateString,
   validateNumber,
   validateUint32,
   validateInt32,
+  validateBoolean,
   validateBuffer,
   validateFunction,
 } = require("internal/validators");
 
 const { Server: NetServer, Socket: NetSocket } = net;
 const netSymbols = require("internal/net/symbols");
+netSymbols.tlsHelpers = {
+  applyAssignedVerifyMode,
+  askPskCallback,
+  getSessionForReuse,
+  hasStreamMethods,
+  isValidPskIdentityHint,
+  requestClientCertificate: require("internal/tls").requestClientCertificate,
+  tlsHandshakeError: require("internal/tls").tlsHandshakeError,
+  wrapSessionState,
+  callbacks: () => require("internal/tls_callbacks"),
+  acceptedTransport: () => require("internal/net/accepted_transport"),
+};
 const kAcceptedTLS: typeof netSymbols.kAcceptedTLS = netSymbols.kAcceptedTLS;
+const kOwnListener: typeof netSymbols.kOwnListener = netSymbols.kOwnListener;
+const kResumeHandshake: typeof netSymbols.kResumeHandshake = netSymbols.kResumeHandshake;
 const kArmHandshakeTimeout: typeof netSymbols.kArmHandshakeTimeout = netSymbols.kArmHandshakeTimeout;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
+const kEnableTrace: typeof netSymbols.kEnableTrace = netSymbols.kEnableTrace;
 const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const kSecureConnectDone: typeof netSymbols.kSecureConnectDone = netSymbols.kSecureConnectDone;
 const kSNIContexts: typeof netSymbols.kSNIContexts = netSymbols.kSNIContexts;
@@ -61,6 +84,7 @@ type SecureConnectionListener = (socket: $Node.TLSSocket) => void;
 interface SSLShim {
   verifyError(): Error | null;
   readonly fd: number | undefined;
+  readonly _secureContext: $Node.SecureContext | undefined;
 }
 // The options of `createSecureContext()`, `new TLSSocket()`, `createServer()` and `connect()`: whatever the program wrote.
 type TLSOptions = Record<string, any>;
@@ -71,13 +95,13 @@ declare global {
     interface SecureContext {
       context: NativeSecureContext;
       servername: string | undefined;
+      singleUse?: true;
     }
 
     // The rest of it is in node/net.ts.
     interface TLSSocket {
       ALPNProtocols: Uint8Array | undefined;
       ciphers: string | undefined;
-      _newSessionPending: undefined;
       ssl: SSLShim | null;
       [ksecureContext]: SecureContext | undefined;
       [kcheckServerIdentity]: ((hostname: string, cert: PeerCertificate) => Error | undefined) | undefined;
@@ -88,7 +112,7 @@ declare global {
       _tlsError(err: Error): Error | null;
       _destroySSL(): void;
       _start(): void;
-      getSession(): Uint8Array | undefined;
+      getSession(): Uint8Array | null | undefined;
       getEphemeralKeyInfo(): { type?: string; name?: string; size?: number } | null | undefined;
       getCipher(): { name: string; standardName: string; version: string } | undefined;
       getSharedSigalgs(): string[] | null | undefined;
@@ -128,6 +152,7 @@ declare global {
       sessionTimeout: number | undefined;
       ticketKeys: Uint8Array | undefined;
       sigalgs: string | null | undefined;
+      certificateCompression: string[] | null | undefined;
       ecdhCurve: string | undefined;
       passphrase: string | undefined;
       secureOptions: number | undefined;
@@ -137,6 +162,8 @@ declare global {
       minVersion?: string;
       maxVersion?: string;
       ALPNProtocols: Uint8Array | undefined;
+      requestCert: unknown;
+      rejectUnauthorized: unknown;
       _requestCert: boolean | undefined;
       _rejectUnauthorized: boolean;
       _handshakeTimeout: number;
@@ -180,11 +207,13 @@ const parseCACertificates: (certs: CACertInput[]) => string[] = $newCppFunction(
   1,
 );
 
-const getTLSDefaultCiphers: () => string = $bindgen("rare_data.bind.ts", "getTLSDefaultCiphers");
+const getTLSDefaultCiphers: () => string | null = $bindgen("rare_data.bind.ts", "getTLSDefaultCiphers");
 const setTLSDefaultCiphers: (ciphers: string) => void = $bindgen("rare_data.bind.ts", "setTLSDefaultCiphers");
 const getTLSDefaultCA = $bindgen("node_tls_binding.bind.ts", "getDefaultCA");
 const setTLSDefaultCA = $bindgen("node_tls_binding.bind.ts", "setDefaultCA");
 const getDefaultCACertificateTypes = $bindgen("node_tls_binding.bind.ts", "getDefaultCACertificateTypes");
+const getCertificateCompressionAlgorithms = $bindgen("node_tls_binding.bind.ts", "getCertificateCompressionAlgorithms");
+const startLoadingCertificatesOffThread = $bindgen("node_tls_binding.bind.ts", "startLoadingCertificatesOffThread");
 const selectServerName: (
   contexts: Map<string, $Node.SecureContext>,
   servername: string,
@@ -587,7 +616,8 @@ function newNativeSecureContext(options: TLSOptions, cached = false) {
   const pfxExtraCAs = options._pfxExtraCACerts;
   const ticketKeys = options.ticketKeys;
   const sessionIdContext = options.sessionIdContext;
-  if (pfxExtraCAs || ticketKeys != null || sessionIdContext != null) cached = false;
+  const certificateCompression = packCertificateCompression(options.certificateCompression);
+  if (pfxExtraCAs || ticketKeys != null || sessionIdContext != null || certificateCompression) cached = false;
   // Node counts a falsy key, cert or ca as absent (test-tls-options-boolean-check.js). The native parser only takes null.
   options.key = normalizePemKeyOption(options.key, options.passphrase) || null;
   options.cert ||= null;
@@ -605,12 +635,23 @@ function newNativeSecureContext(options: TLSOptions, cached = false) {
   }
   if (sessionIdContext != null) ctx.setSessionIdContext(sessionIdContext);
   if (ticketKeys != null) ctx.setTicketKeys(ticketKeys);
+  if (certificateCompression) {
+    if (options.maxVersion && options.maxVersion < 0x0304) {
+      const err = new TypeError("certificateCompression requires a TLS protocol range that includes TLSv1.3");
+      (err as Error & { code: string }).code = "ERR_INVALID_ARG_VALUE";
+      throw err;
+    }
+    if (!ctx.setCertificateCompression(certificateCompression)) {
+      throw $ERR_CRYPTO_OPERATION_FAILED("Failed to set certificate compression preference");
+    }
+  }
   return ctx;
 }
 
 var InternalSecureContext = class SecureContext {
   context: $Node.NativeSecureContext;
   servername: string | undefined;
+  declare singleUse?: true;
 
   constructor(options: TLSOptions, cached = false) {
     // The native handle (SSL_CTX wrapper) is what's memoised — not this JS
@@ -618,6 +659,7 @@ var InternalSecureContext = class SecureContext {
     // options while the expensive SSL_CTX is shared.
     this.servername = options.servername;
     this.context = newNativeSecureContext(options, cached);
+    if (options.singleUse) this.singleUse = true;
   }
 };
 
@@ -636,7 +678,7 @@ function validateContextOptions(options, matchCiphers) {
 
 // For options as a caller gave them. tls.Server reads and checks its own before it stages them.
 function newSecureContext(options, cached, matchCiphers = false) {
-  options = readSecureContextOptions(options || {});
+  options = readSecureContextOptions(options || kEmptyObject);
   validateContextOptions(options, matchCiphers);
   return new InternalSecureContext(options, cached);
 }
@@ -744,6 +786,14 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
     }
   }
 
+  const enableTrace = readOption(options, "enableTrace");
+  if (enableTrace != null) validateBoolean(enableTrace, "options.enableTrace");
+  else if (traceTls && !tlsTracingWarned) {
+    tlsTracingWarned = true;
+    process.emitWarning("Enabling --trace-tls can expose sensitive data in the resulting log.");
+  }
+  this[kEnableTrace] = enableTrace ?? traceTls;
+  this._tlsOptions = options;
   this._rejectUnauthorized = !!options.rejectUnauthorized;
 
   // Never forward readable / writable / typeOfService: node's TLSSocket builds its own net.Socket options. https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L590-L600
@@ -766,6 +816,7 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
   // behave like Node. Accepted sockets set this again in onconnection.
   const isServer = !!options.isServer;
   this.isServer = isServer;
+  this.server = options.server;
   this._requestCert = !!options.requestCert || !isServer;
 
   // They mean nothing to a client, so Node doesn't look at a client's.
@@ -824,6 +875,7 @@ $toClass(TLSSocket, "TLSSocket", NetSocket);
 
 const kSSLShim = Symbol("kSSLShim");
 Object.defineProperty(TLSSocket.prototype, "ssl", {
+  __proto__: null,
   configurable: true,
   enumerable: false,
   get(this: $Node.TLSSocket) {
@@ -838,12 +890,21 @@ Object.defineProperty(TLSSocket.prototype, "ssl", {
         get fd() {
           return sock._handle?.fd;
         },
+        get _secureContext() {
+          return sock[ksecureContext];
+        },
       };
     }
     return shim;
   },
   set(value) {
-    Object.defineProperty(this, "ssl", { value, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(this, "ssl", {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
   },
 });
 
@@ -873,7 +934,13 @@ TLSSocket.prototype._destroySSL = function _destroySSL(this: $Node.TLSSocket) {
   // separately here.
   this.secureConnecting = false;
   this._secureEstablished = false;
+  closeSingleUseContext.$call(this);
 };
+
+function closeSingleUseContext(this: $Node.TLSSocket) {
+  const secureContext = this[ksecureContext];
+  if (secureContext?.singleUse) secureContext.context = null!;
+}
 
 TLSSocket.prototype._start = function _start(this: $Node.TLSSocket) {
   // Node sends the ClientHello of a constructor wrap here (the mysql driver calls it). Ours went out in the constructor.
@@ -889,7 +956,10 @@ TLSSocket.prototype._final = function _final(this: $Node.TLSSocket, callback: $N
 };
 
 TLSSocket.prototype.getSession = function getSession(this: $Node.TLSSocket) {
-  return this._handle?.getSession?.();
+  const handle = this._handle;
+  if (!handle) return null;
+  const session = handle.getSession?.();
+  return this.isServer ? session : wrapSessionState(session, this._tlsOptions);
 };
 
 TLSSocket.prototype.getEphemeralKeyInfo = function getEphemeralKeyInfo(this: $Node.TLSSocket) {
@@ -1027,7 +1097,9 @@ TLSSocket.prototype.setMaxSendFragment = function setMaxSendFragment(this: $Node
 };
 
 TLSSocket.prototype.enableTrace = function enableTrace(this: $Node.TLSSocket) {
-  // only for debug purposes so we just mock for now
+  this[kEnableTrace] = true;
+  const handle = this._handle;
+  if (handle) require("internal/tls_callbacks").enableTrace(handle);
 };
 
 TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket, name: string) {
@@ -1042,8 +1114,8 @@ TLSSocket.prototype.setServername = function setServername(this: $Node.TLSSocket
 
 TLSSocket.prototype.setSession = function setSession(this: $Node.TLSSocket, session: string | Uint8Array) {
   this[ksession] = session;
-  if (typeof session === "string") session = Buffer.from(session, "latin1");
-  return this._handle?.setSession?.(session);
+  const reusable = getSessionForReuse(session, this._tlsOptions);
+  if (reusable !== undefined) this._handle?.setSession?.(reusable);
 };
 
 TLSSocket.prototype.getPeerCertificate = function getPeerCertificate(this: $Node.TLSSocket, detailed?: boolean) {
@@ -1103,6 +1175,8 @@ TLSSocket.prototype.getX509Certificate = function getX509Certificate(this: $Node
 
 TLSSocket.prototype[buntls] = function (host: string | null | undefined) {
   const ctx = this[ksecureContext];
+  // Node cannot connect a closed TLSSocket again.
+  if (ctx && ctx.context === null) ctx.context = newSecureContext(this._tlsOptions, true).context;
   // RFC 6066 forbids IP literals in SNI. Match Node.js: only default servername to host
   // when host is not an IP. For IP hosts, pass "" so the native layer skips SNI instead of
   // falling back to the connection host.
@@ -1120,6 +1194,7 @@ TLSSocket.prototype[buntls] = function (host: string | null | undefined) {
     // Hand the native SSL_CTX wrapper to upgradeTLS so it can up_ref instead
     // of rebuilding from raw cert/key bytes.
     secureContext: ctx?.context,
+    _secureContext: ctx,
     servername,
     serverName: sniName(servername),
   };
@@ -1143,7 +1218,11 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   } else if (options != null && typeof options !== "object") {
     throw $ERR_INVALID_ARG_TYPE("options", "object", options);
   }
-  if (options != null) takeServerCallbacks(this, options);
+  if (options != null) {
+    takeServerCallbacks(this, options);
+    const enableTrace = readOption(options, "enableTrace");
+    if (enableTrace != null) this[kEnableTrace] = enableTrace;
+  }
   const psk = options != null ? readPskOptions(options, true) : undefined;
 
   // The listener belongs on "secureConnection", not "connection": do not let
@@ -1159,6 +1238,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   this.sessionTimeout = undefined;
   this.ticketKeys = undefined;
   this.sigalgs = undefined;
+  this.certificateCompression = undefined;
   this.ecdhCurve = undefined;
   this.passphrase = undefined;
   this.secureOptions = undefined;
@@ -1171,6 +1251,8 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   const serverOptions = options instanceof InternalSecureContext ? undefined : options;
   this._requestCert = serverOptions?.requestCert === true ? true : undefined;
   this._rejectUnauthorized = serverOptions?.rejectUnauthorized !== false;
+  this.requestCert = this._requestCert === true;
+  this.rejectUnauthorized = this._rejectUnauthorized;
   this.servername = undefined;
   this.ALPNProtocols = undefined;
   // Constructor-only in node, like the two flags above: setSecureContext() never reads it.
@@ -1211,7 +1293,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
     let given = isContext ? {} : options;
     let staged = contextOptions;
     if (given) {
-      given = readSecureContextOptions(given);
+      given = readSecureContextOptions(given, true);
       // A falsy value counts as absent: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1423-L1518
       given.pfx ||= undefined;
       given.key ||= undefined;
@@ -1257,6 +1339,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1482-L1483: omitting it keeps the previous keys
         ticketKeys: given.ticketKeys || this.ticketKeys,
         sigalgs: given.sigalgs,
+        certificateCompression: given.certificateCompression,
         ecdhCurve: given.ecdhCurve,
         passphrase: given.passphrase,
         servername: given.servername,
@@ -1311,29 +1394,36 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   validateNumber(handshakeTimeout, "options.handshakeTimeout");
   this._handshakeTimeout = handshakeTimeout;
 
-  this.on("connection", socket => {
+  this[kOwnListener] = socket => {
     if (!socket) return;
     // Skip only the accept path's own emit. A TLSSocket emitted again gets a TLS session inside it, like in Node.
     if (socket[kAcceptedTLS] === this) {
       socket[kAcceptedTLS] = null;
+      applyAssignedVerifyMode(this, socket);
+      socket[kResumeHandshake]?.();
       return;
     }
+    const assigned = getAssignedVerifyMode(this);
+    const requestCert = assigned?.requestCert ?? this._requestCert;
+    const rejectUnauthorized = assigned?.rejectUnauthorized ?? this._rejectUnauthorized;
     const wrapped = new TLSSocket(socket, {
       secureContext: this._sharedCreds,
       isServer: true,
-      requestCert: this._requestCert,
-      rejectUnauthorized: this._rejectUnauthorized,
+      server: this,
+      enableTrace: this[kEnableTrace],
+      requestCert,
+      rejectUnauthorized,
       SNICallback: this._SNICallback ?? (contexts.size ? SNICallback : undefined),
       ALPNProtocols: this.ALPNProtocols,
       ALPNCallback: this._ALPNCallback,
       pskCallback: psk?.callback,
       pskIdentityHint: psk?.identityHint,
     });
-    wrapped.server = this;
-    wrapped._requestCert = this._requestCert;
-    wrapped._rejectUnauthorized = this._rejectUnauthorized;
+    wrapped._requestCert = requestCert;
+    wrapped._rejectUnauthorized = rejectUnauthorized;
     this[kArmHandshakeTimeout](wrapped);
-  });
+  };
+  this.on("connection", this[kOwnListener]);
 
   // Node registers the createServer callback as a plain "secureConnection"
   // listener, so a manual emit("secureConnection", socket) reaches it.
@@ -1371,22 +1461,18 @@ function createServer(
 }
 let DEFAULT_ECDH_CURVE = "auto";
 // https://github.com/Jarred-Sumner/uSockets/blob/fafc241e8664243fc0c51d69684d5d02b9805134/src/crypto/openssl.cpp#L519-L523
-let DEFAULT_MIN_VERSION = "TLSv1.2",
-  DEFAULT_MAX_VERSION = "TLSv1.3";
+let DEFAULT_MIN_VERSION: string = $bindgen("node_tls_binding.bind.ts", "getDefaultMinVersion")(),
+  DEFAULT_MAX_VERSION: string = $bindgen("node_tls_binding.bind.ts", "getDefaultMaxVersion")();
+let traceTls = false;
+let tlsTracingWarned = false;
 
-// Node seeds the protocol-version defaults from its --tls-min-vX.Y /
-// --tls-max-vX.Y CLI flags; the equivalent flags reach us through
-// process.execArgv. The lowest requested minimum and the highest requested
-// maximum win when several are passed, matching node_options precedence.
 {
-  const execArgv: string[] = process.execArgv;
-  const hasFlag = (flag: string) => execArgv.includes(flag);
-  if (hasFlag("--tls-min-v1.0")) DEFAULT_MIN_VERSION = "TLSv1";
-  else if (hasFlag("--tls-min-v1.1")) DEFAULT_MIN_VERSION = "TLSv1.1";
-  else if (hasFlag("--tls-min-v1.2")) DEFAULT_MIN_VERSION = "TLSv1.2";
-  else if (hasFlag("--tls-min-v1.3")) DEFAULT_MIN_VERSION = "TLSv1.3";
-  if (hasFlag("--tls-max-v1.3")) DEFAULT_MAX_VERSION = "TLSv1.3";
-  else if (hasFlag("--tls-max-v1.2")) DEFAULT_MAX_VERSION = "TLSv1.2";
+  traceTls = require("internal/options").getOptionValue("--trace-tls") === true;
+
+  const types: string[] = getDefaultCACertificateTypes();
+  if (ArrayPrototypeIncludes.$call(types, "bundled")) {
+    startLoadingCertificatesOffThread(ArrayPrototypeIncludes.$call(types, "system"));
+  }
 }
 
 function normalizeConnectArgs(listArgs: unknown[]) {
@@ -1455,6 +1541,7 @@ function connect(...args: unknown[]) {
   if (!ObjectPrototypeHasOwnProperty.$call(options, "ciphers") || connectOptions.ciphers == null) {
     connectOptions.ciphers = getDefaultCiphers();
   }
+  if (!connectOptions.keepAlive) connectOptions.singleUse = true;
   normal[0] = connectOptions;
 
   // win-ca, mac-ca and syswide-cas replace tls.createSecureContext to add CAs. Skip the built-in one so TLSSocket reuses its cached SSL_CTX.
@@ -1468,6 +1555,7 @@ function connect(...args: unknown[]) {
   // to handle: node releases control before the connection is even started.
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1798
   tlssock._releaseControl();
+  tlssock.on("close", closeSingleUseContext);
   // Honor the `timeout` option here: Socket.prototype.connect does not (only
   // the net.createConnection factory does), so tls.connect applies it
   // explicitly, exactly like Node's tls connect.
@@ -1493,7 +1581,14 @@ function onConnectStart(this: $Node.TLSSocket) {
 }
 
 function getCiphers() {
-  const ciphers = ["tls_aes_128_gcm_sha256", "tls_aes_256_gcm_sha384", "tls_chacha20_poly1305_sha256"];
+  // As SSLPointer::getCiphers() of ncrypto: a fixed list, whatever the library implements.
+  const ciphers = [
+    "tls_aes_128_ccm_8_sha256",
+    "tls_aes_128_ccm_sha256",
+    "tls_aes_128_gcm_sha256",
+    "tls_aes_256_gcm_sha384",
+    "tls_chacha20_poly1305_sha256",
+  ];
   for (const name of getValidCiphersSet()) ArrayPrototypePush.$call(ciphers, StringPrototypeToLowerCase.$call(name));
   return ArrayPrototypeSort.$call(ciphers);
 }
@@ -1507,6 +1602,9 @@ function convertProtocols(protocols: string[]) {
       protocols,
       (p, c, i) => {
         const len = Buffer.byteLength(c);
+        if (len === 0) {
+          throw $ERR_INVALID_ARG_VALUE(`protocols[${i}]`, c, "must be a non-empty string");
+        }
         if (len > 255) {
           const err = new RangeError(
             `The byte length of the protocol at index ${i} exceeds the maximum length. It must be <= 255. Received ${len}`,
@@ -1539,19 +1637,32 @@ function convertALPNProtocols(protocols, out) {
     out.ALPNProtocols = convertProtocols(protocols);
   } else if (isArrayBufferView(protocols)) {
     // Copy new buffer not to be modified by user.
-    out.ALPNProtocols = Buffer.from(
+    const buffer = Buffer.from(
       protocols.buffer.slice(protocols.byteOffset, protocols.byteOffset + protocols.byteLength),
     );
+    validateALPNBuffer(buffer);
+    out.ALPNProtocols = buffer;
   }
 }
 
-let bundledRootCertificates: string[] | undefined;
+function validateALPNBuffer(buffer: Buffer) {
+  for (let offset = 0; offset < buffer.length; offset += 1 + buffer[offset]) {
+    if (buffer[offset] === 0) {
+      throw $ERR_INVALID_ARG_VALUE("ALPNProtocols", buffer, "must not contain zero-length protocol");
+    }
+    if (offset + 1 + buffer[offset] > buffer.length) {
+      throw $ERR_INVALID_ARG_VALUE("ALPNProtocols", buffer, "contains truncated protocol");
+    }
+  }
+}
+
+var bundledRootCertificates: string[] | undefined;
 function cacheBundledRootCertificates(): string[] {
   bundledRootCertificates ||= getBundledRootCertificates() as string[];
   return bundledRootCertificates;
 }
 
-let defaultCACertificates: string[] | undefined;
+var defaultCACertificates: string[] | undefined;
 function cacheDefaultCACertificates() {
   if (defaultCACertificates) return defaultCACertificates;
   defaultCACertificates = [];
@@ -1577,13 +1688,13 @@ function cacheDefaultCACertificates() {
   return defaultCACertificates;
 }
 
-let systemCACertificates: string[] | undefined;
+var systemCACertificates: string[] | undefined;
 function cacheSystemCACertificates(): string[] {
   systemCACertificates ||= getSystemCACertificates() as string[];
   return systemCACertificates;
 }
 
-let extraCACertificates: string[] | undefined;
+var extraCACertificates: string[] | undefined;
 function cacheExtraCACertificates(): string[] {
   extraCACertificates ||= getExtraCACertificates() as string[];
   return extraCACertificates;
@@ -1642,8 +1753,9 @@ function getCACertificates(type = "default") {
 }
 
 function getDefaultCiphers() {
-  // TLS_ will always be present until SSL_CTX_set_cipher_list is supported see default_ciphers.h
   const ciphers = getTLSDefaultCiphers();
+  if (ciphers === null) return $processBindingConstants.crypto.defaultCoreCipherList;
+  // TLS_ will always be present until SSL_CTX_set_cipher_list is supported see default_ciphers.h
   return `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256${ciphers ? ":" + ciphers : ""}`;
 }
 
@@ -1658,6 +1770,7 @@ interface TLSModule {
   DEFAULT_ECDH_CURVE: string;
   DEFAULT_MAX_VERSION: string;
   DEFAULT_MIN_VERSION: string;
+  getCertificateCompressionAlgorithms: typeof getCertificateCompressionAlgorithms;
   getCiphers: typeof getCiphers;
   setDefaultCACertificates: typeof setDefaultCACertificates;
   parseCertString: typeof parseCertString;
@@ -1711,6 +1824,7 @@ const tlsExports: TLSModule = {
   set DEFAULT_MIN_VERSION(value) {
     DEFAULT_MIN_VERSION = value;
   },
+  getCertificateCompressionAlgorithms,
   getCiphers,
   setDefaultCACertificates,
   parseCertString,
@@ -1723,6 +1837,6 @@ const tlsExports: TLSModule = {
   },
   getCACertificates,
 };
-Object.defineProperty(tlsExports, "rootCertificates", { configurable: false });
+Object.defineProperty(tlsExports, "rootCertificates", { __proto__: null, configurable: false });
 
 export default tlsExports;

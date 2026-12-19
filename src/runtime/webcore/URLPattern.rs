@@ -44,17 +44,17 @@ use core::ops::Range;
 
 use bun_alloc::AllocError;
 use bun_core::{EncodedSlice, String};
-use bun_jsc::JSArray;
 use bun_jsc::bindgen::{
     Captures, Error, IntoError, JsHeap, JsLocal, JsRegExp, JsStructure, JsWrapper, PropertyKey,
     Result, to_js,
 };
+use bun_jsc::{ErrorCode, JSArray};
 use bun_url::whatwg::Parsed;
 use enum_map::{Enum, EnumMap};
 
 use crate::generated_bindgen::url_pattern::{
-    URLPatternComponentResult, URLPatternInit, URLPatternInput, URLPatternOptions,
-    URLPatternResult, js_URLPattern as js,
+    URLPatternBaseURL, URLPatternComponentResult, URLPatternInit, URLPatternInput,
+    URLPatternOptions, URLPatternResult, js_URLPattern as js,
 };
 use Kind::{Hash, Hostname, Password, Pathname, Port, Protocol, Search, Username};
 use canonicalize::{Encoding, Text, default_port};
@@ -88,10 +88,13 @@ impl<'a> IntoError<'a> for PatternError {
     #[cold]
     fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {
         match self {
-            Self::Type(message) => heap.type_error(format_args!("{message}")),
-            Self::EmptyName(position) => heap.type_error(format_args!(
-                "Name position {position} is less than name start {position}"
-            )),
+            Self::Type(message) => {
+                heap.error_with_code(ErrorCode::INVALID_URL_PATTERN, format_args!("{message}"))
+            }
+            Self::EmptyName(position) => heap.error_with_code(
+                ErrorCode::INVALID_URL_PATTERN,
+                format_args!("Name position {position} is less than name start {position}"),
+            ),
             Self::OutOfMemory => AllocError.into(),
         }
     }
@@ -117,6 +120,14 @@ fn is_ipv6_hostname_pattern(hostname: EncodedSlice<'_>) -> bool {
             || hostname.starts_with_ascii(br"\["))
 }
 
+fn base_url_string(base_url: URLPatternBaseURL) -> Option<String> {
+    match base_url {
+        URLPatternBaseURL::String(url) => Some(url),
+        URLPatternBaseURL::Undefined => None,
+        URLPatternBaseURL::Null => Some(String::static_("null")),
+    }
+}
+
 /// What the constructor, `test` and `exec` take.
 struct Inputs {
     input: Option<URLPatternInput>,
@@ -136,7 +147,7 @@ impl Inputs {
             (Some(URLPatternInput::String(url)), Some(base_url)) => Parsed::from_string(base_url)
                 .and_then(|base_url| Parsed::from_string_with_base(url, Some(&base_url))),
             (_, Some(_)) => {
-                return Err(heap.type_error(format_args!(
+                return Err(heap.error_with_code(ErrorCode::OPERATION_FAILED_TypeError, format_args!(
                     "Base URL string is provided with a URLPatternInit. If URLPatternInit is provided, please use URLPatternInit.baseURL property instead"
                 )));
             }
@@ -198,10 +209,11 @@ impl URLPattern {
         heap: &JsHeap<'a>,
         structure: JsStructure<'a, Self>,
         input: Option<URLPatternInput>,
-        base_url: String,
+        base_url: URLPatternBaseURL,
         options: &URLPatternOptions,
     ) -> Result<'a, JsWrapper<'a, Self>> {
-        let base_url = Some(base_url);
+        let base_url =
+            Some(base_url_string(base_url).unwrap_or_else(|| String::static_("undefined")));
         Self::create(heap, structure, &Inputs { input, base_url }, options)
     }
 
@@ -216,9 +228,12 @@ impl URLPattern {
             (Some(URLPatternInput::String(input)), base_url) => {
                 let components = constructor_string::parse(heap, input.to_encoded_slice())?;
                 if base_url.is_none() && components[Protocol].is_none_or(|text| text.is_empty()) {
-                    return Err(heap.type_error(format_args!(
-                        "Relative constructor string must have additional baseURL argument."
-                    )));
+                    return Err(heap.error_with_code(
+                        ErrorCode::INVALID_URL_PATTERN,
+                        format_args!(
+                            "Relative constructor string must have additional baseURL argument."
+                        ),
+                    ));
                 }
                 Init {
                     components,
@@ -226,9 +241,12 @@ impl URLPattern {
                 }
             }
             (_, Some(_)) => {
-                return Err(heap.type_error(format_args!(
-                    "Constructor with a URLPatternInit should have a null baseURL argument."
-                )));
+                return Err(heap.error_with_code(
+                    ErrorCode::INVALID_URL_PATTERN,
+                    format_args!(
+                        "Constructor with a URLPatternInit should have a null baseURL argument."
+                    ),
+                ));
             }
             (Some(URLPatternInput::Init(init)), None) => Init::from(init),
             (None, None) => Init::default(),
@@ -365,8 +383,9 @@ impl URLPattern {
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         input: Option<URLPatternInput>,
-        base_url: Option<String>,
+        base_url: URLPatternBaseURL,
     ) -> Result<'a, bool> {
+        let base_url = base_url_string(base_url);
         let inputs = Inputs { input, base_url };
         let (mut storage, mut texts) = (None, None);
         inputs.parse_url(heap, &mut storage, &mut texts)?;
@@ -382,8 +401,9 @@ impl URLPattern {
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         input: Option<URLPatternInput>,
-        base_url: Option<String>,
+        base_url: URLPatternBaseURL,
     ) -> Result<'a, Option<URLPatternResult<'a>>> {
+        let base_url = base_url_string(base_url);
         let inputs = Inputs { input, base_url };
         let (mut storage, mut texts) = (None, None);
         inputs.parse_url(heap, &mut storage, &mut texts)?;

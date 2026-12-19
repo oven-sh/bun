@@ -7,6 +7,7 @@ use crate::parser::{
     ARGUMENTS_STR as arguments_str, AwaitOrYield, FnOrArrowDataParse, LexicalDecl,
     ParseStatementOptions, TypeParameterFlag,
 };
+use crate::ts_strip::UnsupportedKind;
 use bun_ast as js_ast;
 use bun_ast::op::Level;
 use bun_ast::{E, Expr, Flags, G, S, Stmt};
@@ -66,7 +67,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Even anonymous functions can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let _ = p.skip_type_script_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
+            let _ = p.erase_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
         }
 
         // Introduce a fake block scope for function declarations inside if statements
@@ -116,7 +117,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
 
-                return Ok(p.s(S::TypeScript {}, loc));
+                return Ok(p.erased_stmt(loc));
             }
         }
 
@@ -235,16 +236,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         while p.lexer.token != T::TCloseParen {
             // Skip over "this" type annotations
             if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TThis {
+                let this_lo = p.lexer.start as u32;
                 p.lexer.next()?;
                 if p.lexer.token == T::TColon {
                     p.lexer.next()?;
                     p.skip_type_script_type(Level::Lowest)?;
                 }
                 if p.lexer.token != T::TComma {
+                    p.ts_strip_blank_from(this_lo);
                     break;
                 }
 
                 p.lexer.next()?;
+                p.ts_strip_blank_from(this_lo);
                 continue;
             }
 
@@ -299,11 +303,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // "function foo(a?) {}"
                 if p.lexer.token == T::TQuestion {
-                    p.lexer.next()?;
+                    p.ts_strip_blank_token()?;
                 }
 
                 // "function foo(a: any) {}"
                 if p.lexer.token == T::TColon {
+                    let colon_lo = p.lexer.start as u32;
                     p.lexer.next()?;
                     if !rest_arg {
                         if p.options.features.emit_decorator_metadata
@@ -322,6 +327,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // rest parameter is always object, leave metadata as m_none
                         p.skip_type_script_type(Level::Lowest)?;
                     }
+                    p.ts_strip_blank_from(colon_lo);
                 }
             }
 
@@ -333,6 +339,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // p.markSyntaxFeature
                 p.lexer.next()?;
                 default_value = Some(p.parse_expr(Level::Comma)?);
+            }
+
+            if is_typescript_ctor_field {
+                p.ts_strip_reject(UnsupportedKind::ParameterProperty, arg.loc.start as u32);
             }
 
             args.push(G::Arg {
@@ -390,6 +400,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "function foo(): any {}"
         if Self::IS_TYPESCRIPT_ENABLED {
             if p.lexer.token == T::TColon {
+                let colon_lo = p.lexer.start as u32;
                 p.lexer.next()?;
 
                 if p.options.features.emit_decorator_metadata
@@ -402,6 +413,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 } else {
                     p.skip_typescript_return_type()?;
                 }
+                p.ts_strip_blank_from(colon_lo);
             } else if p.options.features.emit_decorator_metadata
                 && opts.allow_ts_decorators
                 && (opts.has_argument_decorators || opts.has_decorators)
@@ -474,7 +486,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Even anonymous functions can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let _ = p.skip_type_script_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
+            let _ = p.erase_type_parameters(TypeParameterFlag::ALLOW_CONST_MODIFIER)?;
         }
 
         let func = p.parse_fn(

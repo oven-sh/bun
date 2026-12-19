@@ -128,6 +128,10 @@ impl VirtualMachine {
             return;
         }
         self.exit_handler.exit_code.set(13);
+        // That one knows Node's names for `--eval`, and the sources that module hooks supply.
+        if bun_core::node_module_flags::pretends_to_be_node() || self.has_abandoned_import.get() {
+            return crate::cpp::Bun__warnAboutUnsettledTopLevelAwaits(self.global());
+        }
         if Bun__Node__ProcessNoWarnings.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }

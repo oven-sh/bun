@@ -337,7 +337,7 @@ pub(crate) fn generate_compile_result_for_html_chunk<'a>(
     let source_index = chunk.entry_point.source_index();
 
     // HTML bundles for the dev server must outlive the bundle task (see
-    // `DevServer.RouteBundle.HTML.bundled_html_text`). The output is built in a
+    // `route_bundle::BundledHtml::text`). The output is built in a
     // plain `Vec<u8>` and returned as an owned `Box<[u8]>` inside
     // `CompileResult::Html`, so it lives as long as whoever holds the
     // `CompileResult` — no arena-lifetime distinction needed.

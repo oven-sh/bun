@@ -43,6 +43,8 @@ export const boringssl: Dependency = {
     "patches/boringssl/credentials-inherit-sigalgs.patch",
     "patches/boringssl/record-buffer-allocator.patch",
     "patches/boringssl/psk-cipher-aliases.patch",
+    "patches/boringssl/dtls-hello-verify.patch",
+    "patches/boringssl/clear-empty-error-queue.patch",
   ],
 
   build: cfg => {

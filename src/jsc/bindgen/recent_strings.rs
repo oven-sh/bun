@@ -70,6 +70,26 @@ pub(crate) enum StringRole {
     Value,
 }
 
+/// How many more inline strings a list hands out as copies. From then on it allocates each once, and shares it.
+#[derive(Default)]
+pub(crate) struct CopyAllowance(Cell<u16>);
+
+impl CopyAllowance {
+    pub(crate) fn set(&self, count: usize) {
+        self.0.set(u16::try_from(count).unwrap_or(u16::MAX));
+    }
+
+    /// Before a new JS string is made of `string`.
+    #[inline]
+    pub(crate) fn spend<'s>(&self, string: &'s mut CompactString) -> &'s CompactString {
+        match self.0.get().checked_sub(1) {
+            Some(left) => self.0.set(left),
+            None => string.allocate(),
+        }
+        string
+    }
+}
+
 pub(crate) enum RecentString<'a> {
     Found(JsLocal<'a, JSString>),
     ToCreate(usize, CompactString),
@@ -152,12 +172,22 @@ impl<'a> StringReuse<'_, 'a> {
         created
     }
 
+    #[inline]
+    pub(crate) fn has_value(self, value: &CompactString) -> bool {
+        self.find(value, StringRole::Value).is_ok()
+    }
+
     /// It allocates no cell, so `string` can be in a list that is borrowed.
     #[inline(always)]
-    pub(crate) fn prepare(self, string: &CompactString, role: StringRole) -> RecentString<'a> {
+    pub(crate) fn prepare(
+        self,
+        string: &mut CompactString,
+        role: StringRole,
+        allowance: &CopyAllowance,
+    ) -> RecentString<'a> {
         match self.find(string, role) {
             Ok(found) => RecentString::Found(found),
-            Err(key) => RecentString::ToCreate(key, string.clone()),
+            Err(key) => RecentString::ToCreate(key, allowance.spend(string).clone()),
         }
     }
 

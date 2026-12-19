@@ -660,7 +660,7 @@ describe("parsed names and values", () => {
     ]) {
       const parsed = new URLSearchParams(pairs.map(pair => pair.join("=")).join("&"));
       for (const params of [new URLSearchParams(parsed), parsed]) {
-        expect(read(params)).toEqual(pairs);
+        expect([read(params), read(params)]).toEqual([pairs, pairs]);
         expect(pairs.filter(pair => !params.has(...pair))).toEqual([]);
       }
     }

@@ -42,20 +42,16 @@ impl InlineString {
     }
 
     /// The one with the same code units, whatever the width of `text`.
-    #[inline]
+    #[inline(always)]
     pub fn equal_to(text: EncodedSlice<'_>) -> Option<Self> {
-        #[cold]
-        fn narrow(utf16: &[u16]) -> Option<InlineString> {
-            let mut latin1 = [0; InlineString::CAPACITY];
-            let latin1 = latin1.get_mut(..utf16.len())?;
-            for (to, &unit) in latin1.iter_mut().zip(utf16) {
-                *to = u8::try_from(unit).ok()?;
-            }
-            InlineString::from_latin1(latin1)
-        }
         match text.code_units() {
+            _ if text.len > Self::CAPACITY => None,
             CodeUnits::U8(latin1) => Self::from_latin1(latin1),
-            CodeUnits::U16(utf16) => narrow(utf16),
+            CodeUnits::U16(utf16) => {
+                let push =
+                    |all: usize, &unit| Some(all << 8 | usize::from(u8::try_from(unit).ok()?));
+                Some(Self::pack(utf16.iter().try_rfold(0, push)?, utf16.len()))
+            }
         }
     }
 

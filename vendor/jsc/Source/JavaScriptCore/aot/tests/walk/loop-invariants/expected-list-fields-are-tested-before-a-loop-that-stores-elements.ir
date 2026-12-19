@@ -1,0 +1,99 @@
+# function Digits(n) { this.words = null; this.length = 0; if (n > 0) this.fill(n); }
+# Digits.prototype.fill = function fill(n) { this.words = new Array(n); this.length = n; };
+# Digits.prototype.read = function read(text) { this.words = JSON.parse(text); };
+# Digits.prototype.copy = function copy(to) { for (let i = 0; i < this.length; i++) to.words[i] = this.words[i]; };
+# globalThis.Digits = Digits;
+# The stores of `fill` and of the constructor say that `words` holds a list, or null; `read` stores what nobody has seen, so nothing is proven of it. The loop of `copy` stores elements, so its
+# turns cannot be begun again in another copy: both lists are read and asked for in front of it, and it has a copy that reads and stores by the kind of storage.
+# TypedSlots is left out, since a slot that is held to its type proves it.
+# f4 = copy
+# RUN: walk f4 mechanisms=all-TypedSlots
+# CHECK-LABEL: code f4:Body
+# CHECK: GetSlot {{*}}key="words"
+# CHECK: TypeTest {{*}}testedType=Array
+# CHECK: HasArrayStorage
+# CHECK: isInLoop=true isLoopHead=true
+# CHECK: GetArrayElement {{*}}arrayStorage=
+# CHECK: PutDoubleIndex
+
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+layout L0 kind=Instance name="Digits" module=m0 constructor=f1 fields=[{key="words" declared={type=undefined|null|Array flags=[IsFromCompiler, IsExpected]} flags=[IsRequired]}, {key="length" declared={type=anything} flags=[IsRequired]}] flags=[IsConstructorFunction] place=0 ownFieldCount=2
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1 @0
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]} @0
+    v2 = PropGet v1 key="prototype" @84
+    v3 = NewClosure function=f2 @108
+    PropSet v2, v3 key="fill" @91
+    v5 = PropGet v1 key="prototype" @174
+    v6 = NewClosure function=f3 @198
+    PropSet v5, v6 key="read" @181
+    v8 = PropGet v1 key="prototype" @254
+    v9 = NewClosure function=f4 @278
+    PropSet v8, v9 key="copy" @261
+    v11 = Builtin builtin=GlobalThis @368
+    v12 = PropGet v11 key="globalThis" [isFreeName] @368
+    v13 = Convert v12 declared={type=builtin(GlobalThis) flags=[IsExpected]} @368
+    PropSet v13, v1 key="Digits" @368
+    v15 = Undefined @368
+    Return v15 @368
+}
+function f1 name="Digits" module=m0 flags=[HasThis, HasExplicitName] length=1 thisType={type=L0 flags=[IsExpected]} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: L0, v1: anything):
+    v2 = Null @34
+    PropSet v0, v2 key="words" @21
+    v4 = Integer @54
+    PropSet v0, v4 key="length" @40
+    v6 = Integer @65
+    v7 = Greater v1, v6 @61
+    Branch v7 -> taken b1(), notTaken b2() @61
+  b1():
+    v8 = PropGet v0 key="fill" @68
+    v9 = Call v8, v0, v1 calleeKey="fill" calleeName="this.fill" @73
+    Jump -> next b2() @68
+  b2():
+    v10 = Undefined @68
+    Return v10 @68
+}
+function f2 name="fill" module=m0 position=108 flags=[HasThis, HasExplicitName] length=1 thisType={type=L0 flags=[IsExpected]} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L0, v1: anything):
+    v2 = Builtin builtin=Array @144
+    v3 = Construct v2, -, v1 calleeName="Array" @144
+    PropSet v0, v3 key="words" @127
+    PropSet v0, v1 key="length" @154
+    v6 = Undefined @154
+    Return v6 @154
+}
+function f3 name="read" module=m0 position=198 flags=[HasThis, HasExplicitName] length=1 thisType={type=L0 flags=[IsExpected]} parameters=[{type=undefined|null|string flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L0, v1: undefined|null|string):
+    v2 = Builtin builtin=JSON @233
+    v3 = PropGet v2 key="parse" @233
+    v4 = Convert v3 declared={type=builtin(JSONParse) flags=[IsExpected]} @233
+    v5 = Call v4, v2, v1 calleeKey="parse" calleeName="JSON.parse" @238
+    PropSet v0, v5 key="words" @220
+    v7 = Undefined @220
+    Return v7 @220
+}
+function f4 name="copy" module=m0 position=278 flags=[HasThis, HasExplicitName] length=1 thisType={type=L0 flags=[IsExpected]} parameters=[{type=undefined|null|L0 flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L0, v1: undefined|null|L0):
+    v2 = Integer @311
+    v3 = Convert v2 declared={type=i32 flags=[IsExpected]} @311
+    Jump -> next b1(v3) @307
+  b1(v4):
+    LoopHint @307
+    v6 = PropGet v0 key="length" @318
+    v7 = Less v4, v6 @314
+    Branch v7 -> taken b2(), notTaken b3() @314
+  b2():
+    v8 = PropGet v1 key="words" @336
+    v9 = PropGet v0 key="words" @350
+    v10 = ElemGet v9, v4 @355
+    ElemSet v8, v4, v10 @339
+    v12 = Increment v4 @331
+    v13 = Convert v12 declared={type=i32 flags=[IsExpected]} @331
+    Jump -> next b1(v13) @331
+  b3():
+    v14 = Undefined @331
+    Return v14 @331
+}

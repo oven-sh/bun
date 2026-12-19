@@ -1,0 +1,46 @@
+# With wide references the hidden words are as wide as a slot: the word of the Extension keeps its place in front of the slots, and that of the extra properties lies behind the last one.
+# OPTIONS: references=wide
+# RUN: plan layouts mechanisms=all
+# CHECK: layout L0 CompiledObject size=48 extension=24
+# CHECK: slot 0 "a" {{*}}Inline offset=24
+# CHECK-NEXT: slot 1 "b" appended JSValue OutOfLine offset=8 record=1
+# CHECK-NEXT: slot 2 "c" appended JSValue OutOfLine offset=16 record=2
+# CHECK-NEXT: extension Cell Inline offset=16
+# CHECK-NEXT: extra-properties Cell Inline offset=32
+
+layout L0 module=m0 fields=[{key="a" declared={type=anything} flags=[IsRequired]}]
+layout L1 module=m0 fields=[{key="a" declared={type=anything} flags=[IsRequired]}]
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Integer integer=1
+    v1 = NewObject -, v0 layout=L0 fields=[0]
+    v2 = FinishObject v1
+    v3 = Builtin builtin=GlobalThis
+    v4 = PropGet v3 key="isStored" [isFreeName]
+    v5 = StrictEq v4, v0
+    Branch v5 -> taken b1(), notTaken b2()
+  b1():
+    v6 = String string="s"
+    PropSet v2, v6 key="b"
+    v8 = Integer integer=2
+    PropSet v2, v8 key="c"
+    v10 = Null
+    PropSet v2, v10 key="b"
+    Jump -> next b2()
+  b2():
+    v12 = NewObject -, v0 layout=L1 fields=[0]
+    v13 = FinishObject v12
+    v14 = PropGet v2 key="b"
+    v15 = PropGet v13 key="b"
+    v16 = NewClosure function=f1
+    v17 = Call v16, -, v14, v15 calleeName="use"
+    v18 = Undefined
+    Return v18
+}
+function f1 name="use" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Undefined
+    Return v2
+}

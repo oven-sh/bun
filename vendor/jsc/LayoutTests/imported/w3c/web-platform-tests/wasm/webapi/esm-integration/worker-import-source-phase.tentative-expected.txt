@@ -1,0 +1,3 @@
+
+PASS Testing import of WebAssembly source phase from JavaScript worker
+

@@ -1,0 +1,51 @@
+# library.js: export function add(a, b) { return a + b }  export const base = later()
+# main.js: import * as ns from "./library.js"; const held = same(ns); held.add(1, held.base)
+# What `same` hands back is the namespace of one file, so each name on it stands for a variable of that file. The read is the read of the variable, and a name that may be read before its file has run is checked as in the file itself.
+# RUN: walk f0 mechanisms=all
+# CHECK-LABEL: code f0:Body
+# CHECK: = GetModuleVariable {{*}}variable=g1
+# CHECK: = CheckInitialized
+# CHECK-NOT: = PropGet {{*}}key="add"
+# CHECK-NOT: = PropGet {{*}}key="base"
+# RUN(RUNS): run-in-shell mechanisms=all
+# RUNS: 42
+# RUNS-NEXT: exited with 0
+# RUN(CLOSED): run-in-shell mechanisms=none
+# CLOSED: 42
+# CLOSED-NEXT: exited with 0
+
+module m0 path="/library.js" displayPath="library.js" flags=[IsImportedAsNamespace] body=f1 exports=[{name="add" variable=g0}, {name="base" variable=g1}] namespaceLayout=L(m0)
+module m1 path="/main.js" displayPath="main.js" body=f0 requests=[{target=m0 completes=true}]
+entry module=m1
+variable g0 name="add" module=m0 declared={type=function} initialization=Function function=f2 flags=[IsImmutable]
+variable g1 name="base" module=m0 declared={type=anything} flags=[IsImmutable]
+function f0 name="main" module=m1 kind=Module results=[{type=anything}] {
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = NewClosure function=f3
+    v3 = ModuleNamespace module=m0
+    v4 = Call v2, -, v3 calleeName="same"
+    v5 = PropGet v4 key="add"
+    v6 = Integer integer=1
+    v7 = PropGet v4 key="base"
+    v8 = Call v5, v4, v6, v7 calleeKey="add" calleeName="held.add"
+    v9 = Call v1, -, v8 calleeName="print"
+    Return
+}
+function f1 name="library" module=m0 kind=Module results=[{type=anything}] {
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="Number" [isFreeName]
+    v2 = String string="41"
+    v3 = Call v1, -, v2 calleeName="Number"
+    PutModuleVariable v3 variable=g1
+    Return
+}
+function f2 name="add" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Add v0, v1
+    Return v2
+}
+function f3 name="same" module=m1 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Return v0
+}

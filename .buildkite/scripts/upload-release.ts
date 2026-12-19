@@ -123,16 +123,8 @@ async function githubPages<Page, Item>(path: string, getItems: (page: Page) => I
   }
 }
 
-/**
- * Exports an installation access token of the bun-release-upload app as GH_TOKEN, where gh expects it.
- * @link https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app
- */
-async function signInToGithub(): Promise<void> {
-  await installCommand("gh");
-  const clientId = "Iv23li0GlmKSYj59x7e3";
-  const installationId = "177437987";
-  const privateKey = Buffer.from(readSecret("GITHUB_APP_BUN_RELEASE_UPLOAD_PRIVATE_KEY_BASE64"), "base64");
-
+/** @link https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app */
+export function signAppJwt(clientId: string, privateKey: Buffer): string {
   const now = Math.floor(Date.now() / 1000);
   const unsigned = [
     { typ: "JWT", alg: "RS256" },
@@ -140,7 +132,16 @@ async function signInToGithub(): Promise<void> {
   ]
     .map(part => Buffer.from(JSON.stringify(part)).toString("base64url"))
     .join(".");
-  const jwt = `${unsigned}.${createSign("RSA-SHA256").update(unsigned).sign(privateKey, "base64url")}`;
+  return `${unsigned}.${createSign("RSA-SHA256").update(unsigned).sign(privateKey, "base64url")}`;
+}
+
+/** Exports an installation access token of the bun-release-upload app as GH_TOKEN, where gh expects it. */
+async function signInToGithub(): Promise<void> {
+  await installCommand("gh");
+  const clientId = "Iv23li0GlmKSYj59x7e3";
+  const installationId = "177437987";
+  const privateKey = Buffer.from(readSecret("GITHUB_APP_BUN_RELEASE_UPLOAD_PRIVATE_KEY_BASE64"), "base64");
+  const jwt = signAppJwt(clientId, privateKey);
 
   const path = `app/installations/${installationId}/access_tokens`;
   const { token } = await github<{ token: string }>("POST", path, undefined, jwt);

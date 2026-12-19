@@ -1,0 +1,27 @@
+# A range is inside a range that covers it. Integers, whole numbers that are no tracked integer and fractions are three disjoint kinds of number.
+# RUN: subset int[0,9] int[0,99] int[5,20] int[10,20] i32 int number double int[-4611686018427387903,4611686018427387903] 7 whole fractional
+# CHECK: t0 <= t1: yes overlaps: yes
+# CHECK: t0 <= t2: no overlaps: yes
+# CHECK: t0 <= t3: no overlaps: no
+# CHECK: t0 <= t4: yes overlaps: yes
+# CHECK: t0 <= t6: yes overlaps: yes
+# CHECK: t0 <= t7: no overlaps: no
+# CHECK: t1 <= t0: no overlaps: yes
+# CHECK: t4 <= t5: yes overlaps: yes
+# CHECK: t5 <= t4: no overlaps: yes
+# CHECK: t5 <= t8: yes overlaps: yes
+# CHECK: t6 <= t5: no overlaps: yes
+# CHECK: t7 <= t10: no overlaps: yes
+# CHECK: t8 <= t5: yes overlaps: yes
+# CHECK: t9 <= t0: yes overlaps: yes
+# CHECK: t9 <= t3: no overlaps: no
+# CHECK: t10 <= t5: no overlaps: no
+# CHECK: t10 <= t6: yes overlaps: yes
+# CHECK: t10 <= t7: yes overlaps: yes
+# CHECK: t10 <= t11: no overlaps: no
+# CHECK: t11 <= t7: yes overlaps: yes
+# CHECK: laws hold
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="types" role=Signature results=[{type=undefined}]
+entry module=m0

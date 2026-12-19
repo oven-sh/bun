@@ -1,0 +1,30 @@
+{
+    "domain": "GenericTypes",
+    "description": "Exposes generic types to be used by any domain.",
+    "types": [
+        {
+            "id": "SearchMatch",
+            "type": "object",
+            "description": "Search match in a resource.",
+            "properties": [
+                { "name": "lineNumber", "type": "number", "description": "Line number in resource content." },
+                { "name": "lineContent", "type": "string", "description": "Line with match content." }
+            ]
+        },
+        {
+            "id": "Size",
+            "type": "object",
+            "description": "A two-dimensional size.",
+            "properties": [
+                { "name": "width", "type": "number" },
+                { "name": "height", "type": "number" }
+            ]
+        },
+        {
+            "id": "ImageFormat",
+            "type": "string",
+            "enum": ["png", "jpeg", "webp"],
+            "description": "Format of an encoded image."
+        }
+    ]
+}

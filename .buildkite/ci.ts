@@ -20,6 +20,7 @@ import {
   images,
   locations,
 } from "../scripts/build/ci-images/spec.ts";
+import { affectsJscTests, jscTestsPath } from "../scripts/build/jsc-tree.ts";
 import {
   getBuildMetadata,
   getCommitMessage,
@@ -32,6 +33,8 @@ import {
   isFork,
   isMainBranch,
   isMergeQueue,
+  isPullRequest,
+  maxPullRequestFiles,
   startGroup,
   uploadArtifact,
 } from "../scripts/buildkite.ts";
@@ -615,6 +618,8 @@ function getBuildBunStep(platform: Platform, options: PipelineOptions): CommandS
     cancel_on_build_failing: isMergeQueue(),
     timeout_in_minutes: 60,
     env: {
+      // Part of the key of the engine (scripts/build/engine-cache.ts).
+      BUN_CI_IMAGE: getImageName(buildHostPlatform),
       // ASAN runtime settings — unrelated to build config, affects the
       // linked binary's startup during the smoke test.
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
@@ -875,6 +880,85 @@ function getWindowsCargoTestStep(platform: Platform): CommandStep {
     timeout_in_minutes: 15,
     command: "pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 bun run rust:test",
   };
+}
+
+function runsJscTests({ changedFiles = [], skipTests, testFiles }: PipelineOptions): boolean {
+  if (/\[jsc tests?\]/i.test(getCommitMessage() ?? "")) return true;
+  if (!isPullRequest() || skipTests || testFiles?.length) return false;
+  // The list is empty when GitHub did not answer.
+  const isComplete = changedFiles.length > 0 && changedFiles.length < maxPullRequestFiles;
+  return !isComplete || changedFiles.some(affectsJscTests);
+}
+
+/** JavaScriptCore's own tests (vendor/jsc/README.md). They link their programs themselves, so build-bun takes no longer. */
+function getJscTestSteps(built: Platform[], options: PipelineOptions, baking: ReadonlySet<string>): CommandStep[] {
+  const script = "node scripts/jsc-test.ts";
+  const programs = ["jsc", "testaot", "testFFI", "testb3", "testair", "testmasm", "TestWTF"];
+  const files = [`${jscTestsPath}/build.json`, ...programs.map(name => `build/release/${name}`)];
+  const on = (host: Platform, instanceType: string, ...dependsOn: string[]) => ({
+    agents: getEc2Agent(host, { instanceType }),
+    depends_on: [...dependsOn, ...getImageDependsOn(host, baking)],
+    env: { ...getBuildBunStep(host, options).env, BUN_BUILD_CACHE_DIR: "build/release/cache" },
+    retry: getRetry(),
+    timeout_in_minutes: 60,
+    artifact_paths: [`${jscTestsPath}/logs/*`],
+  });
+  const lanes: Platform[] = [
+    cargoTestPlatform,
+    { ...cargoTestPlatform, profile: "hardened" },
+    buildHostPlatform,
+    // The one that signs return addresses.
+    { ...buildHostPlatform, profile: "hardened-malloc" },
+  ];
+  const steps = lanes.flatMap((lane): CommandStep[] => {
+    const build = `${getTargetKey(lane)}-jsc-build`;
+    return [
+      {
+        ...on(buildHostPlatform, "r8g.4xlarge"),
+        key: build,
+        label: `${getTargetLabel(lane)} - jsc-build`,
+        command: [
+          `${script} --build-only ${getBuildArgs(lane, options)}`,
+          `buildkite-agent artifact upload '${files.join(";")}'`,
+          `${script} --no-build --suite=checks`,
+        ],
+      },
+      {
+        // JSTests take up to 2 GB a core.
+        ...on(lane, lane.arch === "x64" ? "r8a.2xlarge" : "r8g.4xlarge", build),
+        key: `${getTargetKey(lane)}-jsc-test`,
+        label: `${getTargetLabel(lane)} - jsc-test`,
+        // Also when one of the checks failed, but not when the bake of its image did.
+        allow_dependency_failure: getImageDependsOn(lane, baking).length === 0,
+        command: [
+          // Not into the checkout: it is named build too, and the agent takes the two for one directory.
+          "mkdir -p tmp/jsc",
+          ...files.map(file => `buildkite-agent artifact download ${file} tmp/jsc --step ${build}`),
+          "cp -rlf tmp/jsc/build .",
+          "chmod +x build/release/*",
+          `${script} --no-build --skip=checks`,
+        ],
+      },
+    ];
+  });
+
+  const shipped = built
+    .filter(({ os, profile = "release" }) => os !== "windows" && profile === "release")
+    .map(platform => ({ step: `${getTargetKey(platform)}-build-bun`, name: `${getTargetTriplet(platform)}-profile` }));
+  if (shipped.length === 0) return steps;
+  return steps.concat({
+    ...on(buildHostPlatform, "c8g.xlarge", ...shipped.map(({ step }) => step)),
+    key: "jsc-symbols",
+    label: "jsc-symbols",
+    command: [
+      ...shipped.flatMap(({ step, name }) => [
+        `buildkite-agent artifact download ${name}.zip . --step ${step}`,
+        `unzip -oq ${name}.zip ${name}/bun-profile`,
+        `rm ${name}.zip`,
+      ]),
+      `${script} ${shipped.map(({ name }) => `--symbols=${name}/bun-profile`).join(" ")}`,
+    ],
+  });
 }
 
 interface TestOptions {
@@ -1240,6 +1324,7 @@ interface CommandStep {
   cancel_on_build_failing?: boolean;
   soft_fail?: boolean;
   parallelism?: number;
+  artifact_paths?: string[];
   timeout_in_minutes?: number;
 }
 
@@ -1654,6 +1739,90 @@ async function darwinBetaQueueIdle(): Promise<boolean> {
   }
 }
 
+const engineScript = "bun .buildkite/scripts/engine.ts";
+
+/** What developers build, each cross-compiled with the options it has on their machines. */
+function getDeveloperEngines(): { name: string; os: Os; arch: Arch; profile: string; args: string }[] {
+  return (["linux", "darwin", "windows"] as const).flatMap(os =>
+    (["x64", "aarch64"] as const).flatMap(arch => {
+      const hasAsan = os === "linux" || (os === "darwin" && arch === "aarch64");
+      return ["debug", "release", ...(hasAsan ? ["debug-no-asan", "release-asan"] : [])].map(profile => ({
+        name: `${os}-${arch}-developer-${profile}`,
+        os,
+        arch,
+        profile,
+        args: `--profile=${profile} --os=${os} --arch=${arch} --engine-only=on`,
+      }));
+    }),
+  );
+}
+
+function getEngineStep(name: string, command: string, args: string, platform = buildHostPlatform): CommandStep {
+  return {
+    ...getBuildBunStep(platform, {}),
+    key: `${name}-engine-${command}`,
+    label: `${name} - engine-${command}`,
+    command: `${engineScript} ${command} ${args}`,
+  };
+}
+
+/** The pipeline that publishes engine archives (scripts/build/ENGINE.md). */
+function getEngineStorePipeline(): Pipeline {
+  // A change to the allocator builds the most platforms.
+  const platforms = getPlatformsOfBuild({ buildPlatforms, changedFiles: ["src/malloc/"] }).buildPlatforms;
+  const engines = [
+    ...platforms.map(platform => ({ name: getTargetKey(platform), args: getBuildArgs(platform, {}) })),
+    ...getDeveloperEngines(),
+  ];
+  const steps = engines.map(({ name, args }) => ({ args, step: getEngineStep(name, "publish", `${name} ${args}`) }));
+  const plan = getEngineStep("all", "plan", "");
+  const agents = getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" });
+  return {
+    priority: getPriority(),
+    steps: [{ ...plan, agents, env: { ...plan.env, ENGINE_STEPS: JSON.stringify(steps) } }],
+  };
+}
+
+function getEngineCheckSteps(
+  platforms: Platform[],
+  options: PipelineOptions,
+  baking: ReadonlySet<string>,
+): CommandStep[] {
+  const targets = platforms.map(getTargetKey);
+  const developerMachines: Platform[] = [
+    cargoTestPlatform,
+    { os: "windows", arch: "x64", release: "2019" },
+    { os: "darwin", arch: "aarch64", release: "26", tier: "latest" },
+  ];
+  return [
+    ...platforms.map(platform =>
+      getEngineStep(getTargetKey(platform), "check", getBuildArgs(platform, options), platform),
+    ),
+    ...getDeveloperEngines().flatMap(({ name, os, arch, profile, args }) => {
+      const offer = getEngineStep(name, "offer", args);
+      const machine = developerMachines.find(machine => machine.os === os && machine.arch === arch);
+      if (machine === undefined || profile !== "debug") return [offer];
+      const instanceType = os === "windows" ? getAzureVmSize(os, arch) : "c7i.4xlarge";
+      // A Mac without guests may have an older LLVM.
+      const agents =
+        os === "darwin" ? { ...getTestAgent(machine), tart: "true" } : getEc2Agent(machine, { instanceType });
+      // A Mac's toolchain is in its guest, where scripts/darwin-ci/hooks/command.ts runs what names the test runner.
+      const inGuest = os === "darwin" ? " # in the guest, like runner.node.ts" : "";
+      const take = getEngineStep(name, "take", `${offer.key} ${profile}${inGuest}`);
+      return [offer, { ...take, agents, depends_on: [offer.key, ...getImageDependsOn(machine, baking)] }];
+    }),
+    {
+      key: "engine-check-report",
+      label: "engine-check report",
+      agents: getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" }),
+      depends_on: targets.flatMap(target => [`${target}-build-bun`, `${target}-engine-check`]),
+      allow_dependency_failure: true,
+      timeout_in_minutes: 10,
+      command: `${engineScript} report ${targets.join(" ")}`,
+    },
+  ];
+}
+
 const darwinBetaQueue = "test-darwin-beta";
 
 /**
@@ -1661,7 +1830,7 @@ const darwinBetaQueue = "test-darwin-beta";
  * version of WebKit, or has [hardened-malloc tests] in its commit's subject, also runs the ordinary tests, and both on arm64 too.
  */
 function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedFiles = [] }: PipelineOptions) {
-  const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "scripts/build/deps/webkit.sha256"];
+  const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "vendor/jsc/"];
   const runsEverything =
     !isBuildManual() &&
     (changedFiles.some(file => paths.some(path => file.startsWith(path))) ||
@@ -1873,6 +2042,15 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
         return steps;
       }),
     );
+
+    if (/\[engine check\]/i.test(getCommitMessage() ?? "")) {
+      const group = {
+        key: "engine-check",
+        group: "engine check",
+        steps: getEngineCheckSteps(relevantBuildPlatforms, options, baking),
+      };
+      steps.push(getStepWithDependsOn(group, ...getImageDependsOn(buildHostPlatform, baking)));
+    }
   }
 
   // Tests run on main too so the canary release step below can gate on them.
@@ -1955,6 +2133,10 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   }
 
   steps.push(...binaryCheckSteps);
+
+  if (!buildId && runsJscTests(options)) {
+    steps.push({ key: "jsc", group: "JavaScriptCore", steps: getJscTestSteps(buildPlatforms, options, baking) });
+  }
 
   // Binary-size tracking: main records the baseline, PRs enforce the threshold.
   const strippedPlatforms = buildPlatforms.filter(p => (p.profile ?? "release") === "release");
@@ -2048,7 +2230,7 @@ async function main() {
   }
 
   startGroup("Generating pipeline...");
-  const pipeline = await getPipeline(options);
+  const pipeline = process.argv.includes("--engine-store") ? getEngineStorePipeline() : await getPipeline(options);
   if (!pipeline) {
     console.log("Generated pipeline is empty, skipping...");
     return;

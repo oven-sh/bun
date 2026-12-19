@@ -107,7 +107,8 @@ const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_3
 // And with the engine of WebKit fc50d56f0c92 (oven-sh/WebKit#1164), from 31,215,596, against 31,187,091 with the engine before it.
 // And with oven-sh/WebKit#1174, from 31,718,404 in a local link, against 31,015,248 with main: the last commits of #1174 are not in it.
 // And with oven-sh/WebKit#1189, from 31,820,947 in a local link, rounded up to the next 10,000.
-const mostBytesOfCompiler = 31_830_000;
+// And 20,000 more with the engine compiled from vendor/jsc: 31,803,821 against 31,784,219 with the prebuilt, at WebKit e18eb1aa.
+const mostBytesOfCompiler = 31_850_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

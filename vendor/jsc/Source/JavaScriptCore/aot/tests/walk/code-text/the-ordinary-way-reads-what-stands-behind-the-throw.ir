@@ -1,0 +1,28 @@
+# the ordinary way out of a block under a handler passes the whole block
+# RUN: verify-code
+# CHECK: verified
+# -- code
+# code f0:Body {
+#   v0: "abcdefgh" @Cell = String string="abcdefgh"
+#   b0(v1: anything @JSValue, v2: anything @JSValue) entry=0:
+#     v3: boolean @Boolean = TypeTest v1 testedType=undefined
+#     Jump -> next b1()
+#   b1() handler=b2():
+#     v4: opaque(FlatString) @Cell = FlattenString v0 traits=[mayThrow, mayCollect, mayTouchMemory]
+#     v5: boolean @JSValue = Box v3
+#     Jump -> next b3()
+#   b2() role=CatchHandler:
+#     v6: anything?CaughtException @JSValue = CatchValue traits=[mayCollect, mayTouchMemory]
+#     Return v1
+#   b3():
+#     Return v5
+# }
+# -- end of code
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="picks" parameters=[{type=anything}, {type=i32}] results=[{type=anything}] {
+  b0(v0: anything, v1: i32):
+    v2 = String string="abcdefgh"
+    Return v0
+}
+entry module=m0

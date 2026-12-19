@@ -12,8 +12,10 @@ import { homedir, arch as hostArch, platform as hostPlatform } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { locations, pins } from "./ci-images/spec.ts";
 import { NODEJS_ABI_VERSION, NODEJS_V8_VERSION, NODEJS_VERSION } from "./deps/nodejs-headers.ts";
-import { previewCommit, WEBKIT_PREVIEW_COMMIT, WEBKIT_VERSION } from "./deps/webkit.ts";
+import { WEBKIT_VERSION } from "./deps/webkit.ts";
+import { defaultStoreFile, readStore, type EngineStore } from "./engine-store.ts";
 import { assert, BuildError } from "./error.ts";
+import { hashOfJscTree, jscTreePath } from "./jsc-tree.ts";
 import { MACOS_SDK_VERSION, macosSdkVersion, resolveMacosSdkPath, resolveNativeMacosSdkPath } from "./macos-sdk.ts";
 import { clangTargetArch, toolchainOverride } from "./tools.ts";
 import { cyan, dim, green } from "./tty.ts";
@@ -64,18 +66,8 @@ const versionDefaults = {
   webkitVersion: WEBKIT_VERSION,
 };
 
-/**
- * Returns the `process.versions.webkit` string for `webkitVersion`. A tag
- * becomes the bare sha, and so does the pinned version if it is a preview. Any
- * other preview becomes `preview-pr-<N>-<sha8>`.
- */
-export function webkitVersionName(webkitVersion: string): string {
-  if (webkitVersion === WEBKIT_VERSION) {
-    const commit = previewCommit(WEBKIT_VERSION, WEBKIT_PREVIEW_COMMIT);
-    if (commit !== undefined) return commit;
-  }
-  return webkitVersion.startsWith("autobuild-") ? webkitVersion.slice("autobuild-".length) : webkitVersion;
-}
+/** `Config.jscHash`, once it has been read. */
+let knownJscHash: string | undefined;
 
 /**
  * The full resolved build configuration. Every field is concrete — no
@@ -169,7 +161,7 @@ export interface Config {
   /** With `fuzzilli`: only the ahead-of-time compiler reports coverage (scripts/build/fuzzilli-compiler-coverage.txt). */
   fuzzilliCompilerOnly: boolean;
   /**
-   * Compile everything with `hardeningFlags` (flags.ts), JSC included: selects the `-hardened` WebKit prebuilt.
+   * Compile everything with `hardeningFlags` (flags.ts), JSC included (a prebuilt WebKit: the `-hardened` one).
    * The link makes a position-independent executable with full RELRO, eager binding and code in pages of its own.
    * Defines BUN_HARDENED for C and C++ and `bun_hardened` for Rust. Costs file size, startup time and private memory.
    * Leaves out one thing that any other build can do: an executable that it compiles ahead of time does not start where
@@ -269,6 +261,8 @@ export interface Config {
    * `-Z time-passes` are recorded next to each crate (rust/run.ts). `--timings` reads both (timings.ts).
    */
   timeTrace: boolean;
+  /** The graph has what `bun run jsc:test` needs (jsc-tests.ts). */
+  jscTests: boolean;
   /**
    * `codegen-units` of every crate, in place of the release profile's 1. A crate is then that many ThinLTO modules:
    * rustc and the link work on them in parallel, and the link's cache keeps the ones an edit did not reach. For
@@ -286,10 +280,16 @@ export interface Config {
 
   // ─── Dependency modes ───
   webkit: WebKitMode;
+  /** `webkit` is "local", with vendor/jsc and the ICU that ships (deps/icu.ts) in place of the system's. */
+  vendoredJsc: boolean;
+  /** Of vendor/jsc, with `vendoredJsc`: the engine's version. It runs git, so it is computed when first read. */
+  jscHash: string | undefined;
+  /** Where to look for an archive of the engine before compiling it (ENGINE.md). */
+  engineStore: EngineStore | undefined;
   /**
    * Deps built from a local checkout instead of the pinned tarball, keyed by
    * dep name → absolute source dir. Set via `--local-deps=name=path[,...]`;
-   * `webkit: "local"` is the WebKit entry ($BUN_WEBKIT_PATH or vendor/WebKit).
+   * `webkit: "local"` is the WebKit entry ($BUN_WEBKIT_PATH or vendor/jsc).
    * The checkout is used as-is: no fetch, no `.ref` stamp, and the dep's
    * `patches` are NOT applied (they target the pinned tarball; a fork
    * checkout is expected to carry whatever you're iterating on).
@@ -495,6 +495,7 @@ export interface PartialConfig {
   unifiedSources?: boolean;
   archiveDeps?: boolean;
   timeTrace?: boolean;
+  jscTests?: boolean;
   rustCodegenUnits?: number;
   rustIncremental?: boolean;
   rustLto?: boolean;
@@ -502,7 +503,11 @@ export interface PartialConfig {
   linkerMap?: boolean;
   ci?: boolean;
   buildkite?: boolean;
-  webkit?: WebKitMode;
+  /** "off", or a file like engine-store.json. */
+  engineStore?: string;
+  /** For `--target=engine-archive`: Bun is not linked, so ASAN for macOS needs no runtime on this host. */
+  engineOnly?: boolean;
+  webkit?: WebKitMode | "vendored";
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
    * (e.g. `tinycc=~/code/tinycc`). `~` expands to $HOME; relative paths
@@ -904,7 +909,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
   // Windows cross: force off. The host clang doesn't ship the windows
   // clang_rt.asan runtime libs, so the link would fail.
   const asan =
-    abi === "android" || freebsd || darwinCross || (windows && host.os !== "windows")
+    abi === "android" || freebsd || (darwinCross && !partial.engineOnly) || (windows && host.os !== "windows")
       ? false
       : (partial.asan ?? asanDefault);
 
@@ -1027,7 +1032,6 @@ export type CodegenFields = Pick<
   | "revision"
   | "revisionPin"
   | "nodejsVersion"
-  | "webkitVersion"
   | keyof JsToolchain
 >;
 
@@ -1109,8 +1113,8 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
 
   // LTO (ThinLTO across bun, JSC and the Rust side): on for every release
   // build without assertions or ASAN, locally as in CI, so a local release
-  // binary has the codegen CI ships. `--lto=off` for faster relinks. JSC
-  // takes part through the prebuilt: `lto` selects the `-lto` WebKit tarball
+  // binary has the codegen CI ships. `--lto=off` for faster relinks.
+  // With `--webkit=prebuilt`, `lto` selects the `-lto` WebKit tarball
   // (deps/webkit.ts prebuiltSuffix), whose archives hold the LLVM bitcode
   // oven-sh/WebKit's CI emitted. The linker here has to read it, which rests
   // on both repos pinning the same LLVM: tools.ts enforces LLVM_VERSION on
@@ -1199,11 +1203,21 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   // ─── Paths ───
   const vendorDir = resolve(cwd, "vendor");
 
+  assert(
+    partial.webkit === undefined || ["vendored", "prebuilt", "local"].includes(partial.webkit),
+    `Unknown webkit mode: "${partial.webkit}"`,
+    { hint: `Use vendored (${jscTreePath}), prebuilt (a release of oven-sh/WebKit) or local ($BUN_WEBKIT_PATH)` },
+  );
   const localDeps = parseLocalDeps(partial.localDeps, cwd);
-  const webkit = partial.webkit ?? (localDeps.WebKit !== undefined ? "local" : "prebuilt");
+  const ownCheckout = partial.webkit === "local" || (partial.webkit !== "prebuilt" && "WebKit" in localDeps);
+  const vendoredJsc = partial.webkit === "vendored" && !ownCheckout && partial.webkitVersion === undefined;
+  const webkit = ownCheckout || vendoredJsc ? "local" : "prebuilt";
   if (webkit === "local") {
-    localDeps.WebKit ??= expandLocalPath(process.env.BUN_WEBKIT_PATH || resolve(vendorDir, "WebKit"), cwd);
+    localDeps.WebKit ??= expandLocalPath((ownCheckout && process.env.BUN_WEBKIT_PATH) || jscTreePath, cwd);
   }
+  // What is released is compiled from the reviewed sources.
+  const storeFile = ci && !canary ? "off" : (partial.engineStore ?? defaultStoreFile);
+  const engineStore = vendoredJsc && storeFile !== "off" ? readStore(resolve(cwd, storeFile)) : undefined;
 
   // ─── Validation ───
   assert(!baseline || x64, "baseline=true requires arch=x64 (baseline disables AVX which is x64-only)");
@@ -1247,11 +1261,16 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
   assert(
-    !hardened ||
-      webkit === "local" ||
-      ((x64 || hardenedMalloc) && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
-    "hardened=true requires a Linux glibc release build without asan, assertions or fuzzilli (on arm64 with hardenedMalloc=true), or webkit=local",
+    !hardened || webkit === "local" || (abi === "gnu" && release && !asan && !assertions && !fuzzilli),
+    "hardened=true requires a Linux glibc release build without asan, assertions or fuzzilli, or webkit=local",
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
+  );
+  assert(
+    !hardened || x64 || hardenedMalloc || ownCheckout,
+    "hardened=true on arm64 requires hardenedMalloc=true (glibc only), or webkit=local",
+    {
+      hint: "Without it, nothing is compiled with pac-ret or BTI",
+    },
   );
   assert(
     (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto),
@@ -1404,8 +1423,8 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
         });
       }
     }
-    if (webkit === "local") {
-      throw new BuildError("Cross-compiling for Windows requires the prebuilt WebKit (webkit=local needs msbuild)", {
+    if (ownCheckout) {
+      throw new BuildError("Cross-compiling for Windows requires webkit=vendored or prebuilt (local needs msbuild)", {
         hint: "Drop --webkit=local or build on a Windows host.",
       });
     }
@@ -1431,7 +1450,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     osxSysroot = resolveNativeMacosSdkPath({
       installed: osxInstalledSysroot,
       explicit: partial.macosSdk,
-      linksPrebuiltBitcode: lto && webkit === "prebuilt",
+      linksPrebuiltBitcode: lto && !ownCheckout,
       cacheDir,
       cwd,
     });
@@ -1456,8 +1475,8 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   // newer; only `-mmacosx-version-min` decides what the binary runs on).
   let ld64StripSwap: { ld: string; strip: string } | undefined;
   if (darwinCross) {
-    if (webkit === "local") {
-      throw new BuildError("Cross-compiling for macOS requires the prebuilt WebKit", {
+    if (ownCheckout) {
+      throw new BuildError("Cross-compiling for macOS requires webkit=vendored or prebuilt", {
         hint: "Drop --webkit=local or build on a macOS host.",
       });
     }
@@ -1551,6 +1570,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     unifiedSources: partial.unifiedSources ?? true,
     archiveDeps: partial.archiveDeps ?? false,
     timeTrace: partial.timeTrace ?? false,
+    jscTests: partial.jscTests ?? false,
     rustCodegenUnits: partial.rustCodegenUnits,
     rustIncremental: partial.rustIncremental ?? false,
     rustLto,
@@ -1560,6 +1580,11 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     ci,
     buildkite,
     webkit,
+    vendoredJsc,
+    engineStore,
+    get jscHash() {
+      return vendoredJsc ? (knownJscHash ??= hashOfJscTree(cwd)) : undefined;
+    },
     localDeps,
     packageManager,
     cwd,
@@ -1633,7 +1658,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
 }
 
 /** Minimum macOS SDK version we support. */
-const MIN_OSX_DEPLOYMENT_TARGET = "13.0";
+export const MIN_OSX_DEPLOYMENT_TARGET = "13.0";
 
 /**
  * Detect macOS SDK paths.
@@ -1943,7 +1968,7 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (!cfg.ffi) features.push("ffi:off");
   if (!cfg.canary) features.push("canary:off");
   // Non-default modes — show so you notice when a build is unusual.
-  if (cfg.webkit !== "prebuilt") features.push(`webkit:${cfg.webkit}`);
+  if (cfg.webkit !== "prebuilt" && !cfg.vendoredJsc) features.push(`webkit:${cfg.webkit} (${cfg.localDeps.WebKit})`);
   for (const name of Object.keys(cfg.localDeps)) if (name !== "WebKit") features.push(`local:${name}`);
   if (cfg.packageManager !== "bun") features.push(`package-manager:${cfg.packageManager}`);
   // Version pin overrides — show an identifying value so you catch "forgot

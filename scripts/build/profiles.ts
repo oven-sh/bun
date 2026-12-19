@@ -11,9 +11,9 @@
  *
  * `<buildtype>[-<webkit-mode>][-<feature>]`
  *
- *   debug              → Debug build, prebuilt WebKit (the default)
- *   debug-local        → Debug build, local WebKit (you cloned vendor/WebKit/)
- *   release            → Release build, prebuilt WebKit (LTO, as CI ships)
+ *   debug              → Debug build, vendor/jsc (the default)
+ *   debug-local        → Debug build, local WebKit (vendor/jsc, or $BUN_WEBKIT_PATH)
+ *   release            → Release build, vendor/jsc (LTO, as CI ships)
  *   release-local      → Release build, local WebKit
  *   release-assertions → Release + runtime assertions enabled
  *   release-asan       → Release + address sanitizer
@@ -28,13 +28,13 @@ import { BuildError } from "./error.ts";
 export type ProfileName = keyof typeof profiles;
 
 export const profiles = {
-  /** Default local dev: debug + prebuilt WebKit. ASAN defaults on for supported platforms. */
+  /** Default local dev: debug + vendor/jsc. ASAN defaults on for supported platforms. */
   debug: {
     buildType: "Debug",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
-  /** Debug with local WebKit (user clones vendor/WebKit/). */
+  /** Debug with local WebKit (vendor/jsc, or $BUN_WEBKIT_PATH). */
   "debug-local": {
     buildType: "Debug",
     webkit: "local",
@@ -43,7 +43,7 @@ export const profiles = {
   /** Debug without ASAN — faster builds, less safety. */
   "debug-no-asan": {
     buildType: "Debug",
-    webkit: "prebuilt",
+    webkit: "vendored",
     asan: false,
   },
 
@@ -56,7 +56,7 @@ export const profiles = {
     os: "linux",
     arch: "aarch64",
     abi: "android",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   "android-release": {
@@ -64,7 +64,7 @@ export const profiles = {
     os: "linux",
     arch: "aarch64",
     abi: "android",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   /**
@@ -75,21 +75,21 @@ export const profiles = {
     buildType: "Debug",
     os: "freebsd",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   "freebsd-arm64": {
     buildType: "Debug",
     os: "freebsd",
     arch: "aarch64",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   "freebsd-release": {
     buildType: "Release",
     os: "freebsd",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   /**
@@ -102,38 +102,38 @@ export const profiles = {
     buildType: "Debug",
     os: "windows",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   "windows-arm64": {
     buildType: "Debug",
     os: "windows",
     arch: "aarch64",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   "windows-x64-release": {
     buildType: "Release",
     os: "windows",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   "windows-arm64-release": {
     buildType: "Release",
     os: "windows",
     arch: "aarch64",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   /**
-   * Release build: the codegen CI ships (ThinLTO across bun, the `-lto`
-   * WebKit prebuilt's bitcode and Rust; no PGO or symbol ordering — those are
+   * Release build: the codegen CI ships (ThinLTO across bun,
+   * JavaScriptCore and Rust; no PGO or symbol ordering — those are
    * CI post-steps). `--lto=off` trades that for fast relinks while iterating.
    */
   release: {
     buildType: "Release",
-    webkit: "prebuilt",
+    webkit: "vendored",
   },
 
   /** Release with local WebKit. */
@@ -151,7 +151,7 @@ export const profiles = {
    */
   "release-assertions": {
     buildType: "RelWithDebInfo",
-    webkit: "prebuilt",
+    webkit: "vendored",
     assertions: true,
   },
 
@@ -163,7 +163,7 @@ export const profiles = {
    */
   "release-asan": {
     buildType: "Release",
-    webkit: "prebuilt",
+    webkit: "vendored",
     asan: true,
     assertions: true,
   },
@@ -173,7 +173,7 @@ export const profiles = {
     buildType: "Release",
     ci: true,
     buildkite: true,
-    webkit: "prebuilt",
+    webkit: "vendored",
     trimmable: true,
   },
 } as const satisfies Record<string, PartialConfig>;

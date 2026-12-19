@@ -1,0 +1,72 @@
+# function step(quad) { const x = quad.x - quad.p, y = quad.y - quad.q, sum = x * x + y * y; if (sum < quad.r) return x * sum; return y + sum }
+# function visit(callback, quad) { let last; for (let i = 0; i < 4; i++) last = callback(quad); return last }
+# Nothing is known of `quad`, so each read is guessed to give a number. Where a guess fails, `sum` may be a BigInt. If both ways met in front of the branch, the numbers would be boxed for what comes behind it.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: [[sum]]: number @Double = Add {{*}}form=Numbers
+# CHECK: = Less [[sum]], {{*}}
+# CHECK: = Mul {{*}}, [[sum]] form=Numbers
+# RUN(RUNS): run-in-shell mechanisms=all globalThis.next = (list => () => list.shift())([{ x: 6, p: 1, y: 2, q: 2, r: 30 }, { x: 6, p: 1, y: 4, q: 2, r: 3 }, { x: 11n, p: 1n, y: 2n, q: 2n, r: 3 }]);
+# RUNS: 125
+# RUNS-NEXT: 31
+# RUNS-NEXT: 100
+# RUNS-NEXT: exited with 0
+
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClosure function=f2
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="print" [isFreeName]
+    v4 = PropGet v2 key="next" [isFreeName]
+    v5 = Call v4 calleeName="next"
+    v6 = Call v1, -, v0, v5 calleeName="visit"
+    v7 = Call v3, -, v6 calleeName="print"
+    v8 = Call v4 calleeName="next"
+    v9 = Call v1, -, v0, v8 calleeName="visit"
+    v10 = Call v3, -, v9 calleeName="print"
+    v11 = Call v4 calleeName="next"
+    v12 = Call v1, -, v0, v11 calleeName="visit"
+    v13 = Call v3, -, v12 calleeName="print"
+    Return
+}
+function f1 name="step" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = PropGet v0 key="x"
+    v2 = PropGet v0 key="p"
+    v3 = Sub v1, v2
+    v4 = PropGet v0 key="y"
+    v5 = PropGet v0 key="q"
+    v6 = Sub v4, v5
+    v7 = Mul v3, v3
+    v8 = Mul v6, v6
+    v9 = Add v7, v8
+    v10 = PropGet v0 key="r"
+    v11 = Less v9, v10
+    Branch v11 -> taken b1(), notTaken b2()
+  b1():
+    v12 = Mul v3, v9
+    Return v12
+  b2():
+    v13 = Add v6, v9
+    Return v13
+}
+function f2 name="visit" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Undefined
+    v3 = Integer integer=0
+    v4 = Integer integer=4
+    Jump -> next b1(v2, v3)
+  b1(v5, v6):
+    LoopHint
+    v8 = Less v6, v4
+    Branch v8 -> taken b2(), notTaken b3()
+  b2():
+    v9 = Call v0, -, v1 calleeName="callback"
+    v10 = Increment v6
+    Jump -> next b1(v9, v10)
+  b3():
+    Return v5
+}

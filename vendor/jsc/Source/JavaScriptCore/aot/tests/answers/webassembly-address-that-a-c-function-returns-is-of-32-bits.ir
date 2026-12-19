@@ -1,0 +1,19 @@
+# the operation behind memory.grow returns 64 bits, -1 where the memory stays as it is: the address is 0xffffffff, not the byte in front of the memory
+# (module (memory 1 1)
+#   (func (export "load") (result i32) (i32.load8_u offset=1 (memory.grow (i32.const 1))))
+#   (func (export "convert") (result f64) (f64.convert_i32_u (memory.grow (i32.const 1)))))
+# RUN: run-in-shell --useBBQJIT=0 --useOMGJIT=0 --crashIfInterpreterIsUsed=1 globalThis.sink = text => { const e = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.fromBase64(text))).exports; try { print(e.load()); } catch (error) { print(error.name); } print(e.convert()); };
+# CHECK: RuntimeError
+# CHECK-NEXT: 4294967295
+# CHECK-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = String string="AGFzbQEAAAABCQJgAAF/YAABfAMDAgABBQQBAQEBBxICBGxvYWQAAAdjb252ZXJ0AAEKEwIJAEEBQAAtAAELBwBBAUAAuAs="
+    v3 = Call v1, -, v2
+    Return
+}

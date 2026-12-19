@@ -1,0 +1,98 @@
+# function always(object, value) { object.always = value; if (value === 2.5) { object.rarely = value; object.seldom = value } }
+# function sometimes(object, value) { if (value === 2.5) { object.sometimes = value; object.hardly = value; object.scarcely = value } }
+# A loop makes the objects and calls both functions on every turn. Every object of the first layout gets `always`: its three late fields lie in the object, as each object would have an extension otherwise. One of the three objects of the second layout gets late fields: they lie in the extension.
+# A field in the object that has not been stored yet is absent: the keys and the text of an object are the same either way.
+# RUN: plan layouts mechanisms=all
+# CHECK: slot {{*}} "seldom" appended {{*}} Inline
+# CHECK: slot {{*}} "scarcely" appended {{*}} OutOfLine
+# RUN(RUNS): run-in-shell mechanisms=all
+# RUNS: {"i":0.5} {"j":0.5} {"i":0.5,"always":0.5} {"j":0.5}
+# RUNS-NEXT: {"i":1.5} {"j":1.5} {"i":1.5,"always":1.5} {"j":1.5}
+# RUNS-NEXT: {"i":2.5} {"j":2.5} {"i":2.5,"always":2.5,"rarely":2.5,"seldom":2.5} {"j":2.5,"sometimes":2.5,"hardly":2.5,"scarcely":2.5}
+# RUNS-NEXT: exited with 0
+
+layout L0 name="First" fields=[{key="i" declared={type=number} flags=[IsRequired]}] ownFieldCount=1
+layout L1 name="Second" fields=[{key="j" declared={type=number} flags=[IsRequired]}] ownFieldCount=1
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="first" module=m0 declared={type=anything}
+variable g1 name="second" module=m0 declared={type=anything}
+variable g2 name="always" module=m0 declared={type=function} initialization=Function function=f1 flags=[IsImmutable]
+variable g3 name="sometimes" module=m0 declared={type=function} initialization=Function function=f2 flags=[IsImmutable]
+variable g4 name="textOfFirst" module=m0 declared={type=function} initialization=Function function=f3 flags=[IsImmutable]
+variable g5 name="textOfSecond" module=m0 declared={type=function} initialization=Function function=f4 flags=[IsImmutable]
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = GetModuleVariable variable=g2
+    v3 = GetModuleVariable variable=g3
+    v4 = GetModuleVariable variable=g4
+    v5 = GetModuleVariable variable=g5
+    v6 = Integer integer=0
+    v7 = Integer integer=1
+    v8 = Integer integer=3
+    Jump -> next b1(v6)
+  b1(v9):
+    LoopHint
+    v11 = Less v9, v8
+    Branch v11 -> taken b2(), notTaken b3()
+  b2():
+    v12 = Double number=0.5
+    v13 = Add v9, v12
+    v14 = NewObject -, v13 layout=L0 fields=[0]
+    PutModuleVariable v14 variable=g0
+    v16 = NewObject -, v13 layout=L1 fields=[0]
+    PutModuleVariable v16 variable=g1
+    v18 = Call v4, -, v14 calleeName="textOfFirst"
+    v19 = Call v5, -, v16 calleeName="textOfSecond"
+    v20 = Call v2, -, v14, v13 calleeName="always"
+    v21 = Call v3, -, v16, v13 calleeName="sometimes"
+    v22 = Call v4, -, v14 calleeName="textOfFirst"
+    v23 = Call v5, -, v16 calleeName="textOfSecond"
+    v24 = Call v1, -, v18, v19, v22, v23 calleeName="print"
+    v25 = Add v9, v7
+    Jump -> next b1(v25)
+  b3():
+    Return
+}
+function f1 name="always" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    PropSet v0, v1 key="always"
+    v3 = Double number=2.5
+    v4 = StrictEq v1, v3
+    Branch v4 -> taken b1(), notTaken b2()
+  b1():
+    PropSet v0, v1 key="rarely"
+    PropSet v0, v1 key="seldom"
+    Jump -> next b2()
+  b2():
+    Return
+}
+function f2 name="sometimes" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Double number=2.5
+    v3 = StrictEq v1, v2
+    Branch v3 -> taken b1(), notTaken b2()
+  b1():
+    PropSet v0, v1 key="sometimes"
+    PropSet v0, v1 key="hardly"
+    PropSet v0, v1 key="scarcely"
+    Jump -> next b2()
+  b2():
+    Return
+}
+function f3 name="textOfFirst" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=JSON
+    v2 = PropGet v1 key="stringify"
+    v3 = Call v2, v1, v0 calleeName="JSON.stringify"
+    Return v3
+}
+function f4 name="textOfSecond" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=JSON
+    v2 = PropGet v1 key="stringify"
+    v3 = Call v2, v1, v0 calleeName="JSON.stringify"
+    Return v3
+}

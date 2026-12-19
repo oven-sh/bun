@@ -221,7 +221,7 @@ export function binaryFormat(cfg: Config): BinaryFormat {
  * `_GLOBAL__sub_I_<file>` from one of ours is the thing to catch, in debug
  * builds as much as release.
  *
- * JSC/WTF/bmalloc come from the prebuilt WebKit tarball, so "none" for them is
+ * With `--webkit=prebuilt`, "none" for JSC/WTF/bmalloc is
  * a statement about oven-sh/WebKit's build, not about flags set here. It
  * holds for the release tarball (a linux-x64 bun-profile linked against it has
  * exactly the runtime's eight entries below). If another lane's tarball turns
@@ -499,7 +499,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
   // prebuilt bundles its own statically. A developer-only flavour, never
   // shipped, so the sonames (libicuuc.so.78 …) are allowed rather than pinned.
   const localWebKitLibs =
-    cfg.webkit === "local" && cfg.linux && cfg.abi !== "android"
+    cfg.webkit === "local" && !cfg.vendoredJsc && cfg.linux && cfg.abi !== "android"
       ? ["libicudata.so.*", "libicui18n.so.*", "libicuuc.so.*"]
       : [];
   // --fuzzilli=on: clang's coverage runtime needs it.

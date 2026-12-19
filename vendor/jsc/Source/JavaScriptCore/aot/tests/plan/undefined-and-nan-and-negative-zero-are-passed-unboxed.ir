@@ -1,0 +1,102 @@
+# function half(value) { return value === undefined ? value : 1 / value }
+# function choose(which) { return which === 1 ? -0 : which === 2 ? NaN : which === 3 ? 0.25 : undefined }
+# `value` is passed unboxed as a number or undefined: undefined is told apart from NaN, and -0 stays what it is. A call by value goes through the entry that takes boxed values.
+# RUN: plan units mechanisms=all
+# CHECK: unit f1:Body (OptionalDouble) ->
+# RUN(RUNS): run-in-shell mechanisms=all globalThis.sequence = (list => () => list.shift())([1, 2, 3, 4, 1, 2, 3, 4]);
+# RUNS: -Infinity
+# RUNS-NEXT: NaN
+# RUNS-NEXT: 4
+# RUNS-NEXT: undefined
+# RUNS-NEXT: -Infinity
+# RUNS-NEXT: NaN
+# RUNS-NEXT: 4
+# RUNS-NEXT: undefined
+# RUNS-NEXT: exited with 0
+
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="half" module=m0 declared={type=function} initialization=Function function=f1 flags=[IsImmutable]
+variable g1 name="choose" module=m0 declared={type=function} initialization=Function function=f2 flags=[IsImmutable]
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = PropGet v0 key="sequence" [isFreeName]
+    v3 = GetModuleVariable variable=g0
+    v4 = GetModuleVariable variable=g1
+    v5 = NewClosure function=f3
+    v6 = Integer integer=0
+    v7 = Integer integer=1
+    v8 = Integer integer=4
+    Jump -> next b1(v6)
+  b1(v9):
+    LoopHint
+    v11 = Less v9, v8
+    Branch v11 -> taken b2(), notTaken b3()
+  b2():
+    v12 = Call v2 calleeName="sequence"
+    v13 = Call v4, -, v12 calleeName="choose"
+    v14 = Call v3, -, v13 calleeName="half"
+    v15 = Call v1, -, v14 calleeName="print"
+    v16 = Add v9, v7
+    Jump -> next b1(v16)
+  b3():
+    Jump -> next b4(v6)
+  b4(v17):
+    LoopHint
+    v19 = Less v17, v8
+    Branch v19 -> taken b5(), notTaken b6()
+  b5():
+    v20 = Call v2 calleeName="sequence"
+    v21 = Call v4, -, v20 calleeName="choose"
+    v22 = Call v5, -, v3, v21 calleeName="apply"
+    v23 = Call v1, -, v22 calleeName="print"
+    v24 = Add v17, v7
+    Jump -> next b4(v24)
+  b6():
+    Return
+}
+function f1 name="half" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Undefined
+    v2 = StrictEq v0, v1
+    Branch v2 -> taken b1(), notTaken b2()
+  b1():
+    Return v1
+  b2():
+    v3 = Integer integer=1
+    v4 = Div v3, v0
+    Return v4
+}
+function f2 name="choose" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=1
+    v2 = StrictEq v0, v1
+    Branch v2 -> taken b1(), notTaken b2()
+  b1():
+    v3 = Double number=-0
+    Return v3
+  b2():
+    v4 = Integer integer=2
+    v5 = StrictEq v0, v4
+    Branch v5 -> taken b3(), notTaken b4()
+  b3():
+    v6 = Double number=NaN
+    Return v6
+  b4():
+    v7 = Integer integer=3
+    v8 = StrictEq v0, v7
+    Branch v8 -> taken b5(), notTaken b6()
+  b5():
+    v9 = Double number=0.25
+    Return v9
+  b6():
+    v10 = Undefined
+    Return v10
+}
+function f3 name="apply" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Call v0, -, v1 calleeName="callback"
+    Return v2
+}

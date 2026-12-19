@@ -1,0 +1,69 @@
+# for (const key of words.keys()) if (text[at] === key[0]) count++, where the uses of key say that it's a string or a list. Where it isn't a list it's asked whether it's a string, and a string's character is read without a call. Every string was read by one.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: = TypeTest {{*}}testedType=Array
+# CHECK: = TypeTest {{*}}testedType=string
+# CHECK: = GetStringCodeUnit
+# CHECK: = StrictEq {{*}}form=Integers
+
+module m0 path="main.ts" displayPath="main.ts" body=f0
+entry module=m0
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Builtin builtin=Map
+    v2 = Construct v1 calleeName="Map"
+    v3 = PropGet v2 key="set"
+    v4 = String string="ab"
+    v5 = Integer integer=1
+    v6 = Call v3, v2, v4, v5 calleeKey="set" calleeName="words.set"
+    v7 = NewArray v4, v5 contents=anything
+    v8 = Call v3, v2, v7, v5 calleeKey="set" calleeName="words.set"
+    v9 = Call v3, v2, v5, v5 calleeKey="set" calleeName="words.set"
+    v10 = Builtin builtin=GlobalThis
+    v11 = PropGet v10 key="at" [isFreeName]
+    v12 = Convert v11 declared={type=number} illTypedCause=Assertion
+    v13 = String string="cab"
+    v14 = Call v0, -, v13, v2, v12 calleeName="count" [isNeverInlined]
+    PropSet v10, v14 key="answer" mode=Strict
+    v16 = Undefined
+    Return v16
+}
+function f1 name="count" module=m0 flags=[IsChecked, HasExplicitName] length=3 thisType={type=anything} parameters=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|Map<undefined|null|string, number> flags=[OmitsNull, OmitsUndefined]}, {type=number}] results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|string, v1: undefined|null|Map<undefined|null|string, number>, v2: number):
+    v3 = Integer
+    v4 = Convert v3 declared={type=number}
+    v5 = PropGet v1 key="keys"
+    v6 = Call v5, v1 calleeKey="keys" calleeName="words.keys"
+    v7 = Convert v6 declared={type=anything flags=[IsExpected]}
+    v8 = IteratorOpen v7
+    Jump -> next b1(v4)
+  b1(v9: number):
+    LoopHint
+    v11 = IteratorResume v8
+    v12 = ResultAt v11
+    v13 = ResultAt v11 index=1
+    Branch v12 -> taken b2(), notTaken b3()
+  b2():
+    v14 = Convert v9 declared={type=number}
+    Return v14
+  b3():
+    Jump -> next b4()
+  b4() handler=b7():
+    v15 = Convert v13 declared={type=undefined|null|string|Array flags=[IsExpected]}
+    v16 = ElemGet v0, v2
+    v17 = Integer
+    v18 = ElemGet v15, v17
+    v19 = StrictEq v16, v18
+    Branch v19 -> taken b5(), notTaken b6(v9)
+  b5() handler=b7():
+    v20 = Increment v9
+    v21 = Convert v20 declared={type=number}
+    Jump -> next b6(v21)
+  b6(v22: number) handler=b7():
+    Jump -> next b1(v22)
+  b7() role=IterationCleanup subject=v8:
+    v23 = CatchException
+    IteratorClose v8 completion=Throw
+    Rethrow v23
+}

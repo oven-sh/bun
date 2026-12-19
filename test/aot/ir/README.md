@@ -59,7 +59,7 @@ Put the file in `lower/<construct family>/` and start it with `// RUN: lower`. N
 | `SAME: <PREFIX> <PREFIX>` | the two runs print the same |
 | `GENERATED: <function name>..` | the last directive. `AOT_IR_UPDATE=1` writes the lines below it |
 
-The check lines (`CHECK`, `-NEXT`, `-NOT`, `-LABEL`, `-COUNT-<n>`) and the patterns (`{{*}}`, `[[name]]`) are the ones of the engine's tests. `Source/JavaScriptCore/aot/tests/README.md` in WebKit describes them.
+The check lines (`CHECK`, `-NEXT`, `-NOT`, `-LABEL`, `-COUNT-<n>`) and the patterns (`{{*}}`, `[[name]]`) are the ones of the engine's tests. `vendor/jsc/Source/JavaScriptCore/aot/tests/README.md` describes them.
 
 - Export what the test looks at. A function that nothing reaches is printed without its body.
 - Enter a function with a label: `// CHECK-LABEL: function {{*}}name="add"`.

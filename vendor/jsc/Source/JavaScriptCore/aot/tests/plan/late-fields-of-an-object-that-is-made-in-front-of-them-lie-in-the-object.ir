@@ -1,0 +1,68 @@
+# function make(value) { const object = { i: value }; object.a = value; object.b = value; object.c = value; return object }
+# function makeOther(value) { const object = { j: value }; if (value === 2.5) { object.d = value; object.e = value; object.f = value } return object }
+# Every object that `make` makes gets the three late fields: they lie in the object. Few objects of `makeOther` do: theirs lie in the extension.
+# RUN: plan layouts mechanisms=all
+# CHECK: slot {{*}} "c" appended {{*}} Inline
+# CHECK: slot {{*}} "f" appended {{*}} OutOfLine
+# RUN(RUNS): run-in-shell mechanisms=all
+# RUNS: {"i":1.5,"a":1.5,"b":1.5,"c":1.5} {"j":1.5}
+# RUNS-NEXT: {"i":2.5,"a":2.5,"b":2.5,"c":2.5} {"j":2.5,"d":2.5,"e":2.5,"f":2.5}
+# RUNS-NEXT: exited with 0
+
+layout L0 name="First" fields=[{key="i" declared={type=number} flags=[IsRequired]}] ownFieldCount=1
+layout L1 name="Second" fields=[{key="j" declared={type=number} flags=[IsRequired]}] ownFieldCount=1
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="make" module=m0 declared={type=function} initialization=Function function=f1 flags=[IsImmutable]
+variable g1 name="makeOther" module=m0 declared={type=function} initialization=Function function=f2 flags=[IsImmutable]
+variable g2 name="text" module=m0 declared={type=function} initialization=Function function=f3 flags=[IsImmutable]
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = GetModuleVariable variable=g0
+    v3 = GetModuleVariable variable=g1
+    v4 = GetModuleVariable variable=g2
+    v5 = Double number=1.5
+    v6 = Double number=2.5
+    v7 = Call v2, -, v5 calleeName="make"
+    v8 = Call v3, -, v5 calleeName="makeOther"
+    v9 = Call v4, -, v7 calleeName="text"
+    v10 = Call v4, -, v8 calleeName="text"
+    v11 = Call v1, -, v9, v10 calleeName="print"
+    v12 = Call v2, -, v6 calleeName="make"
+    v13 = Call v3, -, v6 calleeName="makeOther"
+    v14 = Call v4, -, v12 calleeName="text"
+    v15 = Call v4, -, v13 calleeName="text"
+    v16 = Call v1, -, v14, v15 calleeName="print"
+    Return
+}
+function f1 name="make" module=m0 length=1 parameters=[{type=number}] results=[{type=anything}] {
+  b0(v0: number):
+    v1 = NewObject -, v0 layout=L0 fields=[0]
+    PropSet v1, v0 key="a"
+    PropSet v1, v0 key="b"
+    PropSet v1, v0 key="c"
+    Return v1
+}
+function f2 name="makeOther" module=m0 length=1 parameters=[{type=number}] results=[{type=anything}] {
+  b0(v0: number):
+    v1 = NewObject -, v0 layout=L1 fields=[0]
+    v2 = Double number=2.5
+    v3 = StrictEq v0, v2
+    Branch v3 -> taken b1(), notTaken b2()
+  b1():
+    PropSet v1, v0 key="d"
+    PropSet v1, v0 key="e"
+    PropSet v1, v0 key="f"
+    Jump -> next b2()
+  b2():
+    Return v1
+}
+function f3 name="text" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=JSON
+    v2 = PropGet v1 key="stringify"
+    v3 = Call v2, v1, v0 calleeName="JSON.stringify"
+    Return v3
+}

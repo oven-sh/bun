@@ -14,8 +14,8 @@ what runs behind its ramp. `testaot list options` prints the option words, `test
 Each tool is an executable file named by an environment variable:
 
     FRONT_END   a Bun built from this tree
-    TESTAOT     BUN_WEBKIT_PATH=<WebKit> bun scripts/build.ts --profile=release-local --target=testaot   (build/release-local/testaot)
-    JSC         BUN_WEBKIT_PATH=<WebKit> bun scripts/build.ts --profile=release-local --target=jsc       (build/release-local/jsc)
+    TESTAOT     bun scripts/build.ts --profile=release-local --target=testaot   (build/release-local/testaot)
+    JSC         bun scripts/build.ts --profile=release-local --target=jsc       (build/release-local/jsc)
     PLAIN       any Bun
 """
 import contextlib, os, re, subprocess, sys

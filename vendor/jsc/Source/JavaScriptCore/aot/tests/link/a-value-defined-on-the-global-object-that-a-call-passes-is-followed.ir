@@ -1,0 +1,36 @@
+# `Object.defineProperty(target, "marked", { value: true })` is followed on the global object that a call passes, as it is where the global object is spelled.
+# OPTIONS: exclude=CodeOutsideImage,UnlistedGlobals
+# RUN: link functions mechanisms=all
+# CHECK: function f1 callers-known
+
+layout L0 fields=[{key="value" declared={type=anything}}] ownFieldCount=1
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Builtin builtin=GlobalThis
+    PropSet v1, v0 key="registered" mode=Strict
+    v3 = NewClosure function=f2
+    v4 = Call v3, -, v1 calleeName="mark"
+    v5 = PropGet v1 key="registered"
+    v6 = Integer integer=1
+    v7 = Call v5, -, v6 calleeName="registered"
+    v8 = PropGet v1 key="marked"
+    Return
+}
+function f1 name="registered" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Return v0
+}
+function f2 name="mark" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=Object
+    v2 = Builtin builtin=ObjectDefineProperty
+    v3 = String string="marked"
+    v4 = Boolean boolean=true
+    v5 = NewObject -, v4 layout=L0 fields=[0]
+    v6 = FinishObject v5
+    v7 = Call v2, v1, v0, v3, v6 calleeName="Object.defineProperty"
+    Return
+}

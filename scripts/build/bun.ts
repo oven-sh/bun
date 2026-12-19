@@ -18,11 +18,12 @@ import { binaryExpectations, exportList, shimExpectations, strippedExpectations 
 import { emitCodegen, type CodegenOutputs } from "./codegen.ts";
 import { cc, cxx, link, pch, type PrecompiledHeader } from "./compile.ts";
 import { bunExeName, shouldStrip, type Config } from "./config.ts";
-import { generateDepVersionsHeader } from "./depVersionsHeader.ts";
-import { allDeps } from "./deps/index.ts";
+import { allDeps, engineDeps } from "./deps/index.ts";
 import { lolhtml } from "./deps/lolhtml.ts";
 import { rustArgon2 } from "./deps/rust-argon2.ts";
 import { jscPrograms, webkitEngineSources } from "./deps/webkit.ts";
+import { generateDepVersionsHeader, generateWebKitVersionSource } from "./depVersionsHeader.ts";
+import { asPartOf, emitEngineCache, type EngineOutput, type EnginePart } from "./engine-cache.ts";
 import { assert } from "./error.ts";
 import {
   bunIncludes,
@@ -36,6 +37,7 @@ import {
   versionScriptPaths,
 } from "./flags.ts";
 import type { Graph } from "./graph.ts";
+import { describeTestedBuild } from "./jsc-tests.ts";
 import { emitRust, windowsShimPath, type RustOutputs } from "./rust.ts";
 import { quote, slash } from "./shell.ts";
 import { emitShims, machoPostlinkCommand, machoPostlinkImplicitInputs } from "./shims.ts";
@@ -145,6 +147,7 @@ export interface BunOutput {
   deps: ResolvedDep[];
   /** All codegen outputs. */
   codegen: CodegenOutputs;
+  engine: EngineOutput | undefined;
   /** All compiled .o files. */
   objects: string[];
 }
@@ -160,7 +163,8 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
 
   // ─── Step 1: codegen + rust ───
   // Emitted before the deps: scheduling ties go by emission order, and the Rust crate chain is the critical path (see the compile pool in compile.ts).
-  const codegen = emitCodegen(n, cfg, sources, webkitEngineSources(cfg));
+  const engineSources = webkitEngineSources(cfg);
+  const codegen = emitCodegen(n, cfg, sources, engineSources);
   const depsByName = new Map<DepName, ResolvedDep>();
 
   // Each Rust crate produces an rlib the link takes beside the C/C++
@@ -189,8 +193,10 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
 
   // ─── Step 2: resolve all deps ───
   const deps: ResolvedDep[] = [];
+  const engine: EnginePart = { edges: [], files: [] };
   for (const dep of allDeps) {
-    const resolved = depsByName.get(dep.name) ?? resolveDep(n, cfg, dep, depsByName);
+    const emit = () => depsByName.get(dep.name) ?? resolveDep(n, cfg, dep, depsByName);
+    const resolved = engineDeps.includes(dep) ? asPartOf(engine, n, emit) : emit();
     if (resolved !== null) {
       deps.push(resolved);
       depsByName.set(dep.name, resolved);
@@ -260,7 +266,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // --unifiedSources=false.
   const split = generateUnifiedSources(n, cfg, sources.cxx);
   const cxxSources = [...split.unified, ...split.standalone];
-  const cSources = [...sources.c];
+  const cSources = [...sources.c, generateWebKitVersionSource(n, cfg, engineSources.version)];
 
   // Sources that must NOT use the PCH. Anything that needs to set defines
   // before <Windows.h> (UNICODE, WIN32_LEAN_AND_MEAN opt-outs, etc.) goes
@@ -398,7 +404,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
     validations: [...depChecks, ...postLinkChecks(cfg, exeName)],
   });
 
-  emitJscPrograms(n, cfg, depsByName, rust, headersReady, builtinTableObjects, aotNativeTestObjects);
+  emitJscPrograms(n, cfg, depsByName, rust, headersReady, builtinTableObjects, aotNativeTestObjects, engine);
 
   // ─── Step 7: post-link (strip, dsymutil, smoke test) ───
   const { strippedExe, dsym } = emitPostLink(n, cfg, exe, exeName, flags.stripflags, [
@@ -407,7 +413,9 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
     ...depLibs,
   ]);
 
-  return { exe, strippedExe, dsym, deps, codegen, objects: allObjects };
+  const engineOutput = cfg.vendoredJsc ? emitEngineCache(n, cfg, engine) : undefined;
+
+  return { exe, strippedExe, dsym, deps, codegen, objects: allObjects, engine: engineOutput };
 }
 
 /**
@@ -429,30 +437,41 @@ function emitJscPrograms(
   headersReady: string,
   builtinTableObjects: readonly string[],
   aotNativeTestObjects: readonly string[],
+  engine: EnginePart,
 ): void {
   const testPrograms: string[] = [];
   for (const program of jscPrograms(cfg)) {
     for (const [path, content] of Object.entries(program.files)) n.file(path, content);
-    const orderOnlyInputs = [headersReady];
+    const webkit = deps.get("WebKit")!;
+    const orderOnlyInputs = cfg.vendoredJsc ? webkit.generatedHeaders : [headersReady];
+    // What CI packs beside bun.
+    const archived = ["jsc", "testaot", "testFFI"].includes(program.name);
     const prefixes: Array<{ prefix: PrecompiledHeader; files: RegExp | undefined }> = [];
     for (const { header, files } of program.pch ?? []) {
       const base = prefixes[0]?.prefix;
-      const prefix = pch(n, cfg, header, {
-        flags: program.cxxflags,
-        orderOnlyInputs,
-        ...(base !== undefined && { base }),
-      });
-      prefixes.unshift({ prefix, files });
+      const emit = () =>
+        pch(n, cfg, header, {
+          flags: program.cxxflags,
+          orderOnlyInputs,
+          ...(base !== undefined && { base }),
+        });
+      prefixes.unshift({ prefix: archived ? asPartOf(engine, n, emit) : emit(), files });
     }
     const objects = program.sources.map(src => {
-      const prefix = prefixes.find(({ files }) => files === undefined || files.test(slash(src)))?.prefix;
-      return cxx(n, cfg, src, {
-        flags: program.cxxflags,
-        orderOnlyInputs,
-        ...(prefix !== undefined && { pch: prefix.pch, pchHeader: prefix.wrapperHeader, pchBases: prefix.bases }),
-      });
+      // A precompiled header is of no use on another machine, so nothing outside the engine's archive takes one.
+      const prefix =
+        src in program.files
+          ? undefined
+          : prefixes.find(({ files }) => files === undefined || files.test(slash(src)))?.prefix;
+      const emit = () =>
+        cxx(n, cfg, src, {
+          flags: [...program.cxxflags, ...(program.flagsOf?.(src) ?? [])],
+          orderOnlyInputs,
+          ...(prefix !== undefined && { pch: prefix.pch, pchHeader: prefix.wrapperHeader, pchBases: prefix.bases }),
+        });
+      // A source that configure makes up can include a header of Bun's, which is not in the engine's key.
+      return archived && !(src in program.files) ? asPartOf(engine, n, emit) : emit();
     });
-    const webkit = deps.get("WebKit")!;
     const depLink = lazyDepObjects(cfg, webkit.objects);
     if (program.name === "testaot") objects.push(...aotNativeTestObjects);
     // This brings compiler_builtins too: what -moutline-atomics calls is in no library of MSVC's.
@@ -469,6 +488,7 @@ function emitJscPrograms(
     if (program.name === "jsc" || program.name === "testaot") testPrograms.push(exe);
   }
   n.phony("engine-test-programs", testPrograms.length > 0 ? testPrograms : deps.get("WebKit")!.outputs);
+  if (cfg.jscTests) describeTestedBuild(n, cfg, deps.get("WebKit")!.objects);
 }
 
 /**

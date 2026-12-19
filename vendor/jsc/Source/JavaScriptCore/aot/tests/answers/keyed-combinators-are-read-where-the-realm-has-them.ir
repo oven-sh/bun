@@ -1,0 +1,62 @@
+# function keyed(promises) { return Promise.allKeyed(promises); }  function settled(promises) { return Promise.allSettledKeyed(promises); }
+# function has() { return [typeof Promise.allKeyed, typeof Promise.allSettledKeyed]; }  async function first(promises) { return (await Promise.allKeyed(promises)).first; }
+# The engine makes Promise.allKeyed and Promise.allSettledKeyed only under useAwaitDictionary, and the table says that they may be absent: compiled code reads them where the realm has them, and reads undefined where it has not.
+# RUN(WITH): run-in-shell --useAwaitDictionary=1 globalThis.register = (keyed, settled, has, first) => { const types = has(); print("in compiled code: " + types[0] + " " + types[1]); const describe = result => Object.getPrototypeOf(result) + " " + JSON.stringify(result); keyed({ a: 1, b: Promise.resolve(2) }).then(result => { print(describe(result)); return settled({ a: 1, b: Promise.reject(2) }); }).then(result => { print(describe(result)); return first({ first: Promise.resolve("awaited") }); }).then(print); };
+# WITH: in compiled code: function function
+# WITH-NEXT: null {"a":1,"b":2}
+# WITH-NEXT: null {"a":{"status":"fulfilled","value":1},"b":{"status":"rejected","reason":2}}
+# WITH-NEXT: awaited
+# WITH-NEXT: exited with 0
+# RUN(WITHOUT): run-in-shell --useAwaitDictionary=0 globalThis.register = (keyed, settled, has, first) => { const types = has(); print("in compiled code: " + types[0] + " " + types[1]); const attempt = call => { try { call({ a: 1 }); } catch (error) { print("threw " + error); } }; attempt(keyed); attempt(settled); first({ first: 1 }).then(print, error => print("rejected " + error)); };
+# WITHOUT: in compiled code: undefined undefined
+# WITHOUT-NEXT: threw TypeError: Promise.allKeyed is not a function
+# WITHOUT-NEXT: threw TypeError: Promise.allSettledKeyed is not a function
+# WITHOUT-NEXT: rejected TypeError: Promise.allKeyed is not a function
+# WITHOUT-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="register" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = NewClosure function=f2
+    v4 = NewClosure function=f3
+    v5 = NewClosure function=f4
+    v6 = Call v1, -, v2, v3, v4, v5
+    Return v6
+}
+function f1 name="keyed" module=m0 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=Promise
+    v2 = PropGet v1 key="allKeyed"
+    v3 = Call v2, v1, v0 calleeKey="allKeyed" calleeName="Promise.allKeyed"
+    Return v3
+}
+function f2 name="settled" module=m0 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=Promise
+    v2 = PropGet v1 key="allSettledKeyed"
+    v3 = Call v2, v1, v0 calleeKey="allSettledKeyed" calleeName="Promise.allSettledKeyed"
+    Return v3
+}
+function f3 name="has" module=m0 flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=Promise
+    v1 = PropGet v0 key="allKeyed"
+    v2 = TypeOf v1
+    v3 = PropGet v0 key="allSettledKeyed"
+    v4 = TypeOf v3
+    v5 = NewArray v2, v4 contents=anything
+    Return v5
+}
+function f4 name="first" module=m0 flags=[IsAsync, HasExplicitName] length=1 syntax=[HasLiveAwait] thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=Promise
+    v2 = PropGet v1 key="allKeyed"
+    v3 = Call v2, v1, v0 calleeKey="allKeyed" calleeName="Promise.allKeyed"
+    v4 = Await v3
+    v5 = PropGet v4 key="first"
+    Return v5
+}

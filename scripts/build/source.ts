@@ -22,6 +22,7 @@ import { computeSourceIdentity, fetchCliPath } from "./fetch-cli.ts";
 import { computeDepFlags, computeTargetLinkFlags } from "./flags.ts";
 import type { Graph } from "./graph.ts";
 import { quote, quoteArgs } from "./shell.ts";
+import { machoPostlinkImplicitInputs } from "./shims.ts";
 import { toolIdentityFile } from "./tools.ts";
 
 /**
@@ -199,6 +200,8 @@ export interface GenStep {
   env?: Record<string, string>;
   /** The generator prints its result: capture stdout into outputs[0] (written only when it changed). */
   stdout?: boolean;
+  /** For a script of bun's that reads back its own scratch files: what it reads is not tracked. */
+  inputsAreComplete?: boolean;
   desc: string;
 }
 
@@ -372,13 +375,15 @@ export type DepName =
   | "WebKit"
   | "boringssl"
   | "highway"
+  | "icu"
   | "lolhtml"
   | "lsqpack"
   | "lsquic"
   | "nodejs"
   | "rust-argon2"
   | "sqlite"
-  | "tinycc";
+  | "tinycc"
+  | "zstd";
 
 /**
  * A vendored dependency definition. Lives in scripts/build/deps/<name>.ts.
@@ -1075,7 +1080,7 @@ function emitDirect(
   const steps = spec.steps ?? [];
   for (const step of steps) {
     if (step.kind === "exe") continue;
-    const byBun = step.cmd[0] === cfg.bun;
+    const byBun = step.cmd[0] === cfg.bun && step.inputsAreComplete !== true;
     n.build({
       outputs: step.outputs,
       ...(step.implicitOutputs !== undefined && { implicitOutputs: step.implicitOutputs }),
@@ -1166,7 +1171,11 @@ function emitDirect(
       assert(o !== undefined, `${name}: exe ${step.output} names unknown source group '${g}'`);
       return o;
     });
-    const exe = link(n, cfg, step.output, exeObjects, { libs: [], flags: computeTargetLinkFlags(cfg) });
+    const exe = link(n, cfg, step.output, exeObjects, {
+      libs: [],
+      flags: exeStepLinkFlags(cfg),
+      implicitInputs: machoPostlinkImplicitInputs(cfg),
+    });
     n.phony(basename(step.output), [exe]);
   }
 
@@ -1219,4 +1228,17 @@ function defineFlag(name: string, value: string | number | true): string {
   if (value === true) return `-D${name}`;
   if (typeof value === "number") return `-D${name}=${value}`;
   return `-D${name}=\\"${value}\\"`;
+}
+
+/** An `exe` step's output is read, not run, so it does without the runtimes that a cross toolchain lacks. */
+function exeStepLinkFlags(cfg: Config): string[] {
+  const cross = cfg.os !== cfg.host.os;
+  if (cross && cfg.darwin && cfg.asan) {
+    return [...computeTargetLinkFlags({ ...cfg, asan: false }), "-Wl,-undefined,dynamic_lookup"];
+  }
+  // xwin does not fetch the static debug CRT for ARM64.
+  if (cross && cfg.windows && cfg.arm64 && cfg.debug) {
+    return [...computeTargetLinkFlags(cfg), "/NODEFAULTLIB", "/ENTRY:main", "/SUBSYSTEM:CONSOLE", "/FORCE:UNRESOLVED"];
+  }
+  return computeTargetLinkFlags(cfg);
 }

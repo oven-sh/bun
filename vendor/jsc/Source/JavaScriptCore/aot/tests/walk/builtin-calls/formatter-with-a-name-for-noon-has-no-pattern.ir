@@ -1,0 +1,45 @@
+# a pattern has two day periods, and Cherokee has a third for exactly noon
+# new Intl.DateTimeFormat("chr", { timeZone: "UTC", hour: "numeric", minute: "numeric", dayPeriod: "long" })
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK-NOT: NewFormatterWithPattern
+# CHECK: Return
+# without dayPeriod it has AM and PM alone
+# RUN(TWO): walk f2 mechanisms=all
+# TWO-LABEL: code f2:Body
+# TWO: = NewFormatterWithPattern
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+layout L0 module=m0 fields=[{key="timeZone" declared={type=anything} flags=[IsRequired]}, {key="hour" declared={type=anything} flags=[IsRequired]}, {key="minute" declared={type=anything} flags=[IsRequired]}, {key="dayPeriod" declared={type=anything} flags=[IsRequired]}] ownFieldCount=4
+layout L1 module=m0 fields=[{key="timeZone" declared={type=anything} flags=[IsRequired]}, {key="hour" declared={type=anything} flags=[IsRequired]}, {key="minute" declared={type=anything} flags=[IsRequired]}] ownFieldCount=3
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = NewClosure function=f2
+    v4 = Call v1, -, v2, v3
+    Return v4
+}
+function f1 name="clock1" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=IntlDateTimeFormat
+    v1 = String string="chr"
+    v2 = String string="UTC"
+    v3 = String string="numeric"
+    v4 = String string="long"
+    v5 = NewObject -, v2, v3, v3, v4 layout=L0 fields=[0, 1, 2, 3]
+    v6 = Construct v0, -, v1, v5 calleeName="Intl.DateTimeFormat"
+    Return v6
+}
+function f2 name="clock2" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=IntlDateTimeFormat
+    v1 = String string="chr"
+    v2 = String string="UTC"
+    v3 = String string="numeric"
+    v4 = NewObject -, v2, v3, v3 layout=L1 fields=[0, 1, 2]
+    v5 = Construct v0, -, v1, v4 calleeName="Intl.DateTimeFormat"
+    Return v5
+}

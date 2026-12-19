@@ -1,0 +1,75 @@
+# const list = []; for (let i = 0; i < 8; i++) list.push({ a: i, b: i });
+# function main(n) { let t = 0; for (let i = 0; i < n; i++) { const c = { ...list[i & 7], q: i, r: "z" }; t += c.a + c.q; } return t; }
+# The copy makes an object of the layout that the list's objects have, and the names behind it are stored in that object: on the way on which it isn't known they are defined by name.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: [[copy]]: L0 @Cell = NewObject {{*}} layout=L0
+# CHECK: PutSlotOrAdd [[copy]], {{*}} key="q"
+# CHECK: PutSlotOrAdd [[copy]], {{*}} key="r"
+# RUN(RUNS): run-in-shell mechanisms=all
+# RUNS: 74
+# RUNS-NEXT: exited with 0
+
+layout L0 module=m0 position=55 fields=[{key="a" declared={type=anything} flags=[IsRequired]}, {key="b" declared={type=anything} flags=[IsRequired]}] place=55 ownFieldCount=2
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="list" module=m0 declared={type=absent|Array flags=[IsExpected]} flags=[IsImmutable] place=2
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1 @0
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]} @0
+    v2 = NewArray contents=anything @13
+    PutModuleVariable v2 variable=g0 @6
+    v4 = Integer @30
+    Jump -> next b1(v4) @26
+  b1(v5):
+    LoopHint @26
+    v7 = Integer integer=8 @37
+    v8 = Less v5, v7 @33
+    Branch v8 -> taken b2(), notTaken b3() @33
+  b2():
+    v9 = PropGet v2 key="push" @45
+    v10 = NewObject -, v5, v5 layout=L0 fields=[0, 1] @55
+    v11 = FinishObject v10 @55
+    v12 = Call v9, v2, v11 calleeKey="push" calleeName="list.push" @50
+    v13 = Increment v5 @40
+    Jump -> next b1(v13) @40
+  b3():
+    v14 = Builtin builtin=GlobalThis @233
+    v15 = PropGet v14 key="print" [isFreeName] @233
+    v16 = Integer integer=10 @250
+    v17 = Call v1, -, v16 calleeName="main" @245
+    v18 = Call v15, -, v17 calleeName="print" @241
+    Return v18 @233
+}
+function f1 name="main" module=m0 position=90 sourceRange={start=90 end=232} flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer @117
+    v2 = Integer @133
+    v3 = Convert v2 declared={type=i32 flags=[IsExpected]} @133
+    Jump -> next b1(v1, v3) @129
+  b1(v4, v5):
+    LoopHint @129
+    v7 = Less v5, v0 @136
+    Branch v7 -> taken b2(), notTaken b3() @136
+  b2():
+    v8 = GetModuleVariable variable=g0 @160
+    v9 = CheckInitialized v8 name="list" @160
+    v10 = Integer integer=7 @169
+    v11 = BitAnd v5, v10 @165
+    v12 = ElemGet v9, v11 @160
+    v13 = Convert v12 declared={type=undefined|null|object flags=[IsExpected]} @160
+    v14 = CopyObject v13 @184
+    PropDefine v14, v5 key="q" @192
+    v16 = String string="z" @201
+    PropDefine v14, v16 key="r" @198
+    v18 = PropGet v14 key="a" @214
+    v19 = PropGet v14 key="q" @215
+    v20 = Add v18, v19 @215
+    v21 = Add v4, v20 @214
+    v22 = Increment v5 @143
+    v23 = Convert v22 declared={type=i32 flags=[IsExpected]} @143
+    Jump -> next b1(v21, v23) @143
+  b3():
+    Return v4 @228
+}

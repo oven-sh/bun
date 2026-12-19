@@ -1,0 +1,3 @@
+
+PASS Reuse Wasm loaded as classic script
+

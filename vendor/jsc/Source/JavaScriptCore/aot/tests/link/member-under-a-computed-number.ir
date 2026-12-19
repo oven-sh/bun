@@ -1,0 +1,70 @@
+# A key that the program computes out of numbers names no method that the class spells out: a call goes straight to `m`, and the class doesn't escape.
+# A read under a number finds the getter, whose answer the caller calls.
+# class A { m() { return "m"; }  get [1 | 2]() { return this.m; } }  function askM(x) { return x.m(); }  function askNumber(x, n) { return x[n](); }  askM(new A()); askNumber(new A(), 1 | 2);
+# RUN: summary f0
+# CHECK: member L0 Prototype 0 Method "m" = Closure f2
+# CHECK: member L0 Prototype 1 Getter [computed] = Closure f3
+# RUN(CALLS): link calls mechanisms=all
+# CALLS: call f4 v2 -> f2
+# RUN(LINK): link functions members mechanisms=all
+# LINK: function f3
+# LINK-NOT: unreached
+# LINK: function f4
+# LINK: result=string
+# LINK: function f5
+# LINK: member L0 Prototype 0 Method "m" function=f2
+
+layout L0 kind=Instance name="A" module=m0 constructor=f1
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Integer integer=1
+    v1 = Integer integer=2
+    v2 = BitOr v0, v1
+    v3 = ToPropertyKey v2
+    v4 = NewClosure function=f1
+    v5 = NewClass v4 layout=L0
+    v6 = NewClosure function=f2
+    DefineMethod v5, v6 layout=L0 key="m"
+    v8 = NewClosure function=f3
+    SetFunctionName v8, v3
+    DefineMethod v5, v8, v3 layout=L0 methodKind=Getter index=1
+    v11 = FinishClass v5 layout=L0
+    v12 = Construct v11
+    v13 = NewClosure function=f4
+    v14 = Call v13, -, v12 calleeName="askM"
+    v15 = BitOr v0, v1
+    v16 = NewClosure function=f5
+    v17 = Call v16, -, v12, v15 calleeName="askNumber"
+    v18 = Undefined
+    Return v18
+}
+function f1 name="A" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] constructedClass=L0 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L0
+    v2 = NewObject v1 layout=L0
+    Return v2
+}
+function f2 name="m" module=m0 kind=Method flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = String string="m"
+    Return v0
+}
+function f3 name="computed" module=m0 kind=Getter flags=[HasThis] thisType={type=anything} results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = PropGet v0 key="m"
+    Return v1
+}
+function f4 name="askM" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = PropGet v0 key="m"
+    v2 = Call v1, v0 calleeKey="m"
+    Return v2
+}
+function f5 name="askNumber" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = ElemGet v0, v1
+    v3 = Call v2, v0
+    Return v3
+}

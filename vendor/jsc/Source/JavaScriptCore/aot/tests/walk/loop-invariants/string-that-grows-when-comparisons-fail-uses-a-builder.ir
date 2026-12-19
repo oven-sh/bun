@@ -1,0 +1,115 @@
+# function parseRow(line, sep = ",") { const out = []; let cur = "", quoted = false; for (let i = 0; i < line.length; i++) { const ch = line[i]; if (quoted) { if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else quoted = false; } else cur += ch; } else if (ch === '"') quoted = true; else if (ch === sep) { out.push(cur); cur = ""; } else cur += ch; } out.push(cur); return out; }
+# The only turns that leave the text alone find a character that they ask for; most find none and append, so the text lies in a builder.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: = StackStringBuilderBegin
+# RUN(SHELL): run-in-shell globalThis.sink = parseRow => { print(parseRow('a,"b ""c"", d",,e').join("|")); print(parseRow("").length, parseRow("x;y", ";").join("|"), parseRow('"open').join("|")); try { parseRow(null); } catch (e) { print(e.name); } print(parseRow([",", "p", "q"]).join("|")); };
+# SHELL: a|b "c", d||e
+# SHELL-NEXT: 1 x|y open
+# SHELL-NEXT: TypeError
+# SHELL-NEXT: |pq
+# SHELL-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = Call v1, -, v2
+    Return v3
+}
+function f1 name="parseRow" module=m0 length=1 thisType={type=anything} parameters=[{type=undefined|null|string flags=[IsExpected]}, {type=undefined|null|string flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: undefined|null|string, v1: undefined|null|string):
+    v2 = TypeTest v1 testedType=undefined @31
+    Branch v2 -> taken b1(| 0), notTaken b2(| 0) @31
+  b1(v3):
+    v4 = String string="," @37
+    v5 = Convert v4 declared={type=undefined|null|string flags=[IsExpected]} @37
+    Jump -> next b3(v5) @37
+  b2(v6):
+    Jump -> next b3(v6) @31
+  b3(v7):
+    v8 = NewArray contents=anything @56
+    v9 = String string="" @70
+    v10 = Convert v9 declared={type=undefined|null|string flags=[IsExpected]} @70
+    v11 = Boolean @83
+    v12 = Convert v11 declared={type=boolean flags=[IsExpected]} @83
+    v13 = Integer @103
+    v14 = Convert v13 declared={type=i32 flags=[IsExpected]} @103
+    Jump -> next b4(v10, v12, v14) @99
+  b4(v15, v16, v17):
+    LoopHint @99
+    v19 = PropGet v0 key="length" @110
+    v20 = Less v17, v19 @106
+    Branch v20 -> taken b5(), notTaken b21() @106
+  b5():
+    v21 = ElemGet v0, v17 @141
+    v22 = ToBoolean v16 @154
+    Branch v22 -> taken b6(| 0), notTaken b13(| 0) @154
+  b6(v23):
+    v24 = NarrowByTest v16, v23 @154
+    v25 = String string="\"" @175
+    v26 = StrictEq v21, v25 @168
+    Branch v26 -> taken b7(), notTaken b11() @168
+  b7():
+    v27 = Integer integer=1 @196
+    v28 = Add v17, v27 @192
+    v29 = ElemGet v0, v28 @187
+    v30 = String string="\"" @203
+    v31 = StrictEq v29, v30 @187
+    Branch v31 -> taken b8(), notTaken b9() @187
+  b8():
+    v32 = String string="\"" @218
+    v33 = Add v15, v32 @218
+    v34 = Convert v33 declared={type=undefined|null|string flags=[IsExpected]} @211
+    v35 = Increment v17 @224
+    v36 = Convert v35 declared={type=i32 flags=[IsExpected]} @224
+    Jump -> next b10(v36, v34, v24) @224
+  b9():
+    v37 = Boolean @245
+    v38 = Convert v37 declared={type=boolean flags=[IsExpected]} @236
+    Jump -> next b10(v17, v15, v38) @236
+  b10(v39, v40, v41):
+    Jump -> next b12(v39, v40, v41) @236
+  b11():
+    v42 = Add v15, v21 @266
+    v43 = Convert v42 declared={type=undefined|null|string flags=[IsExpected]} @259
+    Jump -> next b12(v17, v43, v24) @259
+  b12(v44, v45, v46):
+    Jump -> next b20(v44, v45, v46) @259
+  b13(v47):
+    v48 = String string="\"" @288
+    v49 = StrictEq v21, v48 @281
+    Branch v49 -> taken b14(), notTaken b15() @281
+  b14():
+    v50 = Boolean boolean=true @303
+    v51 = Convert v50 declared={type=boolean flags=[IsExpected]} @294
+    Jump -> next b19(v15, v51) @294
+  b15():
+    v52 = StrictEq v21, v7 @318
+    Branch v52 -> taken b16(), notTaken b17() @318
+  b16():
+    v53 = PropGet v8 key="push" @332
+    v54 = Call v53, v8, v15 calleeKey="push" calleeName="out.push" @336
+    v55 = String string="" @353
+    v56 = Convert v55 declared={type=undefined|null|string flags=[IsExpected]} @347
+    Jump -> next b18(v56) @347
+  b17():
+    v57 = Add v15, v21 @371
+    v58 = Convert v57 declared={type=undefined|null|string flags=[IsExpected]} @364
+    Jump -> next b18(v58) @364
+  b18(v59):
+    Jump -> next b19(v59, v16) @364
+  b19(v60, v61):
+    Jump -> next b20(v17, v60, v61) @364
+  b20(v62, v63, v64):
+    v65 = Increment v62 @123
+    v66 = Convert v65 declared={type=i32 flags=[IsExpected]} @123
+    Jump -> next b4(v63, v64, v66) @123
+  b21():
+    v67 = PropGet v8 key="push" @377
+    v68 = Call v67, v8, v15 calleeKey="push" calleeName="out.push" @381
+    Return v8 @399
+}

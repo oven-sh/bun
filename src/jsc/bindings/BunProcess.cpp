@@ -187,10 +187,6 @@ NEVER_INLINE void putDirectNamed(JSC::VM& vm, JSC::JSObject* object, ASCIILitera
 
 using namespace JSC;
 
-#if !defined(BUN_WEBKIT_VERSION)
-#define BUN_WEBKIT_VERSION "unknown"
-#endif
-
 using JSGlobalObject = JSC::JSGlobalObject;
 using JSValue = JSC::JSValue;
 using JSString = JSC::JSString;
@@ -306,7 +302,7 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         // Not linked: src/malloc has its interface.
         { "mimalloc", "3.6.0" },
         { "uwebsockets", BUN_VERSION_UWS },
-        { "webkit", BUN_VERSION_WEBKIT },
+        { "webkit", Bun__webkitVersion },
         { "zig", BUN_VERSION_ZIG },
         // Not linked: src/zlib stands in for the one that Node.js has.
         { "zlib", ZLIB_VERSION },

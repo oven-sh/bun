@@ -479,6 +479,9 @@ extern "C" const char* Bun__version_with_sha;
 
 extern "C" const char* Bun__version_sha;
 
+// Defined by scripts/build/depVersionsHeader.ts.
+extern "C" const char Bun__webkitVersion[];
+
 extern "C" void EncodedSlice__freeGlobal(const unsigned char* ptr, size_t len);
 
 extern "C" size_t Bun__encoding__writeLatin1(const Latin1Character* ptr, size_t len, unsigned char* to, size_t other_len, Encoding encoding);

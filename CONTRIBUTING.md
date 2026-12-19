@@ -27,7 +27,7 @@ $ brew install automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool
 ```
 
 ```bash#Ubuntu/Debian
-$ sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool pkg-config xz-utils
+$ sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool pkg-config python3 xz-utils
 ```
 
 ```bash#Arch
@@ -35,11 +35,11 @@ $ sudo pacman -S base-devel cmake git go libiconv libtool make pkg-config python
 ```
 
 ```bash#Fedora
-$ sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config libatomic-static libstdc++-static sed unzip which libicu-devel
+$ sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config python3 perl libatomic-static libstdc++-static sed unzip which libicu-devel
 ```
 
 ```bash#openSUSE Tumbleweed
-$ sudo zypper install go cmake automake git icu rustup
+$ sudo zypper install go cmake automake git icu rustup python3 perl
 ```
 
 {% /codetabs %}
@@ -266,23 +266,19 @@ $ bun run build:asan
 
 In CI, we run our test suite with at least one target that is built with Address Sanitizer.
 
-## Building WebKit locally + Debug mode of JSC
+## Working on JavaScriptCore
 
-WebKit is not cloned by default (to save time and disk space). To clone and build WebKit locally, run:
+JavaScriptCore, WTF and bmalloc are in `vendor/jsc`. Edit them there, run `bun bd`, and send the change in the same pull request as the rest.
 
-```bash
-# Clone WebKit into ./vendor/WebKit
-$ git clone https://github.com/oven-sh/WebKit vendor/WebKit
+A build downloads the compiled engine if one has been published for these sources. Otherwise it compiles the engine once, and incrementally from then on. [`scripts/build/ENGINE.md`](https://github.com/oven-sh/bun/blob/main/scripts/build/ENGINE.md) explains how.
 
-# Check out the version pinned in WEBKIT_VERSION in scripts/build/deps/webkit.ts
-# (a commit sha or an autobuild-* release tag; this handles both)
-$ bun sync-webkit-source
+`bun run jsc:test` runs JavaScriptCore's own tests, and `bun run jsc:merge` merges upstream WebKit. See [`vendor/jsc/README.md`](https://github.com/oven-sh/bun/blob/main/vendor/jsc/README.md).
 
-# Build bun with JSC compiled from that checkout
-$ bun run build:local
-```
+The default build needs `python3` in your `PATH`. Compiling the engine also needs `perl` (with its `bigint` module).
 
-`bun run build:local` compiles JSC in the same build graph as Bun itself (no separate CMake build), so one command builds both, and on subsequent runs only what a changed WebKit source affects is rebuilt. JSC's code generators need `python3` and `perl` in your `PATH` (on Fedora, also the package `perl(Math::BigInt)`). To keep the clone somewhere else, or share one between worktrees, set `BUN_WEBKIT_PATH` to it. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
+### Building with the system's ICU, or another checkout
+
+`bun run build:local` always compiles the engine. On Linux it needs ICU's development package (`libicu-dev` or `libicu-devel`). To compile a full clone of WebKit in place of `vendor/jsc`, set `BUN_WEBKIT_PATH` to it. Without that, the build ignores a clone at `vendor/WebKit`. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
 
 The build output goes to `./build/debug-local` (instead of `./build/debug`), so you'll need to update a couple of places:
 
@@ -290,11 +286,7 @@ The build output goes to `./build/debug-local` (instead of `./build/debug`), so 
 - The `CompilationDatabase` line in [`.clangd` config](/.clangd) should be `CompilationDatabase: build/debug-local`
 - In [`.vscode/launch.json`](/.vscode/launch.json), many configurations use `./build/debug/`, change them as you see fit
 
-Note that the WebKit folder, including build artifacts, is 8GB+ in size.
-
 If you are using a JSC debug build and using VScode, make sure to run the `C/C++: Select a Configuration` command to configure intellisense to find the debug headers.
-
-Note that if you make changes to our [WebKit fork](https://github.com/oven-sh/WebKit), you will also have to change `WEBKIT_VERSION` in [`scripts/build/deps/webkit.ts`](/scripts/build/deps/webkit.ts) to point to your commit hash or release tag. Once its release is published, run `bun run pin-webkit` to pin the sha256 of the prebuilt tarballs in `scripts/build/deps/webkit.sha256`; the build refuses a tarball that does not match.
 
 ## Troubleshooting
 

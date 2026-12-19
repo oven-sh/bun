@@ -3,17 +3,17 @@
  * hit the plain `autobuild-<sha>` tag. Configure-time only. */
 import { describe, expect, test } from "bun:test";
 import { isMacOS, isWindows, tempDir } from "harness";
-import { chmodSync } from "node:fs";
+import { chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../../scripts/build/config.ts";
 import {
-  resolveConfig,
+  previewCommit,
+  webkit,
+  WEBKIT_VERSION,
+  webkitSha256Sums,
   webkitVersionName,
-  type Config,
-  type PartialConfig,
-  type Toolchain,
-} from "../../../scripts/build/config.ts";
-import { previewCommit, webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
+} from "../../../scripts/build/deps/webkit.ts";
 import { pinnedSha256 } from "../../../scripts/build/download.ts";
 
 /** A fully-populated fake toolchain — resolveConfig never spawns any of these. */
@@ -279,4 +279,13 @@ describe("WebKit prebuilt URL", () => {
   test("WEBKIT_VERSION is either a 40-hex sha or an autobuild-* tag", () => {
     expect(/^[0-9a-f]{40}$/.test(WEBKIT_VERSION) || WEBKIT_VERSION.startsWith("autobuild-")).toBe(true);
   });
+});
+
+test("WEBKIT_VERSION is the version that was imported into vendor/jsc", () => {
+  const imported = readFileSync(join(import.meta.dirname, "../../../scripts/build/deps/webkit.base"), "utf8").trim();
+  expect(
+    imported,
+    "Bun is built from vendor/jsc, which a new WEBKIT_VERSION does not change. " +
+      `Run: bun run jsc:import <clone of oven-sh/WebKit> ${WEBKIT_VERSION}`,
+  ).toBe(WEBKIT_VERSION);
 });

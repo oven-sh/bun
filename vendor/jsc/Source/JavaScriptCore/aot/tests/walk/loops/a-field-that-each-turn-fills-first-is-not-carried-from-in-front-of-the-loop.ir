@@ -1,0 +1,69 @@
+# class C { reset() { this.n = 0; } run(k) { let s = 0, i = 0; do { this.reset(); this.n += i; s += +this.n; i++; } while (i < k); return s; } }
+# Every read of the field finds it filled, but only because each turn fills it first: the number that the turns hand on is not read in front of the loop.
+# RUN: walk f3 mechanisms=all testing=CheckProofsAtRunTime
+# CHECK-NOT: IsSlotFilled
+# CHECK: isLoopHead=true
+# CHECK: PutSlot
+
+layout L0 kind=Instance name="C" module=m0 constructor=f1 fields=[{key="n" declared={type=anything}}] ownFieldCount=1
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClass v0 layout=L0
+    v2 = NewClosure function=f2
+    DefineMethod v1, v2 layout=L0 key="reset"
+    v4 = NewClosure function=f3
+    DefineMethod v1, v4 layout=L0 index=1 key="run"
+    v6 = FinishClass v1 layout=L0
+    v7 = Convert v6 declared={type=f1 flags=[IsFromCompiler]}
+    v8 = Construct v7 calleeName="C"
+    v9 = Integer integer=3
+    v10 = PropGet v8 key="run"
+    v11 = Call v10, v8, v9 calleeKey="run" calleeName="run"
+    v12 = Builtin builtin=GlobalThis
+    v13 = PropGet v12 key="report" [isFreeName]
+    v14 = Call v13, -, v11 calleeName="report"
+    v15 = Undefined
+    Return v15
+}
+function f1 name="C" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L0
+    v2 = NewObject v1 layout=L0
+    v3 = Convert v2 declared={type=L0}
+    Return v3
+}
+function f2 name="reset" module=m0 kind=Method flags=[HasThis, HasExplicitName] thisType={type=L0 flags=[IsExpected]} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L0):
+    v1 = Integer
+    PropSet v0, v1 key="n"
+    v3 = Undefined
+    Return v3
+}
+function f3 name="run" module=m0 kind=Method flags=[HasThis, HasExplicitName] length=1 thisType={type=L0 flags=[IsExpected]} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L0, v1: anything):
+    v2 = Integer
+    v3 = Convert v2 declared={type=number flags=[IsExpected]}
+    v4 = Integer
+    v5 = Convert v4 declared={type=number flags=[IsExpected]}
+    Jump -> next b1(v3, v5)
+  b1(v6, v7):
+    LoopHint
+    v9 = PropGet v0 key="reset"
+    v10 = Call v9, v0 calleeKey="reset" calleeName="this.reset"
+    v11 = PropGet v0 key="n"
+    v12 = Add v11, v7
+    PropSet v0, v12 key="n"
+    v14 = PropGet v0 key="n"
+    v15 = ToNumber v14
+    v16 = Add v6, v15
+    v17 = Convert v16 declared={type=number flags=[IsExpected]}
+    v18 = Increment v7
+    v19 = Convert v18 declared={type=number flags=[IsExpected]}
+    v20 = Less v19, v1
+    Branch v20 -> taken b1(v17, v19), notTaken b2()
+  b2():
+    Return v17
+}

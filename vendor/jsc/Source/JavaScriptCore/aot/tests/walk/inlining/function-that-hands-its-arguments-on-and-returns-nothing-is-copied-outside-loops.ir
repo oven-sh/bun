@@ -1,0 +1,64 @@
+# Outside loops a function that only hands its arguments on is copied where it is called, as the call in it is no larger than a call of it. That it returns nothing takes no room in the copy.
+# function target(a, b) { .. }  function forwards(a, b) { target(a, b); }  function caller(a, b) { forwards(a, b); return a; }
+# RUN: walk f3 mechanisms=none+DirectCalls+Inlining
+# CHECK-LABEL: code f3:Body
+# CHECK: frame 1 callee=f2
+# CHECK: CallDirect {{*}}function=f1
+# function doubles(a, b) { target(a, b, a, b); }  function callerOfDoubles(a, b) { doubles(a, b); return a; }
+# The control: handing on twice as much takes more room than the call.
+# RUN(LARGER): walk f5 mechanisms=none+DirectCalls+Inlining
+# LARGER-LABEL: code f5:Body
+# LARGER-NOT: frame 1
+# LARGER: CallDirect {{*}}function=f4
+
+variable g0 name="target" module=m0 declared={type=f1 flags=[IsFromCompiler]} initialization=Function function=f1 flags=[IsImmutable]
+variable g1 name="forwards" module=m0 declared={type=f2 flags=[IsFromCompiler]} initialization=Function function=f2 flags=[IsImmutable]
+variable g2 name="doubles" module=m0 declared={type=f4 flags=[IsFromCompiler]} initialization=Function function=f4 flags=[IsImmutable]
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f3
+    v3 = NewClosure function=f5
+    v4 = Call v1, -, v2, v3
+    Return v4
+}
+function f1 name="target" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything, v1: anything):
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="sink" [isFreeName]
+    v4 = Call v3, -, v0, v1
+    v5 = Call v3, -, v1, v0
+    v6 = Call v3, -, v4, v5
+    v7 = Call v3, -, v5, v6
+    v8 = Call v3, -, v6, v7
+    Return v8
+}
+function f2 name="forwards" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything, v1: anything):
+    v2 = GetModuleVariable variable=g0
+    v3 = Call v2, -, v0, v1 calleeName="target"
+    v4 = Undefined
+    Return v4
+}
+function f3 name="caller" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = GetModuleVariable variable=g1
+    v3 = Call v2, -, v0, v1 calleeName="forwards"
+    Return v0
+}
+function f4 name="doubles" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything, v1: anything):
+    v2 = GetModuleVariable variable=g0
+    v3 = Call v2, -, v0, v1, v0, v1 calleeName="target"
+    v4 = Undefined
+    Return v4
+}
+function f5 name="callerOfDoubles" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = GetModuleVariable variable=g2
+    v3 = Call v2, -, v0, v1 calleeName="doubles"
+    Return v0
+}

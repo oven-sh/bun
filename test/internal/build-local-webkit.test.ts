@@ -1,6 +1,6 @@
 /**
  * `--webkit=local` (scripts/build/deps/webkit.ts): a WebKit checkout compiled in bun's own graph, described from
- * the checkout's own file lists. CI links the prebuilt WebKit, so nothing else exercises this. Configure-time only: no
+ * the checkout's own file lists. Configure-time only: no
  * compiler runs, and the "checkout" is a few files with the shape of WebKit's.
  */
 import { describe, expect, test } from "bun:test";
@@ -85,10 +85,10 @@ const linux = (partial: PartialConfig): Config =>
   );
 
 describe("which builds compile WebKit", () => {
-  test("only the -local profiles; CI and the defaults link the prebuilt", () => {
+  test("the -local profiles take any checkout; CI and the defaults take vendor/jsc", () => {
     const local = ["debug-local", "release-local"];
     for (const name of ["debug", "release", "release-asan", "ci-build", ...local]) {
-      expect([name, getProfile(name).webkit]).toEqual([name, local.includes(name) ? "local" : "prebuilt"]);
+      expect([name, getProfile(name).webkit]).toEqual([name, local.includes(name) ? "local" : "vendored"]);
     }
     expect(linux({}).webkit).toBe("prebuilt");
     expect(webkit.source(linux({})).kind).toBe("prebuilt");
@@ -140,15 +140,15 @@ describe("which builds compile WebKit", () => {
     expect([webkitJSCPath(cfg), webkitTestAotPath(cfg)]).toEqual([join(buildDir, "jsc"), join(buildDir, "testaot")]);
   });
 
-  test("--webkit=local is a --local-deps entry: $BUN_WEBKIT_PATH, else vendor/WebKit", () => {
+  test("--webkit=local is a --local-deps entry: $BUN_WEBKIT_PATH, else vendor/jsc", () => {
     const saved = process.env.BUN_WEBKIT_PATH;
     try {
       process.env.BUN_WEBKIT_PATH = join("/somewhere", "WebKit");
       expect(linux({ webkit: "local" }).localDeps.WebKit).toBe(resolve("/somewhere", "WebKit"));
       delete process.env.BUN_WEBKIT_PATH;
       const cfg = linux({ webkit: "local" });
-      expect(cfg.localDeps.WebKit).toBe(join(cfg.vendorDir, "WebKit"));
-      expect(depSource(cfg, webkit)).toMatchObject({ kind: "local", path: join(cfg.vendorDir, "WebKit") });
+      expect(cfg.localDeps.WebKit).toBe(join(cfg.vendorDir, "jsc"));
+      expect(depSource(cfg, webkit)).toMatchObject({ kind: "local", path: join(cfg.vendorDir, "jsc") });
     } finally {
       if (saved === undefined) delete process.env.BUN_WEBKIT_PATH;
       else process.env.BUN_WEBKIT_PATH = saved;
@@ -161,6 +161,19 @@ describe("which builds compile WebKit", () => {
     expect(cfg.localDeps.WebKit).toBe(resolve("/elsewhere", "WebKit"));
   });
 
+  test("an unknown mode is refused", () => {
+    expect(() => linux({ webkit: "vendor" as "vendored" })).toThrow('Unknown webkit mode: "vendor"');
+  });
+
+  test("the version of a prebuilt is its release", () => {
+    const versionOf = (webkitVersion: string) => webkitEngineSources(linux({ webkitVersion })).version;
+    expect(["0123abcd", "autobuild-0123abcd", "autobuild-preview-pr-9-0123abcd"].map(versionOf)).toEqual([
+      "0123abcd",
+      "0123abcd",
+      "preview-pr-9-0123abcd",
+    ]);
+  });
+
   test("a missing checkout says where it looked", () => {
     expect(() => webkit.build(linux({ localDeps: "WebKit=/nowhere/WebKit" }))).toThrow(
       /local WebKit checkout not found at (\w:)?.nowhere.WebKit/,
@@ -170,7 +183,7 @@ describe("which builds compile WebKit", () => {
   test.skipIf(process.platform === "darwin")("macOS and Windows targets need their own host", () => {
     expect(() =>
       resolveConfig({ os: "darwin", arch: "aarch64", webkit: "local", macosSdk: "/fake/sdk" }, mockToolchain()),
-    ).toThrow(/Cross-compiling for macOS requires the prebuilt WebKit/);
+    ).toThrow(/Cross-compiling for macOS requires webkit=vendored or prebuilt/);
   });
 
   test("WebKit's AoT files are at the same path in the tarball and in the checkout", () => {
@@ -182,7 +195,7 @@ describe("which builds compile WebKit", () => {
       join(aot, "tests"),
     ];
 
-    const prebuilt = linux({});
+    const prebuilt = linux({ cacheDir: "/fake/cache" });
     const source = webkit.source(prebuilt);
     if (source.kind !== "prebuilt") throw new Error(`a ${source.kind} source`);
     const dest = source.destDir!;
@@ -637,6 +650,22 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(spec.consumerOutputs!.map(short)).not.toContain("B/JavaScriptCore/DerivedSources/LLIntAssembly.h");
   });
 
+  test("the version of a checkout follows its sources, and that of vendor/jsc is its hash", () => {
+    using local = checkOut({}, checkout);
+    const versionAfterWriting = (path: string) => {
+      const file = join(local.cfg.localDeps.WebKit, "Source", path);
+      mkdirSync(dirname(file), { recursive: true });
+      appendFileSync(file, "\n");
+      return webkitEngineSources(local.cfg).version;
+    };
+    const first = versionAfterWriting("WTF/wtf/Edited.h");
+    expect(first).toMatch(/^local-[0-9a-f]{16}$/);
+    expect(versionAfterWriting("WTF/wtf/.Edited.h.swp")).toBe(first);
+    expect(versionAfterWriting("JavaScriptCore/yarr/__pycache__/hasher.pyc")).toBe(first);
+    expect(versionAfterWriting("WTF/wtf/Edited.h")).not.toBe(first);
+    expect(webkitEngineSources({ ...local.cfg, jscHash: "0123abcd" }).version).toBe("0123abcd");
+  });
+
   test("bun runs the generators that upstream WebKit has in Ruby", () => {
     using local = checkOut({}, checkout);
     const { cfg, short } = local;
@@ -700,14 +729,14 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
   test("a checkout without the AoT compiler says so", () => {
     expect(configureError(checkoutWith({ "aot/AOT.cmake": undefined }))).toEqual({
       message: "this WebKit checkout has no aot/AOT.cmake",
-      hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/WebKit",
+      hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/jsc",
     });
   });
 
   test("a checkout whose generators are only in Ruby says so", () => {
     expect(configureError(checkoutWith({ "offlineasm/asm.ts": undefined }))).toEqual({
       message: "this WebKit checkout has no offlineasm/asm.ts",
-      hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
+      hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/jsc",
     });
   });
 

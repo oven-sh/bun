@@ -16,6 +16,8 @@ import {
   fileOverrides,
   hardeningFlags,
 } from "../../scripts/build/flags.ts";
+import { Graph } from "../../scripts/build/graph.ts";
+import { describeTestedBuild } from "../../scripts/build/jsc-tests.ts";
 import { cargoBuildInvocation } from "../../scripts/build/rust.ts";
 import type { DirectBuild } from "../../scripts/build/source.ts";
 
@@ -321,6 +323,17 @@ test("--hardened=on is refused where nothing can be hardened", () => {
     { abi: "android", arch: "aarch64" },
   ] as PartialConfig[])
     expect(() => linuxConfig({ hardened: true, ...partial }, String(dir))).toThrow("hardened=true requires os=linux");
+});
+
+test("--hardened=on for arm64 needs branch protection, and the engine's tests are told of it", () => {
+  using dir = tempDir("build-hardened-flags-arm64", {});
+  const partial: PartialConfig = { webkit: "vendored", arch: "aarch64", hardened: true };
+  expect(() => linuxConfig(partial, String(dir))).toThrow("hardened=true on arm64 requires hardenedMalloc=true");
+
+  const cfg = linuxConfig({ ...partial, hardenedMalloc: true }, String(dir));
+  const n = new Graph({ buildDir: cfg.buildDir });
+  describeTestedBuild(n, cfg, []);
+  expect([...n.files.values()].map(text => JSON.parse(text).branchProtection)).toEqual([true]);
 });
 
 test("--hardened=on strips with llvm-strip, which keeps PT_GNU_RELRO, or not at all", () => {

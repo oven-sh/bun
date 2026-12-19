@@ -1,0 +1,183 @@
+# The search for a row loop gives up the side with two stores. The other side has no store.
+# -- source: main.mjs
+# function weigh(rows, weights, sums, marks, width) {
+#   return height => {
+#     for (let x = 0; x < width; x++) {
+#       let sum = 0;
+#       let y = 0;
+#       for (; y < height; y++) sum += rows[y][x] * weights[y];
+#       if (sum > 0) {
+#         sums[x] = sum;
+#         marks[x] = 1.5;
+#       }
+#     }
+#   };
+# }
+# function numbers(seed) {
+#   const list = [];
+#   for (let place = 0; place < 13; place++) list.push(((seed + place * place) % 7) - 3.25);
+#   return list;
+# }
+# for (let round = 0; round < 6; round++) {
+#   const rows = [];
+#   for (let y = 0; y < 13; y++) rows.push(numbers(y * round));
+#   const sums = rows[7];
+#   const marks = rows[6];
+#   weigh(rows, numbers(round), sums, marks, (3 + round) & 7)((8 - round) & 7);
+#   console.log(sums[0], sums[2], marks[0], marks[2]);
+# }
+# -- end of source
+# RUN: compile mechanisms=all
+# STATISTIC: ColumnSumLoops = 0
+# CHECK: image not empty
+
+module m0 path="main.mjs" displayPath="main.mjs" body=f0 namespaceLayout=L(m0)
+entry module=m0
+data d0 root=Array{contents=anything} module=m0
+data d1 root=Array{contents=anything} module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1 @0
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]} @0
+    v2 = NewClosure function=f2 @0
+    v3 = Convert v2 declared={type=f2 flags=[IsFromCompiler]} @0
+    v4 = Integer @467
+    v5 = Convert v4 declared={type=i32 flags=[IsExpected]} @467
+    Jump -> next b1(v5) @459
+  b1(v6):
+    LoopHint @459
+    v8 = Integer integer=6 @478
+    v9 = Less v6, v8 @470
+    Branch v9 -> taken b2(), notTaken b6() @470
+  b2():
+    v10 = Data data=d0 @507
+    v11 = Integer @526
+    v12 = Convert v11 declared={type=number flags=[IsExpected]} @526
+    Jump -> next b3(v12) @522
+  b3(v13):
+    LoopHint @522
+    v15 = Integer integer=13 @533
+    v16 = Less v13, v15 @529
+    Branch v16 -> taken b4(), notTaken b5() @529
+  b4():
+    v17 = PropGet v10 key="push" @542
+    v18 = Mul v13, v6 @560
+    v19 = Call v3, -, v18 calleeName="numbers" @552
+    v20 = Call v17, v10, v19 calleeKey="push" calleeName="rows.push" @547
+    v21 = Increment v13 @537
+    v22 = Convert v21 declared={type=number flags=[IsExpected]} @537
+    Jump -> next b3(v22) @537
+  b5():
+    v23 = Integer integer=7 @588
+    v24 = ElemGet v10, v23 @588
+    v25 = Integer integer=6 @613
+    v26 = ElemGet v10, v25 @613
+    v27 = Call v3, -, v6 calleeName="numbers" @636
+    v28 = Integer integer=3 @666
+    v29 = Add v28, v6 @666
+    v30 = Integer integer=7 @679
+    v31 = BitAnd v29, v30 @665
+    v32 = Call v1, -, v10, v27, v24, v26, v31 calleeName="weigh" @624
+    v33 = Integer integer=8 @683
+    v34 = Sub v33, v6 @683
+    v35 = Integer integer=7 @696
+    v36 = BitAnd v34, v35 @682
+    v37 = Call v32, -, v36 @680
+    v38 = Builtin builtin=GlobalThis @702
+    v39 = PropGet v38 key="console" [isFreeName] @702
+    v40 = Convert v39 declared={type=builtin(Console) flags=[IsExpected]} @702
+    v41 = PropGet v40 key="log" @702
+    v42 = PropGet v40 key="log" @702
+    v43 = Integer @714
+    v44 = ElemGet v24, v43 @714
+    v45 = Integer integer=2 @723
+    v46 = ElemGet v24, v45 @723
+    v47 = Integer @732
+    v48 = ElemGet v26, v47 @732
+    v49 = Integer integer=2 @742
+    v50 = ElemGet v26, v49 @742
+    v51 = Call v42, v40, v44, v46, v48, v50 calleeKey="log" calleeName="console.log" @710
+    v52 = Increment v6 @481
+    v53 = Convert v52 declared={type=i32 flags=[IsExpected]} @481
+    Jump -> next b1(v53) @481
+  b6():
+    v54 = Undefined @481
+    Return v54 @481
+}
+function f1 name="weigh" module=m0 flags=[HasExplicitName] length=5 thisType={type=anything} parameters=[{type=undefined|null|Array<undefined|null|Array<number>> flags=[IsExpected]}, {type=undefined|null|Array<number> flags=[IsExpected]}, {type=undefined|null|Array<number> flags=[IsExpected]}, {type=undefined|null|Array<number> flags=[IsExpected]}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|Array<undefined|null|Array<number>>, v1: undefined|null|Array<number>, v2: undefined|null|Array<number>, v3: undefined|null|Array<number>, v4: anything):
+    v5 = NewClosure v0, v1, v2, v3, v4 function=f3 @61
+    Return v5 @61
+}
+function f2 name="numbers" module=m0 position=298 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything):
+    v1 = Data data=d1 @338
+    v2 = Integer @361
+    v3 = Convert v2 declared={type=number flags=[IsExpected]} @361
+    Jump -> next b1(v3) @353
+  b1(v4):
+    LoopHint @353
+    v6 = Integer integer=13 @372
+    v7 = Less v4, v6 @364
+    Branch v7 -> taken b2(), notTaken b3() @364
+  b2():
+    v8 = PropGet v1 key="push" @385
+    v9 = Mul v4, v4 @404
+    v10 = Add v0, v9 @397
+    v11 = Integer integer=7 @421
+    v12 = Mod v10, v11 @396
+    v13 = Double number=3.25 @426
+    v14 = Sub v12, v13 @395
+    v15 = Call v8, v1, v14 calleeKey="push" calleeName="list.push" @390
+    v16 = Increment v4 @376
+    v17 = Convert v16 declared={type=number flags=[IsExpected]} @376
+    Jump -> next b1(v17) @376
+  b3():
+    Return v1 @442
+}
+function f3 module=m0 position=61 kind=Arrow length=1 captures=[{type=undefined|null|Array<undefined|null|Array<number>> flags=[IsExpected] variableName="rows"}, {type=undefined|null|Array<number> flags=[IsExpected] variableName="weights"}, {type=undefined|null|Array<number> flags=[IsExpected] variableName="sums"}, {type=undefined|null|Array<number> flags=[IsExpected] variableName="marks"}, {type=anything variableName="width"}] thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|Array<undefined|null|Array<number>>, v1: undefined|null|Array<number>, v2: undefined|null|Array<number>, v3: undefined|null|Array<number>, v4: anything, v5: anything):
+    v6 = Integer @90
+    v7 = Convert v6 declared={type=i32 flags=[IsExpected]} @90
+    Jump -> next b1(v7) @86
+  b1(v8):
+    LoopHint @86
+    v10 = Less v8, v4 @93
+    Branch v10 -> taken b2(), notTaken b8() @93
+  b2():
+    v11 = Integer @127
+    v12 = Convert v11 declared={type=number flags=[IsExpected]} @127
+    v13 = Integer @144
+    v14 = Convert v13 declared={type=i32 flags=[IsExpected]} @144
+    Jump -> next b3(v12, v14) @153
+  b3(v15, v16):
+    LoopHint @153
+    v18 = Less v16, v5 @160
+    Branch v18 -> taken b4(), notTaken b5() @160
+  b4():
+    v19 = ElemGet v0, v16 @184
+    v20 = ElemGet v19, v8 @189
+    v21 = ElemGet v1, v16 @197
+    v22 = Mul v20, v21 @184
+    v23 = Add v15, v22 @184
+    v24 = Convert v23 declared={type=number flags=[IsExpected]} @177
+    v25 = Increment v16 @172
+    v26 = Convert v25 declared={type=i32 flags=[IsExpected]} @172
+    Jump -> next b3(v24, v26) @172
+  b5():
+    v27 = Integer @225
+    v28 = Greater v15, v27 @219
+    Branch v28 -> taken b6(), notTaken b7() @219
+  b6():
+    ElemSet v2, v8, v15 @238
+    v30 = Double number=1.5 @272
+    ElemSet v3, v8, v30 @261
+    Jump -> next b7() @261
+  b7():
+    v32 = Increment v8 @104
+    v33 = Convert v32 declared={type=i32 flags=[IsExpected]} @104
+    Jump -> next b1(v33) @104
+  b8():
+    v34 = Undefined @104
+    Return v34 @104
+}

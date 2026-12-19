@@ -1,0 +1,110 @@
+# A test for a function of the application leaves no built-in on the edge that is taken and every built-in on the other. A built-in that is implemented in JavaScript may pass the test for the function the program registers for it, and a closure of that function may pass the test for the built-in: the refusal of either test takes nothing away. A comparison that fails takes away one value at most, and a function has many closures
+# RUN: edge-results
+# RUN(EDGES): edges
+# RUN(EQUAL): edges
+# RUN(WRONG): edges
+# TYPES: f9
+
+module m0 path="main.js" displayPath="main.js"
+entry module=m0
+runtimefunction id=FunctionPrototypeCall function=f1
+function f0 name="ofTheApplication" captures=[{type=string}] parameters=[{type=anything}] results=[{type=anything}] {
+    Return v1
+}
+function f1 name="call" role=Library flags=[HasRestParameter, HasThis] enclosingRuntimeFunction=FunctionPrototypeCall thisType={type=anything} parameters=[{type=anything}, {type=Array<anything>}] results=[{type=anything}] {
+    v3 = CallList v0, v1, v2
+    Return v3
+}
+function f2 name="libraryBuiltinBesideFunction" parameters=[{type=f0|builtin(FunctionPrototypeCall)}] results=[{type=string}] {
+    v1 = TypeTest v0 testedType=f0
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    v3 = GetCapture v2 function=f0
+    Return v3
+  b2(v4):
+    v5 = String string=""
+    Return v5
+}
+# CHECK-LABEL: name="libraryBuiltinBesideFunction"
+# CHECK: b0 -> b1 proof: TestedType test: v1 subject: v0 operand index: 0 side: taken parameter: v2
+# CHECK: b0 -> b2 proof: TestedType test: v1 subject: v0 operand index: 0 side: notTaken parameter: v4
+function f3 name="nativeBuiltinBesideFunction" parameters=[{type=undefined|f0|builtin(FunctionPrototypeToString)}] results=[{type=undefined}] {
+    v1 = TypeTest v0 testedType=f0
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Return
+  b2(v3):
+    Return
+}
+function f4 name="onlyBuiltins" parameters=[{type=builtin(FunctionPrototypeCall)|builtin(FunctionPrototypeToString)}] results=[{type=undefined}] {
+    v1 = TypeTest v0 testedType=f0
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Unreachable
+  b2(v3):
+    Return
+}
+function f5 name="builtinAgainstItsOwnFunction" parameters=[{type=builtin(FunctionPrototypeCall)|builtin(FunctionPrototypeToString)}] results=[{type=undefined}] {
+    v1 = TypeTest v0 testedType=f1
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Return
+  b2(v3):
+    Return
+}
+function f6 name="testForBuiltin" parameters=[{type=f0|f1|builtin(FunctionPrototypeToString)}] results=[{type=undefined}] {
+    v1 = TypeTest v0 testedType=builtin(FunctionPrototypeCall)
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Return
+  b2(v3):
+    Return
+}
+function f7 name="testForAnyFunction" parameters=[{type=number|f0|builtin(FunctionPrototypeCall)}] results=[{type=undefined}] {
+    v1 = TypeTest v0 testedType=function
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Return
+  b2(v3):
+    Return
+}
+# CHECK-LABEL: name="nativeBuiltinBesideFunction"
+# CHECK-COUNT-10: proof: TestedType test: v1 subject: v0 operand index: 0 side:
+# CHECK-NOT: proof:
+function f8 name="compared" parameters=[{type=f0|builtin(FunctionPrototypeCall)}, {type=f0}] results=[{type=undefined}] {
+    v2 = StrictEq v0, v1
+    Branch v2 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v3):
+    Return
+  b2(v4):
+    Return
+}
+# CHECK-LABEL: name="compared"
+# CHECK: b0 -> b1 proof: Equality test: v2 subject: v0 operand index: 0 side: taken parameter: v3
+# CHECK: b0 -> b2 proof: Equality test: v2 subject: v0 operand index: 0 side: notTaken parameter: v4
+# CHECK-NOT: proof:
+function f9 name="types" parameters=[{type=f0|builtin(FunctionPrototypeCall)}, {type=undefined|f0|builtin(FunctionPrototypeToString)}, {type=builtin(FunctionPrototypeCall)|builtin(FunctionPrototypeToString)}, {type=f0|f1|builtin(FunctionPrototypeToString)}, {type=number|f0|builtin(FunctionPrototypeCall)}, {type=f0}, {type=f1}, {type=builtin(FunctionPrototypeCall)}, {type=function}] results=[{type=undefined}] {
+    Return
+}
+# EDGES: t0 passing t5 = f0
+# EDGES: t0 failing t5 = builtin(FunctionPrototypeCall)
+# EDGES: t1 passing t5 = f0
+# EDGES: t1 failing t5 = undefined|builtin(FunctionPrototypeToString)
+# EDGES: t2 passing t5 = never
+# EDGES: t2 failing t5 = builtin(FunctionPrototype{{*}})|builtin(FunctionPrototype{{*}})
+# EDGES: t2 passing t6 =
+# EDGES: t2 failing t6 = builtin(FunctionPrototype{{*}})|builtin(FunctionPrototype{{*}})
+# EDGES: t3 passing t7 =
+# EDGES: t3 failing t7 = builtin(FunctionPrototypeToString)|f0|f1
+# EDGES: t4 passing t8 = builtin(FunctionPrototypeCall)|f0
+# EDGES: t4 failing t8 = number
+# EDGES: laws hold
+# EQUAL: t0 equal to t5 = f0
+# EQUAL: t0 unequal to t5 = builtin(FunctionPrototypeCall)|f0
+# WRONG-NOT: t0 failing t5 = builtin(FunctionPrototypeCall)|
+# WRONG-NOT: t1 failing t5 = undefined|builtin(FunctionPrototypeToString)|
+# WRONG-NOT: t2 passing t6 = never
+# WRONG-NOT: t2 passing t6 = {{*}}f1
+# WRONG-NOT: t3 passing t7 = never
+# WRONG-NOT: t3 passing t7 = {{*}}FunctionPrototypeCall
+# WRONG-NOT: t4 failing t8 = number|

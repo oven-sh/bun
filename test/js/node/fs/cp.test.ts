@@ -1,8 +1,21 @@
+import { dlopen, FFIType } from "bun:ffi";
 import { describe, expect, jest, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, bunRun, type DirectoryTree, isLinux, isPosix, isWindows, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  type DirectoryTree,
+  isLinux,
+  isMusl,
+  isPosix,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+} from "harness";
 import { mkfifo } from "mkfifo";
 import { isAbsolute, join } from "path";
+import { openFifo } from "../../bun/io/fifo-helpers";
 
 const impls = [
   ["cpSync", fs.cpSync],
@@ -712,7 +725,12 @@ describe.skipIf(isWindows)("a device is copied as an empty file", () => {
       for (const dest of [join(String(dir), "existing.txt"), join(String(dir), "new.txt")]) {
         await copies[name](device, dest);
         const stat = fs.statSync(dest);
-        expect({ isFile: stat.isFile(), size: stat.size }).toEqual({ isFile: true, size: 0 });
+        // As in Node.js, the copy has the mode of the device, usually 666.
+        expect({ isFile: stat.isFile(), size: stat.size, mode: stat.mode & 0o777 }).toEqual({
+          isFile: true,
+          size: 0,
+          mode: fs.statSync(device).mode & 0o777,
+        });
       }
     },
   );
@@ -813,4 +831,76 @@ test.skipIf(!isLinux)("fs.cp and fs.copyFile create the destination with the sou
   });
   expect(stdout).toBe("");
   expect(exitCode).toBe(0);
+});
+
+describe.skipIf(isWindows).each(["copyFileSync", "promises.copyFile"])("fs.%s sets the mode of files only", name => {
+  const copy = name === "copyFileSync" ? fs.copyFileSync : fs.promises.copyFile;
+
+  /** A folder with "source.txt", which has another mode than the destinations below. */
+  function folderWithSource() {
+    const dir = tempDir("copy-file-mode", { "source.txt": "hello", "existing.txt": "longer than that" });
+    fs.chmodSync(join(String(dir), "source.txt"), 0o644);
+    return dir;
+  }
+
+  const modeOf = (fd: number) => (fs.fstatSync(fd).mode & 0o777).toString(8);
+  const readText = (fd: number) => {
+    const buffer = Buffer.alloc(100);
+    return buffer.toString("utf8", 0, fs.readSync(fd, buffer));
+  };
+
+  test("a file", async () => {
+    using dir = folderWithSource();
+    const dest = join(String(dir), "existing.txt");
+    fs.chmodSync(dest, 0o600);
+    await copy(join(String(dir), "source.txt"), dest);
+    const mode = (fs.statSync(dest).mode & 0o777).toString(8);
+    expect({ mode, text: fs.readFileSync(dest, "utf8") }).toEqual({ mode: "644", text: "hello" });
+  });
+
+  test("a FIFO", async () => {
+    using dir = folderWithSource();
+    using fifo = openFifo(String(dir));
+    fs.fchmodSync(fifo.writer, 0o600);
+    await copy(join(String(dir), "source.txt"), fifo.path);
+    expect({ mode: modeOf(fifo.writer), text: readText(fifo.reader) }).toEqual({ mode: "600", text: "hello" });
+  });
+
+  test.skipIf(!isLinux)("a pipe", async () => {
+    using dir = folderWithSource();
+    const script = `
+      const fs = require("node:fs");
+      fs.fchmodSync(1, 0o600);
+      await fs.${name}("source.txt", "/dev/stdout");
+      process.stderr.write((fs.fstatSync(1).mode & 0o777).toString(8));
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `"$BUN" -e "$SCRIPT" | cat`],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN: bunExe(), SCRIPT: script },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [text, mode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ mode, text }).toEqual({ mode: "600", text: "hello" });
+  });
+
+  test.skipIf(!isLinux)("a terminal", async () => {
+    using dir = folderWithSource();
+    // glibc before 2.34 has openpty in libutil.
+    const { openpty } = dlopen(isMusl ? libcPathForDlopen() : "libutil.so.1", {
+      openpty: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    }).symbols;
+    const master = new Int32Array(1);
+    const slave = new Int32Array(1);
+    expect(openpty(master, slave, null, null, null)).toBe(0);
+    try {
+      fs.fchmodSync(slave[0], 0o600);
+      await copy(join(String(dir), "source.txt"), `/proc/self/fd/${slave[0]}`);
+      expect({ mode: modeOf(slave[0]), text: readText(master[0]) }).toEqual({ mode: "600", text: "hello" });
+    } finally {
+      fs.closeSync(slave[0]);
+      fs.closeSync(master[0]);
+    }
+  });
 });

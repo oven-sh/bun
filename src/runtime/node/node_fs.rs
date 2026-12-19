@@ -4825,7 +4825,7 @@ impl NodeFS {
         let dest = sys::open(dest, sys::O::CREAT | sys::O::WRONLY | exclusive, mode)?;
         let dest = sys::File::from_fd(dest);
         sys::ftruncate(dest.fd(), 0)?;
-        let _ = sys::fchmod(dest.fd(), mode);
+        set_mode_of_copy(dest.fd(), mode);
         Ok(())
     }
 
@@ -5007,7 +5007,7 @@ impl NodeFS {
                 match sys::get_errno(rc) {
                     E::SUCCESS => {
                         if rc == 0 {
-                            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+                            set_mode_of_copy(dest_fd, stat_.st_mode as Mode);
                             return Ok(());
                         }
                     }
@@ -5036,7 +5036,7 @@ impl NodeFS {
                 let _ = sys::unlink(dest);
                 return Err(err);
             }
-            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+            set_mode_of_copy(dest_fd, stat_.st_mode as Mode);
             return Ok(());
         }
 
@@ -8501,7 +8501,23 @@ fn is_device(mode: Mode) -> bool {
     sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
 }
 
-/// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.
+#[cfg(unix)]
+fn size_of_regular_file(file: FD) -> Option<u64> {
+    (sys::fstat(file).ok())
+        .filter(|stat| sys::is_regular_file(stat.st_mode as Mode))
+        .map(|stat| stat.st_size.max(0) as u64)
+}
+
+/// A terminal, a pipe or a device keeps its own mode.
+#[cfg(unix)]
+fn set_mode_of_copy(dest: FD, mode: Mode) {
+    if size_of_regular_file(dest).is_some() {
+        let _ = sys::fchmod(dest, mode);
+    }
+}
+
+/// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends. Gets the mode of the source,
+/// if it is a regular file.
 #[cfg(unix)]
 struct CopyDest {
     file: sys::File,
@@ -8523,8 +8539,15 @@ impl CopyDest {
 #[cfg(unix)]
 impl Drop for CopyDest {
     fn drop(&mut self) {
-        sys::cut_to_written(self.file.fd(), self.wrote);
-        let _ = sys::fchmod(self.file.fd(), self.mode);
+        let dest = self.file.fd();
+        let Some(size) = size_of_regular_file(dest) else {
+            return;
+        };
+        // As `sys::cut_to_written` does, which would ask for the size again.
+        if self.wrote == 0 || size != self.wrote {
+            let _ = sys::ftruncate(dest, (self.wrote & i64::MAX as u64) as i64);
+        }
+        let _ = sys::fchmod(dest, self.mode);
     }
 }
 

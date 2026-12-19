@@ -1079,7 +1079,10 @@ function bridge(roots, units, open) {
         errno,
         code: meaning.split(":")[0],
       });
-      setImmediate(() => (fd === 1 ? process.stdout : process.stderr).emit("error", error));
+      const stream = fd === 1 ? process.stdout : process.stderr;
+      const report = setImmediate(() => stream.emit("error", error));
+      // The writes of one turn have one error, and the engine may make the next.
+      stream.once(require("node:events").errorMonitor, () => clearImmediate(report));
     },
     startTimer(id, delay, repeats, isHeld) {
       const timer =

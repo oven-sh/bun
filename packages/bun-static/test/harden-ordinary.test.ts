@@ -191,6 +191,16 @@ describe.concurrent.skipIf(!hasTier)("a write to the standard output that fails"
     },
     900_000,
   );
+  test("is reported once if the engine writes in the same turn", async () => {
+    const source = `while (process.stdout.write("y\\n"));
+      process.stdout.once("error", error => console.error(error.code));
+      process.stdout.write("y\\n");`;
+    expect(await inShell(source, 'set -o pipefail; timeout 10 "$0" | true')).toEqual({
+      out: "",
+      errors: "EPIPE\n",
+      code: 0,
+    });
+  }, 900_000);
   test("reaches a loop that waits for room", async () => {
     const source = `import { once } from "node:events";
       try { for (;;) if (!process.stdout.write("y\\n")) await once(process.stdout, "drain"); }

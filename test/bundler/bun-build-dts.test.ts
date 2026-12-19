@@ -821,6 +821,77 @@ export declare const removed: Removed;
     expect(built.exitCode).toBe(1);
   });
 
+  // tsc does not check these files, so its declaration emit is the first to ask for their types. A type that leads back
+  // to itself is then `any`, with no error.
+  describe("a file that is not checked", () => {
+    const node = `export function node() {\n  return { next: node, self: node() };\n}\n`;
+    const tsconfig = (compilerOptions: object = {}) =>
+      JSON.stringify({
+        compilerOptions: { ...JSON.parse(project["tsconfig.json"]).compilerOptions, ...compilerOptions },
+      });
+
+    test.each([
+      ["JavaScript with // @ts-nocheck", "index.js", { allowJs: true, checkJs: true }, `// @ts-nocheck\n${node}`],
+      ["JavaScript without checkJs", "index.js", { allowJs: true, checkJs: false }, node],
+    ])("%s: a function that returns itself returns any", async (_, entry, compilerOptions, source) => {
+      using dir = tempDir("build-dts-unchecked", {
+        "tsconfig.json": tsconfig(compilerOptions),
+        [`src/${entry}`]: source,
+      });
+      const built = await bun(String(dir), "build", `./src/${entry}`, "--outdir", "out", "--dts");
+      expect(built.stderr).toBe("");
+      expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe("export declare function node(): any;\n");
+      expect(built.exitCode).toBe(0);
+    });
+
+    test("two variables that hold each other are any", async () => {
+      using dir = tempDir("build-dts-unchecked-variables", {
+        "tsconfig.json": tsconfig(),
+        "src/index.ts": `// @ts-nocheck\nexport let p = { q: r };\nexport let r = { s: p };\n`,
+      });
+      const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+      expect(built.stderr).toBe("");
+      expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(
+        "export declare let p: any;\nexport declare let r: any;\n",
+      );
+      expect(built.exitCode).toBe(0);
+    });
+
+    test("bun check -b reads the types that tsc writes for it", async () => {
+      const composite = { composite: true, declaration: true, outDir: "dist", rootDir: ".", lib: ["es5"] };
+      using dir = tempDir("check-build-unchecked", {
+        "tsconfig.json": `{ "files": [], "references": [{ "path": "./lib" }, { "path": "./app" }] }`,
+        "lib/tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig(composite)), include: ["*.ts"] }),
+        "lib/index.ts": `// @ts-nocheck\n${node}`,
+        "app/tsconfig.json": JSON.stringify({
+          ...JSON.parse(tsconfig({ noEmit: true, lib: ["es5"] })),
+          include: ["*.ts"],
+          references: [{ path: "../lib" }],
+        }),
+        "app/main.ts": `import { node } from "../lib/index";\nexport const s: string = node();\n`,
+      });
+      const checked = await bun(String(dir), "check", "-b");
+      expect(checked.stdout + checked.stderr).not.toContain("TS2322");
+      expect(checked.exitCode).toBe(0);
+    });
+
+    // The file that is checked is not the first to ask: its own check still reports the type that leads back to itself.
+    test.each([
+      ["calls a function of a file that is checked", `return f();`, `return { next: f, self: f() };`],
+      ["is in a cycle with a file that is checked", `return { f: f() };`, `return { next: f, g: g() };`],
+    ])("a file that %s does not hide the error of that file", async (_, unchecked, checked) => {
+      using dir = tempDir("build-dts-unchecked-imports", {
+        "tsconfig.json": tsconfig(),
+        "src/index.ts": `// @ts-nocheck\nimport { f } from "./b";\nexport function g() {\n  ${unchecked}\n}\n`,
+        "src/b.ts": `import { g } from "./index";\nexport function f() {\n  ${checked}\n}\n`,
+      });
+      const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+      expect(built.stderr).toContain("TS7023: 'f' implicitly has return type 'any'");
+      expect(built.stderr).toContain("src/b.ts:2:17");
+      expect(built.exitCode).toBe(1);
+    });
+  });
+
   test("needs --outdir", async () => {
     using dir = tempDir("build-dts-outdir", project);
     const built = await bun(String(dir), "build", "./src/index.ts", "--dts");

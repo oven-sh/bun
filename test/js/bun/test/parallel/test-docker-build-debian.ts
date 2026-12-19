@@ -1,23 +1,14 @@
 import { expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { bunEnv, dockerExe, isDockerEnabled } from "harness";
-import { resolve } from "path";
+import { buildImage } from "../../../../docker/build-image";
 
 if (isDockerEnabled()) {
   const docker = dockerExe()!;
-  const cwd = resolve(import.meta.dir, "..", "..", "..", "..", "..", "dockerhub", "debian");
   const tag = `bun-docker-build-debian-${randomUUID()}`;
 
   try {
-    const build = Bun.spawn({
-      cmd: [docker, "build", "--progress=plain", "--no-cache", "--rm", "-t", tag, "."],
-      stdio: ["ignore", "inherit", "inherit"],
-      cwd,
-      env: bunEnv,
-    });
-    await build.exited;
-    expect(build.signalCode).toBeNull();
-    expect(build.exitCode).toBe(0);
+    expect(await buildImage("debian", "-t", tag)).toEqual({ exitCode: 0, signalCode: null });
 
     // https://github.com/oven-sh/bun/issues/33135
     const check = Bun.spawn({

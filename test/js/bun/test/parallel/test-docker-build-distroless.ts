@@ -1,17 +1,7 @@
 import { expect } from "bun:test";
-import { bunEnv, dockerExe, isDockerEnabled } from "harness";
-import { resolve } from "path";
+import { isDockerEnabled } from "harness";
+import { buildImage } from "../../../../docker/build-image";
 
 if (isDockerEnabled()) {
-  const docker = dockerExe()!;
-  const cwd = resolve(import.meta.dir, "..", "..", "..", "..", "..", "dockerhub", "distroless");
-  const proc = Bun.spawn({
-    cmd: [docker, "build", "--progress=plain", "--no-cache", "--rm", "."],
-    stdio: ["ignore", "inherit", "inherit"],
-    cwd,
-    env: bunEnv,
-  });
-  await proc.exited;
-  expect(proc.signalCode).toBeNull();
-  expect(proc.exitCode).toBe(0);
+  expect(await buildImage("distroless")).toEqual({ exitCode: 0, signalCode: null });
 }

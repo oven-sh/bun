@@ -40,6 +40,18 @@ for (const list of ["changes", "stays-closed"])
       if (list === "stays-closed") expect(report).not.toContain("dynamic");
     });
 
+slow("the top of a marked file has no this", async () => {
+  const file = join(directory, "marked.js");
+  await Bun.write(file, "// @bun\nconsole.log(typeof this, process.argv.length);");
+  await agrees(file);
+});
+for (const name of ["this.js", "this.cjs"])
+  slow(`the top of ${name} has its exports for this`, async () => {
+    const file = join(directory, name);
+    await Bun.write(file, `(root => (root.n = process.argv.length))(this); console.log(typeof this, this.n);`);
+    await agrees(file);
+  });
+
 slow("objects stay values past a finalizer, a callback for super and an unread field", async () => {
   const file = join(directory, "values.mjs");
   const cases = Array.from({ length: 200 }, (_, n) => `case ${n}: if (n) return new Point(${n}, "p" + n); break;`);

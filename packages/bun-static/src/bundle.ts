@@ -549,6 +549,11 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
 const hasArguments = (n: Node): boolean =>
   n.name === "arguments" ||
   (!/^Function/.test(n.type) && children(n).some(c => (n.computed || c !== (n.property ?? n.key)) && hasArguments(c)));
+/** Bun runs such a file as it stands, as a module. */
+const MARKED = /^(#!.*\n)?\/\/ @bun\b(?!.*@bun-cjs)/;
+/** In CommonJS, that is `exports`. */
+const hasThis = (n: Node): boolean =>
+  n.type === "ThisExpression" || (!/^(Function|ClassBody)/.test(n.type) && children(n).some(hasThis));
 /** The entry, if it can do without the bundler. */
 async function transpileAlone(entry: string, open: boolean) {
   const loader = /\.[cm]?js$/.test(entry) ? "jsx" : loaderOf(entry);
@@ -566,7 +571,9 @@ async function transpileAlone(entry: string, open: boolean) {
   const needsBundler =
     loader === "tsx" ||
     WRAPPED.test(text) ||
-    (mayBeScript && alone.length < LARGE_FILE && statementsOf(alone).some(s => returns(s) || hasArguments(s))) ||
+    (mayBeScript &&
+      alone.length < LARGE_FILE &&
+      statementsOf(alone).some(s => returns(s) || hasArguments(s) || (hasThis(s) && !MARKED.test(text)))) ||
     isUnfinished(alone) ||
     assignsFields(entry, alone) ||
     (/^export\b/m.test(alone) &&
@@ -791,7 +798,7 @@ function isAsBundled(source: string, cuts: number[]) {
   // A banner may be anything.
   const operator = Object.assign(/=[=>]*(\s?)/g, { lastIndex: cuts[cuts.length >> 1] });
   const spaces = Array.from(matchesInCode(source, cuts, operator).take(8), match => match[1]);
-  return /^(#!.*\n)?\/\/ @bun\b(?!.*@bun-cjs)/.test(source) && (!spaces.length || spaces.some(Boolean));
+  return MARKED.test(source) && (!spaces.length || spaces.some(Boolean));
 }
 /** For --no-bundle. Only the imports are parsed, and nothing moves but by what is put in front. */
 export async function adopt(entry: string, { assetNaming }: FlattenOptions, known?: number[]): Promise<Bundle> {

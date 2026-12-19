@@ -215,3 +215,5 @@ static B is_compression_due(void) {
   }
   return add(hash, 0) | 1;
 }
+// For "secretHashOf" in the prelude.
+static i64 str_secret_hash(P s) { return flatten(s), stride_of((u32*)HEAP_END, P_V(s)) >> 3; }

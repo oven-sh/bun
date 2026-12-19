@@ -323,6 +323,7 @@ These make a bug of memory a little harder to use, and cost a few system calls (
   Bun's own code and variables are fixed too, and in reach of a 32-bit reference. So the code is not put at a random base.
 - Hashes are in the image, and so have no seed. After 64 neighbors, a search in an index goes on in steps that depend on the key and a secret of the process (`Probe` in `object.h`).
   So keys that were chosen to collide cost a constant factor. That covers properties, and `Map` and `Set` in parts. An index from the build gets it once it has grown.
+  With inference, a `Map` or a `Set` has chains, and hashes its strings with the secret once a chain has 32 entries.
 
 ### Values
 

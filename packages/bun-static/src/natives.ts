@@ -28,6 +28,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   num_imul: native("ii", T.INT32),
   num_clz: native("i", T.int(0, 32)),
   num_clamp: native("d", T.int(-T.MAX_LENGTH, T.MAX_LENGTH)),
+  str_secret_hash: native("s", T.int(0, 2 ** 29 - 1)),
   reflect_count: native("p", POSITION),
   frames_capture: native("i", STRING),
   frames_text: native("si", STRING),

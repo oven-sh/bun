@@ -580,7 +580,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - Strings of up to 8 KB that extend the same string share none of it, so half a million can fill the heap. [Other loops](DEVELOPING.md#fences) take quadratic time or memory, such as a queue by `splice(0, 1)`.
 - A string that keeps doubling is copied each time, and takes up to 1.8 GB before it throws. An array whose `length` is set to as much as 2^27 takes 8 bytes for each hole. Either can fill the heap where Bun needs next to nothing.
 - Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` skips it.
-- One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. A program does not start under a `ulimit -v` of 4 GB. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, keys that were chosen to collide make a `Map`, a `Set` or `Object.groupBy` take quadratic time.
+- One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. A program does not start under a `ulimit -v` of 4 GB. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, numbers that were chosen to collide make a `Map` or a `Set` take quadratic time.
   There is room for a few million live symbols. One that has reached the engine stays live.
 
 In an open program:

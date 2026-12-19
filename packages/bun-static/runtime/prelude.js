@@ -1445,8 +1445,38 @@ function link(table, buckets, i, hash) {
   table[buckets + 2 * i + 1] = $at(table, hash & (buckets - 1));
   table[hash & (buckets - 1)] = i + 1;
 }
-function unlink(table, buckets, i, hash) {
-  let at = hash & (buckets - 1);
+/** Anyone can compute keys that collide. A table that has had such a chain hashes with a secret, and has one more word to say so. */
+const MAX_CHAIN = 32;
+const hasSecret = table => (table.length & 1) > 0;
+/** That is only for strings. It would cost a Set of numbers a tenth of its time. */
+const mayNeedSecret = key => !__inParts && typeof key === "string";
+const secretHashOf = (key, hash) => (typeof key === "string" ? $c_str_secret_hash(key) : hash);
+function findWithSecret(map, key) {
+  "use shared";
+  "use rare";
+  const { $$keys: keys, $$table: table, $$buckets: buckets } = map;
+  const hash = secretHashOf(key, 0);
+  for (let i = $at(table, hash & (buckets - 1)) - 1; i >= 0; i = $at(table, buckets + 2 * i + 1) - 1)
+    if ($at(table, buckets + 2 * i) === hash && sameValueZero($at(keys, i), key)) return i;
+  return ~MAX_CHAIN;
+}
+/** Returns the hash for a new key. */
+function useSecret(map, key) {
+  "use shared";
+  "use rare";
+  const { $$keys: keys, $$table: old, $$buckets: buckets } = map;
+  if (hasSecret(old)) return secretHashOf(key, 0);
+  const table = new Int32Array(3 * buckets + 1);
+  for (let i = 0; i < keys.length; i++) {
+    const hash = $at(old, buckets + 2 * i);
+    if (hash < 0) table[buckets + 2 * i] = -1;
+    else link(table, buckets, i, secretHashOf($at(keys, i), hash));
+  }
+  map.$$table = table;
+  return secretHashOf(key, 0);
+}
+function unlink(table, buckets, i) {
+  let at = $at(table, buckets + 2 * i) & (buckets - 1);
   while ($at(table, at) !== i + 1) at = buckets + 2 * $at(table, at) - 1;
   table[at] = $at(table, buckets + 2 * i + 1);
   table[buckets + 2 * i] = -1;
@@ -1459,7 +1489,7 @@ const tableMethods = {
     const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | (size ? 15 : 3)));
     const old = this.$$table;
     const before = bucketsOf(old);
-    const table = buckets === before ? old : new Int32Array(3 * buckets);
+    const table = buckets === before ? old : new Int32Array(3 * buckets + (old.length & 1));
     const serials = size < keys.length ? new Float64Array(size) : this.$$serials;
     if (buckets === before) for (let i = 0; i < buckets; i++) table[i] = 0;
     for (let i = 0, to = 0; i < keys.length; i++) {
@@ -1481,6 +1511,7 @@ const tableMethods = {
     this.$$table = table;
     this.$$buckets = buckets;
   },
+  /** Negative if it is not there: for a string, the complement of the length of its chain, or of MAX_CHAIN if it needs the secret. */
   $$find(key, hash) {
     "use shared";
     if (!this.$$table.length) {
@@ -1489,14 +1520,18 @@ const tableMethods = {
     }
     const table = this.$$table;
     const buckets = bucketsOf(table);
-    for (let i = $at(table, hash & (buckets - 1)) - 1; i >= 0; i = $at(table, buckets + 2 * i + 1) - 1)
+    let misses = -1;
+    for (let i = $at(table, hash & (buckets - 1)) - 1; i >= 0; i = $at(table, buckets + 2 * i + 1) - 1) {
       if ($at(table, buckets + 2 * i) === hash && sameValueZero($at(this.$$keys, i), key)) return i;
-    return -1;
+      misses = (misses - 1) | 0;
+    }
+    return !mayNeedSecret(key) ? -1 : hasSecret(table) ? findWithSecret(this, key) : misses | -0x80000000;
   },
-  $$insert(key, hash) {
+  $$insert(key, hash, misses) {
     "use shared";
     const keys = this.$$keys;
     if (keys.length >= this.$$buckets) this.$$rehash();
+    if (mayNeedSecret(key) && misses <= ~MAX_CHAIN) hash = useSecret(this, key);
     const table = this.$$table;
     link(table, bucketsOf(table), keys.length, hash);
     $push(keys, typeof key === "number" ? key + 0 : key);
@@ -1603,10 +1638,9 @@ for (const proto of [Map.prototype, Set.prototype]) {
       return this.$$find(key, hashOf(key)) >= 0;
     },
     delete(key) {
-      const hash = hashOf(key);
-      const i = this.$$find(key, hash);
+      const i = this.$$find(key, hashOf(key));
       if (i < 0) return false;
-      unlink(this.$$table, this.$$buckets, i, hash);
+      unlink(this.$$table, this.$$buckets, i);
       this.$$size = (this.$$size - 1) & 536870911;
       $clear(this.$$keys, i);
       if (this.$$values) $clear(this.$$values, i);
@@ -1645,7 +1679,7 @@ implement(Map.prototype, {
     const i = this.$$find(key, hash);
     if (i >= 0) $put(this.$$values, i, value);
     else {
-      this.$$insert(key, hash);
+      this.$$insert(key, hash, i);
       $push(this.$$values, value);
     }
     return this;
@@ -1654,7 +1688,8 @@ implement(Map.prototype, {
 implement(Set.prototype, {
   add(key) {
     const hash = hashOf(key);
-    if (this.$$find(key, hash) < 0) this.$$insert(key, hash);
+    const i = this.$$find(key, hash);
+    if (i < 0) this.$$insert(key, hash, i);
     return this;
   },
 });

@@ -1,5 +1,5 @@
 // Takes two words with the same hash. Prints what is much slower for keys that collide, or has a wrong answer.
-const [first, second, mode] = process.argv.slice(2);
+const [first, second] = process.argv.slice(2);
 const count = 1 << 14;
 const many = make => Array.from({ length: count }, (_, n) => make(n));
 const words = (a, b, rest) => many(n => (count + n).toString(2).replace(/./g, bit => (bit === "1" ? a : b)) + rest);
@@ -31,8 +31,8 @@ function timeOf(use, keys) {
   }
   return least;
 }
-function compare(name, use, colliding, others) {
-  if (timeOf(use, colliding) > 40 * timeOf(use, others)) console.log("slow: " + name);
+function compare(name, use, colliding, others, factor = 40) {
+  if (timeOf(use, colliding) > factor * timeOf(use, others)) console.log("slow: " + name);
 }
 compare("names", inObject, words(first, second, ""), words(first, "anything", ""));
 compare("wide names", inObject, words(first, second, "あ"), words(first, "anything", "あ"));
@@ -42,6 +42,18 @@ compare(
   numbers,
   many(n => String(1e8 + 77 * n)),
 );
-// With inference, a Map has chains without a bound.
-if (mode === "in parts") compare("keys", inMap, words(first, second, ""), words(first, "anything", ""));
+compare("keys", inMap, words(first, second, ""), words(first, "anything", ""));
+const inGroups = keys => Object.keys(Object.groupBy(keys, key => key)).length === count;
+compare("groups", inGroups, words(first, second, ""), words(first, "anything", ""), 200);
+/** With keys of other kinds, a deleted one and an iterator, all from before the collisions. */
+function inSet(keys) {
+  const set = new Set(["gone", 0, NaN, 0.5, keys, null, BigInt(keys.length)]);
+  const steps = set.values();
+  set.delete(steps.next().value);
+  for (const key of keys) set.add(key);
+  const all = [-0, Math.sqrt(-keys.length), 0.5, keys, null, BigInt(count), ...keys];
+  const holdsAll = other => all.every(key => other.delete(key)) && !other.size;
+  return holdsAll(new Set(steps)) && holdsAll(new Set(set)) && holdsAll(set);
+}
+compare("items", inSet, words(first, second, ""), words(first, "anything", ""), 200);
 console.log("done");

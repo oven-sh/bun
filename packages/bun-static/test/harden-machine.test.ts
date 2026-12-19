@@ -185,7 +185,7 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
     test("keys that collide do not take quadratic time, " + name, async () => {
       using cwd = tempDir("bun-static-machine", {});
       await build(cwd, join(import.meta.dir, "harden/machine/collisions.mjs"), ...flags);
-      expect(await run(cwd, ["./main", ...(await twins()), name])).toBe("done\n");
+      expect(await run(cwd, ["./main", ...(await twins())])).toBe("done\n");
     });
 
   test("keys that collide are found when they have moved, or are compressed", async () => {

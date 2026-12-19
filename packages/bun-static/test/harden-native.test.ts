@@ -105,7 +105,7 @@ check(
   [
     "sh",
     "-c",
-    'for n in $(seq 20); do TZ=Asia/Tokyo BUN_STATIC_STATS=1 "$@"; done 2>&1 | grep -e ^hour -e "starting the engine"',
+    'unset TZDIR; for n in $(seq 20); do TZ=Asia/Tokyo BUN_STATIC_STATS=1 "$@"; done 2>&1 | grep -e ^hour -e "starting the engine"',
     "sh",
   ],
 );

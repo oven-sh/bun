@@ -233,7 +233,30 @@ impl DevServer {
     ) {
         self.plugins = Some(Plugins::Borrowed(plugins));
         self.plugin_state = PluginState::Loaded;
+        self.apply_plugin_define();
         self.start_next_bundle_if_present();
+    }
+
+    /// Overlays what the plugins of the server set in `build.config.define` on the defines of
+    /// every graph. The bundler's workers copy the tables, so this runs before the first bundle.
+    pub(super) fn apply_plugin_define(&mut self) {
+        debug_assert!(self.current_bundle.is_none());
+        let Some(server) = self.server else { return };
+        let define = server.plugin_define();
+        if define.is_empty() {
+            return;
+        }
+        for transpiler in self.transpilers_mut() {
+            let (log, arena) = (transpiler.log(), transpiler.arena);
+            let added = crate::bake::config::insert_user_defines(
+                &mut transpiler.options.define,
+                define.iter().map(|(key, value)| (&**key, &**value)),
+                log,
+                arena,
+            );
+            // `ServePlugins` rejected the load for what does not parse.
+            debug_assert!(added.is_ok());
+        }
     }
 
     pub(crate) fn on_plugins_rejected(&mut self) {

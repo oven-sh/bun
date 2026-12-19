@@ -552,6 +552,21 @@ export default myPlugin;
 
 Bun lazily resolves and loads each plugin and uses them to bundle your routes.
 
+A plugin can set `build.config.define` in `setup()`, as it does for `Bun.build()`. Its initial value is the `define` table of `[serve.static]`, and the keys that a plugin adds or changes apply on top of that table. `Bun.serve()` does not read the other fields of `build.config`.
+
+```ts title="define-plugin.ts" icon="/icons/typescript.svg"
+import type { BunPlugin } from "bun";
+
+const definePlugin: BunPlugin = {
+  name: "define-plugin",
+  setup(build) {
+    build.config.define = { ...build.config.define, __FEATURE_FLAG__: "true" };
+  },
+};
+
+export default definePlugin;
+```
+
 <Note>
   Plugins live in `bunfig.toml` so that the `bun build` CLI, once it supports them, can know statically which plugins
   are in use. These plugins work in `Bun.build()`'s JS API, but not yet in the CLI.

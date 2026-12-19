@@ -814,6 +814,39 @@ test.concurrent("bun bake runs a plugin function from bake.config.ts, with the p
   expect(await getPageCss(url, "/")).toContain(".project-root");
 });
 
+test.concurrent("bun bake applies build.config.define of the plugins of bunfig.toml and bake.config.ts", async () => {
+  using dir = tempDir("bake-command-plugin-define", {
+    "bake.config.ts": `
+      export default {
+        plugins: [{
+          name: "from-config",
+          setup(build) {
+            build.config.define = { ...build.config.define, FROM_CONFIG: JSON.stringify("config after " + JSON.parse(build.config.define.FROM_BUNFIG)) };
+          },
+        }],
+      };
+    `,
+    "bunfig.toml": `[serve.static]\nplugins = ["./bunfig-plugin.ts"]\n`,
+    "bunfig-plugin.ts": `
+      export default {
+        name: "from-bunfig",
+        setup(build) {
+          build.config.define = { ...build.config.define, FROM_BUNFIG: '"bunfig"' };
+        },
+      };
+    `,
+    "app/client.ts": `console.log("values:", [FROM_BUNFIG, FROM_CONFIG]);`,
+    "app/pages/index.html": `<!doctype html><html><head><script type="module" src="../client.ts"></script></head><body></body></html>`,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const html = await (await fetch(url)).text();
+  const script = await (await fetch(new URL(html.match(/<script[^>]*src="([^"]+)"/)![1], url))).text();
+  expect(script.match(/"values:".*?\]/)?.[0]).toBe(`"values:", ["bunfig", "config after bunfig"]`);
+});
+
 test.concurrent.each([
   { name: "bun --watch bake", args: ["--watch", "bake"] },
   { name: "bun --check --watch bake", args: ["--check", "--watch", "bake"] },

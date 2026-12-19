@@ -489,10 +489,15 @@ pub(crate) struct ServerInitContext<'a> {
 pub(crate) struct ServePlugins {
     state: RefCell<ServePluginsState>,
     loaded: OnceCell<JSBundler::OwnedPlugin>,
+    /// What the plugins added to or changed in `build.config.define`, as the text of each key and
+    /// value. Every build of the server overlays it on `[serve.static] define`.
+    define: OnceCell<PluginDefine>,
     /// Server whose DevServer is waiting for the plugins to load.
     dev_server: Cell<Option<super::AnyServer>>,
     ref_count: Cell<u32>,
 }
+
+pub(crate) type PluginDefine = Box<[(Box<[u8]>, Box<[u8]>)]>;
 
 // Reference count is incremented while there are other objects waiting on plugin loads.
 enum ServePluginsState {
@@ -502,6 +507,8 @@ enum ServePluginsState {
         plugin: Option<JSBundler::OwnedPlugin>,
         /// Promise may be empty if the plugin load finishes synchronously.
         promise: jsc::JSPromiseStrong,
+        /// The promise is that of `loadAndResolvePluginsForServe`, which resolves with the `define` entries.
+        resolves_with_define: bool,
         html_bundle_routes: Vec<html_bundle::PendingBuild>,
     },
     /// Loaded, or failed. Error information is not stored as it is already reported.
@@ -528,6 +535,7 @@ impl ServePlugins {
             ref_count: Cell::new(1),
             state: RefCell::new(ServePluginsState::Unqueued(plugins)),
             loaded: OnceCell::new(),
+            define: OnceCell::new(),
             dev_server: Cell::new(None),
         })
     }
@@ -546,9 +554,11 @@ impl ServePlugins {
             state: RefCell::new(ServePluginsState::Pending {
                 promise,
                 plugin: Some(plugin),
+                resolves_with_define: false,
                 html_bundle_routes: Vec::new(),
             }),
             loaded: OnceCell::new(),
+            define: OnceCell::new(),
             dev_server: Cell::new(Some(server)),
         });
         setup.then(
@@ -606,6 +616,7 @@ impl ServePlugins {
         let unqueued = self.state.replace(ServePluginsState::Pending {
             promise: jsc::JSPromiseStrong::init(global),
             plugin: None,
+            resolves_with_define: true,
             html_bundle_routes: Vec::new(),
         });
         let ServePluginsState::Unqueued(plugin_list) = &unqueued else {
@@ -634,11 +645,33 @@ impl ServePlugins {
             }
         }
         let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
+        // The plugins see `[serve.static] define` as the initial `build.config.define`.
+        let cli_args = global.bun_vm().transpiler.get().options.cli_args();
+        let initial_config = match &cli_args.serve_define {
+            Some(define) if !define.keys.is_empty() => {
+                let define_js = JSValue::create_empty_object_with_null_prototype(global);
+                for (key, value) in define.keys.iter().zip(&define.values) {
+                    define_js.put_may_be_index(
+                        global,
+                        &BunString::clone_utf8(key),
+                        bun_string_jsc::create_utf8_for_js(global, value)?,
+                    )?;
+                }
+                let config = JSValue::create_empty_object(global, 1);
+                config.put(global, b"define", define_js);
+                config
+            }
+            _ => JSValue::UNDEFINED,
+        };
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
             jsc::host_fn::from_js_host_call(global, || {
-                plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder_bunstr)
+                plugin.load_and_resolve_plugins_for_serve(
+                    plugin_js_array,
+                    bunfig_folder_bunstr,
+                    initial_config,
+                )
             })?
         };
         if let ServePluginsState::Pending { plugin: slot, .. } = &mut *self.state.borrow_mut() {
@@ -675,7 +708,7 @@ impl ServePlugins {
                         return Ok(());
                     }
                     jsc::js_promise::Status::Fulfilled => {
-                        self.handle_on_resolve();
+                        self.settle(global, promise.result(global.vm()));
                         return Ok(());
                     }
                     jsc::js_promise::Status::Rejected => {
@@ -695,6 +728,31 @@ impl ServePlugins {
         Ok(())
     }
 
+    /// `result` is what the pending promise resolved with. The `define` entries are stored before
+    /// anything that waits for the plugins starts a build.
+    fn settle(&self, global: &JSGlobalObject, result: JSValue) {
+        let resolves_with_define = matches!(
+            &*self.state.borrow(),
+            ServePluginsState::Pending {
+                resolves_with_define: true,
+                ..
+            }
+        );
+        if resolves_with_define && !result.is_undefined() {
+            match read_plugin_define(global, result) {
+                Ok(define) => {
+                    let _ = self.define.set(define);
+                }
+                Err(err) => return self.handle_on_reject(global, global.take_exception(err)),
+            }
+        }
+        self.handle_on_resolve();
+    }
+
+    pub(crate) fn define(&self) -> &[(Box<[u8]>, Box<[u8]>)] {
+        self.define.get().map_or(&[], |define| define)
+    }
+
     #[inline(never)]
     pub(crate) fn handle_on_resolve(&self) {
         bun_removable_features::removable_definition!(Bundler, Self::handle_on_resolve);
@@ -702,6 +760,7 @@ impl ServePlugins {
             plugin: Some(plugin),
             html_bundle_routes,
             promise,
+            resolves_with_define: _,
         } = self.state.replace(ServePluginsState::Settled)
         else {
             unreachable!()
@@ -728,6 +787,7 @@ impl ServePlugins {
             plugin,
             html_bundle_routes,
             promise,
+            resolves_with_define: _,
         } = self.state.replace(ServePluginsState::Settled)
         else {
             unreachable!()
@@ -767,8 +827,39 @@ impl Drop for ServePlugins {
     }
 }
 
+/// `entries` is the `[key, value, ...]` array of `loadAndResolvePluginsForServe`. An entry that is
+/// not a define fails the load, so that the HTML routes and the dev server report it alike.
+fn read_plugin_define(global: &JSGlobalObject, entries: JSValue) -> JsResult<PluginDefine> {
+    use bun_jsc::LogJsc as _;
+
+    let mut define = Vec::new();
+    let mut iter = entries.array_iterator(global)?;
+    while let (Some(key), Some(value)) = (iter.next()?, iter.next()?) {
+        define.push((
+            key.to_bun_string(global)?.to_owned_slice().into_boxed_slice(),
+            value.to_bun_string(global)?.to_owned_slice().into_boxed_slice(),
+        ));
+    }
+
+    let log = bun_ast::Log::init();
+    let parsed = bake::config::insert_user_defines(
+        &mut bun_bundler::defines::Define::default(),
+        define.iter().map(|(key, value)| (&**key, &**value)),
+        &log,
+        &bun_alloc::Arena::new(),
+    );
+    if log.has_errors() {
+        return Err(global.throw_value(log.to_js(
+            global,
+            format_args!("build.config.define of a plugin is not valid"),
+        )?));
+    }
+    parsed.map_err(|err| global.throw_error(err, "Failed to parse build.config.define"))?;
+    Ok(define.into_boxed_slice())
+}
+
 pub(crate) fn on_resolve_plugins(
-    _: &mut JsScope<'_>,
+    cx: &mut JsScope<'_>,
     plugins_result: JsLocal<'_>,
     context: *mut ServePlugins,
 ) {
@@ -776,8 +867,7 @@ pub(crate) fn on_resolve_plugins(
 
     // SAFETY: `context` is the pointer from `RefPtr::into_raw` that was passed to `.then()`. This adopts that ref.
     let plugins = unsafe { RefPtr::from_raw(context) };
-    plugins_result.to_js().ensure_still_alive();
-    plugins.handle_on_resolve();
+    plugins.settle(cx.global(), plugins_result.to_js());
 }
 
 pub(crate) fn on_reject_plugins(
@@ -1093,6 +1183,11 @@ impl<const SSL: bool> NewServer<SSL> {
         }
         // no plugins
         GetOrStartLoadResult::Ready(None)
+    }
+
+    /// What the `[serve.static]` plugins set in `build.config.define`. Empty until they have loaded.
+    pub(crate) fn plugin_define(&self) -> &[(Box<[u8]>, Box<[u8]>)] {
+        self.plugins.get().map_or(&[], |plugins| plugins.define())
     }
 
     pub(crate) fn subscriber_count(

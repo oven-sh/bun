@@ -2543,6 +2543,128 @@ test.concurrent.each(["true", "false"])(
   },
 );
 
+// As for `Bun.build`, a plugin changes `build.config.define` in `setup()`. Each `serve()` of the fixture is a
+// new server, which runs `setup()` of both plugins again.
+describe.each(["true", "{ hmr: false }", "false"])(
+  "build.config.define of a [serve.static] plugin with development: %s",
+  development => {
+    const page = (title: string) =>
+      `<!DOCTYPE html><html><head><title>${title}</title><script type="module" src="./app.ts"></script></head><body></body></html>`;
+    const fixture = (scenarios: string) =>
+      tempDir("bun-serve-html-plugin-define", {
+        "bunfig.toml": [
+          `[define]`,
+          `TOP_LEVEL = '"top"'`,
+          `[serve.static]`,
+          `plugins = ["./first.ts", "./second.ts"]`,
+          `[serve.static.define]`,
+          `KEPT = '"bunfig"'`,
+          `HOST_WINS = '"bunfig"'`,
+          `OVERRIDDEN = '"bunfig"'`,
+        ].join("\n"),
+        "first.ts": `export default { name: "first", setup: build => globalThis.setups.first?.(build) };`,
+        "second.ts": `export default { name: "second", setup: build => globalThis.setups.second?.(build) };`,
+        "index.html": page("index"),
+        "other.html": page("other"),
+        "app.ts": `console.log("values:", [KEPT, HOST_WINS, OVERRIDDEN, ADDED, TOP_LEVEL, process.env.NODE_ENV]);`,
+        "serve.ts": /*ts*/ `
+          import index from "./index.html";
+          import other from "./other.html";
+
+          async function serve(setups) {
+            const calls = { first: 0, second: 0 };
+            globalThis.setups = {};
+            for (const name of ["first", "second"]) {
+              globalThis.setups[name] = build => (calls[name]++, setups[name]?.(build));
+            }
+            const server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index, "/other": other } });
+            const values = async path => {
+              const response = await fetch(new URL(path, server.url));
+              if (!response.ok) return response.status;
+              const src = (await response.text()).match(/<script[^>]*src="([^"]+)"/)[1];
+              const script = await fetch(new URL(src, server.url)).then(res => res.text());
+              return script.match(/"values:".*?\\]/)[0].replaceAll(" ", "");
+            };
+            const result = { index: await values("/"), other: await values("/other"), calls };
+            await server.stop(true);
+            return result;
+          }
+
+          ${scenarios}
+        `,
+      });
+    const nodeEnv = development === "false" ? "production" : "development";
+
+    test.concurrent("overlays [serve.static] define for every page of the server", async () => {
+      using dir = fixture(/*ts*/ `
+        let initial;
+        const unchanged = { first: build => { initial = build.config.define; } };
+        const changed = {
+          async first(build) {
+            await new Promise(resolve => setImmediate(resolve));
+            const { KEPT, ...rest } = build.config.define;
+            build.config.define = { HOST_WINS: '"plugin"', ...rest, OVERRIDDEN: '"plugin"' };
+          },
+          second(build) {
+            build.config.define.ADDED = JSON.stringify("second-sees-" + JSON.parse(build.config.define.OVERRIDDEN));
+            build.config.define["process.env.NODE_ENV"] = '"plugin"';
+          },
+        };
+        // The plugins are loaded by now, so this setup() is over when the first request asks for the plugins.
+        const added = { second: build => { build.config.define.ADDED = '"added"'; } };
+        const results = [await serve(unchanged), await serve(changed), await serve(unchanged), await serve(added)];
+        console.log(JSON.stringify({ initial, results }));
+      `);
+      const { stdout, stderr, exitCode } = await runServeFixture(dir);
+
+      const calls = { first: 1, second: 1 };
+      const unchanged = `"values:",["bunfig","bunfig","bunfig",ADDED,TOP_LEVEL,"${nodeEnv}"]`;
+      // A production build does not take its NODE_ENV from a define.
+      const changed = `"values:",["bunfig","bunfig","plugin","second-sees-plugin",TOP_LEVEL,"${development === "false" ? "production" : "plugin"}"]`;
+      const added = unchanged.replace("ADDED", `"added"`);
+      expect({ stdout: stdout && JSON.parse(stdout.split("\n").at(-1)!), exitCode }, stderr).toEqual({
+        stdout: {
+          initial: { KEPT: '"bunfig"', HOST_WINS: '"bunfig"', OVERRIDDEN: '"bunfig"' },
+          results: [
+            { index: unchanged, other: unchanged, calls },
+            { index: changed, other: changed, calls },
+            { index: unchanged, other: unchanged, calls },
+            { index: added, other: added, calls },
+          ],
+        },
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent("fails the load of the plugins for what is not a define", async () => {
+      using dir = fixture(/*ts*/ `
+        const results = [];
+        for (const define of [{ ADDED: 1 }, "ADDED", { ADDED: "{{" }, { "not-a-name": "1" }]) {
+          const { index, other } = await serve({
+            async second(build) {
+              await new Promise(resolve => setImmediate(resolve));
+              build.config.define = define;
+            },
+          });
+          results.push([index, other]);
+        }
+        console.log(JSON.stringify(results));
+      `);
+      const { stdout, stderr, exitCode } = await runServeFixture(dir);
+
+      expect(stderr).toContain("Failed to load plugins for Bun.serve:");
+      expect(stderr).toContain(`define "ADDED" must be a JSON string`);
+      expect(stderr).toContain(`define must be an object`);
+      expect(stderr).toContain(`Expected string but found "{"`);
+      expect(stderr).toContain(`define key "not-a-name" must be an identifier`);
+      expect({ stdout: stdout.split("\n").at(-1), exitCode }, stderr).toEqual({
+        stdout: JSON.stringify(Array(4).fill([500, 500])),
+        exitCode: 0,
+      });
+    });
+  },
+);
+
 test.concurrent.skipIf(isWindows).each([
   ["../web", "../web/index.html"],
   ["./a\\b", "a\\\\b/index.html"],

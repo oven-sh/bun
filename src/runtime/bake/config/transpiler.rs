@@ -127,26 +127,18 @@ impl Framework {
             },
         );
 
-        if !bundler_options.define.keys.is_empty() {
-            debug_assert_eq!(
-                bundler_options.define.keys.len(),
-                bundler_options.define.values.len()
-            );
-            use bun_bundler::defines::{insert_define, parse_define_expr};
-            for (k, v) in bundler_options
-                .define
-                .keys
-                .iter()
-                .zip(bundler_options.define.values.iter())
-            {
-                insert_define(
-                    &mut out.options.define,
-                    k,
-                    parse_define_expr(v, log, arena)?,
-                    log,
-                );
-            }
-        }
+        debug_assert_eq!(
+            bundler_options.define.keys.len(),
+            bundler_options.define.values.len()
+        );
+        insert_user_defines(
+            &mut out.options.define,
+            (bundler_options.define.keys.iter())
+                .zip(&bundler_options.define.values)
+                .map(|(key, value)| (&**key, &**value)),
+            log,
+            arena,
+        )?;
 
         if mode != Mode::Development {
             // Hide information about the source repository, at the cost of debugging quality.
@@ -160,6 +152,21 @@ impl Framework {
         out.sync_resolver_opts();
         Ok(out)
     }
+}
+
+/// Adds the defines of the user, as text, over those that are in `define`. The parsed values live
+/// in `arena`, which has to outlive `define`. A key that is not a define is an error in `log`.
+pub(crate) fn insert_user_defines<'e>(
+    define: &mut bun_bundler::options::Define,
+    entries: impl IntoIterator<Item = (&'e [u8], &'e [u8])>,
+    log: &bun_ast::Log,
+    arena: &Arena,
+) -> bun_bundler::Result<()> {
+    use bun_bundler::defines::{insert_define, parse_define_expr};
+    for (key, value) in entries {
+        insert_define(define, key, parse_define_expr(value, log, arena)?, log);
+    }
+    Ok(())
 }
 
 pub(crate) fn add_import_meta_defines(

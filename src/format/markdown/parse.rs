@@ -2094,6 +2094,13 @@ impl RendererImpl for Builder<'_> {
                 });
                 if self.guarded_break.is_none() {
                     self.add_text(b"\n", whitespace_len == 0);
+                } else if let Some((start, end)) = self.text_range {
+                    // The words of the text are sliced from this range, and the break can turn into a blank of its
+                    // own. A blank that an entity stands for is not in the range as a blank, and stays.
+                    let source = self.text.get(start as usize..end as usize);
+                    let blanks = source.unwrap_or_default().iter().rev();
+                    let blanks = blanks.take(whitespace_len).take_while(|it| is_white(it));
+                    self.text_range = Some((start, end - blanks.count() as u32));
                 }
             }
             TextType::Br => {

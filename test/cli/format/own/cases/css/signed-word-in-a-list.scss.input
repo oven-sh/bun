@@ -51,6 +51,10 @@ b {
   @include m((k: (x, y), j: w));
   @include m((k: (x, y) /* c */, j: w));
   p: (k: (x: 1, y: 2) -2px, j: z);
+  p: (k: (x: 1, y: 2), j: z);
+  p: (k: (x: 1, y: 2) z, j: w);
+  p: (k: (x, y) z, j: w);
+  p: f((k: (x: 1, y: 2), j: z));
 }
 $m: (k: v) -2px;
 $m: ((k: v) -2px, j);

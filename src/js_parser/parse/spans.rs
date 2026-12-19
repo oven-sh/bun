@@ -54,12 +54,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         });
     }
 
+    /// Returns `stmts` with their counters.
     #[cold]
-    pub(crate) fn add_counters(&mut self, add: AddCounters, stmts: &mut [Stmt]) -> &'a mut [Stmt] {
-        let (mut stmts, mut counters) = (StmtNodeList::new_mut(stmts), None);
-        self.with_written(&mut stmts, &mut |it| counters = add(it));
+    pub(crate) fn add_counters(
+        &mut self,
+        add: AddCounters,
+        directives: &[Stmt],
+        stmts: &[Stmt],
+    ) -> &'a mut [Stmt] {
+        let all = self.arena.alloc_slice_copy(&[directives, stmts].concat());
+        let (mut all, mut counters) = (StmtNodeList::new_mut(all), None);
+        self.with_written(&mut all, &mut |it| counters = add(it));
         self.coverage_counters = counters;
-        stmts.slice_mut()
+        let (directives, stmts) = all.slice_mut().split_at_mut(directives.len());
+        debug_assert!(directives.iter().all(|it| it.as_count().is_none()));
+        stmts
     }
 
     fn parse_as_written(&mut self, then: &mut dyn FnMut(Written<'_>)) -> crate::CrateResult<()> {

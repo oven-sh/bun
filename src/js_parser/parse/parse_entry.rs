@@ -1097,11 +1097,6 @@ impl<'a, 'log> Parser<'a, 'log> {
             return Err(crate::Error::SyntaxError);
         }
 
-        let stmts = match p.options.features.code_coverage {
-            Some(add) => p.add_counters(add, stmts),
-            None => stmts,
-        };
-
         // `keep_directives` leaves each directive where it is written.
         let (directives, stmts): (&'a [Stmt], &'a mut [Stmt]) = if p.options.keep_directives {
             (&[], stmts)
@@ -1220,6 +1215,12 @@ impl<'a, 'log> Parser<'a, 'log> {
             p.deoptimize_common_js_named_exports();
         }
         p.scan_for_rebound_exports(stmts);
+
+        // After the scans above, which do not look past counters.
+        let stmts = match p.options.features.code_coverage {
+            Some(add) => p.add_counters(add, directives, stmts),
+            None => stmts,
+        };
 
         // Bind symbols in a second pass over the AST. I started off doing this in a
         // single pass, but it turns out it's pretty much impossible to do this

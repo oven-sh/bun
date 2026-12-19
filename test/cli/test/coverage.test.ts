@@ -1714,6 +1714,15 @@ describe.concurrent("what is counted", () => {
     return check(programs, { "a.test.ts": imports(programs), "b.test.ts": "" }, { flags: ["--parallel=2"] });
   });
 
+  test("after directives", () => {
+    const programs = {
+      "statements/no-wrapper.js": `"use strict";\n«1»(function (exports, require, module) { «0»module; })`,
+      "statements/comments.cjs": `//! a\n"a";\n//! b\n"use strict";\n«1»if (function () { «1»return this; }()) «0»throw 0;`,
+      "statements/nothing.js": `"a";\n"b";`,
+    };
+    return check(programs, { "a.test.ts": imports(programs) });
+  });
+
   test("import()", () => check(corpus, { "a.test.ts": each(corpus, it => `await import(${it});`) }));
 
   // An `import` reads every export.
@@ -2241,6 +2250,22 @@ test.concurrent("the code that runs does not change", async () => {
   });
   const [plain, covered] = await Promise.all([bun(String(dir), ["test"]), bun(String(dir), ["test", "--coverage"])]);
   expect(plain.stdout).toContain("no stack overflow");
+  expect(covered.stdout).toBe(plain.stdout);
+  expect(covered.exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  `var module = module || {}`,
+  `var module = module ?? {}`,
+  `var module = typeof module === "object" ? module : {}`,
+  `var a = 1, module = module`,
+])("module.require() is require() after %j, as without coverage", async declaration => {
+  using dir = tempDir("cov-var-module", {
+    "lib.cjs": `${declaration}; console.log(String(() => module.require("node:fs")));`,
+    "a.test.js": `import "./lib.cjs";`,
+  });
+  const [plain, covered] = await Promise.all([bun(String(dir), ["test"]), bun(String(dir), ["test", "--coverage"])]);
+  if (!process.env.AOT_CHILDREN_STARTED) expect(plain.stdout).toContain(`() => require("node:fs")`);
   expect(covered.stdout).toBe(plain.stdout);
   expect(covered.exitCode).toBe(0);
 });

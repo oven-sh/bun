@@ -53,6 +53,19 @@ for (const name of ["this.js", "this.cjs"])
     await agrees(file);
   });
 
+const PADDING = `\nconsole.log("${Buffer.alloc(110_000, "x")}".slice(process.argv.length).length);`;
+for (const [name, code] of Object.entries({
+  "this.js": "(root => (root.n = process.argv.length))(this); console.log(typeof this, this.n);",
+  "return.js": "if (process.argv.length) return console.log('early');",
+  "arguments.cjs": "console.log(typeof arguments);",
+  "marked.js": "// @bun\nconsole.log(typeof this);",
+}))
+  slow(`the top of a large ${name}`, async () => {
+    const file = join(directory, `large-${name}`);
+    await Bun.write(file, code + PADDING);
+    expect(await agrees(file)).not.toContain("dynamic");
+  });
+
 slow("objects stay values past a finalizer, a callback for super and an unread field", async () => {
   const file = join(directory, "values.mjs");
   const cases = Array.from({ length: 200 }, (_, n) => `case ${n}: if (n) return new Point(${n}, "p" + n); break;`);

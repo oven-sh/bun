@@ -570,12 +570,10 @@ async function transpileAlone(entry: string, open: boolean) {
     !/\.m[jt]s$/.test(entry) &&
     !hasInCode(alone, /^(import|export)(?![\w$(])|\bimport\.meta\b/gm) &&
     (/\.c[jt]s$/.test(entry) || !isInModulePackage(entry));
+  const isMarked = MARKED.test(text);
   const needsBundler =
     loader === "tsx" ||
     WRAPPED.test(text) ||
-    (mayBeScript &&
-      alone.length < LARGE_FILE &&
-      statementsOf(alone).some(s => returns(s) || hasArguments(s) || (hasThis(s) && !MARKED.test(text)))) ||
     isUnfinished(alone) ||
     assignsFields(entry, alone) ||
     (/^export\b/m.test(alone) &&
@@ -590,7 +588,11 @@ async function transpileAlone(entry: string, open: boolean) {
     /\bvar __(dir|file)name = "/.test(alone) ||
     ((open || mayBeScript || /^module\.exports\b/m.test(alone)) &&
       /(?<![.\w$])(module|exports|__dirname|__filename)\b(?! (?!in)[a-z])/.test(alone)) ||
-    transpiler.scanImports(alone).some(i => !isBuiltin(i.path) || i.kind !== "import-statement");
+    transpiler.scanImports(alone).some(i => !isBuiltin(i.path) || i.kind !== "import-statement") ||
+    // Last, since it parses all of the file.
+    (mayBeScript &&
+      (!isMarked || alone.length < LARGE_FILE) &&
+      statementsOf(alone).some(s => returns(s) || hasArguments(s) || (!isMarked && hasThis(s))));
   const isScript = mayBeScript && (/\.c[jt]s$/.test(entry) || hasInCode(alone, WITH));
   if (isScript || (mayBeScript && saysUseStrict(origins.map.sourcesContent?.[0] ?? "")))
     origins.commonJS.add(shownPath(origins.map.sources[0]));

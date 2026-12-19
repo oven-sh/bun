@@ -210,3 +210,16 @@ for (const [mode, flags] of Object.entries(MODES))
     },
     900_000,
   );
+
+const WITHOUT_PROC = `unshare -rm sh -c 'mount -t tmpfs none /proc && exec "$0" "$@"'`;
+const startsWithoutProc =
+  hasTier && !(await run(["bash", "-c", WITHOUT_PROC + ' "$0" --version', process.execPath])).code;
+for (const [mode, flags] of Object.entries(MODES))
+  test.concurrent.skipIf(!startsWithoutProc)(
+    "a program starts without /proc, " + mode,
+    async () => {
+      const result = await inShell("console.log(process.argv[2]);", WITHOUT_PROC + " ./exe word", ...flags);
+      expect(result).toEqual({ out: "word\n", errors: "", code: 0 });
+    },
+    900_000,
+  );

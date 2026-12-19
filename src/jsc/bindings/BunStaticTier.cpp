@@ -494,7 +494,11 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
     if (!isEntryKnown && embedded.hasPayload && argc > 1 && !strncmp(argv[1], names.fork, sizeof names.fork - 1))
         return;
     Bun__StaticTier__denyWriteExecute();
-    if (const char* failure = REMOVABLE(runImage)(names.self, embedded.offset, argc, argv)) {
+    const char* failure = REMOVABLE(runImage)(names.self, embedded.offset, argc, argv);
+    // There may be no /proc, or its link may lead to ld.so. The caller chooses this path, so it is not for a process with more privileges.
+    if (failure && (errno == ENOENT || errno == ENOEXEC) && !getauxval(AT_SECURE))
+        failure = REMOVABLE(runImage)((const char*)getauxval(AT_EXECFN), embedded.offset, argc, argv);
+    if (failure) {
         fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);
     }

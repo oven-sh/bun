@@ -653,5 +653,5 @@ Known bugs:
 - A literal pattern that is nested tens of thousands deep may fail the build, and in parts so may a chain of more than 8,000 operators.
 - Bun runs a program's first `process.nextTick` before pending promise jobs unless streams were loaded earlier. The tier differs if the same job first uses a standard stream, or if only dead TypeScript code uses an import that loads them.
 - Base64 of a large buffer, and hashing a large buffer of the engine, take about twice as long as in AOT.
-- The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, does not run.
+- The image is read from `/proc/self/exe`, or else from the path that was executed. So an executable that cannot read itself does not run, nor one that the `ld.so` of a glibc before 2.36 starts.
 - Needless refusals: copying into `process.env`.

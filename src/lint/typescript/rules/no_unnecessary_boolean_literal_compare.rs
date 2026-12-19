@@ -107,20 +107,27 @@ fn get_boolean_comparison(node: Expr<'_>) -> Option<BooleanComparison<'_>> {
     })
 }
 
+/// The `!` around the comparison `node`. A fix replaces both.
+fn negation_around(node: Expr<'_>) -> Option<Expr<'_>> {
+    match node.parent() {
+        Node::Expr(parent) if matches!(parent.kind(), ExprKind::Unary { op: UnOp::Not, .. }) => Some(parent),
+        _ => None,
+    }
+}
+
+/// True if the truth table of everything being replaced is negated, ignoring the nullish cases.
+fn is_overall_negated(node: Expr, comparison: BooleanComparison) -> bool {
+    negation_around(node).is_some() ^ comparison.negated ^ !comparison.boolean_literal
+}
+
 fn parenthesize(text: &mut Vec<u8>) {
     text.insert(0, b'(');
     text.push(b')');
 }
 
 fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComparison<'a>) -> Fix {
-    let unary_negation = match node.parent() {
-        Node::Expr(parent) if matches!(parent.kind(), ExprKind::Unary { op: UnOp::Not, .. }) => Some(parent),
-        _ => None,
-    };
-    let mutated_node = unary_negation.unwrap_or(node);
-
-    // True if the truth table of everything being replaced is negated, ignoring the nullish cases.
-    let is_overall_negated = unary_negation.is_some() ^ comparison.negated ^ !comparison.boolean_literal;
+    let mutated_node = negation_around(node).unwrap_or(node);
+    let is_overall_negated = is_overall_negated(node, comparison);
 
     let mut replacement_text = comparison.expression.text().to_vec();
     let mut may_need_parentheses = !is_strong_precedence_node(comparison.expression);
@@ -214,10 +221,7 @@ fn is_at_statement_start(node: Expr<'_>) -> bool {
 /// tsgolint 7.0's fix. Its replacement text starts at the end of the token before the expression, so `a = b === true`
 /// becomes `a =  b`. Returns `None` where tsgolint's text would behave differently from the comparison.
 fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComparison<'a>) -> Option<Fix> {
-    let unary_negation = match node.parent() {
-        Node::Expr(parent) if matches!(parent.kind(), ExprKind::Unary { op: UnOp::Not, .. }) => Some(parent),
-        _ => None,
-    };
+    let unary_negation = negation_around(node);
     let mutated_node = unary_negation.unwrap_or(node);
     let (file, expression) = (fixer.file(), comparison.expression);
     let is_nullable = comparison.expression_is_nullable_boolean;
@@ -239,7 +243,7 @@ fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComp
     let is_strong = expression.is_parenthesized()
         || is_strong_precedence_node(expression)
         || matches!(expression.tag(), ExprTag::Call | ExprTag::Dot | ExprTag::Index);
-    let adds_negation = (comparison.negated != comparison.boolean_literal) == unary_negation.is_some();
+    let adds_negation = is_overall_negated(node, comparison);
 
     let (mut before, mut after) = (Vec::new(), Vec::new());
     if is_nullable && comparison.boolean_literal && !adds_negation && !is_conditional_test_as_tsgolint(mutated_node) {
@@ -288,11 +292,13 @@ fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComp
 }
 
 /// `list[1]?.done !== false` is true if there's no `list[1]`, and the type of `list[1]` doesn't say that there may be none.
-/// The fix would be `list[1]?.done`.
+/// The fix would be `list[1]?.done`. For `!(list[1]?.done !== true)` it would be that too, which is `undefined` instead of
+/// `false`.
 fn has_same_result_if_missing(node: Expr, comparison: BooleanComparison) -> bool {
     comparison.expression_is_nullable_boolean
         || !can_be_missing(comparison.expression)
-        || comparison.boolean_literal && (comparison.negated || is_only_tested(node))
+        || comparison.boolean_literal
+            && (is_overall_negated(node, comparison) || is_only_tested(negation_around(node).unwrap_or(node)))
 }
 
 impl NoUnnecessaryBooleanLiteralCompare {

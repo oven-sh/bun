@@ -1609,6 +1609,44 @@ declare const flags: Map<string, boolean>;
     expect(texts).toEqual({ ...files, "fixed.ts": file(fixed.map(it => it[1])) });
   });
 
+  const compare = "typescript/no-unnecessary-boolean-literal-compare";
+  test.each([
+    ["bun lint", { "bunfig.toml": `[lint.rules]\n"${compare}" = "error"\n` }, "!(list[1]?.done)", "(list[1]?.done)"],
+    [
+      "oxlint",
+      { ".oxlintrc.json": JSON.stringify({ rules: { [compare]: "error" } }) },
+      "!list[1]?.done",
+      "list[1]?.done",
+    ],
+  ])(
+    "--fix of a negated comparison with a value that can be missing, configured for %s",
+    async (_, config, not, tested) => {
+      const file = (lines: string[]) =>
+        `declare const list: { done: boolean }[];\ndeclare function use(...values: unknown[]): void;\n${lines.join("\n")}\nexport {};\n`;
+      const kept = [
+        "const a = !(list[1]?.done !== true);",
+        "use(a);",
+        "use(!(list[1]?.done !== true), !(list[1]?.done === false), !(list[1]?.done !== false));",
+        "if (!(list[1]?.done === false)) use(1);",
+      ];
+      const fixed = [
+        ["if (!(list[1]?.done !== true)) use(1);", "if (list[1]?.done) use(1);"],
+        ["use(!(list[1]?.done === true));", `use(${not});`],
+        ["use(!!(list[1]?.done === true));", `use(!${not});`],
+        ["use(!!(list[1]?.done !== true));", `use(${not});`],
+        ["use(!(list[1]?.done !== true) ? 1 : 2);", `use(${tested} ? 1 : 2);`],
+      ];
+      const files = {
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "lib": ["esnext"], "types": [] } }`,
+        ...config,
+        "kept.ts": file(kept),
+        "fixed.ts": file(fixed.map(it => it[0])),
+      };
+      const { texts } = await lint(files, ["--fix", "--type-aware"]);
+      expect(texts).toEqual({ ...files, "fixed.ts": file(fixed.map(it => it[1])) });
+    },
+  );
+
   // The type check reports these declarations, and the rules run anyway.
   test("--fix of variables and parameters that are declared with themselves", async () => {
     const declarations = `declare const name: string;

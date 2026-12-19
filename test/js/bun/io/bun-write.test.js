@@ -2951,6 +2951,26 @@ describe.skipIf(isWindows).concurrent("Bun.write() of more than a pipe holds", (
     }
   }
 
+  /**
+   * Runs `script` with an ordinary pipe as its stdout. Nobody reads from the pipe until `script` calls
+   * `isFull(write)`, or for 5 seconds: a write that blocks can't tell that the pipe is full.
+   */
+  async function runWithFullPipe(script, files = {}) {
+    using dir = tempDir("bun-write-pipe", files);
+    const isFull = `const isFull = write => require("fs").writeFileSync("status", Bun.peek.status(write));`;
+    const wait = `i=0; while [ ! -e status ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done`;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `"$BUN" -e "$SCRIPT" | { ${wait}; cat; }`],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN: bunExe(), SCRIPT: isFull + script },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [bytes, stderr] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+    const statusWhenFull = await Bun.file(join(String(dir), "status")).text();
+    return { isWhole: expected.equals(bytes), stderr, statusWhenFull };
+  }
+
   it("has more than fits, and little enough", () => {
     using dir = tempDir("bun-write-pipe", {});
     using fifo = openFifo(String(dir));
@@ -3004,18 +3024,17 @@ describe.skipIf(isWindows).concurrent("Bun.write() of more than a pipe holds", (
 
   // process.stdout makes the pipe non-blocking.
   it("a file to Bun.stdout after process.stdout.isTTY", async () => {
-    using dir = tempDir("bun-write-pipe", { "source.txt": text });
-    const script = `process.stdout.isTTY; console.error(await Bun.write(Bun.stdout, Bun.file("source.txt")));`;
-    await using proc = Bun.spawn({
-      cmd: ["sh", "-c", `"$BUN" -e "$SCRIPT" | { sleep 0.1; cat; }`],
-      cwd: String(dir),
-      env: { ...bunEnv, BUN: bunExe(), SCRIPT: script },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toBe(expected.length + "\n");
-    expect(stdout === text).toBe(true);
+    const helpers = JSON.stringify(join(import.meta.dir, "fifo-helpers.ts"));
+    // Only Linux tells what another thread waits for.
+    const untilFull = isLinux ? `(await import(${helpers})).untilWatched(1)` : `Bun.sleep(100)`;
+    const script = `
+      process.stdout.isTTY;
+      const write = Bun.write(Bun.stdout, Bun.file("source.txt"));
+      await Promise.race([write, ${untilFull}]).finally(() => isFull(write));
+      process.stderr.write(String(await write));
+    `;
+    const result = await runWithFullPipe(script, { "source.txt": text });
+    expect(result).toEqual({ isWhole: true, stderr: String(expected.length), statusWhenFull: "pending" });
   });
 
   it("leaves the pool to others while files are copied to full pipes", async () => {
@@ -3049,19 +3068,13 @@ describe.skipIf(isWindows).concurrent("Bun.write() of more than a pipe holds", (
   it.each([
     ["Bun.stdout, after process.stdout.isTTY", `process.stdout.isTTY; const to = Bun.stdout;`],
     ["Bun.stdout, after Bun.stdout.writer()", `Bun.stdout.writer(); const to = Bun.stdout;`],
-    ["/dev/stdout", `const to = "/dev/stdout";`],
+    // Elsewhere this path is the descriptor itself, which blocks.
+    ...(isLinux ? [["/dev/stdout", `const to = "/dev/stdout";`]] : []),
   ])("to %s, an ordinary pipe", async (_, to) => {
-    const write = `${to} const data = ${script}; process.stderr.write(String(await Bun.write(to, data)));`;
-    await using proc = Bun.spawn({
-      cmd: ["sh", "-c", `"$BUN" -e "$WRITE" | { sleep 0.5; cat; }`],
-      env: { ...bunEnv, BUN: bunExe(), WRITE: write },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [bytes, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toBe(String(expected.length));
-    expect(expected.equals(bytes)).toBe(true);
-    expect(exitCode).toBe(0);
+    // The JS thread writes until the pipe is full. If everything had fitted, the promise would be fulfilled.
+    const write = `const write = Bun.write(to, ${script}); isFull(write); process.stderr.write(String(await write));`;
+    const result = await runWithFullPipe(to + write);
+    expect(result).toEqual({ isWhole: true, stderr: String(expected.length), statusWhenFull: "pending" });
   });
 });
 

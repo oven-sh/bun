@@ -142,6 +142,20 @@ function programOf(runsUnseenCode: string | undefined) {
       },
       600_000,
     );
+    // The types of Bun that the .aot.ts files are type checked with are the compiler's, and nothing here keeps the compiler.
+    test("Bun.build with dts alone: the declaration file, and why the .aot.ts file is left out", async () => {
+      using dir = tempDir("bundler", {
+        "program.mjs": `${prelude}const result = await Bun.build({ entrypoints: [directory + "typed.ts"], target: "bun", dts: true });\nprintResult(result);\nconsole.log(result.logs.map(log => log.level + ": " + log.message).join("\\n"));\n`,
+        "typed.ts": `export const answer: number = 42;\n`,
+      });
+      const folder = String(dir);
+      built(await trimmedIn(folder));
+      const ran = await spawned([join(folder, "trimmed")], folder, env);
+      expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+        stdout: `true entry-point ts,declaration ts\nwarn: the .aot.ts files that --aot compiles a package from are left out: this executable doesn't include the ahead-of-time compiler, which has the types of Bun that they are type checked with. To keep the ahead-of-time compiler, build it with trim: { allow: ["bundler", "aot"] }\n`,
+        exitCode: 0,
+      });
+    }, 600_000);
     for (const runsUnseenCode of ["Bun.build", undefined]) {
       const { names, source, printed } = programOf(runsUnseenCode);
       test(

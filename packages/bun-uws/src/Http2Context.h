@@ -605,6 +605,8 @@ struct Http2Context {
     /* Connections in Goaway::Notice, and the monotonic ns at which those that haven't answered the PING leave it. */
     unsigned noticePending = 0;
     long long noticeDeadlineNs = 0;
+    /* The loop iteration that first saw the deadline passed, or 0. */
+    size_t noticeDueIteration = 0;
 
     /* Output buffer lent to whichever connection is inside a socket event;
      * see Http2Connection::out. */
@@ -631,7 +633,7 @@ struct Http2Context {
     }
 
     ~Http2Context() {
-        if (noticeDeadlineNs) loop->removeTickHandler(this);
+        if (noticeDeadlineNs) ((Loop *) group.loop)->removeTickHandler(this);
         closeAll(0);
         if (parent && detachFromParent) detachFromParent(parent, this);
         us_socket_group_deinit(&group);
@@ -756,17 +758,14 @@ struct Http2Context {
      * A connection with unsent bytes closes from the epilogue of the writable
      * event that drains them. */
     size_t closeIdle(bool closeWhenIdle) {
-        using Goaway = Http2Connection::Goaway;
-        /* A connection adopted after the stop gets no notice: it serves one stream. */
-        bool notify = closeWhenIdle && !stopping;
         if (closeWhenIdle) stopping = true;
         size_t closedNow = 0;
         forEachConnection([&](Http2Connection *conn) {
             if (!conn->streams.isEmpty() && !closeWhenIdle) return;
             if (!us_socket_is_shut_down(conn->s)) {
                 /* A peer that is going away itself opens no more streams. */
-                if (notify && conn->goaway == Goaway::None && !conn->goawayReceived) conn->writeGoawayNotice();
-                else if (!closeWhenIdle || conn->goaway != Goaway::Notice) conn->writeGoaway(http2::ERR_NO_ERROR);
+                if (closeWhenIdle && !conn->goawayReceived) conn->writeGoawayNotice();
+                else conn->writeGoaway(http2::ERR_NO_ERROR);
                 conn->flush();
                 if (!conn->drainedAfterGoaway()) return;
                 conn->finish();
@@ -775,23 +774,35 @@ struct Http2Context {
             /* Only the graceful stop waits for the peer's answer. */
             if (!closeWhenIdle) reportGone(conn);
         });
-        if (notify && noticePending) {
+        if (closeWhenIdle && noticePending) {
             noticeDeadlineNs = (long long) us_internal_monotonic_ns() + http2::STOP_NOTICE_NS;
-            loop->addTickHandler(this, [](const void *ctx) { ((Http2Context *) ctx)->onLoopTick(); });
+            noticeDueIteration = 0;
+            ((Loop *) group.loop)->addTickHandler(this, [](const void *ctx) { ((Http2Context *) ctx)->onLoopTick(); });
         }
         return closedNow;
     }
 
     /* Before and after every loop iteration while a connection is in Goaway::Notice. */
     void onLoopTick() {
+        us_loop_t *usLoop = group.loop;
         if (!noticePending) {
-            loop->removeTickHandler(this);
+            ((Loop *) usLoop)->removeTickHandler(this);
             return;
         }
-        if ((long long) us_internal_monotonic_ns() < noticeDeadlineNs) {
-            /* The loop has no deadline of its own for us, and a connect sweep clears this one. */
-            us_internal_loop_arm_connect_deadline((us_loop_t *) loop, noticeDeadlineNs);
-            return;
+        /* A process that exits now still says where each connection stopped. */
+        if (!Loop::data(usLoop)->noMoreTicks) {
+            long long now = (long long) us_internal_monotonic_ns();
+            if (now < noticeDeadlineNs) {
+                us_internal_loop_wake_tick_handler_by(usLoop, noticeDeadlineNs);
+                return;
+            }
+            /* A thread that was busy until after the deadline hasn't read what the peer sent before it: a whole
+             * poll and its dispatch go first. This handler runs before and after each poll, so that takes two iterations. */
+            if (!noticeDueIteration) noticeDueIteration = usLoop->data.iteration_nr;
+            if (usLoop->data.iteration_nr < noticeDueIteration + 2) {
+                us_internal_loop_wake_tick_handler_by(usLoop, now);
+                return;
+            }
         }
         forEachConnection([](Http2Connection *conn) {
             if (conn->goaway != Http2Connection::Goaway::Notice) return;
@@ -999,6 +1010,7 @@ inline void Http2Connection::writeGoaway(http2::ErrorCode code) {
 }
 
 inline void Http2Connection::writeGoawayNotice() {
+    if (goaway != Goaway::None) return;
     goaway = Goaway::Notice;
     ctx->noticePending++;
     char payload[8];

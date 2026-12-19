@@ -295,6 +295,12 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
       const stop = () => {
         server.stop().then(() => exit && process.exit(0));
         stopCalled.resolve();
+        // ?block=<ms>: the thread reads nothing for that long after the stop.
+        if (url.searchParams.has("block")) Bun.sleepSync(Number(url.searchParams.get("block")));
+        // ?sweeps=<n>: socket timeouts that come due during the stop.
+        (async () => {
+          for (let i = Number(url.searchParams.get("sweeps") ?? "0"); i > 0; i--) await sweep();
+        })();
       };
       // ?now: inside the handler, so the server reads a request behind this one in the same write after the stop.
       if (url.searchParams.has("now")) stop();

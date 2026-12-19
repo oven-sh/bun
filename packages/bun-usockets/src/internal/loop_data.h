@@ -98,6 +98,9 @@ struct us_internal_loop_data_t {
     /* No later than the earliest staggered connect attempt on this loop, monotonic ns, or -1.
      * Folded into the poll timeout with the sweep. */
     long long connect_next_tick_ns;
+    /* Monotonic ns by which the poll returns for a tick handler (pre_cb, post_cb) that keeps a deadline of its
+     * own, or 0. Only a wakeup: cleared before post_cb, and a handler that still waits sets it again. */
+    long long tick_handler_wake_ns;
 };
 
 #endif // LOOP_DATA_H

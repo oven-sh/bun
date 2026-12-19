@@ -136,6 +136,7 @@ public:
 
     /* Runs the tick handlers and drains leftover corks. For callers that won't tick the loop again. */
     void flushPendingWrites() {
+        data((us_loop_t *) this)->noMoreTicks = true;
         preCb((us_loop_t *) this);
     }
 

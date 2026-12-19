@@ -266,7 +266,8 @@ impl<'a> TsSymbol<'a> {
     }
 
     /// `checker.isReadonlySymbol(symbol)` for a property of a type, as [`Type::get_properties`] and
-    /// [`Type::get_property`] return it, or a member from [`members`](Self::members). False for any other symbol.
+    /// [`Type::get_property`] return it. False for any other symbol, also for a member from [`members`](Self::members)
+    /// that no type was asked for.
     pub fn is_readonly(self) -> bool {
         self.file.query(|q| q.is_readonly_symbol(self.id))
     }

@@ -39,6 +39,9 @@ pub(super) struct Entry<'p> {
     pub(super) key: Key<'p>,
     /// The property it was found as, and the mapper to read it with.
     pub(super) prop: Option<(&'p Prop<'p>, MapperId)>,
+    /// `prop` is the one `prop_of` made from the declaration, which doesn't have all the flags of the property that
+    /// the declaring type has: a getter without a setter isn't `READONLY`, nor is a `@readonly` assignment.
+    is_prop_synthesized: bool,
     /// `symbol.name` where it differs from the key's name: for a late-bound member or a type name
     /// that doesn't resolve.
     pub(super) name: Atom,
@@ -76,9 +79,10 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
     ) -> SymbolRef {
         if let Some(&id) = self.symbol_ids.get(&key) {
             if let Some(entry) = self.symbols.get_mut(id.0 as usize)
-                && entry.prop.is_none()
+                && (entry.prop.is_none() || entry.is_prop_synthesized && prop.is_some())
             {
                 entry.prop = prop;
+                entry.is_prop_synthesized = false;
                 entry.info = None;
             }
             return id;
@@ -87,6 +91,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         self.symbols.push(Entry {
             key,
             prop,
+            is_prop_synthesized: false,
             name: Atom::NONE,
             info: None,
             declarations: None,
@@ -172,17 +177,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             prop_flags |= PropFlags::ACCESSOR;
         }
         let declared = match self.c.value_declaration_of_property(sym) {
-            Some((file, Decl::Member(member))) => {
-                // As in the declaring type's own property: a getter without a setter is readonly, and the modifier
-                // only counts on a property (`isReadonlySymbol`).
-                let members = self.c.members_of_symbol(sym);
-                let of_type = match members.is_empty() {
-                    true => PropFlags::empty(),
-                    false => self.c.flags_of_declarations(&members, flags),
-                };
-                prop_flags |= of_type & PropFlags::READONLY;
-                self.c.hir(file)[member].flags - Flags::READONLY
-            }
+            Some((file, Decl::Member(member))) => self.c.hir(file)[member].flags,
             Some((file, Decl::ParameterProperty(parameter))) => self.c.hir(file)[parameter].flags,
             _ => Flags::empty(),
         };
@@ -206,6 +201,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         });
         if let Some(entry) = self.symbols.get_mut(symbol.0 as usize) {
             entry.prop = Some((prop, MapperId::IDENTITY));
+            entry.is_prop_synthesized = true;
             entry.info = None;
         }
         Some((prop, MapperId::IDENTITY))
@@ -771,12 +767,16 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         self.sym_of(symbol) == Some(self.c.files().unknown_symbol)
     }
 
-    /// `checker.isReadonlySymbol(symbol)` for a property of a type or a member of a class, an interface or a type
-    /// literal. False for any other symbol.
+    /// `checker.isReadonlySymbol(symbol)` for a symbol that was found as the property of a type. False for any other
+    /// symbol: a declaration alone doesn't give the answer.
     pub fn is_readonly_symbol(&mut self, symbol: SymbolRef) -> bool {
-        match self.prop_of(symbol) {
-            Some((prop, _)) => self.c.is_readonly_symbol(prop),
-            None => false,
+        match self.symbols.get(symbol.0 as usize) {
+            Some(&Entry {
+                prop: Some((prop, _)),
+                is_prop_synthesized: false,
+                ..
+            }) => self.c.is_readonly_symbol(prop),
+            _ => false,
         }
     }
 

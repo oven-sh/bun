@@ -15551,15 +15551,17 @@ const hand: Project[] = [
     },
   },
   {
-    name: "no-unnecessary-type-assertion/a-getter-that-another-rule-asked-about-first",
-    about:
-      "is_readonly_symbol: the property that prop_of makes for a member which no-misused-promises took from symbol.members",
+    name: "no-unnecessary-type-assertion/a-member-that-another-rule-asked-about-first",
+    about: "intern_symbol: the property of a type replaces what prop_of made for a member from symbol.members",
     config: rules(["typescript"], {
       "typescript/no-misused-promises": "error",
       "typescript/no-unnecessary-type-assertion": "error",
     }),
     typed: true,
     files: {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, target: "esnext", module: "esnext", allowJs: true, noEmit: true },
+      }),
       "a.ts": lines(
         `interface G { get x(): () => void }`,
         `export interface H extends G { x: () => Promise<void> }`,
@@ -15577,6 +15579,25 @@ const hand: Project[] = [
         `declare const g: G;`,
         `export const g1 = g as RX;`,
         `export const g2 = g as WX;`,
+      ),
+      // `Fn` has nothing to instantiate for the `this` of `K`, so the property of `K` is the symbol in `symbol.members`.
+      "lib.js": lines(
+        `/** @typedef {() => void} Fn */`,
+        `export class K {`,
+        `  constructor() {`,
+        `    /** @readonly @type {Fn} */`,
+        `    this.f = () => {};`,
+        `    /** @type {Fn} */`,
+        `    this.g = () => {};`,
+        `  }`,
+        `}`,
+      ),
+      "c.ts": lines(
+        `import { K } from "./lib.js";`,
+        `export interface H extends K { f: () => Promise<void>; g: () => Promise<void> }`,
+        `declare const k: K;`,
+        `export const k1 = k as { readonly f: () => void; g: () => void };`,
+        `export const k2 = k as { f: () => void; g: () => void };`,
       ),
     },
   },

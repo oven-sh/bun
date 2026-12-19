@@ -2899,7 +2899,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The flags of one property, computed from its declarations `list`, which are in source order,
     /// and from `symbol.Flags`.
-    pub(super) fn flags_of_declarations(
+    fn flags_of_declarations(
         &self,
         list: &[(FileId, MemberId)],
         symbol_flags: SymFlags,

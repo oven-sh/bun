@@ -2133,8 +2133,10 @@
   "sentinel.ts typescript(restrict-template-expressions) 3:29+14 \"Type: { a: number; }\" | 3:29+14",
   "sentinel.ts typescript(restrict-template-expressions) 4:29+7 \"Type: () => number\" | 4:29+7"
  ],
- "no-unnecessary-type-assertion/a-getter-that-another-rule-asked-about-first": [
+ "no-unnecessary-type-assertion/a-member-that-another-rule-asked-about-first": [
   "a.ts typescript(no-misused-promises) 2:32+22 \"This callback has type `() => Promise<void>`.\" | 1:24+10 \"This context accepts a `void`-returning callback through type `() => void`.\" | 2:32+22",
-  "b.ts typescript(no-misused-promises) 2:32+22 \"This callback has type `() => Promise<void>`.\" | 1:27+10 \"This context accepts a `void`-returning callback through type `() => void`.\" | 2:32+22"
+  "b.ts typescript(no-misused-promises) 2:32+22 \"This callback has type `() => Promise<void>`.\" | 1:27+10 \"This context accepts a `void`-returning callback through type `() => void`.\" | 2:32+22",
+  "c.ts typescript(no-misused-promises) 2:32+23 \"This callback has type `() => Promise<void>`.\" | 2:32+23",
+  "c.ts typescript(no-misused-promises) 2:56+22 \"This callback has type `() => Promise<void>`.\" | 2:56+22"
  ]
 }

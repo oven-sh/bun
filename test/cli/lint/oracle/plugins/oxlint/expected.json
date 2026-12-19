@@ -9623,11 +9623,14 @@
   "e.ts:5:19+6 typescript(no-unnecessary-type-assertion)",
   "e.ts:6:19+6 typescript(no-unnecessary-type-assertion)"
  ],
- "no-unnecessary-type-assertion/a-getter-that-another-rule-asked-about-first": [
+ "no-unnecessary-type-assertion/a-member-that-another-rule-asked-about-first": [
   "a.ts:2:32+22 typescript(no-misused-promises)",
   "a.ts:6:19+7 typescript(no-unnecessary-type-assertion)",
   "b.ts:2:32+22 typescript(no-misused-promises)",
-  "b.ts:6:19+7 typescript(no-unnecessary-type-assertion)"
+  "b.ts:6:19+7 typescript(no-unnecessary-type-assertion)",
+  "c.ts:2:32+23 typescript(no-misused-promises)",
+  "c.ts:2:56+22 typescript(no-misused-promises)",
+  "c.ts:4:19+46 typescript(no-unnecessary-type-assertion)"
  ],
  "no-unnecessary-type-assertion/readonly-of-each-kind-of-property": [
   "a.ts:108:19+8 typescript(no-unnecessary-type-assertion)",

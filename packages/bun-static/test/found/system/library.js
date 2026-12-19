@@ -246,6 +246,14 @@ const CASES = {
     process.on("exit", () => (process.exitCode = 0));
     setImmediate(() => null.x);
   },
+  async proxyOfChild() {
+    const self = Bun.main.startsWith("/$") ? [process.execPath] : process.argv.slice(0, 2);
+    const options = { env: { ...process.env, HTTPS_PROXY: "http://old.invalid" }, stdout: "inherit" };
+    if (!process.argv[3]) return ["set", "delete"].map(how => Bun.spawnSync([...self, "proxyOfChild", how], options));
+    process.argv[3] === "set" ? (process.env.HTTPS_PROXY = "http://new.invalid") : delete process.env.HTTPS_PROXY;
+    const command = ["sh", "-c", "echo $HTTPS_PROXY"];
+    log(`${Bun.spawnSync(command).stdout}`, await text(Bun.spawn(command).stdout));
+  },
   codeAfterDraining() {
     process.on("exit", code => (log(code), (process.exitCode = 0)));
     process.once("beforeExit", () => setImmediate(() => (fs.closeSync(2), null.x)));

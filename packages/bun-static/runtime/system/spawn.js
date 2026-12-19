@@ -46,6 +46,9 @@ function planOf(first, second, isSync) {
   if (signal && (isSync || !(signal instanceof AbortSignal) || signal.aborted)) return;
   if ((onExit && (isSync || typeof onExit !== "function")) || (env && !$isObject(env)) || !Array.isArray(stdio)) return;
   if (cgroup != null && (!$isCString(cgroup) || cgroup[0] !== "/" || mayBeFrozen(cgroup))) return;
+  // Bun passes on the variables of its start, but these as they are now.
+  const proxies = "http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY";
+  if (!env && proxies.split(" ").some(name => $firstEnv[name] !== $sys.startupVariable(name))) return;
 
   const input = $isObject(stdio[0]) && bytesOf(stdio[0]);
   const slots = Array.from({ length: Math.max(stdio.length, 3) }, (_, n) =>

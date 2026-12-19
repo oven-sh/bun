@@ -24,6 +24,7 @@
 #if LAZY_LOAD_SQLITE
 #include "lazy_sqlite3.h"
 #define LAZY_SQLITE_HAS_LOAD_EXTENSION() (lazy_sqlite3_load_extension != nullptr)
+#define LAZY_SQLITE_HAS_TRACE_V2() (lazy_sqlite3_trace_v2 != nullptr)
 #else
 #ifndef SQLITE_ENABLE_SESSION
 #define SQLITE_ENABLE_SESSION 1
@@ -39,6 +40,7 @@ static_assert(BUN_SQLITE_BUNDLED_VERSION_NUMBER == SQLITE_VERSION_NUMBER,
     "update BUN_SQLITE_BUNDLED_VERSION to match sqlite3_local.h");
 static constexpr bool lazy_sqlite3_has_session = true;
 #define LAZY_SQLITE_HAS_LOAD_EXTENSION() true
+#define LAZY_SQLITE_HAS_TRACE_V2() true
 #endif
 
 #include "NodeSqlite.h"
@@ -650,7 +652,7 @@ void JSDatabaseSync::finalizeOrphanedStatements()
 void JSDatabaseSync::traceIfSubscribed()
 {
     bool isSubscribed = defaultGlobalObject(globalObject())->diagnosticsHook(DiagnosticsHook::SqliteQuery);
-    if (isSubscribed == m_isTraced || !m_db) [[likely]]
+    if (isSubscribed == m_isTraced || !m_db || !LAZY_SQLITE_HAS_TRACE_V2()) [[likely]]
         return;
     m_isTraced = isSubscribed;
     sqlite3_trace_v2(m_db.get(), isSubscribed ? SQLITE_TRACE_PROFILE : 0, didFinishQuery, this);

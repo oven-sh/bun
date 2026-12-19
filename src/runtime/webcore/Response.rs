@@ -5,7 +5,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{AbortSignal, GlobalRef, HasJsRef as _};
 use bun_ptr::RefPtr;
 
-use crate::server::RangeRequest;
+use crate::server::{HTTPStatusText, RangeRequest};
 use crate::webcore::jsc::{
     BuiltinName, HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult, StringJsc as _,
 };
@@ -930,7 +930,8 @@ impl Response {
             init: JsCell::new(init),
             ..Default::default()
         });
-        if implies_text {
+        // Node.js refuses a body here. The type of a 304 would replace the one that a cache has stored.
+        if implies_text && !HTTPStatusText::is_null_body(response.status_code()) {
             let headers = response.get_or_create_headers(global_this)?;
             node_mode::put_type_of_string_body(headers, global_this)?;
         }

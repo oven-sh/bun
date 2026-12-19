@@ -1003,7 +1003,13 @@ impl Request {
 
         // `Some(None)`: an empty list, which still replaces the headers of `input`.
         let headers = sources.object_member(|object| match Pristine::of(&object) {
-            Pristine::Request(request) => Ok(Some(request.clone_headers())),
+            Pristine::Request(request) => {
+                // The type of its own body is not in a list until something asks for one.
+                if implies_text {
+                    request.ensure_fetch_headers(global)?;
+                }
+                Ok(Some(request.clone_headers()))
+            }
             Pristine::Response(response) => Ok(Some(response.clone_init_headers())),
             Pristine::No => match object.fast_get(global, bun_jsc::BuiltinName::Headers)? {
                 Some(value) => HeadersInit::copy_from_js(global, value).map(Some),

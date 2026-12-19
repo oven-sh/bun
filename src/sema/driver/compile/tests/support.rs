@@ -446,6 +446,7 @@ fn check_request() -> Request<'static> {
         script_kinds: &[],
         script_kinds_by_extension: &[],
         conditions: &[],
+        bundled_conditions: None,
         compiler_options: &[],
         threads: 1,
         libs: Libs::Directory(PROJECT),

@@ -821,6 +821,43 @@ pub enum Visits {
     WithoutCheck(Vec<Vec<u8>>),
 }
 
+/// Conditions that match only for what a bundle holds. The runtime that loads what it leaves external doesn't know them.
+#[derive(Clone)]
+pub struct BundledConditions {
+    pub conditions: Vec<Vec<u8>>,
+    /// Whether the bundle leaves a module specifier external.
+    pub is_external: std::sync::Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for BundledConditions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BundledConditions")
+            .field(&self.conditions)
+            .finish()
+    }
+}
+
+impl BundledConditions {
+    /// What an external package imports is loaded by the runtime too.
+    fn match_for(&self, spec: &[u8], from: &[u8]) -> bool {
+        let is_external = |it: &[u8]| (self.is_external)(it);
+        (spec.starts_with(b"#") || !is_external(spec))
+            && !installed_package_of(from).is_some_and(is_external)
+    }
+}
+
+/// The name of the package in `node_modules` that holds the file `path`.
+fn installed_package_of(path: &[u8]) -> Option<&[u8]> {
+    const FOLDER: &[u8] = b"/node_modules/";
+    let name = &path[strings::last_index_of(path, FOLDER)? + FOLDER.len()..];
+    let mut ends = (name.iter().enumerate()).filter_map(|(at, &it)| (it == b'/').then_some(at));
+    let end = match name.starts_with(b"@") {
+        true => ends.nth(1),
+        false => ends.next(),
+    };
+    Some(&name[..end?])
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Options {
     /// `bun test --aot` and `bun check`, which go by what `bun test` allows and not by what `bun build` refuses.
@@ -881,6 +918,8 @@ pub struct Options {
     /// `customConditions`: conditions that match in the `exports` and `imports` of a
     /// `package.json`, in addition to the default ones.
     pub custom_conditions: Vec<Vec<u8>>,
+    /// Not a TypeScript option.
+    pub bundled_conditions: Option<BundledConditions>,
     /// `GetResolvePackageJsonExports`. The resolver uses `has_exports_feature`.
     pub resolve_package_json_exports: bool,
     /// `GetResolvePackageJsonImports`. The resolver uses `has_imports_feature`.
@@ -2276,6 +2315,8 @@ struct Look<'a> {
     /// `shouldResolveSymlink`, as far as the name that's being resolved decides it: symlinks are followed, and the name
     /// isn't a path. A file that such a name resolves to in a `node_modules` is loaded under its real path.
     resolves_symlinks: bool,
+    /// `Options::bundled_conditions` match.
+    is_bundled: bool,
     rules: Rules,
 }
 
@@ -3538,6 +3579,7 @@ impl<'h> Resolver<'h> {
                 && mode != ResolutionMode::None,
             resolve_package_directory_only: false,
             resolves_symlinks: false,
+            is_bundled: false,
             rules: Rules::TypeScript,
         }
     }
@@ -3638,8 +3680,10 @@ impl<'h> Resolver<'h> {
         // `createResolvedModuleHandlingSymlink`: a file that a non-relative name resolves to in a
         // package is replaced by its real path.
         let follows_links = !self.options.preserve_symlinks && !is_relative(spec);
+        let bundled = self.options.bundled_conditions.as_ref();
         let look = Look {
             resolves_symlinks: follows_links,
+            is_bundled: bundled.is_some_and(|it| it.match_for(spec, from)),
             ..look
         };
         let real = |found: Vec<u8>| {
@@ -5333,6 +5377,9 @@ impl<'h> Resolver<'h> {
                 .custom_conditions
                 .iter()
                 .any(|c| c == condition)
+            || look.is_bundled
+                && (self.options.bundled_conditions.iter())
+                    .any(|it| it.conditions.iter().any(|c| c == condition))
             || look.rules != Rules::Oxc
                 && (condition == b"types" || is_applicable_versioned_types_key(condition))
     }

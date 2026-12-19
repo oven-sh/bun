@@ -99,7 +99,6 @@ enum Delivery {
 
 struct DeclarationOutputs {
     loaders: bun_ast::LoaderHashTable,
-    conditions: Vec<Box<[u8]>>,
     typed_files: TypedFiles,
 }
 
@@ -335,7 +334,7 @@ impl JSBundleCompletionTask {
                     outdir: &outdir,
                     writes_to_outdir: !config.outdir.list.is_empty(),
                     tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
-                    conditions: &declarations.conditions,
+                    conditions: config.conditions.keys(),
                     loaders: &declarations.loaders,
                     drops_source_maps,
                     writes_package_json: false,
@@ -894,7 +893,6 @@ impl JSBundleCompletionTask {
         config: &'a mut JSBundlerConfig,
         declarations: &mut Option<DeclarationOutputs>,
         transpiler: &mut Transpiler<'a>,
-        has_plugins: bool,
     ) -> bun_bundler::Result<&'a JSBundlerConfig> {
         transpiler.options.env.behavior = config.env_behavior;
         transpiler.options.env.prefix = Box::from(config.env_prefix.list.as_slice());
@@ -1024,7 +1022,6 @@ impl JSBundleCompletionTask {
             };
             *declarations = Some(DeclarationOutputs {
                 loaders: transpiler.options.loaders.clone(),
-                conditions: Vec::new(),
                 typed_files,
             });
         }
@@ -1118,18 +1115,6 @@ impl JSBundleCompletionTask {
                 .append_slice(&[b"development"]);
         } else if !is_aot && transpiler.implies_production_condition() {
             transpiler.options.conditions.append_slice(&[b"production"]);
-            // For the type checker, which resolves imports by itself.
-            if transpiler.checks_types_with_production_condition(has_plugins) {
-                transpiler
-                    .options
-                    .custom_conditions
-                    .push(Box::from(&b"production"[..]));
-            }
-        }
-        if let Some(declarations) = declarations {
-            declarations
-                .conditions
-                .clone_from(&transpiler.options.custom_conditions);
         }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.
@@ -1237,13 +1222,7 @@ impl JSBundleCompletionTask {
         let env = Some(&raw mut self.env);
         let transpiler = transpiler.insert(Transpiler::init(heap, log, opts, env)?);
         transpiler.options.cli_args = Some(Arc::clone(&self.cli_args));
-        let has_plugins = self.plugins.is_some();
-        let config = Self::configure_bundler(
-            &mut self.config,
-            &mut self.declarations,
-            transpiler,
-            has_plugins,
-        )?;
+        let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
         transpiler.resolver.generation = generation;
 
         let worker_pool = Some(WorkPool::get());

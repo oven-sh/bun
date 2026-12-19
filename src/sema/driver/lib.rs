@@ -1851,6 +1851,7 @@ pub struct Request<'a> {
     pub script_kinds_by_extension: &'a [(Vec<u8>, ScriptKind)],
     /// `--conditions` of what is run or bundled, besides `customConditions`.
     pub conditions: &'a [Box<[u8]>],
+    pub bundled_conditions: Option<&'a bun_sema::resolve::BundledConditions>,
     /// Compiler options given on the command line. They override the configuration file, including those of referenced
     /// projects.
     pub compiler_options: &'a [CompilerOption],
@@ -5572,6 +5573,7 @@ fn check_named_files(
         && !(project.options.custom_conditions.iter()).any(|it| it == AOT_CONDITION);
     let conditions = request.conditions.iter().map(|it| it.to_vec());
     project.options.custom_conditions.extend(conditions);
+    project.options.bundled_conditions = request.bundled_conditions.cloned();
     let config_path = project.config_path.clone();
     let last = RefCell::new(None);
     let config_diagnostic = |error: &ConfigError| {

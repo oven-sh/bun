@@ -54,6 +54,7 @@ fn queue_request<'a>(request: &CompileRequest<'a, '_>) -> Request<'a> {
         script_kinds: &[],
         script_kinds_by_extension: &[],
         conditions: &[],
+        bundled_conditions: None,
         compiler_options: &[],
         threads: request.threads.get(),
         libs: request.libs,

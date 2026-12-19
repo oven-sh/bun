@@ -250,6 +250,7 @@ impl BuildCommand {
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
+                bundled_conditions: None,
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
@@ -660,16 +661,6 @@ impl BuildCommand {
                 .options
                 .conditions
                 .append_slice(&[b"production"]);
-            // For the type checker, which resolves imports by itself.
-            if !ctx.bundler_options.transform_only
-                && this_transpiler.checks_types_with_production_condition(false)
-            {
-                this_transpiler
-                    .options
-                    .custom_conditions
-                    .push(Box::from(&b"production"[..]));
-                ctx.args.conditions.push(Box::from(&b"production"[..]));
-            }
         }
 
         // Note: `resolver.opts` is the canonical

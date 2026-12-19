@@ -55,28 +55,46 @@ describe("Bun.build({ dts: true })", () => {
     `await Bun.build({ entrypoints: ["src/index.ts"], outdir: "out", dts: true, ${options} })`,
   ];
   const leavesExternal = `{ name: "external", setup: it => { it.onResolve({ filter: /^lib$/ }, () => ({ path: "lib", external: true })) } }`;
+  // "production" declares a boolean in lib and a number in other. The default of both is a string.
   test.concurrent.each([
-    ['Bun.build({ packages: "external" })', build(`packages: "external"`)],
-    ["Bun.build({ external })", build(`external: ["lib"]`)],
-    ["a plugin of Bun.build()", build(`plugins: [${leavesExternal}]`)],
-    ["bun build --packages=external", ["build", "src/index.ts", "--outdir=out", "--dts", "--packages=external"]],
-    ["bun build --external", ["build", "src/index.ts", "--outdir=out", "--dts", "--external=lib"]],
-    ["bun build --no-bundle", ["build", "src/index.ts", "--outdir=out", "--dts", "--no-bundle"]],
-  ])("the types of a package that %s leaves external are those of the file that runs", async (_, args) => {
+    ["Bun.build()", "boolean", "number", build("")],
+    ["Bun.build({ external })", "string", "number", build(`external: ["lib"]`)],
+    ['Bun.build({ packages: "external" })', "string", "string", build(`packages: "external"`)],
+    ["a plugin of Bun.build()", "string", "number", build(`plugins: [${leavesExternal}]`)],
+    ["bun build", "boolean", "number", ["build", "src/index.ts", "--outdir=out", "--dts"]],
+    ["bun build --external", "string", "number", ["build", "src/index.ts", "--outdir=out", "--dts", "--external=lib"]],
+    [
+      "bun build --packages=external",
+      "string",
+      "string",
+      ["build", "src/index.ts", "--outdir=out", "--dts", "--packages=external"],
+    ],
+    ["bun build --no-bundle", "string", "string", ["build", "src/index.ts", "--outdir=out", "--dts", "--no-bundle"]],
+  ])("%s takes the types of the files that run: %s and %s", async (_, lib, other, args) => {
+    const exports = `{ "exports": { "production": "./production.js", "default": "./default.js" } }`;
     using dir = tempDir("build-api-dts", {
       "tsconfig.json": project["tsconfig.json"],
-      "src/index.ts": `import { mode } from "lib"; export const value = mode();`,
-      "node_modules/lib/package.json": `{ "exports": { "production": "./production.js", "default": "./default.js" } }`,
-      "node_modules/lib/production.js": `export const mode = () => 1;`,
-      "node_modules/lib/production.d.ts": `export declare function mode(): number;`,
-      "node_modules/lib/default.js": `export const mode = () => "";`,
-      "node_modules/lib/default.d.ts": `export declare function mode(): string;`,
+      "src/index.ts": `import { mode } from "lib"; import { mode as otherMode } from "other";
+        export const lib = mode(); export const other = otherMode();`,
+      "node_modules/lib/package.json": exports,
+      "node_modules/lib/production.js": `export const mode = () => true;`,
+      "node_modules/lib/production.d.ts": `export declare function mode(): boolean;`,
+      // Where lib is external, the runtime picks this file of other as well.
+      "node_modules/lib/default.js": `export { mode } from "other";`,
+      "node_modules/lib/default.d.ts": `export { mode } from "other";`,
+      "node_modules/other/package.json": exports,
+      "node_modules/other/production.js": `export const mode = () => 1;`,
+      "node_modules/other/production.d.ts": `export declare function mode(): number;`,
+      "node_modules/other/default.js": `export const mode = () => "";`,
+      "node_modules/other/default.d.ts": `export declare function mode(): string;`,
     });
     await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stdout: "ignore" });
     const exitCode = await proc.exited;
     const declarations = readFileSync(join(String(dir), "out", "index.d.ts"), "utf8");
-    expect(declarations.trim()).toBe("export declare const value: string;");
-    expect(readFileSync(join(String(dir), "out", "index.js"), "utf8")).toContain('"lib"');
+    expect(declarations.trim().split("\n")).toEqual([
+      `export declare const lib: ${lib};`,
+      `export declare const other: ${other};`,
+    ]);
     expect(exitCode).toBe(0);
   });
 

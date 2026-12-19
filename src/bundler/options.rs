@@ -1115,6 +1115,8 @@ pub struct TypeChecked<'a, 'i> {
     pub tsconfig: Option<&'a [u8]>,
     /// `custom_conditions`
     pub conditions: &'a [Box<[u8]>],
+    /// Those that the mode of the build adds.
+    pub bundled_conditions: Option<bun_sema::resolve::BundledConditions>,
     /// `loaders`. A file that only has types is not in the bundle, so not among `sources`.
     pub loaders: &'a LoaderHashTable,
     /// The path of each JavaScript or TypeScript file that an entry point resolved to, or that a

@@ -17,7 +17,7 @@ use bun_core::{Global, Output, ZStr, env_var};
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api::TransformOptions;
 use bun_paths::Path;
-use bun_sema::resolve::CaseSensitivity;
+use bun_sema::resolve::{BundledConditions, CaseSensitivity};
 use bun_sema_driver::format::{self, Layout, Style};
 use bun_sema_driver::host::{
     AlreadyRead, BeforeRead, ContentMappers, Provided, check_entry_point_dirs,
@@ -398,6 +398,7 @@ struct Entries<'a> {
     script_kinds: &'a [(Vec<u8>, ScriptKind)],
     script_kinds_by_extension: &'a [(Vec<u8>, ScriptKind)],
     conditions: &'a [Box<[u8]>],
+    bundled_conditions: Option<&'a BundledConditions>,
 }
 
 fn run<R>(
@@ -531,6 +532,7 @@ fn request<'a>(
         script_kinds: entries.script_kinds,
         script_kinds_by_extension: entries.script_kinds_by_extension,
         conditions: entries.conditions,
+        bundled_conditions: entries.bundled_conditions,
         compiler_options,
         threads,
         libs: bun_sema_driver::Libs::Bundled(super::typescript_libs::BUNDLED),
@@ -780,6 +782,7 @@ pub(crate) fn check_before(
         script_kinds: &script_kinds,
         script_kinds_by_extension: &by_extension,
         conditions: &args.conditions,
+        bundled_conditions: None,
     };
     check_and_report(args, &Paths::EntryPoints(entries), provided)
 }
@@ -892,6 +895,7 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
         cwd,
         tsconfig,
         conditions,
+        bundled_conditions,
         loaders,
         entry_points,
         sources,
@@ -941,6 +945,7 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
         script_kinds: &script_kinds,
         script_kinds_by_extension: &by_extension,
         conditions,
+        bundled_conditions: bundled_conditions.as_ref(),
     });
     let then = |report| report;
     let report = match build.shows_progress {

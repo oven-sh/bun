@@ -431,14 +431,6 @@ impl<'a> Transpiler<'a> {
             && !(self.options.custom_conditions.iter()).any(|it| **it == *b"development")
     }
 
-    /// Whether the type checker takes that condition too. It applies one list to every import, and the runtime that loads
-    /// what is left external doesn't match "production". A plugin can leave any import external.
-    pub fn checks_types_with_production_condition(&self, has_plugins: bool) -> bool {
-        !has_plugins
-            && self.options.packages == options::PackagesOption::Bundle
-            && self.options.transform_options.external.is_empty()
-    }
-
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {

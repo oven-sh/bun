@@ -1,5 +1,6 @@
 //! Patch file parser and applier.
 
+#![forbid(unsafe_code)]
 #![allow(non_camel_case_types, non_upper_case_globals)]
 #![warn(unused_must_use)]
 
@@ -41,15 +42,22 @@ pub struct PatchFile<'a> {
     pub skipped: Vec<SkippedSection<'a>>,
 }
 
+/// Why `apply` ignores a section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The section produces no part, like a file copy or text that is not a diff.
+    NoApplicableChanges,
+    /// The section says `Binary files a/x and b/x differ`, so the patch doesn't have the new content.
+    BinaryContent,
+}
+
 /// A section of the patch file that `apply` ignores. It is not an error, because older versions of
 /// Bun wrote such sections and applied the rest of the patch.
 pub struct SkippedSection<'a> {
     /// Byte offset of the section's first line in the patch file.
     pub offset: usize,
     pub path: Option<&'a [u8]>,
-    /// The section says `Binary files a/x and b/x differ`, so the patch doesn't have the new
-    /// content.
-    pub is_binary: bool,
+    pub reason: SkipReason,
 }
 
 impl<'a> PatchFile<'a> {
@@ -518,7 +526,7 @@ enum FileMode {
 
 impl FileMode {
     fn to_bun_mode(self) -> sys::Mode {
-        sys::Mode::try_from(self as u32).expect("int cast")
+        self as u32
     }
 
     fn from_u32(mode: u32) -> Option<FileMode> {
@@ -566,11 +574,11 @@ struct FileCreation<'a> {
     pub(crate) hash: Option<&'a [u8]>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PatchFilePartKind {
+#[derive(Copy, Clone)]
+pub(crate) enum PatchFilePartKind<'a> {
     FilePatch,
-    FileDeletion,
-    FileCreation,
+    FileDeletion { mode: &'a [u8] },
+    FileCreation { mode: &'a [u8] },
     FileRename,
     FileModeChange,
 }
@@ -833,10 +841,10 @@ fn patch_file_second_pass<'a>(
         let parts_before = result.parts.len();
         let ty: PatchFilePartKind = if file.rename_from.is_some_and(|s| !s.is_empty()) {
             PatchFilePartKind::FileRename
-        } else if file.deleted_file_mode.is_some_and(|s| !s.is_empty()) {
-            PatchFilePartKind::FileDeletion
-        } else if file.new_file_mode.is_some_and(|s| !s.is_empty()) {
-            PatchFilePartKind::FileCreation
+        } else if let Some(mode) = file.deleted_file_mode.filter(|s| !s.is_empty()) {
+            PatchFilePartKind::FileDeletion { mode }
+        } else if let Some(mode) = file.new_file_mode.filter(|s| !s.is_empty()) {
+            PatchFilePartKind::FileCreation { mode }
         } else if !file.hunks.is_empty() {
             PatchFilePartKind::FilePatch
         } else {
@@ -847,20 +855,20 @@ fn patch_file_second_pass<'a>(
 
         match ty {
             PatchFilePartKind::FileRename => {
-                if file.rename_from.is_none() || file.rename_to.is_none() {
+                let (Some(from_path), Some(to_path)) = (file.rename_from, file.rename_to) else {
                     return Err(ParseErr::rename_from_and_to_not_give);
-                }
+                };
 
                 result
                     .parts
                     .push(PatchFilePart::FileRename(Box::new(FileRename {
-                        from_path: file.rename_from.unwrap(),
-                        to_path: file.rename_to.unwrap(),
+                        from_path,
+                        to_path,
                     })));
 
                 destination_file_path = file.rename_to;
             }
-            PatchFilePartKind::FileDeletion => {
+            PatchFilePartKind::FileDeletion { mode } => {
                 let path = file
                     .from_path
                     .or(file.diff_line_from_path)
@@ -870,15 +878,14 @@ fn patch_file_second_pass<'a>(
                     .push(PatchFilePart::FileDeletion(Box::new(FileDeletion {
                         hunk: file.hunks.first_mut().map(mem::take).map(Box::new),
                         path,
-                        mode: parse_file_mode(file.deleted_file_mode.unwrap())
-                            .ok_or(ParseErr::bad_file_mode)?,
+                        mode: parse_file_mode(mode).ok_or(ParseErr::bad_file_mode)?,
                         hash: file.before_hash,
                     })));
             }
             // The patch doesn't have the content, and creating an empty file isn't what it asks
             // for.
-            PatchFilePartKind::FileCreation if file.is_binary => {}
-            PatchFilePartKind::FileCreation => {
+            PatchFilePartKind::FileCreation { .. } if file.is_binary => {}
+            PatchFilePartKind::FileCreation { mode } => {
                 let path = file
                     .to_path
                     .or(file.diff_line_to_path)
@@ -888,8 +895,7 @@ fn patch_file_second_pass<'a>(
                     .push(PatchFilePart::FileCreation(Box::new(FileCreation {
                         hunk: file.hunks.first_mut().map(mem::take).map(Box::new),
                         path,
-                        mode: parse_file_mode(file.new_file_mode.unwrap())
-                            .ok_or(ParseErr::bad_file_mode)?,
+                        mode: parse_file_mode(mode).ok_or(ParseErr::bad_file_mode)?,
                         hash: file.after_hash,
                     })));
             }
@@ -930,12 +936,16 @@ fn patch_file_second_pass<'a>(
             *offset = hunk.offset;
             return Err(ParseErr::no_path_given_for_hunk);
         }
-        let is_binary = file.is_binary && ty != PatchFilePartKind::FileDeletion;
+        let is_binary = file.is_binary && !matches!(ty, PatchFilePartKind::FileDeletion { .. });
         if has_no_part || is_binary {
             result.skipped.push(SkippedSection {
                 offset: file.offset,
                 path: file.to_path.or(file.diff_line_to_path),
-                is_binary,
+                reason: if is_binary {
+                    SkipReason::BinaryContent
+                } else {
+                    SkipReason::NoApplicableChanges
+                },
             });
         }
     }
@@ -1074,28 +1084,22 @@ impl<'a> PatchLinesParser<'a> {
                         )?;
                         self.current_file_patch.diff_line_from_path = Some(m.0);
                         self.current_file_patch.diff_line_to_path = Some(m.1);
-                    } else if line.starts_with(b"old mode ") {
-                        self.current_file_patch.old_mode =
-                            Some(strings::trim(&line[b"old mode ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"new mode ") {
-                        self.current_file_patch.new_mode =
-                            Some(strings::trim(&line[b"new mode ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"deleted file mode ") {
-                        self.current_file_patch.deleted_file_mode = Some(strings::trim(
-                            &line[b"deleted file mode ".len()..],
-                            WHITESPACE,
-                        ));
-                    } else if line.starts_with(b"new file mode ") {
+                    } else if let Some(rest) = line.strip_prefix(b"old mode ") {
+                        self.current_file_patch.old_mode = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"new mode ") {
+                        self.current_file_patch.new_mode = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"deleted file mode ") {
+                        self.current_file_patch.deleted_file_mode =
+                            Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"new file mode ") {
                         self.current_file_patch.new_file_mode =
-                            Some(strings::trim(&line[b"new file mode ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"rename from ") {
-                        self.current_file_patch.rename_from =
-                            Some(strings::trim(&line[b"rename from ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"rename to ") {
-                        self.current_file_patch.rename_to =
-                            Some(strings::trim(&line[b"rename to ".len()..], WHITESPACE));
-                    } else if line.starts_with(b"index ") {
-                        let Some(hashes) = parse_diff_hashes(&line[b"index ".len()..]) else {
+                            Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"rename from ") {
+                        self.current_file_patch.rename_from = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"rename to ") {
+                        self.current_file_patch.rename_to = Some(strings::trim(rest, WHITESPACE));
+                    } else if let Some(rest) = line.strip_prefix(b"index ") {
+                        let Some(hashes) = parse_diff_hashes(rest) else {
                             continue;
                         };
                         self.current_file_patch.before_hash = Some(hashes.0);
@@ -1297,12 +1301,9 @@ fn parse_diff_line_paths(line: &[u8]) -> Option<(&[u8], &[u8])> {
     // const match = line.match(/^diff --git a\/(.*?) b\/(.*?)\s*$/)
 
     const PREFIX: &[u8] = b"diff --git a/";
-    if !line.starts_with(PREFIX) {
-        return None;
-    }
     // diff --git a/banana.ts b/banana.ts
     //              ^
-    let rest = strings::trim_right(&line[PREFIX.len()..], WHITESPACE);
+    let rest = strings::trim_right(line.strip_prefix(PREFIX)?, WHITESPACE);
     if rest.is_empty() {
         return None;
     }
@@ -1403,7 +1404,7 @@ pub fn diff_post_process(
     result: &mut bun_spawn::sync::Result,
     old_folder: &[u8],
     new_folder: &[u8],
-) -> crate::Result<core::result::Result<Vec<u8>, Vec<u8>>> {
+) -> core::result::Result<Vec<u8>, Vec<u8>> {
     let mut stdout = mem::take(&mut result.stdout);
     let mut stderr = mem::take(&mut result.stderr);
 
@@ -1417,12 +1418,12 @@ pub fn diff_post_process(
         if stderr.is_empty() {
             stderr = format!("git exited with {}", result.status).into_bytes();
         }
-        return Ok(Err(stderr));
+        return Err(stderr);
     }
 
     bun_core::scoped_log!(Patch, "Before postprocess: {}\n", bstr::BStr::new(&stdout));
-    git_diff_postprocess(&mut stdout, old_folder, new_folder)?;
-    Ok(Ok(stdout))
+    git_diff_postprocess(&mut stdout, old_folder, new_folder);
+    Ok(stdout)
 }
 
 pub fn git_diff_preprocess_paths(old_folder: &[u8], new_folder: &[u8]) -> [Vec<u8>; 2] {
@@ -1443,7 +1444,7 @@ pub fn git_diff_internal(
         .ok_or(crate::Error::Sys(bun_errno::SystemErrno::ENOENT))?;
 
     let mut result = spawn_git_diff(old_folder, new_folder, ZStr::EMPTY, &git)??;
-    diff_post_process(&mut result, old_folder, new_folder)
+    Ok(diff_post_process(&mut result, old_folder, new_folder))
 }
 
 /// Now we need to do the equivalent of these regex subtitutions.
@@ -1471,11 +1472,7 @@ pub fn git_diff_internal(
 ///   .replace(new RegExp(`(a|b)${escapeStringRegexp(`/${removeTrailingAndLeadingSlash(bFolder)}/`)}`, "g"), "$1/")
 ///   .replace(new RegExp(escapeStringRegexp(`${aFolder}/`), "g"), "")
 ///   .replace(new RegExp(escapeStringRegexp(`${bFolder}/`), "g"), "");
-fn git_diff_postprocess(
-    stdout: &mut Vec<u8>,
-    old_folder: &[u8],
-    new_folder: &[u8],
-) -> crate::Result<()> {
+fn git_diff_postprocess(stdout: &mut Vec<u8>, old_folder: &[u8], new_folder: &[u8]) {
     // An installed package contains no symlinks, so a symlink that exists only in the cache's copy
     // is not something the user deleted. Leave it out of the patch.
     while let Some(mode) = strings::index_of(&stdout[..], b"\ndeleted file mode 120000\n") {
@@ -1488,13 +1485,19 @@ fn git_diff_postprocess(
     let old_folder_trimmed = strings::trim(old_folder, b"/");
     let new_folder_trimmed = strings::trim(new_folder, b"/");
 
+    #[derive(Clone, Copy)]
+    enum Folder {
+        Old,
+        New,
+    }
+
     let prefixed = |prefix: &[u8], folder: &[u8]| [prefix, folder, b"/"].concat();
     // An added file has the new folder on both sides of its headers, a deleted one the old folder.
-    let prefixed_folders: [(Vec<u8>, bool); 4] = [
-        (prefixed(b"a/", old_folder_trimmed), true),
-        (prefixed(b"b/", old_folder_trimmed), true),
-        (prefixed(b"a/", new_folder_trimmed), false),
-        (prefixed(b"b/", new_folder_trimmed), false),
+    let prefixed_folders: [(Vec<u8>, Folder); 4] = [
+        (prefixed(b"a/", old_folder_trimmed), Folder::Old),
+        (prefixed(b"b/", old_folder_trimmed), Folder::Old),
+        (prefixed(b"a/", new_folder_trimmed), Folder::New),
+        (prefixed(b"b/", new_folder_trimmed), Folder::New),
     ];
 
     // these vars are here to disambguate `a/$OLD_FOLDER` when $OLD_FOLDER itself contains "a/"
@@ -1530,23 +1533,22 @@ fn git_diff_postprocess(
 
         if !skip {
             // (a|b)/$old_folder/ and (a|b)/$new_folder/
-            if let Some((idx, len, is_old)) =
-                prefixed_folders.iter().find_map(|(needle, is_old)| {
+            if let Some((idx, len, folder)) =
+                prefixed_folders.iter().find_map(|(needle, folder)| {
                     strings::index_of(&stdout[line_start..line_end], needle)
-                        .map(|idx| (idx, needle.len(), *is_old))
+                        .map(|idx| (idx, needle.len(), *folder))
                 })
             {
                 stdout.drain(line_start + idx + 2..line_start + idx + len);
                 // Re-examine this same line.
                 cursor = line_start;
-                if is_old {
-                    saw_a_folder = Some(line_idx as usize);
-                } else {
-                    saw_b_folder = Some(line_idx as usize);
+                match folder {
+                    Folder::Old => saw_a_folder = Some(line_idx as usize),
+                    Folder::New => saw_b_folder = Some(line_idx as usize),
                 }
                 continue;
             }
-            if saw_a_folder.is_none() || saw_a_folder.unwrap() != line_idx as usize {
+            if saw_a_folder != Some(line_idx as usize) {
                 if let Some(idx) = strings::index_of(&stdout[line_start..line_end], old_folder) {
                     let line = &stdout[line_start..line_end];
                     if idx + old_folder.len() < line_len && line[idx + old_folder.len()] == b'/' {
@@ -1557,7 +1559,7 @@ fn git_diff_postprocess(
                     }
                 }
             }
-            if saw_b_folder.is_none() || saw_b_folder.unwrap() != line_idx as usize {
+            if saw_b_folder != Some(line_idx as usize) {
                 if let Some(idx) = strings::index_of(&stdout[line_start..line_end], new_folder) {
                     let line = &stdout[line_start..line_end];
                     if idx + new_folder.len() < line_len && line[idx + new_folder.len()] == b'/' {
@@ -1578,8 +1580,6 @@ fn git_diff_postprocess(
         }
         cursor = next_cursor;
     }
-
-    Ok(())
 }
 
 /// We need to remove occurrences of "a/" and "b/" and "$old_folder/" and
@@ -1608,7 +1608,7 @@ fn git_diff_postprocess(
 /// ```
 fn should_skip_line(line: &[u8]) -> bool {
     line.is_empty()
-        || (matches!(line[0], b' ' | b'-' | b'+')
+        || (matches!(line, [b' ' | b'-' | b'+', ..])
             // line like: "--- a/numbers.txt" or "+++ b/numbers.txt" we should not skip
-            && !(line.len() >= 4 && (&line[0..4] == b"--- " || &line[0..4] == b"+++ ")))
+            && !(line.starts_with(b"--- ") || line.starts_with(b"+++ ")))
 }

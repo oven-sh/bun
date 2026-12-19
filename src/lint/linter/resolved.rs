@@ -1,11 +1,12 @@
 //! The resolved config of one file.
 
+use super::config::Written;
 use super::instances::Instance;
 use super::registry::{Deprecated, Registry, formatting_rule, parse_rule_id};
 use crate::ast::File;
 use crate::context::Severity;
 use crate::js_plugin::{self, Route};
-use crate::language::{LanguageOptions, Parser};
+use crate::language::{ConfigFlavor, LanguageOptions, Parser};
 use crate::languages::{Dialect, LineBreaks};
 use crate::options::Json;
 use crate::oxlint_order::Ran as InOxlint;
@@ -64,10 +65,12 @@ pub struct ConfiguredRule {
     pub(super) instance: OnceLock<Instance>,
     /// The error ESLint's rule throws for these options even though its schema accepts them, from
     /// [`Rule::validate`](crate::rule::Rule::validate). ESLint stops at the first file the rule runs on (see
-    /// [`LintResult::thrown`](super::LintResult::thrown)). Computed the first time a linter runs the rule.
+    /// [`LintStatus::Thrown`](super::LintStatus::Thrown)). Computed the first time a linter runs the rule.
     pub(super) options_error: OnceLock<Option<Arc<[u8]>>>,
     /// See [`ConfiguredRule::reported_as`].
     reported_as: &'static Meta,
+    /// See [`ConfiguredRule::written_options`].
+    written: Option<Written>,
     /// See [`ConfiguredRule::name`].
     name: Option<Arc<[u8]>>,
     /// See [`ConfiguredRule::or_else`].
@@ -84,6 +87,7 @@ impl ConfiguredRule {
             instance: OnceLock::new(),
             options_error: OnceLock::new(),
             reported_as: entry.meta,
+            written: None,
             name: None,
             or_else: None,
         }
@@ -93,6 +97,25 @@ impl ConfiguredRule {
     /// ESLint names, and we run the extension for those.
     pub fn reported_as(&self) -> &'static Meta {
         self.reported_as
+    }
+
+    /// The options that the config itself has for the rule.
+    pub fn written_options(&self) -> &[Json] {
+        match &self.written {
+            Some(Written::Options(options)) => options,
+            Some(Written::Nothing) => &[],
+            None => &self.options,
+        }
+    }
+
+    /// True if the config says nothing about the rule.
+    pub(crate) fn is_only_implied(&self) -> bool {
+        matches!(self.written, Some(Written::Nothing))
+    }
+
+    pub(crate) fn written(mut self, written: Option<Written>) -> Self {
+        self.written = written;
+        self
     }
 
     pub(crate) fn with_defaults(mut self, defaults: Vec<Json>) -> Self {
@@ -193,6 +216,8 @@ pub(crate) fn find_js_rule<'p>(
 pub(super) struct Prepared {
     /// The enabled rules.
     pub(super) on: RuleBits,
+    /// [`LanguageOptions::rules_missing_in_oxlint`]
+    pub(super) missing_in_oxlint: RuleBits,
     /// The enabled rules in config order. With an oxlint config, they're sorted by oxlint's rule numbers instead.
     pub(super) order: Box<[Slot]>,
     /// Each rule's listeners, indexed like `order`.
@@ -270,22 +295,13 @@ pub struct ResolvedConfig {
     pub foreign_plugins: Vec<Box<[u8]>>,
     /// An `eslint.config.js`'s plugins as `--print-config` prints them (`prefix:name@version`), without ESLint's own.
     pub printed_plugins: Vec<Box<[u8]>>,
-    /// True if any rule that doesn't exist is skipped, whatever its name.
-    pub skips_unknown_rules: bool,
     /// Tells whether any enabled rule is skipped for this file. If so, we can't know that an `eslint-disable` without
     /// rule names is unused.
     pub skipped: Skipped,
     /// With ESLint 8 config files: the enabled rules that have no definition, in config order. Each one is reported at
     /// the start of the file.
     pub missing_rules: Vec<Box<[u8]>>,
-    /// True if an ESLint rule that typescript-eslint extends resolves to the extension, as in oxlint.
-    pub prefers_typescript_rules: bool,
-    /// True if there's no ESLint or oxlint config, so every built-in rule is available [under any of its
-    /// names](Registry::find_by_any_name).
-    pub has_every_rule: bool,
-    /// True if `oxlint-disable` and the like work as `eslint-disable` does. ESLint ignores them, so they're ignored
-    /// with an ESLint config.
-    pub understands_oxlint_comments: bool,
+    pub flavor: ConfigFlavor,
     /// The built-in plugins registered by the config objects that apply to the file. For ESLint, no other plugin's
     /// rules exist there, so a comment can't refer to them. `None` means all plugins, as with `.oxlintrc.json`.
     pub plugins: Option<Vec<Plugin>>,
@@ -302,8 +318,6 @@ pub struct ResolvedConfig {
     pub processor: Option<Box<[u8]>>,
     /// Where to load the processor from, if the config is an `eslint.config.js`.
     pub processor_location: Option<Arc<js_plugin::Processor>>,
-    /// The name of `languageOptions.parser`, if one is configured.
-    pub parser_name: Option<Box<[u8]>>,
     /// True if one of the plugins is eslint-plugin-html. Loading it patches ESLint's `Linter` to extract the scripts
     /// from an HTML file.
     pub changes_linter: bool,
@@ -315,6 +329,28 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// True if any rule that doesn't exist is skipped, whatever its name.
+    pub fn skips_unknown_rules(&self) -> bool {
+        self.flavor.accepts_all_plugins()
+    }
+
+    /// True if an ESLint rule that typescript-eslint extends resolves to the extension, as in oxlint.
+    pub fn prefers_typescript_rules(&self) -> bool {
+        self.flavor == ConfigFlavor::Oxlint
+    }
+
+    /// True if there's no ESLint or oxlint config, so every built-in rule is available [under any of its
+    /// names](Registry::find_by_any_name).
+    pub fn has_every_rule(&self) -> bool {
+        self.flavor == ConfigFlavor::BuiltIn
+    }
+
+    /// True if `oxlint-disable` and the like work as `eslint-disable` does. ESLint ignores them, so they're ignored
+    /// with an ESLint config.
+    pub fn understands_oxlint_comments(&self) -> bool {
+        self.flavor == ConfigFlavor::Oxlint
+    }
+
     pub fn rule(&self, entry: &RuleEntry) -> Option<&ConfiguredRule> {
         let (plugin, name) = (entry.meta.plugin, entry.meta.name);
         let is_match = |it: &&ConfiguredRule| {
@@ -396,16 +432,18 @@ impl ResolvedConfig {
         if severity == Severity::Off
             || self.error.is_some()
             || entry.meta.follows_oxlint
-            || self.prefers_typescript_rules
+            || self.prefers_typescript_rules()
             // The driver has already validated these options and prints its own error messages.
-            || self.has_every_rule
+            || self.has_every_rule()
         {
             return;
         }
         // No schema allows a BigInt, and `JSON.stringify` throws on it while ESLint builds the error message.
         if options.iter().find_map(super::schema::placeholder) == Some(b"bigint") {
             self.error = Some(b"TypeError: Do not know how to serialize a BigInt".to_vec());
-        } else if let Err(lines) = super::schema::validate(entry.meta, options, false) {
+        } else if let Err(lines) =
+            super::schema::validate(entry.meta, options, ConfigFlavor::Eslint)
+        {
             let id = name.map_or_else(|| super::RuleId::Known(entry.meta).to_vec(), <[u8]>::to_vec);
             self.error = Some([b"Key \"rules\": Key \"", &id[..], b"\":\n", &lines].concat());
         }
@@ -428,17 +466,17 @@ impl ResolvedConfig {
         if self.foreign_plugins.iter().any(|it| **it == *prefix) {
             return None;
         }
-        if self.has_every_rule {
+        if self.has_every_rule() {
             return registry.find_by_any_name(id);
         }
         let found = registry
-            .find_preferring(id, self.prefers_typescript_rules)
+            .find_preferring(id, self.prefers_typescript_rules())
             .filter(|it| !(self.has_unknown_resolver && needs_resolver(it.meta)));
         if let Some(plugins) = &self.plugins {
             let has = |plugin: Plugin| plugin.is_always_available() || plugins.contains(&plugin);
             return found.filter(|it| has(it.meta.plugin));
         }
-        if found.is_some() || !self.prefers_typescript_rules {
+        if found.is_some() || !self.prefers_typescript_rules() {
             return found;
         }
         // For these two plugins oxlint ignores the prefix and looks the rule up by name: `no-explicit-any` is
@@ -479,21 +517,21 @@ impl ResolvedConfig {
         let plugin = Plugin::from_prefix(parse_rule_id(id).0)?;
         let has_plugin = plugin.is_always_available()
             || (self.plugins.as_ref()).is_none_or(|all| all.contains(&plugin));
-        (has_plugin && !self.prefers_typescript_rules).then_some(rule)
+        (has_plugin && !self.prefers_typescript_rules()).then_some(rule)
     }
 
     /// True if the rule `id`, which isn't built in, is skipped silently. That's the case if its plugin is configured
     /// and is either not built in or only partly built in.
     pub fn is_foreign(&self, id: &[u8]) -> bool {
         let prefix = parse_rule_id(id).0;
-        let is_implemented_in_part = match self.has_every_rule {
+        let is_implemented_in_part = match self.has_every_rule() {
             true => Plugin::spelled(prefix).any(|plugin| !plugin.is_whole()),
             false => Plugin::from_prefix(prefix).is_some_and(|plugin| {
                 !plugin.is_whole()
                     && (self.plugins.as_ref()).is_none_or(|all| all.contains(&plugin))
             }),
         };
-        self.skips_unknown_rules
+        self.skips_unknown_rules()
             || is_implemented_in_part
             || self.foreign_plugins.iter().any(|it| **it == *prefix)
     }
@@ -616,10 +654,11 @@ impl ResolvedConfig {
                 Json::Array(items) => items,
                 value => std::slice::from_ref(value),
             };
-            let Some(severity) = value.first().and_then(severity_of) else {
-                continue;
-            };
-            config.configure(entry, severity, &value[1..]);
+            if let [severity, options @ ..] = value
+                && let Some(severity) = severity_of(severity)
+            {
+                config.configure(entry, severity, options);
+            }
         }
         config
     }

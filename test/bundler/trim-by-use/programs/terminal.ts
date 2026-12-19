@@ -11,7 +11,7 @@ console.log(terminal.closed, typeof terminal.write, typeof terminal.inputFlags);
 terminal.resize(80, 24);
 const child = Bun.spawn(["sh", "-c", "stty size; echo done"], { terminal });
 console.log(await child.exited);
-while (!seen.includes("done")) await Bun.sleep(5);
+while (!seen.includes("done\r\n")) await Bun.sleep(5);
 console.log(JSON.stringify(seen.replaceAll("\r", "")));
 terminal.close();
 console.log(terminal.closed);

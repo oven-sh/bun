@@ -1,0 +1,2 @@
+[bun_highway]
+"option_bool_as_enum:src/highway/brotli_decoder.rs" = 2

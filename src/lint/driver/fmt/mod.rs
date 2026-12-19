@@ -13,6 +13,7 @@ mod for_rules;
 mod prettier;
 mod tailwind;
 
+pub use bun_format::options::Flavor as FormatFlavor;
 pub(crate) use files::Exclusions;
 
 use crate::doctor::{Modules, watching};
@@ -22,7 +23,7 @@ use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
 use bun_core::env_var::feature_flag;
 use bun_core::strings;
-use bun_format::options::{Code, Goal, ParsePart, PartError, Then};
+use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
 use bun_format::settled::Verdict;
 use bun_format::syntax_error::SyntaxError;
@@ -32,20 +33,20 @@ use bun_format::{FormatError, FormatOptions, Scratch};
 use bun_lint::ast::File;
 use bun_lint::js_plugin::{HEAVY, Unformatted};
 use bun_lint::json::{Notation, parse_as};
-use bun_lint::language::{LanguageOptions, ParseOptions, Parser, SourceType};
+use bun_lint::language::{LanguageOptions, Parser, SourceType};
 use bun_lint::linter::TypesInJavaScript;
 use bun_lint::utils::text::ends_with_ignore_ascii_case as ends_in;
 use bun_sema::atom::{Intern, Interner, InternerPerThread};
 use bun_sema::bind::{BindOptions, Recycled, bind, bind_for_format_in, try_bind_for_format_in};
 use bun_sema::hir::Diagnostic;
-use bun_sema::resolve::Dialect;
+use bun_sema::resolve::{Dialect, SummaryOptions};
 use bun_sema::session::Session;
 use bun_sema::util::FxHashMap;
 use bun_sema_parser::Summary;
 use bun_threading::Guarded;
 use cli::{LogLevel, Options};
 pub(crate) use config::duplicated_mapping_key;
-use config::{Configs, Flavor, May, Resolved};
+use config::{Configs, Conventions, Flavor, Frontend, May, Resolved};
 use files::{Expanded, Ignored, Kind, Language, Target, When};
 pub use for_rules::ForRules;
 use std::borrow::Cow;
@@ -281,13 +282,13 @@ fn syntaxes_to_try(parser: &[u8], text: &[u8]) -> &'static [&'static [u8]] {
     }
 }
 
-/// The `is_script` values to parse the file at `path` with, in order, until one parses without errors. Like Prettier's
-/// parsers, it tries a module first, then a script.
-fn script_modes(path: &[u8]) -> &'static [bool] {
+/// What to parse the file at `path` as, in order, until it parses without errors. Like Prettier's parsers, it tries a
+/// module first, then a script.
+fn program_kinds(path: &[u8]) -> &'static [ProgramKind] {
     match path {
-        _ if ends_in(path, b".mjs") || ends_in(path, b".mts") => &[false],
-        _ if ends_in(path, b".cjs") || ends_in(path, b".cts") => &[true],
-        _ => &[false, true],
+        _ if ends_in(path, b".mjs") || ends_in(path, b".mts") => &[ProgramKind::Module],
+        _ if ends_in(path, b".cjs") || ends_in(path, b".cts") => &[ProgramKind::Script],
+        _ => &[ProgramKind::Module, ProgramKind::Script],
     }
 }
 
@@ -295,7 +296,7 @@ fn script_modes(path: &[u8]) -> &'static [bool] {
 #[derive(Copy, Clone)]
 struct How<'h> {
     path: &'h [u8],
-    is_script: bool,
+    kind: ProgramKind,
     /// Parse it as Flow.
     is_flow: bool,
     resolved: &'h Resolved,
@@ -308,7 +309,7 @@ struct How<'h> {
 
 impl How<'_> {
     /// Returns the language, dialect and parse options for the file.
-    fn language_and_dialect(&self) -> (LanguageOptions, Dialect, ParseOptions) {
+    fn language_and_dialect(&self) -> (LanguageOptions, Dialect, SummaryOptions) {
         let path = self.path;
         let is_typescript = [&b".ts"[..], b".tsx", b".mts", b".cts"]
             .iter()
@@ -322,21 +323,21 @@ impl How<'_> {
             } else {
                 Parser::Espree
             },
-            source_type: if self.is_script {
-                SourceType::Script
-            } else {
-                SourceType::Module
+            source_type: match self.kind {
+                ProgramKind::Script => SourceType::Script,
+                ProgramKind::Module => SourceType::Module,
             },
             ..LanguageOptions::default()
         };
         let options = language.parse_options(path);
+        let is_script = self.kind == ProgramKind::Script;
         let dialect = match self.is_flow {
             true if bun_format::flow::is_parsed_by_babel_flow(&self.resolved.options, path) => {
-                Dialect::flow(self.is_script)
+                Dialect::flow(is_script)
             }
-            true => Dialect::flow_parser(self.is_script),
+            true => Dialect::flow_parser(is_script),
             false if is_oxfmt => options.dialect,
-            false => Dialect::babel(self.is_script),
+            false => Dialect::babel(is_script),
         };
         (language, dialect, options)
     }
@@ -350,14 +351,11 @@ fn with_tree<'h, R>(
 ) -> R {
     let (language, dialect, options) = how.language_and_dialect();
     bun_sema_parser::with_summary_in_place(
-        dialect,
+        SummaryOptions { dialect, ..options },
         (how.memory.arena(), how.memory),
         how.path,
-        options.script_kind,
         text,
         how.atoms.for_current_thread(),
-        options.experimental_decorators,
-        options.every_file_is_a_module,
         true,
         // These atoms are local to the file and mean nothing in another file.
         |summary, atoms| then(summary, atoms, &language),
@@ -391,10 +389,7 @@ fn with_file<R>(
             return then(
                 &file,
                 program.as_ref(),
-                ParseErrors {
-                    first_error: hir.diagnostics.first(),
-                    is_nested_too_deeply: hir.ran_out_of_stack,
-                },
+                ParseErrors::new(hir.ran_out_of_stack, &hir.diagnostics),
             );
         }
         let mut hir = summary.into_arena((arena, session));
@@ -411,30 +406,39 @@ fn with_file<R>(
             return then(
                 &File::new(path, &hir, &bound, atoms, language, None),
                 program.as_ref(),
-                ParseErrors {
-                    first_error: hir.diagnostics.first(),
-                    is_nested_too_deeply: hir.ran_out_of_stack || bound.ran_out_of_stack,
-                },
+                ParseErrors::new(
+                    hir.ran_out_of_stack || bound.ran_out_of_stack,
+                    &hir.diagnostics,
+                ),
             );
         }
         let bound = bind_for_format_in(&hir, bind_options, atoms, &mut recycled);
         then(
             &File::new(path, &hir, bound, atoms, language, None),
             program.as_ref(),
-            ParseErrors {
-                first_error: hir.diagnostics.first(),
-                is_nested_too_deeply: hir.ran_out_of_stack || bound.ran_out_of_stack,
-            },
+            ParseErrors::new(
+                hir.ran_out_of_stack || bound.ran_out_of_stack,
+                &hir.diagnostics,
+            ),
         )
     })
 }
 
 /// The parser's and binder's errors for a file.
 #[derive(Copy, Clone)]
-struct ParseErrors<'a> {
-    first_error: Option<&'a Diagnostic>,
+enum ParseErrors<'a> {
     /// The stack ran out, so nothing else is known about the file.
-    is_nested_too_deeply: bool,
+    TooDeep,
+    First(Option<&'a Diagnostic>),
+}
+
+impl<'a> ParseErrors<'a> {
+    fn new(ran_out_of_stack: bool, diagnostics: &'a [Diagnostic]) -> ParseErrors<'a> {
+        match ran_out_of_stack {
+            true => ParseErrors::TooDeep,
+            false => ParseErrors::First(diagnostics.first()),
+        }
+    }
 }
 
 fn syntax_error(file: &File, first: Option<&Diagnostic>) -> Problem {
@@ -534,7 +538,7 @@ fn parse_code(
 ) {
     let how = How {
         path: code.path,
-        is_script: code.is_script,
+        kind: code.kind,
         is_flow: false,
         resolved,
         verifies: false,
@@ -550,7 +554,7 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
     let (atoms, plain) = (Interner::new_in(&names), Resolved::default());
     let how = |path| How {
         path,
-        is_script: false,
+        kind: ProgramKind::Module,
         is_flow: false,
         resolved: &plain,
         verifies: false,
@@ -561,9 +565,9 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
         [&b"dummy.js"[..], b"dummy.ts"].map(|path| (path, how(path).language_and_dialect()));
     let mut parts = bun_sema_parser::Parts::of(text);
     then(&mut |part, then| {
-        let (path, (language, dialect, _)) = match part.is_typescript {
-            true => &typescript,
-            false => &javascript,
+        let (part_language, (path, (language, dialect, _))) = match part.language {
+            ScriptLanguage::TypeScript => (bun_sema_parser::Language::Ts, &typescript),
+            ScriptLanguage::JavaScript => (bun_sema_parser::Language::Js, &javascript),
         };
         let part = bun_sema_parser::Part {
             goal: match part.goal {
@@ -574,10 +578,9 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
             from: part.from,
             until: part.until,
         };
-        let is_javascript = language.parser != Parser::TypeScript;
         let is_bound = parts.parse(
             *dialect,
-            is_javascript,
+            part_language,
             part,
             |summary, atoms, code, end| {
                 let mut recycled = Recycled::for_current_thread();
@@ -646,7 +649,7 @@ fn format(
         .unwrap_or(path);
     let finish = |done: Result<(), FormatError>, mut out: Vec<u8>, what: &str| match done {
         Ok(()) => {
-            if resolved.omits_final_newline {
+            if resolved.frontend.omits_final_newline() {
                 without_final_newline(&mut out);
             }
             let cursor = bun_format::cursor::cursor_in_formatted_text(text, options, &out);
@@ -838,7 +841,7 @@ fn format(
         true => {
             let how = How {
                 path,
-                is_script: false,
+                kind: ProgramKind::Module,
                 is_flow,
                 resolved,
                 verifies: false,
@@ -853,13 +856,13 @@ fn format(
         false => text,
     };
     if !is_flow
-        && !resolved.omits_final_newline
+        && !resolved.frontend.omits_final_newline()
         && !scratch.ignores_settled
         && feature_flag::BUN_FEATURE_FLAG_DISABLE_SETTLED_FORMAT::get() != Some(true)
     {
         let how = How {
             path,
-            is_script: script_modes(name).first() == Some(&true),
+            kind: (program_kinds(name).first().copied()).unwrap_or(ProgramKind::Module),
             is_flow,
             resolved,
             verifies,
@@ -871,10 +874,10 @@ fn format(
         }
     }
     let mut first_failure = None;
-    for &is_script in script_modes(name) {
+    for &kind in program_kinds(name) {
         let how = How {
             path,
-            is_script,
+            kind,
             is_flow,
             resolved,
             verifies,
@@ -926,9 +929,9 @@ fn print<'a>(
     how: &How,
     scratch: &mut Scratches,
 ) -> Result<Formatted, Failure> {
-    if parse_errors.is_nested_too_deeply {
+    let ParseErrors::First(first_error) = parse_errors else {
         return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
-    }
+    };
     let options = &how.resolved.options;
     // `babel` rejects TypeScript syntax. The parsers that accept it have to be selected by name.
     let accepts_types = matches!(
@@ -939,10 +942,10 @@ fn print<'a>(
         true => TypesInJavaScript::Tolerated,
         false => TypesInJavaScript::Rejected,
     };
-    let rejection = match options.flavor.is_oxfmt() {
-        true if how.resolved.formats_recoverable_errors && !file.has_parse_errors() => None,
-        true => bun_lint::linter::oxfmt_rejection(file),
-        false => bun_lint::linter::prettier_rejection(file, types),
+    let rejection = match (options.flavor, how.resolved.frontend) {
+        (FormatFlavor::Oxfmt, Frontend::FormatterTests) if !file.has_parse_errors() => None,
+        (FormatFlavor::Oxfmt, _) => bun_lint::linter::oxfmt_rejection(file),
+        (FormatFlavor::Prettier, _) => bun_lint::linter::prettier_rejection(file, types),
     };
     if let Some(why) = rejection {
         return Err(Failure::Syntax(Problem::in_file(
@@ -964,10 +967,7 @@ fn print<'a>(
     ) {
         Ok(cursor) => cursor,
         Err(FormatError::SyntaxError) => {
-            return Err(Failure::Syntax(syntax_error(
-                file,
-                parse_errors.first_error,
-            )));
+            return Err(Failure::Syntax(syntax_error(file, first_error)));
         }
         Err(FormatError::SyntaxErrorAt(error)) => {
             return Err(Failure::Syntax(syntax_error_at(file.text(), error)));
@@ -978,7 +978,7 @@ fn print<'a>(
         Err(FormatError::TooLong) => return Err(Failure::Syntax(Problem::new(TOO_LONG))),
         Err(FormatError::InvalidDocument) => return Err(Failure::Bug),
     };
-    if how.resolved.omits_final_newline {
+    if how.resolved.frontend.omits_final_newline() {
         without_final_newline(&mut out);
     }
     if let Some(program) = program
@@ -1011,7 +1011,7 @@ fn print<'a>(
 
 fn format_as(how: &How, text: &[u8], scratch: &mut Scratches) -> Result<Formatted, Failure> {
     with_file(how, text, |file, program, parse_errors| {
-        if parse_errors.is_nested_too_deeply {
+        if let ParseErrors::TooDeep = parse_errors {
             return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
         }
         // If sorting moves imports, the file is parsed again.
@@ -1054,8 +1054,7 @@ pub fn format_for_tests(
                 parse_parts: Some(parse_parts),
                 ..options.clone()
             },
-            formats_recoverable_errors: true,
-            ..Resolved::default()
+            frontend: Frontend::FormatterTests,
         };
         let names = Session::new();
         let mut scratch = Scratches {
@@ -1139,13 +1138,10 @@ pub fn debug_comments(
     path: &[u8],
     text: &[u8],
     only_unprinted: bool,
-    is_oxfmt: bool,
+    flavor: FormatFlavor,
 ) -> Option<Vec<u8>> {
     let options = FormatOptions {
-        flavor: match is_oxfmt {
-            true => bun_format::options::Flavor::Oxfmt,
-            false => bun_format::options::Flavor::Prettier,
-        },
+        flavor,
         debug_comments: match only_unprinted {
             true => bun_format::options::DebugComments::Unprinted,
             false => bun_format::options::DebugComments::Owners,
@@ -1226,8 +1222,6 @@ struct Run<'r> {
     began: Instant,
     /// `--doctor`
     modules: Option<&'r Modules>,
-    /// [`Configs::is_native`], once that's known. If true, messages use Bun's own wording.
-    is_native: bool,
     /// Some matched files were skipped, so the summary can't claim anything about all files.
     has_skipped_files: bool,
 }
@@ -1476,10 +1470,10 @@ impl Run<'_> {
         let path = paths::resolve(&self.environment.cwd, &paths::from_native(name));
         let is_read_only = self.options.check || self.options.list_different;
         // Prettier's `listDifferent` prints the `error.message` of what `check` throws and does nothing else.
-        let exits_zero_on_error = configs.flavor == Flavor::Prettier && is_read_only;
+        let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         // An ignored file's config isn't even read.
         let is_inside_package =
-            configs.flavor == Flavor::Prettier && ignored.is_in_node_modules(&path);
+            configs.flavor() == Flavor::Prettier && ignored.is_in_node_modules(&path);
         if is_inside_package || ignored.ignores_file(&path, &None) {
             self.out.stdout = text;
             return self.out;
@@ -1487,7 +1481,7 @@ impl Run<'_> {
         configs.name(paths::dirname(&path));
         let scope = match configs.for_directory(paths::dirname(&path)) {
             Ok(scope) => scope,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         let language = language_of(configs, &scope, &path);
         let is_ignored = ignored.ignores_file(&path, configs.config_ignores(&scope));
@@ -1506,7 +1500,7 @@ impl Run<'_> {
         }
         let mut options = match configs.options_for(&scope, &path) {
             Ok(options) => options,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         // oxfmt echoes a Svelte component that it isn't set up to format.
         let is_skipped_by_oxfmt = language == Language::Unknown
@@ -1533,10 +1527,11 @@ impl Run<'_> {
         }
         if Kind::with_options(&path, &options.options).is_none() {
             // `handleError` stays silent with `--ignore-unknown`. `listDifferent` runs before it and prints the error.
-            if configs.flavor == Flavor::Prettier && self.options.ignore_unknown && !is_read_only {
+            if configs.flavor() == Flavor::Prettier && self.options.ignore_unknown && !is_read_only
+            {
                 return self.out;
             }
-            let mut out = self.fail_to_start(configs.flavor, &has_no_parser(configs, path));
+            let mut out = self.fail_to_start(configs.flavor(), &has_no_parser(configs, path));
             if exits_zero_on_error {
                 out.exit_code = 0;
             }
@@ -1554,7 +1549,7 @@ impl Run<'_> {
 
     /// `prettier --parser x < file`: Prettier's `formatStdin` without `--stdin-filepath`. Nothing that's keyed on a
     /// file name applies: ignore files, overrides, `.editorconfig`.
-    fn format_unnamed_stdin(mut self, configs: &Configs) -> Outcome {
+    fn format_unnamed_stdin(mut self, configs: &Configs, conventions: Conventions) -> Outcome {
         // Prettier prints its usage. `bun_sys::isatty` is also true for `NUL` on Windows.
         if bun_core::Output::is_stdin_tty() {
             return self.fail(
@@ -1566,16 +1561,17 @@ impl Run<'_> {
             Err(error) => return self.fail(&error),
         };
         let is_read_only = self.options.check || self.options.list_different;
-        let exits_zero_on_error = configs.flavor == Flavor::Prettier && is_read_only;
+        let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         let scope = configs.for_directory(&self.environment.cwd);
         let found = scope.and_then(|scope| Ok((configs.options_without_name(&scope)?, scope)));
         let (mut options, scope) = match found {
             Ok(found) => found,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         // `--config-precedence` can make a config file without `parser` win over the flag.
         let Some(parser) = options.options.parser.clone() else {
-            if configs.flavor == Flavor::Prettier && self.options.ignore_unknown && !is_read_only {
+            if configs.flavor() == Flavor::Prettier && self.options.ignore_unknown && !is_read_only
+            {
                 return self.out;
             }
             self.error(b"No parser and no file path given, couldn't infer a parser.");
@@ -1589,10 +1585,10 @@ impl Run<'_> {
             // Without the plugin, Prettier has no `svelte` parser either.
             if &*parser == b"svelte" || !configs.lists_unknown_plugins(&scope, None) {
                 self.error(&cannot_resolve_parser(&parser));
-                self.out.exit_code = match (self.is_native, exits_zero_on_error) {
-                    (true, _) => 2,
-                    (false, true) => 0,
-                    (false, false) => 1,
+                self.out.exit_code = match (conventions, exits_zero_on_error) {
+                    (Conventions::Native, _) => 2,
+                    (Conventions::Prettier | Conventions::Oxfmt, true) => 0,
+                    (Conventions::Prettier | Conventions::Oxfmt, false) => 1,
                 };
                 return self.out;
             }
@@ -1662,8 +1658,9 @@ impl Run<'_> {
             }
             // For a `ConfigError`, such as a parser that no plugin provides, Prettier's `handleError` prints only
             // `error.message`.
-            Err(Unformatted::Thrown(why)) if why.starts_with(b"ConfigError: ") => {
-                let message = &why[b"ConfigError: ".len()..];
+            Err(Unformatted::Thrown(ref why))
+                if let Some(message) = why.strip_prefix(b"ConfigError: ") =>
+            {
                 let end = strings::index_of(message, b"\n    at ").unwrap_or(message.len());
                 self.error(&message[..end]);
                 self.out.exit_code = 1;
@@ -1689,7 +1686,7 @@ impl Run<'_> {
             paths,
         } = piped;
         let is_read_only = self.options.check || self.options.list_different;
-        let exits_zero_on_error = configs.flavor == Flavor::Prettier && is_read_only;
+        let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         for warning in std::mem::take(&mut *configs.warnings.lock()) {
             self.warn(&warning);
         }
@@ -1774,12 +1771,16 @@ impl Run<'_> {
     }
 
     /// Prettier's `formatFiles`
-    fn format_files(mut self, configs: &Configs, ignored: &mut Ignored) -> Outcome {
+    fn format_files(
+        mut self,
+        configs: &Configs,
+        conventions: Conventions,
+        ignored: &mut Ignored,
+    ) -> Outcome {
         let (options, cwd) = (self.options, &self.environment.cwd);
         // Files are written unless a flag disables that.
         let reports_unformatted_only = (options.check || options.list_different) && !options.write;
         let is_read_only = reports_unformatted_only || options.debug_check;
-        let is_oxfmt = configs.flavor == Flavor::Oxfmt;
         let only = (options.only.as_ref()).map(|it| git::Files::read(it, self.environment, false));
         let only = match only.transpose() {
             Ok(only) => only,
@@ -1789,9 +1790,9 @@ impl Run<'_> {
             only.as_ref()
                 .is_some_and(|it| it.is_partly_staged(&target.path))
         };
-        if options.check && !self.is_native {
+        if options.check && conventions != Conventions::Native {
             self.log(b"Checking formatting...");
-            if is_oxfmt {
+            if conventions == Conventions::Oxfmt {
                 self.log(b"");
             }
         }
@@ -1969,7 +1970,7 @@ impl Run<'_> {
         let needs_all_files =
             only.is_some() || self.modules.is_some() || options.list_files || options.debug_check;
         let started = Instant::now();
-        let expand = match configs.flavor {
+        let expand = match configs.flavor() {
             Flavor::Prettier => files::expand,
             Flavor::Oxfmt => files::expand_as_oxfmt,
         };
@@ -1982,7 +1983,7 @@ impl Run<'_> {
             (!needs_all_files).then_some(&meanwhile),
         ) {
             Ok(expanded) => expanded,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         if let Some(only) = &only {
             expanded.retain(|it| match it {
@@ -2108,7 +2109,7 @@ impl Run<'_> {
                     self.out.stdout = report;
                     self.out
                 }
-                Err(Fatal(error)) => self.fail_to_start(configs.flavor, &error),
+                Err(Fatal(error)) => self.fail_to_start(configs.flavor(), &error),
             };
         }
         if options.list_files {
@@ -2309,18 +2310,19 @@ impl Run<'_> {
                     if !is_read_only && only.is_some() {
                         written_paths.push(target.path.clone());
                     }
-                    match (is_oxfmt, options.check) {
-                        (true, true) => self.log_with_time(&display_name, took),
+                    match (conventions, options.check) {
+                        (Conventions::Oxfmt, true) => self.log_with_time(&display_name, took),
                         // oxfmt doesn't list the files it writes.
-                        (true, false) if !options.list_different => {}
-                        (false, true) if !self.is_native => self.list_as_prettier(&display_name),
+                        (Conventions::Oxfmt, false) if !options.list_different => {}
+                        (Conventions::Prettier, true) => self.list_as_prettier(&display_name),
                         // The file list is `--check`'s result, so it goes to stdout.
-                        (false, true) if options.log_level >= LogLevel::Warn => {
+                        (Conventions::Native, true) if options.log_level >= LogLevel::Warn => {
                             self.out.stdout.extend_from_slice(&display_name);
                             self.out.stdout.push(b'\n');
                         }
                         // `--debug-check` lists every passing file below.
-                        (false, false) if options.debug_check && !options.list_different => {}
+                        (Conventions::Native | Conventions::Prettier, false)
+                            if options.debug_check && !options.list_different => {}
                         _ => self.log(&display_name),
                     }
                     if options.debug_check {
@@ -2352,9 +2354,9 @@ impl Run<'_> {
             || !others.is_empty()
             || (classes_are_unknown.is_some() && !options.allow_unsupported);
         // oxfmt has no `--debug-check`, so that flag behaves as it does without a config.
-        if is_oxfmt && (options.check || !options.debug_check) {
+        if conventions == Conventions::Oxfmt && (options.check || !options.debug_check) {
             self.print_oxfmt_summary([different, unchanged, failed], pool.threads());
-        } else if self.is_native {
+        } else if conventions == Conventions::Native {
             if options.check && is_read_only {
                 self.print_check_summary([different, unchanged, failed]);
             }
@@ -2388,9 +2390,10 @@ impl Run<'_> {
         if reports_unformatted_only && different > 0 && self.out.exit_code == 0 {
             self.out.exit_code = 1;
         }
-        let sums_up = match self.is_native {
-            true => !is_read_only,
-            false => !is_oxfmt && !options.check && !options.list_different && !is_read_only,
+        let sums_up = match conventions {
+            Conventions::Native => !is_read_only,
+            Conventions::Prettier => !options.check && !options.list_different && !is_read_only,
+            Conventions::Oxfmt => false,
         };
         if options.log_level >= LogLevel::Log && sums_up {
             let colors = self.colors();
@@ -2523,8 +2526,8 @@ impl Run<'_> {
                 let other = other.map(|it| &it.path[..]);
                 crate::init::FORMAT.add(other, self.options.bunfig_above(), self.environment)
             }
-            Ok(Err(Fatal(error))) => self.fail_to_start(configs.flavor, &error),
-            Err(Fatal(error)) => self.fail_to_start(configs.flavor, error),
+            Ok(Err(Fatal(error))) => self.fail_to_start(configs.flavor(), &error),
+            Err(Fatal(error)) => self.fail_to_start(configs.flavor(), error),
         }
     }
 
@@ -2535,7 +2538,7 @@ impl Run<'_> {
             return self.out;
         }
         let configs = Configs::new(options, environment);
-        self.is_native = configs.is_native();
+        let conventions = configs.conventions();
         if let Some(name) = (options.plugins.iter()).find(|it| config::is_missing_plugin(it))
             && !options.allow_unsupported
         {
@@ -2572,8 +2575,7 @@ impl Run<'_> {
             return self.fail(&only.stdin_conflict_error("--parser without files"));
         }
         // Prettier and oxfmt both report this before they look at files, patterns or config.
-        let is_oxfmt = configs.flavor == Flavor::Oxfmt;
-        if let Some(conflict) = options.mode_conflict_error(is_oxfmt) {
+        if let Some(conflict) = options.mode_conflict_error(configs.flavor()) {
             let mut out = self.fail(&conflict);
             out.exit_code = 1;
             return out;
@@ -2603,7 +2605,7 @@ impl Run<'_> {
             };
         }
         if let Err(Fatal(error)) = configs.check() {
-            return self.fail_to_start(configs.flavor, &error);
+            return self.fail_to_start(configs.flavor(), &error);
         }
         let from_flag = options.format.iter().rfind(|it| it.0 == b"parser");
         let is_unknown = |it: &&(&[u8], Vec<u8>)| Kind::from_parser(&it.1).is_none();
@@ -2619,7 +2621,7 @@ impl Run<'_> {
                 Some((fs::LinkKind::Directory, _))
             )
         };
-        if (self.is_native || is_oxfmt)
+        if conventions != Conventions::Prettier
             && !options.doctor
             && !options.list_files
             && let Some((_, parser)) = from_flag
@@ -2631,16 +2633,15 @@ impl Run<'_> {
         let prints_note = options.log_level >= LogLevel::Warn && !options.doctor;
         let colors = self.colors();
         let mut out = if is_unnamed {
-            self.format_unnamed_stdin(&configs)
+            self.format_unnamed_stdin(&configs, conventions)
         } else {
-            let (cwd, is_native) = (&environment.cwd, self.is_native);
-            let mut ignored = match Ignored::new(options, cwd, configs.flavor, is_native) {
+            let mut ignored = match Ignored::new(options, &environment.cwd, conventions) {
                 Ok(ignored) => ignored,
-                Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+                Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
             };
             match &options.stdin_filepath {
                 Some(name) => self.format_stdin(&configs, &ignored, name),
-                None => self.format_files(&configs, &mut ignored),
+                None => self.format_files(&configs, conventions, &mut ignored),
             }
         };
         if let Some(note) = configs.note().filter(|_| prints_note) {
@@ -2666,7 +2667,7 @@ fn run_in(options: &Options, environment: &Environment, modules: Option<&Modules
     let mut loaded = options.load_pipes(&environment.cwd);
     let as_oxfmt = options
         .reparsed_for_oxfmt()
-        .filter(|_| Configs::new(&options, environment).flavor == Flavor::Oxfmt);
+        .filter(|_| Configs::new(&options, environment).flavor() == Flavor::Oxfmt);
     if let Some(as_oxfmt) = as_oxfmt {
         options = as_oxfmt;
         loaded = loaded.and_then(|()| options.load_pipes(&environment.cwd));
@@ -2677,7 +2678,6 @@ fn run_in(options: &Options, environment: &Environment, modules: Option<&Modules
         out: Outcome::default(),
         began: Instant::now(),
         modules,
-        is_native: false,
         has_skipped_files: false,
     };
     match loaded {

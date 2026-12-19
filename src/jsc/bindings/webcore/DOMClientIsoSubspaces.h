@@ -63,8 +63,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForNativePromiseContext { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForObjectTemplate { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForInternalFieldObject { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSMIMEType { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForJSMIMEParams { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForV8GlobalInternals { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForFunctionTemplate { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForV8Function { nullptr };
@@ -76,18 +74,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForBindgenClass[Bun::Bindgen::Counts::numberOfClasses] {};
     /* --- bun --- */
 
-    GCClient::IsoSubspace* m_clientSubspaceForDOMFormData { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForDOMFormDataIterator { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForDOMURL { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForURLSearchParams { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForURLSearchParamsIterator { nullptr };
-
-    GCClient::IsoSubspace* m_clientSubspaceForCookie { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCookieMap { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCookieMapIterator { nullptr };
-
-    GCClient::IsoSubspace* m_clientSubspaceForFetchHeaders { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForFetchHeadersIterator { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForByteLengthQueuingStrategy { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForCountQueuingStrategy { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForReadableByteStreamController { nullptr };
@@ -134,7 +120,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForCryptoKey { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForSubtleCrypto { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextDecoderStream { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForTextEncoder { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextEncoderStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWorkerGlobalScope { nullptr };
 
@@ -149,8 +134,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForJSSecretKeyObject { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSPublicKeyObject { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSPrivateKeyObject { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForServerRouteList { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForBunRequest { nullptr };
 
     GCClient::IsoSubspace* m_clientSubspaceForJSConnectionsList { nullptr };
 };

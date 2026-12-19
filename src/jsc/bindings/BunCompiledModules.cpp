@@ -23,6 +23,7 @@
 #if ENABLE(AOT)
 #include "RemovableFeatures.h"
 
+#include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
@@ -247,6 +248,12 @@ std::optional<AOT::ModuleID> compiledModuleForPath(const String& path)
 {
     auto module = findModuleForPath(path);
     return module && AOT::isNativeModule(*module) ? std::nullopt : module;
+}
+
+bool isCompiledCommonJSModule(const String& path)
+{
+    auto module = hasCompiledModules() ? compiledModuleForPath(path) : std::nullopt;
+    return module && !AOT::isESModule(*module) && !AOT::isDataFile(*module);
 }
 
 String uncompiledCallerFile(VM& vm, CallFrame* callFrame)
@@ -791,7 +798,7 @@ JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& k
     if (scope.exception()) [[unlikely]]
         return rejected();
     JSPromise* source = JSPromise::create(vm, globalObject->promiseStructure());
-    if (!turn && !hasCalledWaitingFactory && globalObject->onLoadPlugins.compiledMockFactories.isEmpty()) [[likely]] {
+    if (!turn && !hasCalledWaitingFactory && globalObject->onLoadPlugins.compiledMockFactories.isEmpty() && globalObject->onLoadPlugins.patchesOfRequiredMocks.isEmpty()) [[likely]] {
         // The entry of a file that another file imports exists while it is fetched, so a mock finds it.
         if (isBunTest && !testFileModuleLoader(globalObject)->registryEntry(Identifier::fromString(vm, key)))
             AOT::didFetch(globalObject, record);
@@ -841,6 +848,23 @@ static std::optional<AOT::ModuleID> compiledModuleOfRequirer(JSCommonJSModule* r
     if (asker == JSCommonJSModule::noCompiledModule)
         return std::nullopt;
     return AOT::ModuleID(asker);
+}
+
+void noteRequirerOfLoadedModule(Zig::GlobalObject* globalObject, JSCommonJSModule* requirer, JSCommonJSModule* required)
+{
+    if (!reloadsFilesFromDisk() || !compiledModuleOfRequirer(requirer))
+        return;
+    if (required->compiledModule != JSCommonJSModule::noCompiledModule || required->compiledModuleLoadedInto != JSCommonJSModule::noCompiledModule)
+        return;
+    JSValue key = required->filename();
+    JSValue file = requirer->filename();
+    if (!key || !key.isString() || !file || !file.isString())
+        return;
+    String requiredPath = asString(key)->tryGetValue().data;
+    String requirerPath = asString(file)->tryGetValue().data;
+    if (requiredPath.isNull() || requirerPath.isNull())
+        return;
+    globalObject->onLoadPlugins.laterRequirersOfFilesFromSource.ensure(requiredPath, [] { return HashSet<String>(); }).iterator->value.add(requirerPath);
 }
 
 static void requireInto(Zig::GlobalObject* globalObject, JSCommonJSModule* target, AOT::ModuleID module, std::optional<AOT::ModuleID> referrer = std::nullopt)
@@ -1225,6 +1249,7 @@ void didDeleteRequireCacheEntry(Zig::GlobalObject* globalObject, const String& k
     if (module && AOT::isLoadInFlight(globalObject, *module))
         return;
     globalObject->onLoadPlugins.requirersOfCompiledFiles.remove(key);
+    globalObject->onLoadPlugins.laterRequirersOfFilesFromSource.remove(key);
     RELEASE_AND_RETURN(scope, didDeleteModuleMockKey(globalObject, key));
 }
 
@@ -2007,7 +2032,7 @@ static JSValue createLoadError(JSGlobalObject* realm, const String& path)
     // The engine parses the text of a JSON file next, and what that throws stays thrown.
     if (source.result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         auto scope = DECLARE_THROW_SCOPE(realm->vm());
-        JSC::JSONParseWithException(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
+        JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
         RELEASE_AND_RETURN(scope, JSValue());
     }
     return {};
@@ -2723,6 +2748,11 @@ extern "C" void Bun__AOT__releasePagesForNewThread(void* pages) { JSC::AOT::rele
 extern "C" void Bun__AOT__adoptPagesForNewThread(void* pages) { JSC::AOT::adoptPagesForNewThread(pages); }
 extern "C" void Bun__AOT__releaseUnusedPagesOfThread() { JSC::AOT::releaseUnusedPagesOfThread(); }
 extern "C" void Bun__AOT__didStartThread() { JSC::AOT::didStartThread(nullptr); }
+
+extern "C" bool Bun__AOT__tryThrowWithoutError(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::AOT::tryThrowWithoutError(globalObject);
+}
 
 extern "C" bool Bun__AOT__entryPointIsCommonJS(JSC::JSGlobalObject* globalObject)
 {

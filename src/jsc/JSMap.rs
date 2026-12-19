@@ -95,7 +95,17 @@ unsafe extern "C" {
         heap: &JsHeap<'_>,
         keys: &FfiSlice<'_, JSValue>,
     ) -> bool;
+    safe fn JSC__JSMap__tryCopy<'h, 'a>(
+        map: JsLocal<'a, JSMap>,
+        heap: &'h JsHeap<'a>,
+    ) -> Maybe<'a, Fresh<'h, JSMap>>;
+    safe fn JSC__JSSet__tryCopy<'h, 'a>(
+        set: JsLocal<'a, JSSet>,
+        heap: &'h JsHeap<'a>,
+    ) -> Maybe<'a, Fresh<'h, JSSet>>;
     safe fn JSC__JSMap__entries<'a>(map: JsLocal<'a, JSMap>, heap: &JsHeap<'a>) -> Entries<'a>;
+    safe fn JSC__JSMap__keys<'a>(map: JsLocal<'a, JSMap>, heap: &JsHeap<'a>) -> Entries<'a>;
+    safe fn JSC__JSMap__values<'a>(map: JsLocal<'a, JSMap>, heap: &JsHeap<'a>) -> Entries<'a>;
     safe fn JSC__JSSet__keys<'a>(set: JsLocal<'a, JSSet>, heap: &JsHeap<'a>) -> Entries<'a>;
     safe fn JSC__JSMapOrSetIterator__next<'a>(
         entries: Entries<'a>,
@@ -159,13 +169,55 @@ impl<'a> JsLocal<'a, Fresh<'_, JSSet>> {
 }
 
 impl<'a> JsLocal<'a, JSMap> {
+    /// `None` if a key or a value is an object, or if there is no quick way.
+    #[inline]
+    pub fn try_copy<'h>(self, heap: &'h JsHeap<'a>) -> Option<JsLocal<'a, Fresh<'h, JSMap>>> {
+        JSC__JSMap__tryCopy(self, heap).get()
+    }
+
     #[inline]
     pub fn entries(self, heap: &JsHeap<'a>) -> Entries<'a> {
         JSC__JSMap__entries(self, heap)
     }
+
+    pub fn keys(self, heap: &JsHeap<'a>) -> Entries<'a> {
+        JSC__JSMap__keys(self, heap)
+    }
+
+    pub fn values(self, heap: &JsHeap<'a>) -> Entries<'a> {
+        JSC__JSMap__values(self, heap)
+    }
+
+    fn with_cell<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(&JSMap, &JSGlobalObject) -> R) -> R {
+        // SAFETY: to hash and to compare keys runs no JavaScript.
+        f(self.to_js().as_map().expect("a Map"), unsafe {
+            heap.global()
+        })
+    }
+
+    pub fn get(self, heap: &JsHeap<'a>, key: JsLocal<'a>) -> JsResult<JsLocal<'a>> {
+        let value = self.with_cell(heap, |map, global| map.get(global, key.to_js()))?;
+        Ok(JsLocal::new(heap, value))
+    }
+
+    pub fn set(self, heap: &JsHeap<'a>, key: JsLocal<'a>, value: JsLocal<'a>) -> JsResult<()> {
+        self.with_cell(heap, |map, global| {
+            map.set(global, key.to_js(), value.to_js())
+        })
+    }
+
+    pub fn remove(self, heap: &JsHeap<'a>, key: JsLocal<'a>) -> JsResult<bool> {
+        self.with_cell(heap, |map, global| map.remove(global, key.to_js()))
+    }
 }
 
 impl<'a> JsLocal<'a, JSSet> {
+    /// As for a `Map`.
+    #[inline]
+    pub fn try_copy<'h>(self, heap: &'h JsHeap<'a>) -> Option<JsLocal<'a, Fresh<'h, JSSet>>> {
+        JSC__JSSet__tryCopy(self, heap).get()
+    }
+
     #[inline]
     pub fn keys(self, heap: &JsHeap<'a>) -> Entries<'a> {
         JSC__JSSet__keys(self, heap)

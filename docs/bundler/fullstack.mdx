@@ -39,18 +39,14 @@ const server = serve({
       return Response.json(user);
     },
   },
-
-  // Enable development mode for:
-  // - Detailed error messages
-  // - Hot reloading (Bun v1.2.3+ required)
-  development: true,
 });
 
 console.log(`Listening on ${server.url}`);
 ```
 
 ```bash terminal icon="terminal"
-bun run app.ts
+bun --hot app.ts # development: detailed error messages and hot reloading
+bun app.ts       # production
 ```
 
 ## HTML Routes
@@ -180,7 +176,7 @@ export default function App() {
 
 ## Development Mode
 
-When building locally, enable development mode by setting `development: true` in `Bun.serve()`.
+When building locally, enable development mode by running `bun --hot`, or by setting `development: true` in `Bun.serve()`.
 
 ```ts title="src/backend.ts" icon="/icons/typescript.svg"
 import homepage from "./index.html";
@@ -234,6 +230,80 @@ Bun.serve({
 
 Bun sends the logs over the existing HMR WebSocket connection.
 
+### Allowed hosts
+
+When HMR is on (the default in development), HTML routes, their bundled assets under `/_bun/*`, and the HMR WebSocket only answer requests whose `Host` header is `localhost`, a `*.localhost` name, an IP address, or the `hostname` you passed to `Bun.serve()`. Any other `Host` gets a `403 Forbidden` response. This stops a DNS rebinding attack, where a web page points its own domain at `127.0.0.1` and reads your bundled source code from the dev server. With `hmr: false` there is no dev server, and no `Host` check.
+
+If you reach the dev server through another name, such as an mDNS name (`mybox.local`), a tunnel (ngrok, Cloudflare Tunnel), or an entry in `/etc/hosts`, list that name in `allowedHosts`:
+
+```ts title="src/backend.ts" icon="/icons/typescript.svg"
+import homepage from "./index.html";
+
+Bun.serve({
+  development: {
+    hmr: true,
+
+    // Hostnames without a port. Matching ignores case.
+    allowedHosts: ["mybox.local"],
+  },
+
+  routes: {
+    "/": homepage,
+  },
+});
+```
+
+An entry with a leading `.` allows that domain and every subdomain of it. Use this for a tunnel provider that gives you a new subdomain on each run:
+
+```ts title="src/backend.ts" icon="/icons/typescript.svg"
+import homepage from "./index.html";
+
+Bun.serve({
+  development: {
+    hmr: true,
+
+    // Allows ngrok-free.app and every *.ngrok-free.app name.
+    allowedHosts: [".ngrok-free.app"],
+  },
+
+  routes: {
+    "/": homepage,
+  },
+});
+```
+
+A leading `.` trusts every subdomain of that domain, so only use it for a domain you control or that a tunnel provider controls.
+
+Pass `allowedHosts: true` to turn the check off. This removes the DNS rebinding protection, so prefer an explicit list:
+
+```ts title="src/backend.ts" icon="/icons/typescript.svg"
+import homepage from "./index.html";
+
+Bun.serve({
+  development: {
+    hmr: true,
+    allowedHosts: true,
+  },
+
+  routes: {
+    "/": homepage,
+  },
+});
+```
+
+The same option is available in `bunfig.toml`, which also covers `bun ./index.html`. A value passed to `Bun.serve()` takes precedence.
+
+```toml title="bunfig.toml" icon="settings"
+[serve.static]
+allowedHosts = ["mybox.local", ".ngrok-free.app"]
+```
+
+Anyone who can reach an allowed host can read your source code and source maps, which contain absolute file paths.
+
+`--hot` and `server.reload()` apply a new list to later requests, and open pages reload under it. A `server.reload()` without `development` keeps the current list.
+
+The tunnel or proxy must pass the `Host` header through unchanged. The HMR WebSocket also checks that the browser's `Origin` header matches the request's `Host`, and `allowedHosts` does not change that check. If a proxy rewrites `Host` to `localhost`, the page loads without `allowedHosts`, but the HMR WebSocket is rejected because its `Origin` is the public name. The check also stays on when the server uses `tls`.
+
 ### Development vs Production
 
 | Feature             | Development           | Production  |
@@ -270,9 +340,9 @@ serve({
 
 ### Runtime Bundling
 
-If you'd rather not add a build step, set `development: false` in `Bun.serve()`.
+If you'd rather not add a build step, run the server in production mode, which is the default.
 
-With this setting, Bun:
+In production mode, Bun:
 
 - Enables in-memory caching of bundled assets. Bun bundles assets lazily on the first request to an `.html` file and caches the result in memory until the server restarts.
 - Enables `Cache-Control` and `ETag` headers
@@ -326,7 +396,8 @@ serve({
 
       async DELETE(req) {
         // Handle DELETE requests
-        await deleteUser(req.params.id);
+        const { id } = await req.json();
+        await deleteUser(id);
         return new Response(null, { status: 204 });
       },
     },
@@ -357,7 +428,7 @@ serve({
 
     // Wildcard routes
     "/api/files/*": async req => {
-      const filePath = req.params["*"];
+      const filePath = new URL(req.url).pathname.slice("/api/files/".length);
       const file = await getFile(filePath);
       return new Response(file);
     },
@@ -370,7 +441,7 @@ serve({
 ```ts title="src/backend.ts" icon="/icons/typescript.svg"
 serve({
   routes: {
-    "/api/data": {
+    "/api/data/:id": {
       async POST(req) {
         // Parse JSON body
         const body = await req.json();
@@ -506,11 +577,13 @@ If an environment variable is not set, you may see runtime errors like `Referenc
 
 </Note>
 
+A page gets the values that the server process starts with. To read `.env.production`, start the server with `NODE_ENV=production`.
+
 See [HTML & static sites](/bundler/html-static#inline-environment-variables) for build-time configuration and examples.
 
 ## Sourcemaps
 
-In development, Bun generates linked sourcemaps for bundled routes and serves them alongside the JavaScript and CSS chunks. In production (`development: false`), sourcemaps are disabled by default so the server does not expose your original source code.
+In development, Bun generates linked sourcemaps for bundled routes and serves them alongside the JavaScript chunks. CSS chunks get one only if you set `sourcemap` and hot module reloading is off. In production, sourcemaps are disabled by default so the server does not expose your original source code.
 
 To override the default, set the `sourcemap` option in your `bunfig.toml`:
 
@@ -521,6 +594,17 @@ sourcemap = "linked" # serve sourcemaps in production too
 # sourcemap = "external" # emit .map files without a sourceMappingURL comment
 # sourcemap = false      # never generate sourcemaps
 ```
+
+## CSS targets
+
+To compile CSS for browsers other than the [default ones](/bundler/css#browser-compatibility), set [`cssTarget`](/bundler#csstarget) in your `bunfig.toml`. It applies in development and in production.
+
+```toml title="bunfig.toml" icon="settings"
+[serve.static]
+cssTarget = ["chrome80", "firefox78", "safari14"]
+```
+
+If you bundle the server ahead of time with `bun build`, pass `--css-target` instead.
 
 ## How It Works
 
@@ -533,7 +617,7 @@ Bun uses `HTMLRewriter` to scan for `<script>` and `<link>` tags in HTML files a
 - Transpiles TypeScript, JSX, and TSX in `<script>` tags
 - Bundles imported dependencies
 - Generates sourcemaps for debugging in development
-- Minifies when `development` is not `true` in `Bun.serve()`
+- Minifies in production
 
 ```html title="index.html" icon="file-code"
 <script type="module" src="./counter.tsx"></script>
@@ -572,6 +656,9 @@ import { serve } from "bun";
 import { Database } from "bun:sqlite";
 import homepage from "./public/index.html";
 import dashboard from "./public/dashboard.html";
+
+const isDevelopment =
+  process.env.NODE_ENV !== "production" && process.execArgv.some(flag => flag === "--hot" || flag === "--watch");
 
 // Initialize database
 const db = new Database("app.db");
@@ -645,8 +732,7 @@ const server = serve({
     },
   },
 
-  // Enable development mode
-  development: {
+  development: isDevelopment && {
     hmr: true,
     console: true,
   },
@@ -915,7 +1001,6 @@ my-app/
 
 ```ts title="server/config.ts" icon="/icons/typescript.svg"
 export const config = {
-  development: process.env.NODE_ENV !== "production",
   port: process.env.PORT || 3000,
   database: {
     url: process.env.DATABASE_URL || "./dev.db",
@@ -929,20 +1014,9 @@ export const config = {
 ### Error Handling
 
 ```ts title="server/middleware.ts" icon="/icons/typescript.svg"
-export function errorHandler(error: Error, req: Request) {
+export function errorHandler(error: Error) {
   console.error("Server error:", error);
-
-  if (process.env.NODE_ENV === "production") {
-    return Response.json({ error: "Internal server error" }, { status: 500 });
-  }
-
-  return Response.json(
-    {
-      error: error.message,
-      stack: error.stack,
-    },
-    { status: 500 },
-  );
+  return Response.json({ error: "Internal server error" }, { status: 500 });
 }
 ```
 

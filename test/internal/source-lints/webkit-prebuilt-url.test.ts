@@ -6,8 +6,14 @@ import { isMacOS, isWindows, tempDir } from "harness";
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
 
-import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../../scripts/build/config.ts";
-import { webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
+import {
+  resolveConfig,
+  webkitVersionName,
+  type Config,
+  type PartialConfig,
+  type Toolchain,
+} from "../../../scripts/build/config.ts";
+import { previewCommit, webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
 import { pinnedSha256 } from "../../../scripts/build/download.ts";
 
 /** A fully-populated fake toolchain — resolveConfig never spawns any of these. */
@@ -69,6 +75,27 @@ function prebuiltUrlOf(cfg: Config): string {
   if (src.kind !== "prebuilt") throw new Error(`expected prebuilt source, got ${src.kind}`);
   return src.url;
 }
+
+describe("process.versions.webkit", () => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const preview = "autobuild-preview-pr-999-01234567";
+
+  test("is the sha of a commit, also if a preview is pinned", () => {
+    expect(webkitVersionName(WEBKIT_VERSION)).toMatch(/^[0-9a-f]{40}$/);
+    expect(webkitVersionName(commit)).toBe(commit);
+    expect(webkitVersionName(`autobuild-${commit}`)).toBe(commit);
+    expect(webkitVersionName(preview)).toBe("preview-pr-999-01234567");
+  });
+
+  test("a pinned preview needs its own commit, and nothing else has one", () => {
+    expect(previewCommit(preview, commit)).toBe(commit);
+    expect(previewCommit(commit, undefined)).toBeUndefined();
+    expect(() => previewCommit(preview, undefined)).toThrow("doesn't belong to autobuild-preview-pr-999-01234567");
+    expect(() => previewCommit(preview, "01234567")).toThrow("doesn't belong to");
+    expect(() => previewCommit(preview, commit.replace("0", "f"))).toThrow("doesn't belong to");
+    expect(() => previewCommit(commit, commit)).toThrow("doesn't belong to");
+  });
+});
 
 describe("WebKit prebuilt URL", () => {
   // Mirrors prebuiltUrl(): 40-hex shas get the autobuild- prefix, tags pass
@@ -150,6 +177,25 @@ describe("WebKit prebuilt URL", () => {
       expect(resolveLinuxRelease({ hardened: true, webkit: "local", ...other }).hardened).toBe(true);
     }
     expect(() => resolveLinuxRelease({ hardened: true, abi: "musl" })).toThrow("or webkit=local");
+  });
+
+  test("--hardened-malloc=on takes a prebuilt compiled with it where one is published", () => {
+    const hardened: PartialConfig = { hardened: true, lto: true, hardenedMalloc: true };
+    const name = (partial: PartialConfig) =>
+      prebuiltUrlOf(resolveLinuxRelease({ ...hardened, ...partial }))
+        .split("/")
+        .pop();
+    expect(name({ webAssembly: false })).toBe(
+      "bun-webkit-linux-amd64-lto-hardened-no-webassembly-hardened-malloc.tar.gz",
+    );
+    expect(name({})).toBe("bun-webkit-linux-amd64-lto-hardened-hardened-malloc.tar.gz");
+    expect(name({ arch: "aarch64", baseline: false })).toBe(
+      "bun-webkit-linux-arm64-lto-hardened-hardened-malloc.tar.gz",
+    );
+    for (const other of [{ lto: false }, { hardened: false }] as PartialConfig[]) {
+      expect(() => resolveLinuxRelease({ ...hardened, ...other })).toThrow("or webkit=local");
+      expect(resolveLinuxRelease({ ...hardened, webkit: "local", ...other }).hardenedMalloc).toBe(true);
+    }
   });
 
   test("--webkit-version=<sha> uses the plain autobuild-<sha> tag", () => {

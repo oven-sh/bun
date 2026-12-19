@@ -15,13 +15,12 @@ use crate::abort_signal_timeout::ArmedTimeout;
 use crate::bindgen::{Error, JsHeap, JsLocal, JsScope, JsWrapper, Result, WeakValue, WeakWrapper};
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::js_AbortSignal as js;
-use crate::js_ref::JsCellRefExt as _;
 use crate::script_execution_context::AbortFollowers;
 use crate::strong::StrongCell;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsCell,
-    JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
+    CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsError,
+    JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
 };
 
 /// Native code can have one that has no JS object, not yet or no longer.
@@ -29,7 +28,7 @@ pub struct AbortSignal {
     this: Weak<AbortSignal>,
     context: WeakDomContext,
     /// Never strong.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     /// The JS object, while [`must_keep_object`](Self::must_keep_object).
     kept_object: StrongCell,
     /// The thread pool reads it.
@@ -52,12 +51,15 @@ pub struct AbortSignal {
 struct Links {
     last_id: Cell<u64>,
     timeout: RefCell<Option<ArmedTimeout>>,
+    timeout_was_discarded: Cell<bool>,
     listeners_to_remove: RefCell<Ordered<ListenerToRemove, 1>>,
     algorithms: RefCell<Ordered<Algorithm, 0>>,
     is_dependent: Cell<bool>,
     /// Each with the id of this signal among its `dependents`.
     sources: RefCell<Vec<(Weak<AbortSignal>, u64)>>,
     live_sources: Cell<usize>,
+    /// The `sources` that have a timeout. They need no JS object to abort this signal.
+    timed_sources: RefCell<Vec<AbortSignalRef>>,
     dependents: RefCell<Ordered<Weak<AbortSignal>, 1>>,
 }
 
@@ -65,6 +67,11 @@ impl Links {
     fn next_id(&self) -> u64 {
         self.last_id.update(|it| it + 1);
         self.last_id.get()
+    }
+
+    /// A timeout can abort this signal.
+    fn has_armed_source(&self) -> bool {
+        (self.timed_sources.borrow().iter()).any(|it| it.has_timeout())
     }
 }
 
@@ -78,6 +85,7 @@ struct Algorithm {
     slot: Slot,
     context: WeakDomContext,
     /// The sources' objects keep this one's, each in a slot: what aborts them aborts this signal.
+    /// Not those with a timeout, which make it a root.
     kept_by: Vec<(WeakWrapper<EventTarget>, Slot)>,
 }
 
@@ -155,11 +163,6 @@ impl Drop for PendingAbortSignal {
     }
 }
 
-pub enum AbortReason {
-    Common(CommonAbortReason),
-    Js(JSValue),
-}
-
 type Object<'a> = JsWrapper<'a, AbortSignalRef>;
 
 static OVERRIDES: Overrides = Overrides {
@@ -207,7 +210,7 @@ impl AbortSignal {
         AbortSignalRef(Rc::new_cyclic(|this| Self {
             this: Weak::clone(this),
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             kept_object: StrongCell::default(),
             is_aborted: AtomicBool::new(false),
             has_js_listener: Cell::new(false),
@@ -276,7 +279,10 @@ impl AbortSignal {
     }
 
     fn has_listener(&self) -> bool {
-        self.has_js_listener.get() || !self.followers.is_empty()
+        let has_algorithm = |links: &Links| !links.algorithms.borrow().is_empty();
+        self.has_js_listener.get()
+            || self.followers.has_active()
+            || (!self.followers.is_empty() && self.links.get().is_some_and(|it| has_algorithm(it)))
     }
 
     /// Something that script cannot reach from it can abort it, and that would be noticed.
@@ -292,11 +298,17 @@ impl AbortSignal {
         let has_algorithm = !links.algorithms.borrow().is_empty();
         let has_dependent = !links.dependents.borrow().is_empty();
         let has_observer = has_listener || has_algorithm || has_dependent;
-        if (is_pending && has_observer) || (has_listener && links.live_sources.get() > 0) {
+        if (is_pending && has_observer)
+            || (has_listener && links.live_sources.get() > 0)
+            || (has_algorithm && links.has_armed_source())
+        {
             return true;
         }
         links.timeout.borrow().is_some()
-            && (is_pending || has_observer || !links.listeners_to_remove.borrow().is_empty())
+            && (is_pending
+                || has_listener
+                || has_algorithm
+                || !links.listeners_to_remove.borrow().is_empty())
     }
 
     pub(crate) fn did_gain_observer(&self) {
@@ -318,6 +330,15 @@ impl AbortSignal {
         }
     }
 
+    /// Its JS object, if the stores of a timeout would go with it.
+    pub fn object_with_stores(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        let heap = JsHeap::from_global(global);
+        let object = self.object(heap)?;
+        let has_stores = js::async_context(object, heap).is_some()
+            || js::sources_with_context(object, heap).is_some();
+        has_stores.then(|| object.to_js())
+    }
+
     // ── the reason ──
 
     /// Any thread.
@@ -337,7 +358,7 @@ impl AbortSignal {
         let reason = self.reason.borrow().get(heap);
         let reason = reason.unwrap_or(JsLocal::UNDEFINED);
         if reason.is_undefined()
-            && let Some(common) = self.common_reason.take()
+            && let Some(common) = self.common_reason.get()
         {
             let reason = create_common_reason(heap, common);
             self.set_reason(heap, reason);
@@ -351,11 +372,9 @@ impl AbortSignal {
         self.reason(JsHeap::from_global(global)).to_js()
     }
 
-    pub fn reason_if_aborted(&self, global: &JSGlobalObject) -> Option<AbortReason> {
-        self.aborted().then(|| match self.common_reason.get() {
-            Some(common) => AbortReason::Common(common),
-            None => AbortReason::Js(self.js_reason(global)),
-        })
+    /// `signal.reason`
+    pub fn reason_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        self.aborted().then(|| self.js_reason(global))
     }
 
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
@@ -382,15 +401,27 @@ impl AbortSignal {
         self.links.get()?.timeout.borrow().as_ref()?.real_deadline()
     }
 
+    fn has_timeout(&self) -> bool {
+        (self.links.get()).is_some_and(|it| it.timeout.borrow().is_some())
+    }
+
     pub(crate) fn cancel_timeout(&self) {
-        if let Some(links) = self.links.get() {
-            links.timeout.take();
+        let had_timeout = self
+            .links
+            .get()
+            .is_some_and(|it| it.timeout.take().is_some());
+        if had_timeout && !self.aborted() {
+            self.links().timeout_was_discarded.set(true);
+            self.leave_dependents();
         }
         self.did_lose_observer();
     }
 
     fn add_source(&self, source: &AbortSignal) {
         let of_source = source.links();
+        if of_source.timeout_was_discarded.get() {
+            return;
+        }
         if of_source.is_dependent.get() {
             let sources = of_source.sources.borrow();
             let live: Vec<_> = sources.iter().filter_map(|it| it.0.upgrade()).collect();
@@ -408,7 +439,29 @@ impl AbortSignal {
         let links = self.links();
         (links.sources.borrow_mut()).push((Weak::clone(&source.this), id));
         links.live_sources.update(|it| it + 1);
+        if of_source.timeout.borrow().is_some() {
+            links.timed_sources.borrow_mut().push(source.ref_());
+        }
         source.did_gain_observer();
+    }
+
+    /// Not with a root: the stores of a timeout can lead back to `this`.
+    fn keep_stores_of_sources<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> Result<'a, ()> {
+        let sources = &self.links().timed_sources;
+        let with_stores = |source: &AbortSignalRef| {
+            (source.object(heap)).filter(|&it| js::async_context(it, heap).is_some())
+        };
+        let count = sources.borrow().iter().filter_map(with_stores).count();
+        if count == 0 {
+            return Ok(());
+        }
+        let slots = heap.try_create_slots(count as u32);
+        let slots = slots.ok_or(bun_alloc::AllocError)?;
+        js::set_sources_with_context(this, heap, slots);
+        for (index, source) in (0..).zip(sources.borrow().iter().filter_map(with_stores)) {
+            slots.set(heap, index, source.as_value().as_value());
+        }
+        Ok(())
     }
 
     fn leave_sources(&self) {
@@ -422,9 +475,21 @@ impl AbortSignal {
                 source.did_lose_observer();
             }
         }
+        links.timed_sources.take();
     }
 
     // ── what it aborts ──
+
+    /// Nothing can abort it anymore.
+    fn leave_dependents(&self) {
+        let dependents = self.links.get().map(|it| it.dependents.take());
+        for dependent in dependents.into_iter().flat_map(Ordered::into_values) {
+            if let Some(dependent) = dependent.upgrade() {
+                dependent.links().live_sources.update(|it| it - 1);
+                dependent.did_lose_observer();
+            }
+        }
+    }
 
     pub(super) fn remove_listener_when_aborted<'a>(
         &self,
@@ -454,6 +519,15 @@ impl AbortSignal {
         if let Err(stopped) = for_native_caller(outcome) {
             let _ = stopped.throw(global);
         }
+    }
+
+    /// In the async context that `AbortSignal.timeout()` was called in.
+    pub(crate) fn time_out(&self, global: &JSGlobalObject) {
+        JsScope::of(global, |cx| {
+            let object = self.object(&cx.heap);
+            let stores = object.and_then(|it| js::async_context(it, &cx.heap));
+            cx.with_async_context(stores, |_| self.signal(global, CommonAbortReason::Timeout));
+        });
     }
 
     pub(super) fn abort_for(&self, cx: &mut JsScope<'_>, reason: CommonAbortReason) -> Outcome {
@@ -489,7 +563,10 @@ impl AbortSignal {
             let dependents = this.links.get().map(|it| it.dependents.take());
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
-                .map(|it| Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects))
+                .map(|it| {
+                    it.common_reason.set(this.common_reason.get());
+                    Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects)
+                })
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
             for dependent in dependents {
@@ -557,6 +634,7 @@ impl Aborting {
     ) -> Self {
         if let Some(object) = signal.object(heap) {
             objects.push(object);
+            js::clear_sources_with_context(object);
         }
         signal.is_aborting.set(true);
         signal.is_aborted.store(true, Ordering::Relaxed);
@@ -680,13 +758,7 @@ fn run_algorithm<'a>(
 impl Drop for AbortSignal {
     fn drop(&mut self) {
         self.leave_sources();
-        let dependents = self.links.get().map(|it| it.dependents.take());
-        for dependent in dependents.into_iter().flat_map(Ordered::into_values) {
-            if let Some(dependent) = dependent.upgrade() {
-                dependent.links().live_sources.update(|it| it - 1);
-                dependent.did_lose_observer();
-            }
-        }
+        self.leave_dependents();
     }
 }
 
@@ -698,6 +770,7 @@ impl AbortSignalRef {
                 + it.algorithms.borrow().bytes_on_heap()
                 + it.dependents.borrow().bytes_on_heap()
                 + size_of_val(it.sources.borrow().as_slice())
+                + size_of_val(it.timed_sources.borrow().as_slice())
         });
         size_of::<AbortSignal>() + links
     }
@@ -751,7 +824,11 @@ impl AbortSignalRef {
         let weak = WeakAbortSignal(Weak::clone(&signal.this));
         let timeout = ArmedTimeout::new(weak, milliseconds);
         signal.links().timeout.replace(Some(timeout));
-        signal.object_in(heap)
+        let object = signal.object_in(heap);
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(object, heap, stores);
+        }
+        object
     }
 
     pub(crate) fn any<'a>(cx: &mut JsScope<'a>, signals: JsLocal<'a>) -> Result<'a, Object<'a>> {
@@ -774,6 +851,7 @@ impl AbortSignalRef {
             let object = signal.object_in(&cx.heap);
             if let Some(aborted) = sources().find(|it| it.aborted()) {
                 let reason = aborted.reason(&cx.heap);
+                signal.common_reason.set(aborted.common_reason.get());
                 signal.abort_with(cx, reason).map_err(Stopped::from)?;
                 return Ok(object);
             }
@@ -781,6 +859,7 @@ impl AbortSignalRef {
             for source in sources() {
                 signal.add_source(&source);
             }
+            signal.keep_stores_of_sources(object, &cx.heap)?;
             Ok(object)
         })
     }
@@ -795,6 +874,7 @@ impl AbortSignalRef {
         let function = algorithm.downcast().expect("an algorithm is a function");
         let sources: Vec<_> = (self.links().sources.borrow().iter())
             .filter_map(|it| it.0.upgrade())
+            .filter(|it| !it.has_timeout())
             .collect();
         let object = this.as_value().downcast().expect("it is an object");
         let mut algorithm = Algorithm {

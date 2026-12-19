@@ -404,7 +404,7 @@ interface TextDecoder {
   decode(input?: ArrayBufferView | ArrayBuffer | SharedArrayBuffer, options?: { stream?: boolean }): string;
 }
 
-// src/jsc/bindings/webcore/JSTextEncoder.cpp
+// src/runtime/webcore/TextEncoder.bind.ts
 interface TextEncoder {
   readonly encoding: "utf-8";
   encode(input?: string): Uint8Array<ArrayBuffer>;
@@ -647,7 +647,7 @@ declare var WebSocket: {
   readonly CLOSED: 3;
 };
 
-// src/jsc/bindings/webcore/JSFetchHeaders.cpp
+// src/jsc/webcore/FetchHeaders.bind.ts
 interface Headers {
   readonly count: number;
   append(name: string, value: string): void;
@@ -766,40 +766,79 @@ declare namespace $Node {
   // src/jsc/bindings/JSBundlerPlugin.cpp. The functions of src/js/builtins/BundlerPlugin.ts run with it as `this`.
   interface BundlerPlugin {
     onLoad: Map<string, [RegExp, BundlerPlugin.OnLoadCallback][]> | undefined;
-    onResolve: Map<string, [RegExp, BundlerPlugin.OnResolveCallback][]> | undefined;
+    /** In registration order. `namespace` is `undefined` for a callback that runs for an importer in any namespace. */
+    onResolve: [filter: RegExp, BundlerPlugin.OnResolveCallback, namespace: string | undefined][] | undefined;
     promises: Promise<unknown>[] | undefined;
     $onEndCallbacks: BundlerPlugin.OnEndCallback[] | undefined;
+    /** Runs the `onDispose` callbacks once `running` have settled: by default, the `onStart` callbacks. */
+    dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
+    /** By module. The dev server loads a changed file again without an import. */
+    lastAttributes: Map<string, Record<string, string>> | undefined;
+    /** The latest `pluginData` by module, for a load that no import brings any to, as after a save. */
+    dataForOnLoad: Map<string, unknown> | undefined;
+    bindings: Pick<
+      $Bindgen.Exports["bundler_plugin.bind.ts"],
+      "importAttributes" | "suffix" | "buildId" | "pluginDataIndex" | "placePluginData"
+    >;
+    /** By graph: the importer or the loaded file of each request without an answer. */
+    pendingRequests: Map<number, string>[];
+    /** Made for the first queued `resolve()`, and can list answered requests. `""` lists those of every file. */
+    requestsByFile: (Map<string, number[]> | undefined)[];
+    /** Calls `answer` with `id` in the async context. The server and the browser can both have a request for `file`. */
+    runRequest(id: number, graph: BundlerPlugin.Graph, file: string, answer: () => Promise<unknown> | void): void;
+    /** What the callbacks returned, by build. The bundler carries the index to the request that gets the value. */
+    pluginData: Map<number, unknown[]> | undefined;
+    loadPluginData(id: number, isLastUse?: boolean): unknown;
+    storePluginData(id: number, value: unknown): void;
+    /** Stops at the first callback that sets `resolved` or adds an error to `messages`. */
+    runOnResolveCallbacks(request: BundlerPlugin.ResolveRequest): Promise<void>;
+    /** What the `onStart` callbacks returned. The build starts with them in its log. */
+    startMessages: Required<BundlerPlugin.Messages> | undefined;
     /** `internalID`: the request's `BundlerPlugin::RequestID`. */
     onLoadAsync(
       internalID: number,
       sourceCode: string | ArrayBufferView | ArrayBuffer | null,
       loaderKey: number | null,
+      /** Absolute, or empty if the callback did not return one. */
+      resolveDir: string | null,
     ): void;
     onResolveAsync(
       internalID: number,
       path: string | null,
       namespace: string | null,
       external: boolean | null | undefined,
+      isSideEffectFree?: boolean,
+      suffix?: string,
     ): void;
     addError(internalID: number, error: unknown): void;
-    /** `kind`: 0 for onResolve, 1 for onLoad. */
-    addFilter(filter: RegExp, namespace: string, kind: number): void;
+    /** `kind`: 0 for onResolve, 1 for onLoad. `namespace`: `undefined` is for onResolve only, see `onResolve`. */
+    addFilter(filter: RegExp, namespace: string | undefined, kind: number): void;
     onBeforeParse(filter: RegExp, namespace: string, addon: unknown, symbol: string, external?: unknown): void;
     generateDeferPromise(internalID: number): Promise<void>;
   }
   namespace BundlerPlugin {
+    /** `PluginMessages` in bundler_plugin.bind.ts */
+    interface Messages {
+      errors?: any[];
+      warnings?: any[];
+    }
     interface OnLoadArgs {
       path: string;
       namespace: string;
       loader: string;
       defer: () => Promise<void>;
       side: "server" | "client";
+      suffix: string;
+      with: Record<string, string>;
+      pluginData: unknown;
     }
-    interface OnLoadResult {
+    interface OnLoadResult extends Messages {
       contents?: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer;
       loader?: string;
       /** With `loader: "object"`. */
       exports?: Record<string, unknown>;
+      resolveDir?: string;
+      pluginData?: unknown;
     }
     type OnLoadCallback = (
       args: OnLoadArgs,
@@ -810,17 +849,38 @@ declare namespace $Node {
       namespace: string;
       resolveDir: string | undefined;
       kind: string;
+      with: Record<string, string>;
+      pluginData: unknown;
     }
-    interface OnResolveResult {
+    interface OnResolveResult extends Messages {
       path?: string;
       namespace?: string;
       external?: boolean | null;
+      sideEffects?: boolean;
+      suffix?: string;
+      pluginData?: unknown;
+    }
+    /** `bake_types::Graph`: client, server, SSR. */
+    type Graph = 0 | 1 | 2;
+    interface ResolveRequest extends Omit<OnResolveArgs, "with"> {
+      with: Record<string, string> | null | undefined;
+      messages: Required<Messages> | undefined;
+      resolved: Resolved | undefined;
+    }
+    interface Resolved {
+      path: string;
+      namespace: string;
+      external: boolean;
+      suffix: string;
+      sideEffects: boolean;
+      pluginData?: unknown;
     }
     type OnResolveCallback = (
       args: OnResolveArgs,
     ) => OnResolveResult | undefined | null | void | Promise<OnResolveResult | undefined | null | void>;
     /** `build`: the `Bun.BuildOutput` that native code made. */
-    type OnEndCallback = (build: object) => void | Promise<void>;
+    type OnEndCallback = (build: object) => Messages | undefined | Promise<Messages | undefined>;
+    type OnStartCallback = () => Messages | undefined | Promise<Messages | undefined>;
 
     // What native code hands on from the caller of `Bun.build` and `Bun.serve`, as it got it.
 
@@ -2259,7 +2319,7 @@ declare var Blob: {
   prototype: Blob;
 };
 
-// src/jsc/bindings/webcore/JSDOMURL.cpp
+// src/jsc/webcore/DOMURL.bind.ts
 interface URL {
   href: string;
   readonly origin: string;
@@ -2286,7 +2346,7 @@ declare var URL: {
   revokeObjectURL(url: string): void;
 };
 
-// src/jsc/bindings/webcore/JSURLSearchParams.cpp
+// src/jsc/webcore/DOMURL.bind.ts
 interface URLSearchParams {
   append(name: string, value: string): void;
   delete(name: string, value?: string): void;
@@ -2745,6 +2805,7 @@ declare namespace $Bindgen {
   interface QuicEndpoint {
     /** With `state`: memory that the native side writes. */
     readonly stats: ArrayBuffer;
+    readonly statsByteOffset: number;
     readonly state: ArrayBuffer;
     listen(options: object): void;
     /** `undefined`: the endpoint is closed. */

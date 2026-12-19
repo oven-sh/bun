@@ -1,7 +1,7 @@
 //! One QUIC connection to an origin. Owns its UDP endpoint via quic.cpp and
 //! multiplexes `Stream`s, each bound 1:1 to an `HTTPClient`. The `qsocket`
 //! pointer becomes dangling after `callbacks.onConnClose`, so every accessor
-//! checks `closed` first.
+//! checks `is_closed()` first.
 
 use core::cell::Cell;
 use core::ptr::NonNull;
@@ -13,7 +13,7 @@ use bun_uws::quic;
 
 use super::client_context::ClientContext;
 use super::encode;
-use super::stream::Stream;
+use super::stream::{RequestBody, Stream};
 use crate::h3_client as H3;
 use crate::http_thread::WriteMessageType;
 use crate::signals::Field as Signal;
@@ -37,14 +37,20 @@ pub struct ClientSession {
     /// The fetch session whose requests may share this connection.
     pub(crate) pool_id: u64,
     pub(crate) handshake_done: bool,
-    pub(crate) closed: bool,
-    /// `close_if_idle` closed the connection, so its close says nothing about the peer.
-    pub(crate) closed_by_us: bool,
+    state: State,
     pub(crate) registry_index: u32,
 
     /// Requests waiting for `onStreamOpen` to hand them a stream. Order is
     /// FIFO; `lsquic_conn_make_stream` was already called once per entry.
     pub(crate) pending: Vec<AliasableBox<Stream>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Open,
+    Closed,
+    /// `close_if_idle` closed the connection, so its close says nothing about the peer.
+    ClosedByUs,
 }
 
 impl ClientSession {
@@ -65,11 +71,24 @@ impl ClientSession {
             tls_props,
             pool_id,
             handshake_done: false,
-            closed: false,
-            closed_by_us: false,
+            state: State::Open,
             registry_index: u32::MAX,
             pending: Vec::new(),
         })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state != State::Open
+    }
+
+    pub(crate) fn is_closed_by_us(&self) -> bool {
+        self.state == State::ClosedByUs
+    }
+
+    pub(crate) fn mark_closed(&mut self) {
+        if self.state == State::Open {
+            self.state = State::Closed;
+        }
     }
 
     pub(crate) fn matches(
@@ -80,7 +99,7 @@ impl ClientSession {
         tls_props: Option<*const SSLConfig>,
         pool_id: u64,
     ) -> bool {
-        !self.closed
+        !self.is_closed()
             && self.port == port
             && self.pool_id == pool_id
             && self.reject_unauthorized == reject_unauthorized
@@ -92,7 +111,7 @@ impl ClientSession {
     ///
     /// INVARIANT: `qsocket` is set by `ClientContext::connect` once
     /// `us_quic_connect_addr` returns and remains valid until
-    /// `callbacks::on_conn_close` (which sets `closed = true`). The
+    /// `callbacks::on_conn_close` (which marks the session closed). The
     /// `quic::Socket` is an FFI-owned allocation distinct from `self`, so the
     /// returned `&mut` does not alias `self`. HTTP-thread-only.
     #[inline]
@@ -104,19 +123,18 @@ impl ClientSession {
     /// `on_conn_close` runs from a later engine tick, so the registry is not
     /// touched from here.
     pub(crate) fn close_if_idle(&mut self, pool_id: u64) {
-        if self.pool_id != pool_id || self.closed || !self.pending.is_empty() {
+        if self.pool_id != pool_id || self.is_closed() || !self.pending.is_empty() {
             return;
         }
         if let Some(qs) = self.qsocket_mut() {
             // No later request may pick a connection that is going away.
-            self.closed = true;
-            self.closed_by_us = true;
+            self.state = State::ClosedByUs;
             qs.close();
         }
     }
 
     pub(crate) fn has_headroom(&self) -> bool {
-        if self.closed {
+        if self.is_closed() {
             return false;
         }
         let Some(qs) = self.qsocket_mut() else {
@@ -136,7 +154,7 @@ impl ClientSession {
     /// created asynchronously, so the request goes into `pending` until
     /// `onStreamOpen` pops it.
     pub(crate) fn enqueue(&mut self, mut client: InFlightRequest) {
-        debug_assert!(!self.closed);
+        debug_assert!(!self.is_closed());
         client.flags.protocol = Protocol::Http3;
         client.allow_retry = false;
 
@@ -253,7 +271,8 @@ impl ClientSession {
         }
         // RFC 9110 §9.2.2: the origin may have acted on a request that was written.
         let replay_safe = !st.headers_sent || st.peer_rejected || client.method.is_idempotent();
-        if client.flags.h3_retried || st.is_streaming_body || !replay_safe {
+        if client.flags.h3_retried || matches!(st.request_body, RequestBody::Stream) || !replay_safe
+        {
             self.detach_with(stream, true);
             return client.fail(err);
         }
@@ -266,7 +285,7 @@ impl ClientSession {
         // pick it again. It must not if the connection is going, or if the
         // origin rejected the request, which it does when it shuts down.
         if st.peer_rejected || !self.qsocket_mut().is_some_and(|qs| qs.is_connected()) {
-            self.closed = true;
+            self.mark_closed();
         }
         let port = self.port;
         bun_core::scoped_log!(
@@ -347,7 +366,8 @@ impl ClientSession {
                 client.deliver();
             }
             Ok(StreamProgress::Redirect) => {
-                self.detach(stream);
+                // Nothing reads the rest of the body, and it may never end.
+                self.detach_with(stream, true);
                 client.follow_redirect();
             }
             Err(err) => {
@@ -385,13 +405,10 @@ pub(super) fn stream_mut<'a>(p: *mut Stream) -> &'a mut Stream {
 /// `Copy` fields without forming `&mut Stream`. Same liveness invariant as
 /// [`stream_mut`]; used where the caller holds an iterator over `pending` and
 /// only needs a read.
-///
-/// Returns a [`bun_ptr::ParentRef`] (the session owns the stream ⇒ it
-/// outlives the handle) so the shared deref goes through the safe `Deref`
-/// impl instead of an open-coded raw-ptr reborrow.
 #[inline]
-pub(super) fn stream_ref(p: *mut Stream) -> bun_ptr::ParentRef<Stream> {
-    bun_ptr::ParentRef::from(NonNull::new(p).expect("pending entry is non-null"))
+pub(super) fn stream_ref<'a>(p: *mut Stream) -> &'a Stream {
+    // SAFETY: see fn doc.
+    unsafe { &*p }
 }
 
 /// Upgrade a `*mut ClientSession` (a `ClientContext.sessions` registry entry,

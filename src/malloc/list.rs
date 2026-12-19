@@ -1,7 +1,7 @@
 use core::sync::atomic::AtomicUsize;
 
 use crate::cell::{Link, Plain};
-use crate::class::{RUN_CLASSES, SLAB_CLASSES};
+use crate::class::{self, FIXED_CLASSES, RUN_CLASSES, SLAB_CLASSES};
 use crate::page::Page;
 use crate::run;
 
@@ -20,7 +20,7 @@ impl List {
     pub(crate) const LOOSE: List = List(3);
     /// Too little is free to allocate from. The first of a shard's lists, after which come the same ones for orphans.
     pub(crate) const FULL: List = List(4);
-    pub(crate) const IN_SHARD: usize = 1 + SLAB_CLASSES + RUN_CLASSES * run::BINS;
+    pub(crate) const IN_SHARD: usize = 1 + SLAB_CLASSES + RUN_CLASSES * run::BINS + FIXED_CLASSES;
 
     #[inline]
     pub(crate) fn of_slabs(class: usize) -> List {
@@ -29,6 +29,9 @@ impl List {
 
     #[inline]
     pub(crate) fn of_runs(class: usize, bin: usize) -> List {
+        if let Some(index) = class::fixed_index(class) {
+            return List::of_slabs(SLAB_CLASSES + RUN_CLASSES * run::BINS + index);
+        }
         List::of_slabs(SLAB_CLASSES + (class - SLAB_CLASSES) * run::BINS + bin)
     }
 

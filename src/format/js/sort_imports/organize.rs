@@ -7,13 +7,16 @@
 
 use super::compare::lowercase;
 use super::sort::stable_sort_by;
+use crate::text::CommentKind;
 use bun_core::strings;
 use bun_lint::ast::{
-    Export, ExportSpec, ExprKind, ExprTag, File, Ident, Import, ImportSpec, List, ModuleName, Node,
-    Stmt, StmtKind,
+    Export, ExportSpec, ExprKind, ExprTag, File, Ident, Import, ImportPhase, ImportSpec, List,
+    ModuleName, Node, Stmt, StmtKind, import_phase_text,
 };
 use bun_lint::span::Span;
 use bun_lint::tokens::TokenKind;
+use rustc_hash::FxHashSet;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -264,6 +267,13 @@ impl<'a> NewImport<'a> {
         self.has_clause() && self.base.import().is_some_and(|it| it.is_type_only())
     }
 
+    fn phase(&self) -> ImportPhase {
+        match self.base.import() {
+            Some(import) if self.has_clause() => import.phase(),
+            _ => ImportPhase::Evaluation,
+        }
+    }
+
     /// `getImportKindOrder`
     fn kind_order(&self) -> u8 {
         match self {
@@ -332,13 +342,15 @@ struct Organizer<'a, 'o> {
     options: &'o Options,
     end_of_line: &'static [u8],
     /// The file's comments.
-    comments: Vec<(Span, bool)>,
+    comments: Vec<(Span, CommentKind)>,
     module_comparer: Comparer,
     /// `None` if there's nothing to detect it from.
     named_comparer: Option<Comparer>,
     type_order: TypeOrder,
     /// The names that JSX uses, if the file has JSX and it uses any.
     jsx_names: Vec<Vec<u8>>,
+    /// The `m` of each `declare module "m"`.
+    declared_modules: OnceCell<FxHashSet<&'a [u8]>>,
     /// Replacements: a span of the text and its new content.
     changes: Vec<(Span, Vec<u8>)>,
 }
@@ -346,7 +358,7 @@ struct Organizer<'a, 'o> {
 impl<'a> Organizer<'a, '_> {
     // ───────────────────────────── scanner.ts ─────────────────────────────
 
-    fn comment_at(&self, at: u32) -> Option<(Span, bool)> {
+    fn comment_at(&self, at: u32) -> Option<(Span, CommentKind)> {
         let index = self
             .comments
             .partition_point(|comment| comment.0.start < at);
@@ -400,7 +412,7 @@ impl<'a> Organizer<'a, '_> {
     }
 
     /// `getTrailingCommentRanges`: the comments from `at` to the end of the line.
-    fn trailing_comments(&self, mut at: u32) -> Vec<(Span, bool)> {
+    fn trailing_comments(&self, mut at: u32) -> Vec<(Span, CommentKind)> {
         let mut found = Vec::new();
         loop {
             if let Some(end) = self.space_or_tab_end(at) {
@@ -416,7 +428,7 @@ impl<'a> Organizer<'a, '_> {
 
     /// `getLeadingCommentRanges`: the comments from the first line break after `at`, or from the
     /// start of the file, to the next token.
-    fn leading_comments(&self, mut at: u32) -> Vec<(Span, bool)> {
+    fn leading_comments(&self, mut at: u32) -> Vec<(Span, CommentKind)> {
         let mut found = Vec::new();
         let mut is_collecting = at == 0;
         loop {
@@ -460,7 +472,7 @@ impl<'a> Organizer<'a, '_> {
         let comments = self.trailing_comments(end);
         let multiline = comments
             .iter()
-            .take_while(|comment| comment.1)
+            .take_while(|comment| comment.1 == CommentKind::Block)
             .find(|comment| has_line_break(comment.0))?;
         Some(self.skip_trivia(multiline.0.end, Stops::AfterLineBreakOrAtComment))
     }
@@ -538,7 +550,7 @@ impl<'a> Organizer<'a, '_> {
         };
         self.comments
             .iter()
-            .filter(|comment| comment.1)
+            .filter(|comment| comment.1 == CommentKind::Block)
             .any(|comment| {
                 let text = self.file.slice(comment.0);
                 // A comment that follows code on its line documents nothing, unless it precedes a parameter.
@@ -652,15 +664,17 @@ impl<'a> Organizer<'a, '_> {
 
     /// `hasModuleDeclarationMatchingSpecifier`
     fn has_module_declaration_matching(&self, module: Option<&[u8]>) -> bool {
-        self.file
-            .body()
-            .iter()
-            .any(|statement| match statement.kind() {
-                StmtKind::Module(it) => {
-                    matches!(it.name(), ModuleName::String(name) if Some(name.bytes()) == module)
-                }
-                _ => false,
-            })
+        let declared = self.declared_modules.get_or_init(|| {
+            let names = self.file.body().iter().filter_map(|it| match it.kind() {
+                StmtKind::Module(it) => match it.name() {
+                    ModuleName::String(name) => Some(name.bytes()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            names.collect()
+        });
+        module.is_some_and(|it| declared.contains(it))
     }
 
     /// The key that imports must share to be combined.
@@ -701,19 +715,30 @@ impl<'a> Organizer<'a, '_> {
         let mut coalesced = Vec::new();
         for (_, group) in by_attributes {
             coalesced.extend(group.iter().find(|it| !it.has_clause()).cloned());
+            // `getCategorizedImports`: an import in the source phase is combined with nothing.
+            let is_source = |it: &&NewImport<'a>| it.phase() == ImportPhase::Source;
+            let mut sources: Vec<&NewImport> = group.iter().filter(is_source).collect();
+            let default_of = |it: &NewImport<'a>| it.name.map_or(&[][..], |name| name.bytes());
+            let comparer = self.named_comparer.unwrap_or(Comparer::IgnoringCase);
+            stable_sort_by(&mut sources, |a, b| {
+                comparer.compare(default_of(a), default_of(b))
+            });
+            coalesced.extend(sources.into_iter().cloned());
             for is_type_only in [false, true] {
                 let same_kind = || {
-                    group
-                        .iter()
-                        .filter(move |it| it.has_clause() && it.is_type_only() == is_type_only)
+                    group.iter().filter(move |it| {
+                        it.has_clause() && it.is_type_only() == is_type_only && !is_source(it)
+                    })
                 };
                 let defaults: Vec<&NewImport> =
                     same_kind().filter(|it| it.name.is_some()).collect();
                 let mut namespaces: Vec<&NewImport> =
                     same_kind().filter(|it| it.namespace.is_some()).collect();
                 let named: Vec<&NewImport> = same_kind().filter(|it| it.named.is_some()).collect();
+                // TypeScript combines `import a` and `import defer * as b` too, which drops the `defer`.
                 if let (false, [default], [namespace], []) =
                     (is_type_only, &defaults[..], &namespaces[..], &named[..])
+                    && namespace.phase() == ImportPhase::Evaluation
                 {
                     coalesced.push(NewImport {
                         namespace: namespace.namespace,
@@ -814,9 +839,9 @@ impl<'a> Organizer<'a, '_> {
         out: &mut Vec<u8>,
     ) {
         if has_leading_comments {
-            for (span, is_block) in self.leading_comments(base.full_start) {
+            for (span, kind) in self.leading_comments(base.full_start) {
                 out.extend_from_slice(self.file.slice(span));
-                let is_on_its_own_line = !is_block
+                let is_on_its_own_line = kind == CommentKind::Line
                     || self
                         .line_break_end(self.skip_spaces_and_tabs(span.end))
                         .is_some();
@@ -868,9 +893,9 @@ impl<'a> Organizer<'a, '_> {
         .is_some()
     }
 
-    fn write_comment(&self, comment: (Span, bool), out: &mut Vec<u8>) {
+    fn write_comment(&self, comment: (Span, CommentKind), out: &mut Vec<u8>) {
         out.extend_from_slice(self.file.slice(comment.0));
-        let ends_line = !comment.1
+        let ends_line = comment.1 == CommentKind::Line
             || self
                 .line_break_end(self.skip_spaces_and_tabs(comment.0.end))
                 .is_some();
@@ -995,10 +1020,10 @@ impl<'a> Organizer<'a, '_> {
 
     /// The comments from `at` to the end of the line.
     fn write_trailing_comments(&self, at: Option<u32>, out: &mut Vec<u8>) {
-        for (span, is_block) in at.map(|at| self.trailing_comments(at)).unwrap_or_default() {
+        for (span, kind) in at.map(|at| self.trailing_comments(at)).unwrap_or_default() {
             out.push(b' ');
             out.extend_from_slice(self.file.slice(span));
-            if !is_block {
+            if kind == CommentKind::Line {
                 out.extend_from_slice(self.end_of_line);
             }
         }
@@ -1048,8 +1073,9 @@ impl<'a> Organizer<'a, '_> {
                 let mut out = b"import ".to_vec();
                 if import.is_type_only() {
                     out.extend_from_slice(b"type ");
-                } else if import.has_clause() && original.is_some_and(|it| it.is_deferred()) {
-                    out.extend_from_slice(b"defer ");
+                } else if let Some(phase) = import_phase_text(import.phase()) {
+                    out.extend_from_slice(phase.as_bytes());
+                    out.push(b' ');
                 }
                 if let Some(name) = import.name {
                     out.extend_from_slice(self.file.slice(name.span()));
@@ -1474,10 +1500,14 @@ pub(super) fn preprocess<'a>(
         options,
         end_of_line,
         comments: (file.comments().filter(|it| it.kind() != TokenKind::Shebang))
-            .map(|it| (it.span(), it.kind() == TokenKind::Block))
+            .map(|it| match it.kind() {
+                TokenKind::Block => (it.span(), CommentKind::Block),
+                _ => (it.span(), CommentKind::Line),
+            })
             .collect(),
         module_comparer: Comparer::IgnoringCase,
         named_comparer: None,
+        declared_modules: OnceCell::new(),
         type_order: TypeOrder::Last,
         jsx_names: Vec::new(),
         changes: Vec::new(),
@@ -1519,7 +1549,7 @@ pub(super) fn preprocess<'a>(
                 .comments
                 .iter()
                 .take_while(|it| it.0.end <= first_token)
-                .filter(|it| it.1)
+                .filter(|it| it.1 == CommentKind::Block)
                 .find_map(|it| {
                     let text = file.slice(it.0);
                     let rest = text[strings::index_of(text, name)? + name.len()..]

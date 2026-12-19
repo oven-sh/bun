@@ -544,14 +544,13 @@ pub fn parse_env_json(
     bump: &Bump,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
-    if contents.is_empty() {
+    let [first, rest @ ..] = contents else {
         return Ok(empty_object_expr());
-    }
+    };
 
-    if contents.len() >= 2 && contents[0] == b'\\' && matches!(contents[1], b'"' | b'\'') {
-        let quote = contents[1];
+    if let [b'\\', quote @ (b'"' | b'\''), ..] = *contents {
         let mut unescaped: Vec<u8> = Vec::with_capacity(contents.len());
-        unescaped.extend_from_slice(&contents[1..]);
+        unescaped.extend_from_slice(rest);
         let n = unescaped.len();
         if n >= 3 && unescaped[n - 2] == b'\\' && unescaped[n - 1] == quote {
             unescaped.truncate(n - 2);
@@ -562,7 +561,7 @@ pub fn parse_env_json(
         return Ok(parse_classic(&rw_source, log, bump, DOTENV_JSON_OPTS, false)?.root);
     }
 
-    match contents[0] {
+    match first {
         b'{' | b'[' | b'0'..=b'9' | b'"' | b'\'' => {
             Ok(parse_classic(source, log, bump, DOTENV_JSON_OPTS, false)?.root)
         }
@@ -663,10 +662,8 @@ pub struct PackageJSONVersionChecker<'a> {
 
     pub(crate) found_version_buf: [u8; 1024],
     pub(crate) found_name_buf: [u8; 1024],
-    found_name_len: usize,
-    found_version_len: usize,
-    pub has_found_name: bool,
-    pub has_found_version: bool,
+    found_name_len: Option<usize>,
+    found_version_len: Option<usize>,
 }
 
 impl<'a> PackageJSONVersionChecker<'a> {
@@ -676,10 +673,8 @@ impl<'a> PackageJSONVersionChecker<'a> {
             log,
             found_version_buf: [0; 1024],
             found_name_buf: [0; 1024],
-            found_name_len: 0,
-            found_version_len: 0,
-            has_found_name: false,
-            has_found_version: false,
+            found_name_len: None,
+            found_version_len: None,
         }
     }
 
@@ -690,13 +685,13 @@ impl<'a> PackageJSONVersionChecker<'a> {
     }
 
     #[inline]
-    pub fn found_name(&self) -> &[u8] {
-        &self.found_name_buf[..self.found_name_len]
+    pub fn found_name(&self) -> Option<&[u8]> {
+        Some(&self.found_name_buf[..self.found_name_len?])
     }
 
     #[inline]
-    pub fn found_version(&self) -> &[u8] {
-        &self.found_version_buf[..self.found_version_len]
+    pub fn found_version(&self) -> Option<&[u8]> {
+        Some(&self.found_version_buf[..self.found_version_len?])
     }
 
     /// Parse the document and record its first top-level string-valued `name` and `version`.
@@ -709,18 +704,16 @@ impl<'a> PackageJSONVersionChecker<'a> {
             let Some(value) = row.value.as_str() else {
                 continue;
             };
-            if !self.has_found_name && row.key.slice() == b"name" {
+            if self.found_name_len.is_none() && row.key.slice() == b"name" {
                 let len = value.len().min(self.found_name_buf.len());
                 self.found_name_buf[..len].copy_from_slice(&value[..len]);
-                self.found_name_len = len;
-                self.has_found_name = true;
-            } else if !self.has_found_version && row.key.slice() == b"version" {
+                self.found_name_len = Some(len);
+            } else if self.found_version_len.is_none() && row.key.slice() == b"version" {
                 let len = value.len().min(self.found_version_buf.len());
                 self.found_version_buf[..len].copy_from_slice(&value[..len]);
-                self.found_version_len = len;
-                self.has_found_version = true;
+                self.found_version_len = Some(len);
             }
-            if self.has_found_name && self.has_found_version {
+            if self.found_name_len.is_some() && self.found_version_len.is_some() {
                 break;
             }
         }
@@ -1268,7 +1261,7 @@ mod tests {
     }
 
     fn estring_to_string(s: &E::String) -> String {
-        if s.is_utf16 {
+        if s.is_utf16() {
             String::from_utf16(s.slice16()).expect("invalid utf16 in EString")
         } else {
             String::from_utf8(s.data.to_vec()).expect("invalid utf8 in EString")
@@ -2232,9 +2225,8 @@ mod tests {
         );
         let mut checker = PackageJSONVersionChecker::init(&source, &mut log);
         checker.parse().unwrap();
-        assert!(checker.has_found_name && checker.has_found_version);
-        assert_eq!(checker.found_name(), b"my-pkg");
-        assert_eq!(checker.found_version(), b"1.2.3");
+        assert_eq!(checker.found_name(), Some(b"my-pkg".as_slice()));
+        assert_eq!(checker.found_version(), Some(b"1.2.3".as_slice()));
         let source = bun_ast::Source::init_path_string(
             "package.json",
             br#"{"version": {"x": 1}, "name": 1, "name": "n2", "version": "9.9.9"}"#.as_slice(),
@@ -2244,13 +2236,13 @@ mod tests {
         checker.parse().unwrap();
         assert_eq!(
             (checker.found_name(), checker.found_version()),
-            (b"n2".as_slice(), b"9.9.9".as_slice())
+            (Some(b"n2".as_slice()), Some(b"9.9.9".as_slice()))
         );
         let source = bun_ast::Source::init_path_string("package.json", b"".as_slice());
         let mut log = bun_ast::Log::init();
         let mut checker = PackageJSONVersionChecker::init(&source, &mut log);
         checker.parse().unwrap();
-        assert!(!checker.has_found_name && !checker.has_errors());
+        assert!(checker.found_name().is_none() && !checker.has_errors());
     }
 
     #[test]

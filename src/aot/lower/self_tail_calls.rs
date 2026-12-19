@@ -269,7 +269,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let written = hir[function];
         let top = bound.fns[function.idx()].scope;
         let is_plain = matches!(written.kind, FnKind::Decl | FnKind::Expr | FnKind::Arrow)
-            && written.is_strict
+            && written.is_strict()
             && !written.flags.intersects(Flags::ASYNC | Flags::GENERATOR)
             && (has_simple_parameter_list(hir, function) || has_names_with_defaults(hir, function));
         if !is_plain || self.file.scopes.has_environment(top) {

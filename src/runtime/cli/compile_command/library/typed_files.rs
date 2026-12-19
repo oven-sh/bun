@@ -22,13 +22,6 @@ pub(crate) struct TypedOutputs<'a> {
     pub(crate) writes_package_json: bool,
 }
 
-/// `index.aot.ts`: `index.js` with its types, which `--aot` compiles.
-pub(crate) fn is_typed_file(file: &OutputFile) -> bool {
-    file.output_kind == OutputKind::Asset
-        && file.loader == Loader::Ts
-        && javascript_path_beside(&file.dest_path).is_some()
-}
-
 pub(crate) fn add_typed_files(
     request: &TypedOutputs<'_>,
     log: &Log,
@@ -43,7 +36,7 @@ pub(crate) fn add_typed_files(
         OutputFileValue::Saved(_) => {
             bun_sys::File::read_from(bun_core::Fd::cwd(), &path_of(file)).ok()
         }
-        OutputFileValue::Copy(_) | OutputFileValue::Noop => None,
+        OutputFileValue::Copy | OutputFileValue::Noop => None,
     };
     struct Written<'f> {
         path: Vec<u8>,
@@ -124,7 +117,7 @@ pub(crate) fn add_typed_files(
         output_files.push(OutputFile {
             loader: Loader::Ts,
             input_loader: Loader::Ts,
-            output_kind: OutputKind::Asset,
+            output_kind: OutputKind::AotSource,
             dest_path: Path::relative(&outdir, &typed.path)
                 .into_portable()
                 .as_bytes()
@@ -167,7 +160,7 @@ fn drop_source_maps(outdir: &[u8], output_files: &mut Vec<OutputFile>) {
                     bun_sys::File::write_file(bun_core::Fd::cwd(), &path, text).ok()?;
                     Some(text.len())
                 }),
-            OutputFileValue::Copy(_) | OutputFileValue::Noop => None,
+            OutputFileValue::Copy | OutputFileValue::Noop => None,
         };
         if let Some(length) = length {
             (file.size, file.size_without_sourcemap) = (length, length);

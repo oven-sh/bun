@@ -3,6 +3,7 @@ import { itBundled } from "./expectBundled";
 
 describe("bundler", () => {
   itBundled("npm/ReactSSR", {
+    development: true,
     install: ["react@18.3.1", "react-dom@18.3.1"],
     files: {
       "/entry.tsx": /* tsx */ `
@@ -55,17 +56,17 @@ describe("bundler", () => {
           "../entry.tsx",
         ],
         mappings: [
-          ["react.development.js:524:'getContextName'", "1:5659:at"],
+          ["react.development.js:524:'getContextName'", "1:5741:at"],
           ["react.development.js:2495:'actScopeDepth'", "23:4082:or++"],
-          ["react.development.js:696:''Component'", '1:7721:\'Component "%s"'],
-          ["entry.tsx:6:'\"Content-Type\"'", '100:18811:"Content-Type"'],
-          ["entry.tsx:11:'<html>'", "100:19065:void"],
-          ["entry.tsx:23:'await'", "100:19164:await"],
+          ["react.development.js:696:''Component'", '1:7803:\'Component "%s"'],
+          ["entry.tsx:6:'\"Content-Type\"'", '100:18807:"Content-Type"'],
+          ["entry.tsx:11:'<html>'", "100:19057:void"],
+          ["entry.tsx:23:'await'", "100:19148:await"],
         ],
       },
     },
     expectExactFilesize: {
-      "out/entry.js": 222064,
+      "out/entry.js": 222155,
     },
     run: {
       stdout: "<!DOCTYPE html><html><body><h1>Hello World</h1><p>This is an example.</p></body></html>",

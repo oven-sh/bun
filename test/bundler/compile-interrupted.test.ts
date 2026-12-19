@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
-import { closeSync, constants, openSync, readdirSync, readFileSync, renameSync } from "node:fs";
+import { closeSync, constants, linkSync, openSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 
 const { O_NONBLOCK, O_WRONLY } = constants;
@@ -78,6 +78,8 @@ describe.skipIf(isWindows).each(["SIGINT", "SIGTERM"] as const)("%s while an exe
   test.concurrent("leaves the program's own listener in place", async () => {
     using dir = makeFolder();
     const cwd = String(dir);
+    const pipe = join(cwd, "pipe");
+    linkSync(join(cwd, "template"), pipe);
     await using child = Bun.spawn({
       cmd: [bunExe(), "build-with-listeners.ts"],
       cwd,
@@ -87,11 +89,15 @@ describe.skipIf(isWindows).each(["SIGINT", "SIGTERM"] as const)("%s while an exe
       killSignal: "SIGKILL",
     });
     await waitForTemporaryFile(cwd, child);
-    const pipe = await openForWriting(join(cwd, "template"), child);
+    let writer = await openForWriting(pipe, child);
     child.kill(signal);
     // The build goes on with something that isn't an executable.
     renameSync(join(cwd, "entry.ts"), join(cwd, "template"));
-    closeSync(pipe!);
+    // A build for macOS opens the template again, and may have found the pipe just ahead of the rename.
+    for (; writer !== undefined; writer = await openForWriting(pipe, child)) {
+      closeSync(writer);
+      await Bun.sleep(1);
+    }
     const [stdout, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
     expect({ stdout, exitCode, names: readdirSync(join(cwd, "out")) }).toEqual({
       stdout: `heard ${signal}\n`,

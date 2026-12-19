@@ -1,5 +1,5 @@
 // Loops over the characters of texts that a turn around reads off a list nobody types.
-// STATISTIC: ArrayOrStringLoopsVersioned >= 4
+// STATISTIC: RowHoldersCheckedByStorage >= 1
 const said = []; let digest = 0, cases = 0, calls = 0;
 const tells = process.argv[2] === "all";
 function keep(text) { cases++; if (tells) console.log(text.slice(0, 260)); for (let i = 0; i < text.length; i++) digest = (digest * 31 + text.charCodeAt(i)) | 0; if (cases % 97 === 1) said.push(text.slice(0, 170)); }

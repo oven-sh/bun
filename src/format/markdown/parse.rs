@@ -4,15 +4,15 @@
 //! ends in mdast: micromark and mdast-util-from-markdown have their own rules for line breaks and whitespace at the
 //! ends of containers.
 
-use super::ast::{Align, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
+use super::ast::{Align, Checkbox, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
 use super::spans::{self, push_without_nul};
 use super::strings::{normalize_identifier, push_lowercase, unescape};
-use bun_md::root::{Options, render_with_extensions};
+use bun_md::root::{Options, Strikethrough, render_with_extensions};
 use bun_md::types::{
-    BLOCK_CLOSED, BLOCK_DIRECTIVE, BLOCK_EXTENSION, BLOCK_FENCED_CODE, BLOCK_FOOTNOTE,
-    BLOCK_HTML_UNTIL_TEXT, BLOCK_SETEXT_HEADER, BlockType, Definition, ExtensionSpan, Extensions,
-    JsResult, LeafStart, OFF, Reference, Renderer, RendererImpl, SpanDetail, SpanStart, SpanType,
-    TextType, VerbatimLine,
+    AutolinkKind, BLOCK_CLOSED, BLOCK_DIRECTIVE, BLOCK_EXTENSION, BLOCK_FENCED_CODE,
+    BLOCK_FOOTNOTE, BLOCK_HTML_UNTIL_TEXT, BLOCK_SETEXT_HEADER, BlockType, Definition,
+    ExtensionSpan, Extensions, JsResult, LeafStart, OFF, Reference, Renderer, RendererImpl,
+    SpanDetail, SpanStart, SpanType, TextType, VerbatimLine,
 };
 use std::cell::Cell;
 
@@ -34,7 +34,8 @@ pub(crate) enum Syntax {
     TwoLines,
     /// `Markdown`, used to parse two lines on their own.
     MarkdownTwoLines,
-    /// See [`parse_content`].
+    /// CommonMark with strikethrough, footnotes and task lists, and nothing else: no tables, math, Liquid, wiki links or
+    /// autolink literals.
     Plain,
     /// MDX as Prettier parses it, with remark-parse 8: `import` and `export`, and any tag starts HTML, which is JSX.
     Mdx,
@@ -80,17 +81,6 @@ pub(crate) fn parse(
     let node = tree.add(Kind::FrontMatter, 0, front_matter.end as u32);
     tree.prepend(root, node);
     Some(root)
-}
-
-/// `is_plain` means CommonMark with strikethrough, footnotes and task lists, and nothing else: no tables, math, Liquid,
-/// wiki links or autolink literals.
-pub(crate) fn parse_content(text: &[u8], tree: &mut Tree, is_plain: bool) -> Option<NodeId> {
-    let syntax = if is_plain {
-        Syntax::Plain
-    } else {
-        Syntax::Markdown
-    };
-    parse_lines(text, tree, syntax, 0)
 }
 
 fn is_space(byte: u8) -> bool {
@@ -475,11 +465,27 @@ struct Open {
     last_child_line: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnendedKind {
+    FencedCode,
+    Html,
+}
+
 /// Fenced code or HTML that hasn't been closed. Where it ends depends on what follows.
 struct Unended {
     node: NodeId,
-    is_html: bool,
+    kind: UnendedKind,
     first_segment: usize,
+}
+
+/// What ends an HTML block.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum HtmlEnd {
+    BlankLine,
+    /// A text such as `-->` or `</script>`.
+    Text,
+    /// The same, but it hasn't been found.
+    MissingText,
 }
 
 struct Builder<'t> {
@@ -487,8 +493,7 @@ struct Builder<'t> {
     text: &'t [u8],
     /// Where the parser's input starts in it.
     base: u32,
-    is_mdx: bool,
-    is_for_oxfmt: bool,
+    syntax: Syntax,
     has_nul: bool,
     /// The replacement for a NUL in the tree: U+FFFD, as CommonMark specifies. oxfmt prints the source text.
     nul: &'static [u8],
@@ -530,9 +535,6 @@ struct Builder<'t> {
     can_start_with_check: &'t Cell<bool>,
     /// The open paragraph starts with one.
     starts_with_check: bool,
-    /// The syntax `leaves_paragraph` parses two lines with. If `None`, lines that are paragraph text only because
-    /// they're indented aren't handled specially.
-    two_lines: Option<Syntax>,
     /// A pending line break. How it's printed depends on the node after it.
     guarded_break: Option<GuardedBreak>,
     /// For oxfmt: the current line is one that it prints verbatim.
@@ -548,6 +550,8 @@ struct GuardedBreak {
     /// The line before it, and the line after it without its indentation.
     above: (u32, u32),
     line: (u32, u32),
+    /// The syntax `leaves_paragraph` parses the two lines with.
+    two_lines: Syntax,
 }
 
 #[derive(Copy, Clone)]
@@ -644,7 +648,14 @@ pub(crate) fn leaves_paragraph(above: Option<&[u8]>, line: &[u8], syntax: Syntax
             &fitting_header
         }
     };
-    let text = [first, b"\n", line, b"\n"].concat();
+    // The line above is paragraph text too, whatever it would start as a first line: `<img>` alone would start HTML.
+    // But a delimiter row or `===` would make a table or a heading of a line of text above it.
+    let is_underline = first.trim_ascii_end().iter().all(|&byte| byte == b'=');
+    let text_above: &[u8] = match looks_like_delimiter_row(first) || is_underline {
+        true => b"",
+        false => b"a\n",
+    };
+    let text = [text_above, first, b"\n", line, b"\n"].concat();
     let mut tree = Tree::default();
     let Some(root) = parse_lines(&text, &mut tree, syntax, 0) else {
         return false;
@@ -859,7 +870,7 @@ impl Builder<'_> {
     fn end_unended(&mut self, line_start: Option<u32>) {
         let Some(Unended {
             node,
-            is_html,
+            kind,
             first_segment,
         }) = self.unended.take()
         else {
@@ -879,7 +890,7 @@ impl Builder<'_> {
             self.set_end(node, end);
         }
         // Without a closing fence, the line break at the end isn't part of the value.
-        if !is_html
+        if kind == UnendedKind::FencedCode
             && self
                 .segments
                 .get(first_segment..)
@@ -1051,7 +1062,7 @@ impl Builder<'_> {
         self.is_extended_to_the_end = self.extends_to_the_end(last_line_end);
         self.unended = Some(Unended {
             node,
-            is_html: false,
+            kind: UnendedKind::FencedCode,
             first_segment,
         });
     }
@@ -1063,7 +1074,10 @@ impl Builder<'_> {
         // At the end of a line, micromark checks if that same line, not the next one, continues without its containers'
         // markers. So code that starts on the line that ends a container ends with that line.
         let line_start = self.tree.line_start(first.beg);
-        if lines.len() > 1 && !self.is_for_oxfmt && self.ended.iter().any(|it| it.1 == line_start) {
+        if lines.len() > 1
+            && self.syntax != Syntax::WithDirectives
+            && self.ended.iter().any(|it| it.1 == line_start)
+        {
             self.indented_code(&lines[..1]);
             let blank_lines = lines[1..]
                 .iter()
@@ -1098,7 +1112,7 @@ impl Builder<'_> {
         let value = self.joined_value(first_segment);
         if let Some(node) = self.tree.get_mut(node) {
             node.value = value;
-            node.number = u32::from(self.is_for_oxfmt);
+            node.number = u32::from(self.syntax == Syntax::WithDirectives);
         }
     }
 
@@ -1128,25 +1142,26 @@ impl Builder<'_> {
         }
     }
 
-    fn html(&mut self, lines: &[VerbatimLine], is_unended: bool, is_ended_by_text: bool) {
+    fn html(&mut self, lines: &[VerbatimLine], end: HtmlEnd) {
         let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
             return;
         };
         let (start, _) = self.indentation_start(first.beg, first.indent);
         let node = self.add_leaf(Kind::Html, start, last.end);
         if let Some(node) = self.tree.get_mut(node) {
-            node.number = u32::from(is_ended_by_text && self.is_for_oxfmt);
+            node.number =
+                u32::from(end != HtmlEnd::BlankLine && self.syntax == Syntax::WithDirectives);
         }
         let first_segment = self.segments.len();
         for line in lines {
             let segment = self.segment(line);
             self.segments.push(segment);
         }
-        if is_unended {
+        if end == HtmlEnd::MissingText {
             self.is_extended_to_the_end = self.extends_to_the_end(last.end);
             self.unended = Some(Unended {
                 node,
-                is_html: true,
+                kind: UnendedKind::Html,
                 first_segment,
             });
             return;
@@ -1426,7 +1441,7 @@ impl Builder<'_> {
             .spans
             .iter()
             .any(|&it| self.tree.kind(it) == Some(Kind::TableCell));
-        if !self.is_mdx && is_in_cell && bun_core::strings::contains(code, b"\\|") {
+        if self.syntax != Syntax::Mdx && is_in_cell && bun_core::strings::contains(code, b"\\|") {
             return self.tree.owned(|out| {
                 let mut rest = code;
                 while let Some(at) = bun_core::strings::index_of(rest, b"\\|") {
@@ -1506,7 +1521,15 @@ impl Builder<'_> {
 
     /// The line break at `self.inline_range`, if how it's printed depends on what follows it.
     fn guarded_break(&mut self, kind: LineBreak) -> Option<GuardedBreak> {
-        self.two_lines?;
+        let two_lines = match self.syntax {
+            Syntax::WithDirectives => Syntax::TwoLines,
+            Syntax::Markdown => Syntax::MarkdownTwoLines,
+            Syntax::TwoLines
+            | Syntax::MarkdownTwoLines
+            | Syntax::Plain
+            | Syntax::Mdx
+            | Syntax::CommonMark { .. } => return None,
+        };
         let next = self
             .lines
             .partition_point(|line| line.beg <= self.inline_range.0);
@@ -1523,7 +1546,11 @@ impl Builder<'_> {
             return None;
         }
         // Prettier escapes these or keeps them off the start of a line, and so does this printer.
-        if !self.is_for_oxfmt {
+        if self.syntax != Syntax::WithDirectives {
+            // The lines behind `[ ] ` are printed four columns to the right of the item's content, where they stay text.
+            if self.starts_with_check {
+                return None;
+            }
             let word = &line_text[..line_text
                 .iter()
                 .take_while(|&&byte| !is_space(byte))
@@ -1541,12 +1568,13 @@ impl Builder<'_> {
             kind,
             above: (above.beg, above.end),
             line: (line.beg, line.end),
+            two_lines,
         })
     }
 
     /// `follower` comes next, which settles how the line break before it is printed.
     fn end_guarded_break(&mut self, follower: Follower) {
-        let (Some(it), Some(two_lines)) = (self.guarded_break.take(), self.two_lines) else {
+        let Some(it) = self.guarded_break.take() else {
             return;
         };
         let text = self.text;
@@ -1569,11 +1597,13 @@ impl Builder<'_> {
                     || line.starts_with(b"$$")));
         let is_hard = matches!(it.kind, LineBreak::Hard);
         // Only oxfmt prints some lines verbatim.
-        let stays =
-            is_hard || (self.is_for_oxfmt && (self.is_on_verbatim_line || is_verbatim_line));
+        let stays = is_hard
+            || (self.syntax == Syntax::WithDirectives
+                && (self.is_on_verbatim_line || is_verbatim_line));
         self.is_on_verbatim_line = is_verbatim_line;
         // After a line break that stays, the line above isn't considered.
-        let ends_paragraph = leaves_paragraph((!stays).then(|| slice(it.above)), line, two_lines);
+        let ends_paragraph =
+            leaves_paragraph((!stays).then(|| slice(it.above)), line, it.two_lines);
         if let LineBreak::Soft { matches_source } = it.kind {
             // A line that looks like a setext underline is escaped.
             let marks = line.trim_ascii_end();
@@ -1806,8 +1836,14 @@ impl RendererImpl for Builder<'_> {
             }
             BlockType::Html => self.html(
                 &lines,
-                flags & (BLOCK_HTML_UNTIL_TEXT | BLOCK_CLOSED) == BLOCK_HTML_UNTIL_TEXT,
-                flags & BLOCK_HTML_UNTIL_TEXT != 0,
+                match (
+                    flags & BLOCK_HTML_UNTIL_TEXT != 0,
+                    flags & BLOCK_CLOSED != 0,
+                ) {
+                    (false, _) => HtmlEnd::BlankLine,
+                    (true, true) => HtmlEnd::Text,
+                    (true, false) => HtmlEnd::MissingText,
+                },
             ),
             BlockType::Table => self.table(&lines),
             BlockType::Thead | BlockType::Tbody => {}
@@ -1878,19 +1914,22 @@ impl RendererImpl for Builder<'_> {
         let node = self.enter(kind);
         match kind {
             Kind::Link | Kind::Image => {
-                let url = if detail.autolink_email {
-                    self.tree.owned(|out| {
-                        out.extend_from_slice(b"mailto:");
-                        out.extend_from_slice(detail.href);
-                    })
-                } else if detail.autolink {
-                    let nul = self.nul;
-                    self.tree
-                        .owned(|out| push_without_nul(detail.href, nul, out))
-                } else if detail.href.is_empty() {
-                    Str::EMPTY
-                } else {
-                    self.decoded(detail.href)
+                let url = match detail.autolink {
+                    Some(AutolinkKind::Email | AutolinkKind::PermissiveEmail) => {
+                        self.tree.owned(|out| {
+                            out.extend_from_slice(b"mailto:");
+                            out.extend_from_slice(detail.href);
+                        })
+                    }
+                    Some(AutolinkKind::Uri) => {
+                        let nul = self.nul;
+                        self.tree
+                            .owned(|out| push_without_nul(detail.href, nul, out))
+                    }
+                    _ if detail.href.is_empty() => Str::EMPTY,
+                    Some(AutolinkKind::PermissiveUrl | AutolinkKind::PermissiveWww) | None => {
+                        self.decoded(detail.href)
+                    }
                 };
                 let title = match detail.title.is_empty() {
                     true => Str::NO,
@@ -1946,11 +1985,11 @@ impl RendererImpl for Builder<'_> {
         if matches!(kind, Kind::Image | Kind::ImageReference) {
             let mut alt = std::mem::take(&mut self.alt);
             // remark-parse 8 uses the source text between the brackets, whatever it is. oxfmt prints that.
-            if self.is_mdx || self.is_for_oxfmt {
+            if matches!(self.syntax, Syntax::Mdx | Syntax::WithDirectives) {
                 let mut raw_alt = Vec::new();
                 self.push_content_between(marker_end, closing_start, &mut raw_alt);
                 alt.clear();
-                match self.is_mdx {
+                match self.syntax == Syntax::Mdx {
                     true => unescape(&raw_alt, &mut alt),
                     false => alt = raw_alt,
                 }
@@ -2080,11 +2119,10 @@ impl RendererImpl for Builder<'_> {
             tag::CHECK => {
                 let item = self.parent();
                 if let Some(item) = self.tree.get_mut(item) {
-                    item.checked = if matches!(content.get(1), Some(b'x' | b'X')) {
-                        2
-                    } else {
-                        1
-                    };
+                    item.checkbox = Some(match content.get(1) {
+                        Some(b'x' | b'X') => Checkbox::Checked,
+                        _ => Checkbox::Unchecked,
+                    });
                 }
                 self.starts_with_check = true;
                 return Ok(());
@@ -2159,7 +2197,7 @@ pub(crate) fn parse_lines(
     let is_mdx = syntax == Syntax::Mdx;
     let mut options = Options::default();
     (options.tables, options.math_blocks) = (!is_plain, !is_plain);
-    (options.footnotes, options.no_single_tilde) = (true, true);
+    (options.footnotes, options.strikethrough) = (true, Strikethrough::TwoTildes);
     let uses_oxfmt_syntax = matches!(syntax, Syntax::WithDirectives | Syntax::TwoLines);
     options.directives = uses_oxfmt_syntax;
     // See `tag::CHECK`.
@@ -2167,8 +2205,11 @@ pub(crate) fn parse_lines(
     (options.micromark, options.mdx) = (true, is_mdx);
     options.micromark_to_the_letter = !uses_oxfmt_syntax;
     if let Syntax::CommonMark { gfm, math } = syntax {
-        (options.tables, options.strikethrough, options.footnotes) = (gfm, gfm, gfm);
-        (options.math_blocks, options.no_single_tilde) = (math, false);
+        (options.tables, options.footnotes, options.math_blocks) = (gfm, gfm, math);
+        options.strikethrough = match gfm {
+            true => Strikethrough::OneOrTwoTildes,
+            false => Strikethrough::Off,
+        };
         (options.micromark, options.micromark_to_the_letter) = (false, false);
     }
     let leaf_memo = Cell::new(LeafMemo::default());
@@ -2204,8 +2245,7 @@ pub(crate) fn parse_lines(
     let mut builder = Builder {
         text,
         base: first_line as u32,
-        is_mdx,
-        is_for_oxfmt: syntax == Syntax::WithDirectives,
+        syntax,
         has_nul: bun_core::strings::contains_char(text, 0),
         nul: match syntax {
             Syntax::WithDirectives => b"\0",
@@ -2236,11 +2276,6 @@ pub(crate) fn parse_lines(
         alt_end: 0,
         can_start_with_check: &can_start_with_check,
         starts_with_check: false,
-        two_lines: match syntax {
-            Syntax::WithDirectives => Some(Syntax::TwoLines),
-            Syntax::Markdown => Some(Syntax::MarkdownTwoLines),
-            _ => None,
-        },
         guarded_break: None,
         is_on_verbatim_line: false,
     };

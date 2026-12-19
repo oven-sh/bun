@@ -4,7 +4,9 @@ use crate::builtins::{Mutability, Resolved, ResolvedBuiltins};
 use crate::known_helpers::{Helper, KnownFunction, KnownHelpers, Shape};
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
-use crate::modules::{BindInput, DescribedPart, InnerModule, WrappedModules, WrittenDescriptor};
+use crate::modules::{
+    BindInput, DescribedPart, InnerModule, KnownMarker, WrappedModules, WrittenDescriptor,
+};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
     Binding, BindingInitializer, Bound, CommonJsVariable, FnOwner, Parent, SymbolId,
@@ -12,7 +14,8 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    self, Chain, ExprId, ExprKind, FnKind, PropId, PropKey, PropKind, Span, StmtId, StmtKind,
+    self, Chain, ExprId, ExprKind, FnKind, MemberKey, PropId, PropKey, PropKind, Span, StmtId,
+    StmtKind,
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files};
@@ -34,7 +37,7 @@ struct CallReader<'a, 's> {
     inner: Option<&'a InnerModule>,
     statement: StmtId,
     names: &'a mut Vec<StoredName>,
-    marker: &'a mut Option<bool>,
+    marker: &'a mut Option<KnownMarker>,
 }
 
 impl SummaryWalk<'_, '_, '_> {
@@ -86,7 +89,12 @@ impl<'a> CallReader<'a, '_> {
                 _ => None,
             };
         }
-        let known = self.find_helper(callee)?;
+        let Some(known) = self.find_helper(callee) else {
+            return match self.may_be_star_of_library(callee) {
+                true => self.read_export_star(&arguments),
+                false => None,
+            };
+        };
         match known.shape.helper() {
             Helper::Export => self.read_export(known.shape, &arguments),
             Helper::ExportStar => self.read_export_star(&arguments),
@@ -190,6 +198,21 @@ impl<'a> CallReader<'a, '_> {
     fn find_helper(&self, callee: ExprId) -> Option<&'a KnownFunction> {
         let own = self.helpers.certain_callee(self.files, self.file, callee);
         own.or_else(|| self.wrapped.helper_of_member(self.files, self.file, callee))
+    }
+
+    /// `tslib_1.__exportStar(require("./a"), exports)`: the scan of the file finds out whether it is.
+    fn may_be_star_of_library(&self, callee: ExprId) -> bool {
+        let hir = self.hir;
+        let Some((object, MemberKey::Name(_))) = hir.member_key(hir.skip_type_assertions(callee))
+        else {
+            return false;
+        };
+        let object = hir.skip_type_assertions(object);
+        matches!(hir[object].kind, ExprKind::Ident(_))
+            && matches!(self.bound.binding(object), Binding::Symbol(holder)
+                if self.bound.is_stable_binding(holder)
+                    && matches!(self.bound.binding_initializer(hir, holder), BindingInitializer::Expression(loaded)
+                        if self.find_site_of_require(loaded).is_some()))
     }
 
     fn is_exports_object(&self, expression: ExprId) -> bool {
@@ -319,7 +342,15 @@ impl<'a> CallReader<'a, '_> {
     }
 
     fn add_all_of(&mut self, source: ExprId) -> Option<()> {
-        let site = self.find_site_of_require(source)?;
+        let loads_inner_module = self.inner.is_some()
+            && self
+                .wrapped
+                .body_of_call(self.files, self.file, source)
+                .is_some();
+        let site = match loads_inner_module {
+            true => None,
+            false => Some(self.find_site_of_require(source)?),
+        };
         self.names.push(StoredName::AllOf {
             statement: self.statement,
             site,
@@ -352,7 +383,7 @@ impl<'a> CallReader<'a, '_> {
             DescribedPart::Data {
                 value: Some(value), ..
             } if name == known::__esModule => {
-                *self.marker = self.is_true_constant(value).then_some(true);
+                *self.marker = self.is_true_constant(value).then_some(KnownMarker::Present);
                 Some(())
             }
             DescribedPart::Data {
@@ -399,14 +430,14 @@ impl<'a> CallReader<'a, '_> {
             let (before, added) = self.names.split_at(first);
             let may_exist = |added: &StoredName| {
                 let mut before = before.iter();
-                before.any(|stored| stored.name().is_none() || stored.name() == added.name())
+                before.any(|stored| stored.name().is_none_or(|name| Some(name) == added.name()))
             };
             if added.iter().any(may_exist) {
                 return None;
             }
         }
         if shape == Shape::ExportMarksModuleAndDefinesGetters {
-            *self.marker = Some(true);
+            *self.marker = Some(KnownMarker::Present);
         }
         Some(())
     }
@@ -461,7 +492,7 @@ impl<'a> CallReader<'a, '_> {
         if !self.is_exports_object(object) {
             return None;
         }
-        *self.marker = Some(true);
+        *self.marker = Some(KnownMarker::Present);
         Some(())
     }
 
@@ -565,7 +596,7 @@ impl<'a> CallReader<'a, '_> {
         if copies.any(|stored| stored.name() == Some(known::__esModule)) {
             return None;
         }
-        *self.marker = Some(true);
+        *self.marker = Some(KnownMarker::Present);
         Some(())
     }
 }

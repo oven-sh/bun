@@ -183,17 +183,3 @@ unsafe extern "C" fn Bun__Http1Request__field(
     let name = unsafe { bun_core::ffi::slice(name, len) };
     out.write(request.field(name).unwrap_or_default().into());
 }
-
-#[unsafe(no_mangle)]
-extern "C" fn Bun__Http1Request__fieldAt(
-    request: &Request<'_>,
-    index: usize,
-    name: Out<'_>,
-    value: Out<'_>,
-) -> bool {
-    request.field_at(index).is_some_and(|field| {
-        name.write(field.name.into());
-        value.write(field.value.into());
-        true
-    })
-}

@@ -18,9 +18,10 @@ use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
-use bun_core::{self, Utf8Bytes, ZStr, strings};
+use bun_core::{self, LosslessFrom, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{
     self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
     JsThread, Strong,
@@ -28,10 +29,11 @@ use bun_jsc::{
 use bun_jsc::{StringJsc as _, SysErrorJsc};
 use bun_paths::fs::FileSystem;
 use bun_paths::{Path, portable};
+use bun_ptr::RefPtr;
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
-use bun_zip::{CodePage, Compression, DosTime, Problem, Source as _};
+use bun_zip::{CodePage, Compression, DosTime, EntryKind, Problem, Source as _};
 use bun_zlib::deflate::Container;
 use bun_zlib::one_shot::{self, Level};
 
@@ -113,32 +115,51 @@ pub(crate) struct Archive {
 }
 
 /// The range of its store that `blob` covers, without its name and type. Free to cross threads.
-fn contents_of(blob: &Blob, global: &JSGlobalObject) -> Option<Blob> {
-    let contents = Blob::init_with_store(blob.store()?.clone(), global);
+fn contents_of(blob: &Blob) -> Option<Blob> {
+    let contents = Blob::init_with_store(blob.store()?.clone());
     contents.offset.set(blob.offset.get());
     contents.size.set(blob.size.get());
+    contents.is_file_slice.set(blob.is_file_slice.get());
+    contents.ends_like_stream.set(blob.ends_like_stream.get());
     Some(contents)
 }
 
-struct BlobBytes(Blob);
+struct StoreRange {
+    store: RefPtr<Store>,
+    offset: u64,
+    size: u64,
+}
 
-impl AsRef<[u8]> for BlobBytes {
+impl AsRef<[u8]> for StoreRange {
     fn as_ref(&self) -> &[u8] {
-        self.0.shared_view()
+        self.store.view(self.offset, self.size)
     }
+}
+
+fn store_range(blob: &Blob) -> Option<StoreRange> {
+    Some(StoreRange {
+        store: blob.store()?.clone(),
+        offset: blob.offset.get(),
+        size: blob.size.get(),
+    })
 }
 
 fn file_range(blob: &Blob) -> Option<FileRange> {
     let store::Data::File(file) = &blob.store()?.data else {
         return None;
     };
+    use crate::webcore::blob::{MAX_SIZE, is_slice_of_its_own, part_of_file};
+    let (offset, max_len) = match is_slice_of_its_own(blob) {
+        true => part_of_file(blob),
+        false => (0, MAX_SIZE),
+    };
     Some(FileRange {
         location: match &file.pathlike {
             PathOrFileDescriptor::Path(path) => Location::Path(FilePath::new(path.slice())),
             PathOrFileDescriptor::Fd(fd) => Location::Fd(*fd),
         },
-        offset: blob.offset.get(),
-        max_len: blob.size.get(),
+        offset,
+        max_len,
     })
 }
 
@@ -670,9 +691,9 @@ impl Contents {
 
         // For Blob, ref the existing store (zero-copy)
         if let Some(blob) = data.as_class_ref::<Blob>()
-            && let Some(data) = contents_of(&blob, global)
+            && let Some(data) = contents_of(&blob)
                 // An empty Blob has no store. Unless a format is expected of it, it counts as an object without entries.
-                .or_else(|| expects_format.then(|| blob_of(Vec::new(), global)))
+                .or_else(|| expects_format.then(|| blob_of(Vec::new())))
         {
             let gzip = options.gzip_around(global, known, None)?;
             return Ok(Self::packed(data, known, gzip, options.reading.clone()));
@@ -681,7 +702,7 @@ impl Contents {
         // For ArrayBuffer/TypedArray, copy the data
         if let Some(array_buffer) = data.as_array_buffer(global) {
             let gzip = options.gzip_around(global, known, None)?;
-            let data = blob_of(try_to_vec(array_buffer.slice())?, global);
+            let data = blob_of(try_to_vec(array_buffer.slice())?);
             return Ok(Self::packed(data, known, gzip, options.reading.clone()));
         }
 
@@ -813,18 +834,18 @@ impl Contents {
                 // What it has against the name should come up before anything is overwritten.
                 (Tarball::new().add(&name, b"-", None, now)).map_err(refused)?;
             }
-            let shared = blob.as_ref().and_then(|blob| contents_of(blob, global));
+            let shared = blob.as_ref().and_then(|blob| store_range(blob));
             files.push(NewFile {
                 name: name.into(),
                 origin: match (on_disk, shared, data) {
                     (Some(range), ..) => Origin::File(range),
-                    (None, Some(shared), _) => Origin::Memory(Arc::new(BlobBytes(shared))),
+                    (None, Some(shared), _) => Origin::Memory(Arc::new(shared)),
                     (None, None, Utf8Bytes::Owned(text)) => Origin::Memory(Arc::new(text)),
                     (None, None, data) => Origin::Memory(Arc::new(try_to_vec(&data)?)),
                 },
                 permissions: permissions.or_else(|| (is_zip && is_directory).then_some(0o755)),
                 modified: match &blob {
-                    Some(blob) if is_zip && blob.is_jsdom_file.get() => {
+                    Some(blob) if is_zip && blob.interface.get() == BlobInterface::File => {
                         blob.last_modified.get() as i64
                     }
                     _ => now,
@@ -854,7 +875,7 @@ impl Contents {
 
         Ok(match (tarball, recipe) {
             (Some(tarball), Recipe::Tar { gzip }) => Self::packed(
-                blob_of(tarball.writer.finish(true).map_err(fail)?, global),
+                blob_of(tarball.writer.finish(true).map_err(fail)?),
                 Known::Certain(Format::Tar),
                 gzip,
                 Reading::default(),
@@ -916,8 +937,8 @@ impl Contents {
 }
 
 /// `Blob::init` makes no store for no bytes.
-fn blob_of(data: Vec<u8>, global: &JSGlobalObject) -> Blob {
-    Blob::init_with_store(Store::init(data), global)
+fn blob_of(data: Vec<u8>) -> Blob {
+    Blob::init_with_store(Store::init(data))
 }
 
 struct Span {
@@ -1274,7 +1295,6 @@ impl Archive {
 // Generic Async Task Infrastructure
 // ============================================================================
 
-#[expect(clippy::large_enum_variant, reason = "there is one for each task")]
 enum Operation {
     Extract {
         path: Box<[u8]>,
@@ -1332,7 +1352,11 @@ impl Opened {
     fn new(data: &Located, known: Known) -> Fallible<Option<Self>> {
         let input = match &data.on_disk {
             Some(range) if !range.is_stream().map_err(Failure::Read)? => range.open()?.0,
-            None if !data.is_s3() => Input::Memory(Arc::new(BlobBytes(data.dupe()))),
+            None if !data.is_s3()
+                && let Some(range) = store_range(data) =>
+            {
+                Input::Memory(Arc::new(range))
+            }
             _ => return Ok(None),
         };
         Ok(Some(Self { input, known }))
@@ -1455,7 +1479,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
         let path = bun_archive::display_path(entry)?;
         if let Some(globs) = globs {
             // All that `extract()` selects, and what is asked for by its key.
-            let destination = extract::destination_of(&path, false)?;
+            let destination = extract::destination_of(&path, EntryKind::File)?;
             let verdict = match destination.map(|it| judge(globs, &it)) {
                 None | Some(extract::Verdict::NotSelected) => judge(globs, &path),
                 Some(verdict) => verdict,
@@ -1465,7 +1489,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
             }
         }
         let path = Box::from(path);
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
 
         let mut data = Vec::new();
@@ -1702,7 +1726,6 @@ struct Task {
     outcome: Fallible<Outcome>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 struct TaskJs {
     promise: JSPromiseStrong,
     /// Of a write to S3.
@@ -1753,15 +1776,21 @@ impl Task {
             }
         };
         let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
-            Format::Zip => match extract::destination_of(name, pack::is_directory(name)) {
-                Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
-                _ => true,
-            },
+            Format::Zip => {
+                let kind = match pack::is_directory(name) {
+                    true => EntryKind::Directory,
+                    false => EntryKind::File,
+                };
+                match extract::destination_of(name, kind) {
+                    Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
+                    _ => true,
+                }
+            }
             Format::Tar => {
                 // Any other name can read back in another form.
                 let is_plain = name.is_ascii()
                     && !strings::contains_char(name, 0)
-                    && extract::destination_of(name, false)
+                    && extract::destination_of(name, EntryKind::File)
                         .is_ok_and(|it| it.as_deref() == Some(name));
                 !is_plain || match_glob_patterns(globs, name)
             }
@@ -1992,7 +2021,7 @@ impl Task {
             Outcome::Bytes(bytes) if matches!(self.operation, Operation::Bytes) => {
                 return JSValue::create_buffer(global, bytes);
             }
-            Outcome::Bytes(bytes) => blob_of(bytes, global),
+            Outcome::Bytes(bytes) => blob_of(bytes),
             Outcome::Ready => self.ready_blob().to_blob(),
         };
         let Operation::WriteToBlob {
@@ -2085,7 +2114,7 @@ impl ReadBytesHandler for WaitingForBytes {
         match result {
             ReadBytesResult::Ok(bytes) => {
                 if let Contents::Packed { data, .. } = &mut self.task.contents {
-                    *data = Located::new(blob_of(bytes, global));
+                    *data = Located::new(blob_of(bytes));
                 }
                 let cx = global.js_thread(global.bun_vm().context_of(self.context));
                 bun_jsc::Job::<Task>::schedule(&cx, self.task, self.js);
@@ -2104,8 +2133,8 @@ fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSVal
     let map = JSMap::create(global);
     let map_ref = JSMap::from_js(&map).expect("a Map was just made");
     for entry in files {
-        let blob = Blob::create_with_bytes_and_allocator(entry.data, global, false);
-        blob.is_jsdom_file.set(true);
+        let blob = Blob::create_with_bytes_and_allocator(entry.data, false);
+        blob.interface.set(BlobInterface::File);
         blob.name.set(bun_core::String::clone_utf8(&entry.path));
         blob.last_modified.set(match entry.modified {
             Modified::Ms(ms) => ms,
@@ -2158,11 +2187,17 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
 
 /// One pattern of the `glob` option.
 pub(crate) struct GlobPattern {
-    /// It started with `!`, which isn't part of `glob`.
-    is_negative: bool,
     glob: glob::Prepared<Box<[u8]>>,
-    /// For what is [`extract::folded`]. Only of a negative one, where file systems usually ignore case.
-    folded: Option<glob::Prepared<Box<[u8]>>>,
+    effect: Effect,
+}
+
+enum Effect {
+    Includes,
+    /// It started with `!`, which isn't part of `glob`.
+    Excludes {
+        /// For what is [`extract::folded`]. Only where file systems usually ignore case.
+        folded: Option<glob::Prepared<Box<[u8]>>>,
+    },
 }
 
 const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
@@ -2170,29 +2205,38 @@ const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 impl GlobPattern {
     fn new(pattern: &[u8]) -> GlobPattern {
         let positive = pattern.strip_prefix(b"!");
-        let (is_negative, mut pattern) = (positive.is_some(), positive.unwrap_or(pattern));
+        let mut pattern = positive.unwrap_or(pattern);
         while let Some(rest @ [_, ..]) = pattern.strip_prefix(b"./") {
             pattern = rest;
         }
         GlobPattern {
-            is_negative,
             glob: glob::Prepared::new(pattern.into()),
-            // `[A-Z]` is there to tell case apart.
-            folded: Some(pattern)
-                .filter(|it| USUALLY_IGNORES_CASE && is_negative && !it.is_empty())
-                .filter(|it| !strings::contains_char(it, b'['))
-                .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+            effect: match positive {
+                None => Effect::Includes,
+                Some(_) => Effect::Excludes {
+                    // `[A-Z]` is there to tell case apart.
+                    folded: Some(pattern)
+                        .filter(|it| USUALLY_IGNORES_CASE && !it.is_empty())
+                        .filter(|it| !strings::contains_char(it, b'['))
+                        .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+                },
+            },
         }
     }
 
     fn excludes(&self, pathname: &[u8]) -> bool {
-        self.is_negative && !self.glob.pattern().is_empty() && self.glob.r#match(pathname).matches()
+        matches!(self.effect, Effect::Excludes { .. })
+            && !self.glob.pattern().is_empty()
+            && self.glob.r#match(pathname).matches()
     }
 }
 
 fn judge(patterns: &[GlobPattern], pathname: &[u8]) -> extract::Verdict {
     let mut folded = None;
-    let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
+    let mut folded_patterns = patterns.iter().filter_map(|it| match &it.effect {
+        Effect::Includes => None,
+        Effect::Excludes { folded } => folded.as_ref(),
+    });
     if USUALLY_IGNORES_CASE
         && folded_patterns.any(|pattern| {
             let folded = folded.get_or_insert_with(|| extract::folded(pathname));
@@ -2218,7 +2262,7 @@ pub(crate) fn match_glob_patterns(patterns: &[GlobPattern], pathname: &[u8]) -> 
     let mut matches_positive = false;
 
     for pattern in patterns {
-        if pattern.is_negative {
+        if let Effect::Excludes { .. } = pattern.effect {
             // Negative pattern - if it matches, exclude the file
             if pattern.excludes(pathname) {
                 return false;

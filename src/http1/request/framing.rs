@@ -19,7 +19,6 @@ pub(super) enum Framing {
 
 #[derive(Default)]
 struct TransferEncoding {
-    is_present: bool,
     has_value: bool,
     follows_content_length: bool,
     /// The last coding is `chunked`.
@@ -31,18 +30,18 @@ struct TransferEncoding {
 }
 
 impl TransferEncoding {
-    fn of(request: &Request<'_>) -> Self {
-        let mut this = Self::default();
+    fn of(request: &Request<'_>) -> Option<Self> {
         if !request.may_have(b"transfer-encoding") {
-            return this;
+            return None;
         }
+        let mut found = None;
         let (mut has_coding, mut has_content_length) = (false, false);
         for field in request.fields() {
             has_content_length |= eql_ignoring_case(field.name, b"content-length");
             if !eql_ignoring_case(field.name, b"transfer-encoding") {
                 continue;
             }
-            this.is_present = true;
+            let this = found.get_or_insert_with(Self::default);
             this.follows_content_length |= has_content_length;
             this.has_more_after_chunked |= this.is_chunked;
             let mut list = (!field.value.is_empty()).then_some(field.value);
@@ -62,7 +61,7 @@ impl TransferEncoding {
                 this.has_more_after_chunked |= this.is_chunked && list.is_some();
             }
         }
-        this
+        found
     }
 }
 
@@ -84,12 +83,12 @@ impl<'a> Request<'a> {
         has_content_length: bool,
         options: &RequestOptions,
     ) -> Result<Framing, RequestError> {
-        let mut encoding = TransferEncoding::of(self);
+        let Some(mut encoding) = TransferEncoding::of(self) else {
+            return Ok(Framing::ContentLength);
+        };
         let is_lenient = options.has_lenient_transfer_encoding;
         // llhttp takes an empty field for none, but rejects one after `Content-Length` by its name.
-        let is_ignored =
-            IS_NODE && !encoding.has_value && (!encoding.follows_content_length || is_lenient);
-        if !encoding.is_present || is_ignored {
+        if IS_NODE && !encoding.has_value && (!encoding.follows_content_length || is_lenient) {
             return Ok(Framing::ContentLength);
         }
         if is_lenient {

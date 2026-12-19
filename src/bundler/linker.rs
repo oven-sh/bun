@@ -8,10 +8,10 @@ use bun_paths::{self, SEP, fs as PFs};
 // the `Path`/`PathName` value types that `ImportRecord.path` is typed against.
 // B-3 collapses them. Until then, construct
 // `import_record.path` via `PFs::Path` so the field assignment unifies.
+use bun_core::UnwrapOrOom as _;
 use bun_core::strings;
 use bun_resolver as resolver;
 use bun_resolver::fs as Fs;
-use bun_sys::Fd;
 use bun_url::URL;
 
 use crate::options::{self, BundleOptions, ImportPathFormat};
@@ -64,7 +64,7 @@ mod hardcoded_module {
         .map(|a| Alias {
             path: a.path.as_bytes(),
             tag: a.tag,
-            node_builtin: a.node_builtin,
+            node_builtin: a.is_node_builtin(),
         })
     }
 }
@@ -78,52 +78,9 @@ mod hardcoded_module {
 /// singleton (the `OnceLock`-style exception PORTING.md carves out).
 #[inline]
 pub(crate) fn dupe(src: &[u8]) -> &'static [u8] {
-    RELATIVE_PATHS_LIST.append(&src).expect("OOM")
+    RELATIVE_PATHS_LIST.append(&src).unwrap_or_oom()
 }
 impl Linker {
-    // ── getModKey / getHashedFilename ────────────────────────────────────
-    // `ModKey` lives at module scope (`bun_resolver::fs::ModKey`)
-    // alongside `RealFS`. `file_path` is typed `PFs::Path` (not `Fs::Path`)
-    // so `get_hashed_filename` — whose callers all build `PFs::Path` — can
-    // forward directly; only `.text` (a `&[u8]`) is read.
-    pub(crate) fn get_mod_key(
-        file_path: &PFs::Path<'_>,
-        fd: Option<Fd>,
-    ) -> crate::Result<Fs::ModKey> {
-        // Borrow the cached fd; own the freshly-opened one.
-        let _owned: Option<bun_sys::File>;
-        let raw_fd = match fd {
-            Some(f) => {
-                _owned = None;
-                f
-            }
-            None => {
-                let f = bun_sys::open_file(file_path.text, bun_sys::OpenFlags::READ_ONLY)?;
-                let raw = f.handle();
-                _owned = Some(f);
-                raw
-            }
-        };
-        let file = bun_sys::File::borrow(&raw_fd);
-        Fs::FileSystem::set_max_fd(file.handle().native());
-        // spec called `Fs.FileSystem.RealFS.ModKey.generate(&this.fs.fs,
-        // path, file)`; both leading args are unread (fs.rs:1386). The inline
-        // `bun_resolver::fs::RealFS` and the full-port
-        // `fs_full::RealFS` are distinct types, so route through the
-        // RealFS-agnostic `from_file` wrapper added alongside the `ModKey`
-        // re-export.
-        Ok(Fs::ModKey::from_file(file)?)
-    }
-
-    pub(crate) fn get_hashed_filename(
-        file_path: &PFs::Path<'_>,
-        fd: Option<Fd>,
-    ) -> crate::Result<&'static [u8]> {
-        let modkey = Self::get_mod_key(file_path, fd)?;
-        let mut hash_name_buf = [0u8; 1024];
-        Ok(dupe(modkey.hash_name(file_path.text, &mut hash_name_buf)?))
-    }
-
     /// This modifies the Ast in-place! It rewrites the import records of builtins
     /// and of the runtime.
     ///
@@ -167,8 +124,8 @@ impl Linker {
                                     dupe(relative_name),
                                 ),
                                 ImportPathFormat::Relative => {
-                                    let text = if relative_name.len() > 1
-                                        && !(relative_name[0] == SEP || relative_name[0] == b'.')
+                                    let text = if let [first, _, ..] = *relative_name
+                                        && !(first == SEP || first == b'.')
                                     {
                                         dupe(&strings::concat(&[b"./", relative_name]))
                                     } else {
@@ -215,7 +172,7 @@ impl Linker {
                                 target,
                                 import_record,
                                 source,
-                            )? {
+                            ) {
                                 return Err(crate::Error::ResolveMessage);
                             }
                             continue;
@@ -235,12 +192,13 @@ impl Linker {
         Ok(())
     }
 
+    #[must_use]
     fn when_module_not_found<const IS_BUN: bool>(
         log: &Log,
         target: BundleTarget,
         import_record: &mut ImportRecord,
         source: &bun_ast::Source,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         if import_record
             .flags
             .contains(ImportRecordFlags::HANDLES_IMPORT_ERRORS)
@@ -249,7 +207,7 @@ impl Linker {
             import_record
                 .flags
                 .insert(ImportRecordFlags::WAS_UNRESOLVED);
-            return Ok(false);
+            return false;
         }
 
         if IS_BUN {
@@ -258,7 +216,7 @@ impl Linker {
                 || import_record.kind == ImportKind::RequireResolve
                 || import_record.kind == ImportKind::Dynamic
             {
-                return Ok(false);
+                return false;
             }
         }
 
@@ -303,7 +261,7 @@ impl Linker {
                 bun_ast::Error::ModuleNotFound,
             );
         }
-        Ok(true)
+        true
     }
 
     pub(crate) fn resolve_result_hash_key(resolve_result: &resolver::Result) -> u64 {
@@ -312,18 +270,19 @@ impl Linker {
         let mut hash_key = path.text;
 
         // Shorter hash key is faster to hash
-        if strings::starts_with(path.text, top_level_dir) {
-            hash_key = &path.text[top_level_dir.len()..];
+        if let Some(rest) = path.text.strip_prefix(top_level_dir) {
+            hash_key = rest;
         }
 
         bun_wyhash::hash(hash_key)
     }
 
+    #[must_use]
     pub(crate) fn enqueue_resolve_result(
         resolve_results: &mut ResolveResults,
         resolve_queue: &mut ResolveQueue,
         resolve_result: resolver::Result<'static>,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         let hash_key = Self::resolve_result_hash_key(&resolve_result);
 
         // `found_existing` is whether the key was already present.
@@ -333,6 +292,6 @@ impl Linker {
             resolve_queue.push_back(resolve_result);
         }
 
-        Ok(!found_existing)
+        !found_existing
     }
 }

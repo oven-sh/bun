@@ -2,9 +2,10 @@ use core::cell::Cell;
 
 use bun_alloc::AllocError;
 use bun_collections::VecExt;
+use bun_core::LosslessFrom;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::strong::Optional as StrongOptional;
-use bun_jsc::{self as jsc, JSValue, JsCell, JsCellRefExt as _};
+use bun_jsc::{self as jsc, JSValue, JsCell};
 use bun_ptr::OptionCellExt as _;
 use bun_sys::Error as SysError;
 
@@ -27,14 +28,14 @@ pub struct ByteStream {
     /// The producer's error, stored by [`Self::append`] until a reader takes it.
     pending_error: Cell<Option<streams::StreamError>>,
     pub(crate) done: Cell<bool>,
-    pub(crate) pending_value: JsCell<StrongOptional>, // jsc.Strong.Optional
+    pub(crate) pending_value: StrongOptional,
     pub(crate) high_water_mark: blob::SizeType,
     /// Native sink this stream is piped into; `on_data` dispatches and honors `Writable`.
     pub(crate) sink: Cell<SinkHandle>,
     /// Set on `Writable::Backpressure` (buffer instead of write); cleared by [`Self::resume`].
     pub(crate) sink_paused: Cell<bool>,
     pub(crate) size_hint: Cell<blob::SizeType>,
-    pub(crate) buffer_action: JsCell<Option<BufferAction>>,
+    pub(crate) buffer_action: Cell<Option<BufferAction>>,
     /// The last reader released its lock. The controller's own pull may still be pending.
     reader_released: Cell<bool>,
     /// Up to this many bytes that do not fit the view of the next pull come back in an array of their own.
@@ -51,12 +52,12 @@ impl Default for ByteStream {
             pending: streams::Pending::default(),
             pending_error: Cell::new(None),
             done: Cell::new(false),
-            pending_value: JsCell::new(StrongOptional::empty()),
+            pending_value: StrongOptional::empty(),
             high_water_mark: 0,
             sink: Cell::new(SinkHandle::None),
             sink_paused: Cell::new(false),
             size_hint: Cell::new(0),
-            buffer_action: JsCell::new(None),
+            buffer_action: Cell::new(None),
             reader_released: Cell::new(false),
             next_pull_limit: Cell::new(0),
             pending_limit: Cell::new(0),
@@ -72,6 +73,9 @@ pub(crate) struct Buffered {
 }
 
 impl Buffered {
+    /// An empty buffer keeps an allocation of this size or less for the next chunk.
+    const RETAINED_CAPACITY: usize = 64 * 1024;
+
     /// Bytes delivered that no consumer has taken yet.
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -112,14 +116,18 @@ impl Buffered {
         bytes
     }
 
+    #[cfg(socket_fault_injection)]
+    fn inject_fault(chunk: &[u8]) -> Result<(), AllocError> {
+        use bun_uws_sys::fault_inject::{BYTE_STREAM_BUFFER, fails};
+        match !chunk.is_empty() && fails(BYTE_STREAM_BUFFER) {
+            true => Err(AllocError),
+            false => Ok(()),
+        }
+    }
+
     fn try_extend(&self, chunk: &[u8]) -> Result<(), AllocError> {
         #[cfg(socket_fault_injection)]
-        {
-            use bun_uws_sys::fault_inject::{BYTE_STREAM_BUFFER, fails};
-            if !chunk.is_empty() && fails(BYTE_STREAM_BUFFER) {
-                return Err(AllocError);
-            }
-        }
+        Self::inject_fault(chunk)?;
         self.bytes.with_mut(|b| {
             b.try_reserve(chunk.len()).map_err(|_| AllocError)?;
             b.extend_from_slice(chunk);
@@ -146,7 +154,11 @@ impl Buffered {
             dest[..to_write].copy_from_slice(&b[consumed..][..to_write]);
             if consumed + to_write == b.len() {
                 self.consumed.set(0);
-                b.clear();
+                if b.capacity() > Self::RETAINED_CAPACITY {
+                    *b = Vec::new();
+                } else {
+                    b.clear();
+                }
             } else {
                 self.consumed.set(consumed + to_write);
             }
@@ -200,6 +212,13 @@ impl ProducerHold {
         self.source.set(Some(NativeRef::new(source)));
     }
 
+    /// Sets the producer of the held source. `take` clears it.
+    pub(crate) fn set_producer(&self, producer: streams::SourceHandle) {
+        if let Some(source) = self.source.get() {
+            source.producer.set(producer);
+        }
+    }
+
     fn sync_wrapper_root(&self) {
         if let Some(source) = self.source.get() {
             Self::sync_root(source);
@@ -208,7 +227,7 @@ impl ProducerHold {
 
     fn sync_root(source: &Source) {
         let bytes = &source.context;
-        if bytes.sink.get().is_some() || bytes.buffer_action.get().is_some() {
+        if bytes.sink.get().is_some() || bytes.buffer_action.is_some() {
             source.root_wrapper();
         } else {
             source.unroot_wrapper();
@@ -224,7 +243,7 @@ impl ProducerHold {
         self.source.get().as_ref().is_some_and(|source| {
             (source.reader_context.get().is_some() && !source.context.reader_released.get())
                 || source.context.sink.get().is_some()
-                || source.context.buffer_action.get().is_some()
+                || source.context.buffer_action.is_some()
         })
     }
 
@@ -252,7 +271,7 @@ impl ProducerHold {
     pub(crate) fn after_delivery(&self, bytes: &ByteStream) -> AfterDelivery {
         self.sync_wrapper_root();
         if bytes.buffered_len() < bun_http::signals::BODY_HIGH_WATER_MARK
-            || bytes.buffer_action.get().is_some()
+            || bytes.buffer_action.is_some()
         {
             AfterDelivery::Resume
         } else if bytes.sink.get().is_some() {
@@ -303,15 +322,14 @@ impl readable_stream::SourceContext for ByteStream {
         // #define LIBUS_RECV_BUFFER_LENGTH 524288
         // For HTTPS, the size is probably quite a bit lower like 64 KB due to TLS transmission.
         // We add 1 extra page size so that if there's a little bit of excess buffered data, we avoid extra allocations.
-        let page_size: blob::SizeType =
-            blob::SizeType::try_from(bun_sys::page_size()).expect("int cast");
+        let page_size = blob::SizeType::lossless_from(bun_sys::page_size());
         streams::Start::ChunkSize((512 * 1024 + page_size).min(self.high_water_mark.max(page_size)))
     }
 
     fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], view: JSValue) -> streams::Result<'a> {
         bun_jsc::mark_binding!();
         debug_assert!(!buffer.is_empty());
-        debug_assert!(self.buffer_action.get().is_none());
+        debug_assert!(self.buffer_action.is_none());
 
         let limit = self.next_pull_limit.replace(0);
 
@@ -386,7 +404,7 @@ impl readable_stream::SourceContext for ByteStream {
         cx: &bun_jsc::JsThread<'_>,
         action: streams::BufferActionTag,
     ) -> bun_jsc::JsResult<JSValue> {
-        if self.buffer_action.get().is_some() {
+        if self.buffer_action.is_some() {
             return Err(cx.global().throw(format_args!("Cannot buffer value twice")));
         }
 
@@ -403,8 +421,9 @@ impl readable_stream::SourceContext for ByteStream {
             return blob.to_promise(cx, action);
         }
 
-        self.buffer_action.set(Some(BufferAction::new(action, cx)));
-        let promise = self.buffer_action.get().as_ref().unwrap().value();
+        let action = BufferAction::new(action, cx);
+        let promise = action.value();
+        self.buffer_action.set(Some(action));
         // Signal after the action is installed so a backpressure-gated
         // producer observes it; a synchronous producer may fulfil it inline.
         self.signal_drained();
@@ -430,13 +449,7 @@ impl ByteStream {
     }
 
     fn value(&self) -> JSValue {
-        self.pending_value.with_mut(|pv| {
-            let Some(result) = pv.get() else {
-                return JSValue::ZERO;
-            };
-            pv.clear_without_deallocation();
-            result
-        })
+        self.pending_value.swap()
     }
 
     /// Drop the native sink and end the stream locked to it: errored with the producer's `err`, else closed.
@@ -532,8 +545,7 @@ impl ByteStream {
         }
         self.has_received_last_chunk.set(true);
         self.on_cancel();
-        let mut p = self.producer.replace(streams::SourceHandle::None);
-        p.close(None);
+        self.producer.take().close(None);
     }
 
     #[inline]
@@ -620,26 +632,24 @@ impl ByteStream {
             return Ok(());
         }
 
-        if self.buffer_action.get().is_some() {
-            if let streams::Result::Err(err) = &stream {
-                // Explicit post-reject cleanup; runs after `action.reject`
-                // (`?` would skip it).
-                bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
+        // R-2: the action leaves the cell first; `signal_drained` and `reject` can re-enter and consume the slot.
+        if let streams::Result::Err(err) = &stream
+            && let Some(mut action) = self.buffer_action.replace(None)
+        {
+            bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
 
-                let global = &*self.global_this();
-                // R-2: move the action out of the cell *before* `signal_drained`
-                // and `reject`; both can re-enter and consume the slot.
-                let mut action = self.buffer_action.replace(None).unwrap();
-                self.signal_drained();
-                action.reject(global, err);
+            let global = &*self.global_this();
+            self.signal_drained();
+            action.reject(global, err);
 
-                self.buffered.clear();
-                self.pending_error.set(None);
-                self.buffer_action.set(None);
+            self.buffered.clear();
+            self.pending_error.set(None);
+            self.buffer_action.set(None);
 
-                return Ok(());
-            }
+            return Ok(());
+        }
 
+        if self.buffer_action.is_some() {
             // R-2: the drain signal can re-enter and consume `buffer_action`,
             // so the paths below re-take it with `let`-`else`.
             self.signal_drained();
@@ -700,6 +710,10 @@ impl ByteStream {
         }
 
         let chunk = stream.slice();
+        let is_owned = matches!(
+            stream,
+            streams::Result::Owned(_) | streams::Result::OwnedAndDone(_)
+        );
 
         if self.pending.is_pending() {
             debug_assert!(self.buffered.is_empty());
@@ -708,27 +722,31 @@ impl ByteStream {
             let mut pending_view = self
                 .pending_value
                 .get()
-                .get()
                 .and_then(|view| view.as_array_buffer(global))
                 .unwrap_or_default();
             let pending_buf = pending_view.slice_mut();
             let wanted = chunk.len().min(self.pending_limit.replace(0));
             let mut own = Vec::new();
+            let is_moved = is_owned && wanted == chunk.len();
             let outgrows_view = !pending_buf.is_empty()
                 && wanted > pending_buf.len()
-                && own.try_reserve_exact(wanted).is_ok();
+                && (is_moved || own.try_reserve_exact(wanted).is_ok());
             let to_copy_len = if outgrows_view {
                 wanted
             } else {
                 chunk.len().min(pending_buf.len())
             };
             debug_assert!(pending_buf.as_ptr() != chunk.as_ptr());
-            if outgrows_view {
-                own.extend_from_slice(&chunk[..to_copy_len]);
-            } else {
-                pending_buf[..to_copy_len].copy_from_slice(&chunk[..to_copy_len]);
-            }
             let has_remaining = chunk.len() > to_copy_len;
+            if !outgrows_view {
+                pending_buf[..to_copy_len].copy_from_slice(&chunk[..to_copy_len]);
+            } else if !is_moved {
+                own.extend_from_slice(&chunk[..to_copy_len]);
+            } else if let streams::Result::Owned(chunk) | streams::Result::OwnedAndDone(chunk) =
+                &mut stream
+            {
+                own = core::mem::take(chunk);
+            }
             if has_remaining {
                 let stream = core::mem::replace(&mut stream, streams::Result::Done);
                 self.append(stream, to_copy_len)?;
@@ -793,9 +811,11 @@ impl ByteStream {
 
     /// Buffer `stream`, whose first `offset` bytes a pending pull already took.
     fn append(&self, stream: streams::Result<'_>, offset: usize) -> Result<(), AllocError> {
-        if self.buffered.capacity() == 0 {
+        if self.buffered.is_empty() {
             match stream {
                 streams::Result::Owned(owned) | streams::Result::OwnedAndDone(owned) => {
+                    #[cfg(socket_fault_injection)]
+                    Buffered::inject_fault(&owned[offset..])?;
                     self.buffered.adopt(owned, offset);
                 }
                 streams::Result::TemporaryAndDone(temp) | streams::Result::Temporary(temp) => {
@@ -817,7 +837,7 @@ impl ByteStream {
                 // `owned: Vec<u8>` drops here.
             }
             streams::Result::Err(err) => {
-                if self.buffer_action.get().is_some() {
+                if self.buffer_action.is_some() {
                     panic!("Expected buffer action to be null");
                 }
                 // Erroring a stream discards queued chunks; drop the buffered
@@ -836,14 +856,13 @@ impl ByteStream {
     fn set_value(self: &Source, view: JSValue) {
         bun_jsc::mark_binding!();
         let global = &*self.global_this();
-        self.pending_value.with_mut(|pv| pv.set(global, view));
+        self.pending_value.set(global, view);
     }
 
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
     pub(crate) fn error_native_consumer(self: &Source, reason: JSValue) {
-        let waiting = self.sink.get().is_some()
-            || self.buffer_action.get().is_some()
-            || self.pending.is_pending();
+        let waiting =
+            self.sink.get().is_some() || self.buffer_action.is_some() || self.pending.is_pending();
         self.on_data(streams::Result::Err(if waiting {
             let global = &*self.global_this();
             streams::StreamError::JSValue(StrongOptional::create(reason, global))
@@ -858,7 +877,7 @@ impl ByteStream {
         let view = self.value();
         self.buffered.clear();
         self.done.set(true);
-        self.pending_value.set(Default::default());
+        self.pending_value.clear();
         // A native sink wired to this stream must fail, not later see an EOF and commit what it
         // has (an S3 upload would complete with a truncated object).
         let sink = self.sink.get();

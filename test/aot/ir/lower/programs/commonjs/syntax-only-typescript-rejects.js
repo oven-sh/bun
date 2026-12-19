@@ -1,17 +1,17 @@
 // RUN: lower
 // OPTIONS: builtin-modules
 
-// Syntax that TypeScript reports and JavaScript accepts, in a CommonJS module in sloppy mode. Plain Bun declares no `var` for the labeled function, so the output is stored.
+// Syntax that TypeScript reports and JavaScript accepts, in a CommonJS module in sloppy mode.
 module.exports = {};
 var o = { x: "a property read through with" };
 with (o) { console.log(x); }
 var variable = 1;
 console.log(delete variable, variable);
 var let = "let";
-var yield = "yield";
+var package = "package";
 var static = "static";
 var implements = "implements";
-console.log(let, yield, static, implements);
+console.log(let, package, static, implements);
 a: function f() { return "a labeled function"; }
 console.log(f());
 b: var c = 1;

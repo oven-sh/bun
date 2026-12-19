@@ -5,7 +5,9 @@
 //! A [`SyntaxError`] also carries `oxc_regular_expression`'s diagnostic for the pattern, for
 //! oxlint's `no-invalid-regexp`.
 
-use super::ast::{EscapeSet, Flags, INFINITY, ModifierFlags, Reference};
+use super::ast::{
+    EdgeKind, EscapeSet, Flags, INFINITY, LookaroundKind, ModifierFlags, Reference, UnicodeProperty,
+};
 use super::{unicode, wtf8};
 use bun_core::strings;
 use rustc_hash::FxHashMap;
@@ -268,10 +270,16 @@ pub trait Handler {
     fn on_capturing_group_leave(&mut self, start: u32, end: u32, name: Option<&[u8]>) {}
     /// `max` is [`INFINITY`] if there's no upper bound.
     fn on_quantifier(&mut self, start: u32, end: u32, min: u32, max: u32, greedy: bool) {}
-    fn on_lookaround_assertion_enter(&mut self, start: u32, behind: bool, negate: bool) {}
-    fn on_lookaround_assertion_leave(&mut self, start: u32, end: u32, behind: bool, negate: bool) {}
-    /// `^`, or `$` if `at_end`.
-    fn on_edge_assertion(&mut self, start: u32, end: u32, at_end: bool) {}
+    fn on_lookaround_assertion_enter(&mut self, start: u32, kind: LookaroundKind, negate: bool) {}
+    fn on_lookaround_assertion_leave(
+        &mut self,
+        start: u32,
+        end: u32,
+        kind: LookaroundKind,
+        negate: bool,
+    ) {
+    }
+    fn on_edge_assertion(&mut self, start: u32, end: u32, kind: EdgeKind) {}
     fn on_word_boundary_assertion(&mut self, start: u32, end: u32, negate: bool) {}
     fn on_any_character_set(&mut self, start: u32, end: u32) {}
     fn on_escape_character_set(&mut self, start: u32, end: u32, set: EscapeSet, negate: bool) {}
@@ -279,10 +287,7 @@ pub trait Handler {
         &mut self,
         start: u32,
         end: u32,
-        key: &[u8],
-        value: Option<&[u8]>,
-        negate: bool,
-        strings: bool,
+        property: UnicodeProperty<'_>,
     ) {
     }
     fn on_character(&mut self, start: u32, end: u32, value: u32) {}
@@ -400,13 +405,6 @@ impl SetResult {
             after_operation: None,
         }
     }
-}
-
-struct PropertyResult {
-    /// `None` is `General_Category`.
-    key: Option<(usize, usize)>,
-    value: Option<(usize, usize)>,
-    strings: bool,
 }
 
 /// Which of the `u` and `v` flags the pattern is parsed with.
@@ -1317,12 +1315,12 @@ impl<'s, 'h> Validator<'s, 'h> {
 
         if self.eat(b'^') {
             self.handler
-                .on_edge_assertion(start as u32, self.pos(), false);
+                .on_edge_assertion(start as u32, self.pos(), EdgeKind::Start);
             return Ok(true);
         }
         if self.eat(b'$') {
             self.handler
-                .on_edge_assertion(start as u32, self.pos(), true);
+                .on_edge_assertion(start as u32, self.pos(), EdgeKind::End);
             return Ok(true);
         }
         if self.eat2(b'\\', b'B') {
@@ -1337,25 +1335,26 @@ impl<'s, 'h> Validator<'s, 'h> {
         }
 
         if self.eat2(b'(', b'?') {
-            let behind = self.ecma_version() >= 2018 && self.eat(b'<');
+            let kind = if self.ecma_version() >= 2018 && self.eat(b'<') {
+                LookaroundKind::Lookbehind
+            } else {
+                LookaroundKind::Lookahead
+            };
             let mut negate = false;
             if self.eat(b'=') || {
                 negate = self.eat(b'!');
                 negate
             } {
                 self.handler
-                    .on_lookaround_assertion_enter(start as u32, behind, negate);
+                    .on_lookaround_assertion_enter(start as u32, kind, negate);
                 self.consume_disjunction()?;
                 if !self.eat(b')') {
                     return self.raise("Unterminated group");
                 }
-                self.last_assertion_is_quantifiable = !behind && !self.strict();
-                self.handler.on_lookaround_assertion_leave(
-                    start as u32,
-                    self.pos(),
-                    behind,
-                    negate,
-                );
+                self.last_assertion_is_quantifiable =
+                    kind == LookaroundKind::Lookahead && !self.strict();
+                self.handler
+                    .on_lookaround_assertion_leave(start as u32, self.pos(), kind, negate);
                 return Ok(true);
             }
             self.rewind(start);
@@ -1758,13 +1757,12 @@ impl<'s, 'h> Validator<'s, 'h> {
         {
             self.last_int_value = -1;
             if self.eat(b'{')
-                && let Some(result) = self.eat_unicode_property_value_expression()?
+                && let Some(property) = self.eat_unicode_property_value_expression(negate)?
                 && self.eat(b'}')
             {
-                if negate && result.strings {
-                    let (from, to) = result.key.unwrap_or_default();
+                if negate && let UnicodeProperty::OfStrings { key } = property {
                     let mut message = String::from("Property name `");
-                    wtf8::push_lossy(&mut message, self.source.get(from..to).unwrap_or_default());
+                    wtf8::push_lossy(&mut message, key);
                     message.push_str("` is not allowed here");
                     let oxc = Oxc {
                         message: Cow::Owned(message),
@@ -1776,17 +1774,13 @@ impl<'s, 'h> Validator<'s, 'h> {
                     };
                     return self.raise_with("Invalid property name", Some(oxc));
                 }
-                let source = self.source;
-                let slice = |(from, to): (usize, usize)| source.get(from..to).unwrap_or_default();
                 self.handler.on_unicode_property_character_set(
                     start - 1,
                     self.index as u32,
-                    result.key.map_or(b"General_Category", slice),
-                    result.value.map(slice),
-                    negate,
-                    result.strings,
+                    property,
                 );
-                return Ok(Some(SetResult::new(result.strings)));
+                let strings = matches!(property, UnicodeProperty::OfStrings { .. });
+                return Ok(Some(SetResult::new(strings)));
             }
             return self.raise_as(
                 "Invalid property name",
@@ -2445,26 +2439,24 @@ impl<'s, 'h> Validator<'s, 'h> {
         false
     }
 
-    fn eat_unicode_property_value_expression(&mut self) -> Consumed<Option<PropertyResult>> {
+    fn eat_unicode_property_value_expression(
+        &mut self,
+        negate: bool,
+    ) -> Consumed<Option<UnicodeProperty<'s>>> {
         let start = self.index;
         let version = self.ecma_version();
 
         if self.eat_while(is_unicode_property_name_character) && self.is(b'=') {
-            let key = (start, self.index);
+            let key = self.source.get(start..self.index).unwrap_or_default();
             self.advance();
             let value_start = self.index;
             if self.eat_while(is_unicode_property_value_character) {
-                let value = (value_start, self.index);
-                let source = self.source;
-                if unicode::is_valid_unicode_property(
-                    version,
-                    source.get(key.0..key.1).unwrap_or_default(),
-                    source.get(value.0..value.1).unwrap_or_default(),
-                ) {
-                    return Ok(Some(PropertyResult {
-                        key: Some(key),
+                let value = self.source.get(value_start..self.index).unwrap_or_default();
+                if unicode::is_valid_unicode_property(version, key, value) {
+                    return Ok(Some(UnicodeProperty::OfCharacters {
+                        key,
                         value: Some(value),
-                        strings: false,
+                        negate,
                     }));
                 }
                 return self.raise_as(
@@ -2477,30 +2469,25 @@ impl<'s, 'h> Validator<'s, 'h> {
         self.rewind(start);
 
         if self.eat_while(is_unicode_property_value_character) {
-            let range = (start, self.index);
             let name_or_value = self.source.get(start..self.index).unwrap_or_default();
             if unicode::is_valid_unicode_property(version, b"General_Category", name_or_value) {
-                return Ok(Some(PropertyResult {
-                    key: None,
-                    value: Some(range),
-                    strings: false,
+                return Ok(Some(UnicodeProperty::OfCharacters {
+                    key: b"General_Category",
+                    value: Some(name_or_value),
+                    negate,
                 }));
             }
             if unicode::is_valid_lone_unicode_property(version, name_or_value) {
-                return Ok(Some(PropertyResult {
-                    key: Some(range),
+                return Ok(Some(UnicodeProperty::OfCharacters {
+                    key: name_or_value,
                     value: None,
-                    strings: false,
+                    negate,
                 }));
             }
             if self.unicode_sets_mode()
                 && unicode::is_valid_lone_unicode_property_of_string(version, name_or_value)
             {
-                return Ok(Some(PropertyResult {
-                    key: Some(range),
-                    value: None,
-                    strings: true,
-                }));
+                return Ok(Some(UnicodeProperty::OfStrings { key: name_or_value }));
             }
             let oxc = if self.cp == EOF {
                 Oxc::new(oxc_text::PROPERTY_ESCAPE, start - 3, self.index)

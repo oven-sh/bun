@@ -722,6 +722,14 @@ impl SSL {
         unsafe { bun_core::ffi::slice(data, len as usize) }
     }
 
+    /// A copy of [`alpn_selected`](Self::alpn_selected) that needs no exclusive borrow.
+    pub fn alpn_selected_to_vec(&self) -> Vec<u8> {
+        let (mut data, mut len) = (core::ptr::null(), 0);
+        SSL_get0_alpn_selected(self, &mut data, &mut len);
+        // SAFETY: as above. The bytes are copied before another call can change `self`.
+        unsafe { bun_core::ffi::slice(data, len as usize) }.to_vec()
+    }
+
     /// The peer's leaf certificate. A server's cert chain leaves it out.
     pub fn peer_certificate(&self) -> Option<OwnedX509> {
         SSL_get_peer_certificate(self)

@@ -46,10 +46,17 @@ impl Contents {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Sight {
+    EveryFile,
+    ByName,
+    /// In no directory: it comes with its module.
+    WithModule,
+}
+
 struct RuntimeFile {
     kind: RuntimeFileKind,
-    comes_with_module: bool,
-    is_seen_only_by_name: bool,
+    sight: Sight,
     archive_name: Box<[u8]>,
     contents: Option<Contents>,
 }
@@ -115,7 +122,9 @@ impl RuntimeModules {
             if let Some(file) = self.files.get_mut(path) {
                 let text: &'static [u8] = text.clone().leak();
                 file.contents = Some(Contents::Text(text));
-                file.is_seen_only_by_name = false;
+                if file.sight == Sight::ByName {
+                    file.sight = Sight::EveryFile;
+                }
             }
         }
         self
@@ -139,7 +148,7 @@ impl RuntimeModules {
     }
 
     pub(crate) fn is_seen_only_by_name(&self, path: &[u8]) -> bool {
-        (self.files.get(path)).is_some_and(|file| file.is_seen_only_by_name)
+        (self.files.get(path)).is_some_and(|file| file.sight == Sight::ByName)
     }
 
     pub(crate) fn is_directory(&self, path: &[u8]) -> bool {
@@ -432,12 +441,14 @@ fn collect_files(archive: &'static Archive) -> FxHashMap<Vec<u8>, RuntimeFile> {
             RuntimeFileKind::Module(_) | RuntimeFileKind::Functions => true,
             RuntimeFileKind::Declarations | RuntimeFileKind::Configuration => false,
         };
+        let waits_for_name =
+            is_code && contents.is_none() && !manifest.declares_for_every_file(archive_name);
         let file = RuntimeFile {
             kind,
-            comes_with_module: false,
-            is_seen_only_by_name: is_code
-                && contents.is_none()
-                && !manifest.declares_for_every_file(archive_name),
+            sight: match waits_for_name {
+                true => Sight::ByName,
+                false => Sight::EveryFile,
+            },
             archive_name: archive_name.into(),
             contents,
         };
@@ -470,8 +481,7 @@ fn collect_files(archive: &'static Archive) -> FxHashMap<Vec<u8>, RuntimeFile> {
     for name in manifest.module_declarations() {
         let file = RuntimeFile {
             kind: RuntimeFileKind::Declarations,
-            comes_with_module: true,
-            is_seen_only_by_name: false,
+            sight: Sight::WithModule,
             archive_name: name.clone(),
             contents: None,
         };
@@ -485,7 +495,9 @@ fn collect_directories(
 ) -> FxHashMap<Vec<u8>, DirectoryEntries> {
     let top_directory = HOST_ROOT.strip_suffix(b"/").unwrap_or(HOST_ROOT);
     let mut directories: FxHashMap<Vec<u8>, DirectoryEntries> = FxHashMap::default();
-    let listed = files.iter().filter(|(_, file)| !file.comes_with_module);
+    let listed = files
+        .iter()
+        .filter(|(_, file)| file.sight != Sight::WithModule);
     for path in listed.map(|(path, _)| path) {
         debug_assert!(path.starts_with(HOST_ROOT));
         let mut child: &[u8] = path;
@@ -592,11 +604,14 @@ mod tests {
     #[test]
     fn a_file_that_waits_for_its_name_declares_nothing_for_other_files() {
         use bun_sema::hir::ModuleName;
-        use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+        use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
         let runtime = runtime_modules();
         let session = Session::new();
         let atoms = Interner::new_in(&session);
-        let waiting = runtime.files.iter().filter(|it| it.1.is_seen_only_by_name);
+        let waiting = runtime
+            .files
+            .iter()
+            .filter(|it| it.1.sight == Sight::ByName);
         let mut count = 0;
         for (path, _) in waiting {
             let options = CompileParseOptions {
@@ -604,7 +619,7 @@ mod tests {
                 script_kind: None,
                 experimental_decorators: false,
                 every_file_is_a_module: true,
-                reads_jsdoc: false,
+                jsdoc: JsDocComments::Ignored,
                 accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
@@ -628,7 +643,7 @@ mod tests {
     #[test]
     fn the_part_that_every_file_sees_asks_and_declares_what_the_whole_file_does() {
         use bun_sema::hir::ModuleName;
-        use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+        use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
         let runtime = runtime_modules();
         let session = Session::new();
         let atoms = Interner::new_in(&session);
@@ -643,7 +658,7 @@ mod tests {
                 script_kind: None,
                 experimental_decorators: false,
                 every_file_is_a_module: true,
-                reads_jsdoc: false,
+                jsdoc: JsDocComments::Ignored,
                 accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
@@ -876,7 +891,10 @@ mod tests {
             }
             file_count += files.len();
         }
-        let listed = runtime.files.values().filter(|it| !it.comes_with_module);
+        let listed = runtime
+            .files
+            .values()
+            .filter(|it| it.sight != Sight::WithModule);
         assert_eq!(file_count, listed.count());
     }
 

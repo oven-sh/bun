@@ -6418,8 +6418,14 @@ extern "C" int getPeakRSS(size_t* peak)
     *peak = static_cast<size_t>(info.ledger_phys_footprint_peak);
     return 0;
 #else
+#if OS(LINUX)
+    // Its ru_maxrss is that of the process too, and the kernel does not visit every thread for it.
+    constexpr int who = RUSAGE_THREAD;
+#else
+    constexpr int who = RUSAGE_SELF;
+#endif
     struct rusage rusage;
-    if (getrusage(RUSAGE_SELF, &rusage) != 0)
+    if (getrusage(who, &rusage) != 0)
         return errno;
     // ru_maxrss is kilobytes on Linux and FreeBSD.
     *peak = static_cast<size_t>(rusage.ru_maxrss) * 1024;

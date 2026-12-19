@@ -36,6 +36,19 @@ describe.each(Object.entries(MODES))("%s", (_, flags) => {
     flags,
     "-1 -1 -1 -1 -1\n2900000 2900000 -1 -1 -1\n-1 -1 -1 -1 2900000\n".repeat(3),
   );
+  if (!isASAN)
+    check(
+      "a size that no buffer can have is a RangeError, wherever it comes from",
+      `import { randomBytes } from "node:crypto";
+      for (const make of [() => randomBytes(2 ** 30 + zero), () => Buffer.from({ length: 2 ** 33 + zero }), () => new Float64Array(new Uint8Array(4e8 + zero))])
+        try {
+          console.log(make().length);
+        } catch (error) {
+          console.log(error.name);
+        }`,
+      flags,
+      "RangeError\n".repeat(3),
+    );
   check(
     "searches in a Buffer take an end and an encoding behind it, and find nothing in one that is detached",
     `if (zero) fetch("http://localhost/");

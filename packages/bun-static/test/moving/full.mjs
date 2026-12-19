@@ -1,5 +1,6 @@
 // Each case runs in a process of its own. Without an argument, this lists them.
 import assert from "node:assert";
+import { randomBytes } from "node:crypto";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
@@ -93,6 +94,9 @@ const cases = {
       () => new URL(address),
       () => URL.parse(address),
       () => new Float64Array(16 * MB),
+      () => new Uint16Array(bytes),
+      () => Buffer.from({ length: 128 * MB }),
+      () => randomBytes(128 * MB),
       () => new ArrayBuffer(128 * MB),
       () => Buffer.alloc(128 * MB),
       () => Buffer.from(wide),

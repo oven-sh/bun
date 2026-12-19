@@ -883,6 +883,7 @@ function bufferOfText(text, encoding) {
 }
 function bufferOfItems(items, length) {
   "use inline";
+  if (length > HUGE) length > MAX_BYTES ? refuseLength(0, "") : __inParts && needRoom(length);
   const out = $typed("Buffer", $max(indexOf(length), 0));
   for (let i = 0; i < out.length; i++) out[i] = +items[i];
   return out;
@@ -893,7 +894,7 @@ function bufferOfOther(o, second, third) {
   if (typeof source === "string") return bufferOfText(source, second);
   if (__open && $is(source, "host")) return forward(Buffer.from, Buffer, source, second, third);
   if (source instanceof ArrayBuffer || (__open && isSharedBuffer(source))) return bufferOver(source, second, third);
-  return bufferOfItems(source, source.length);
+  return bufferOfItems(source, +source.length);
 }
 const bufferView = () =>
   function view(start, end) {

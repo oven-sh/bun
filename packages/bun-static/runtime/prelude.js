@@ -1372,7 +1372,10 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
-    const out = $typed(name, $is(items, "indexed") ? items.length : 0);
+    const count = $is(items, "indexed") ? items.length : 0;
+    if (size > 1 && count > limit) refuseLength(0, "");
+    if (__inParts && count > HUGE) needRoom(count * size);
+    const out = $typed(name, count);
     __open && $is(items, "list") ? convertItems(out, items) : $call(VIEW_SET, out, items);
     return out;
   });

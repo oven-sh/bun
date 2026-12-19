@@ -7,10 +7,18 @@
 #include "JavaScriptCore/VMTrapsInlines.h"
 #include "JavaScriptCore/TypeError.h"
 #include "BunClientData.h"
+#include "FormatStackTraceForJS.h"
 
 namespace Bun {
 
 using namespace JSC;
+
+void GlobalScope::finishCreation(VM& vm)
+{
+    Base::finishCreation(vm);
+    // Replaces JavaScriptCore's Error.captureStackTrace. Here, not in a subclass, so that every realm runs the same function, a node:vm context included.
+    errorConstructor()->putDirectNativeFunction(vm, this, vm.propertyNames->captureStackTrace, 2, errorConstructorFuncCaptureStackTrace, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontEnum | 0);
+}
 
 bool GlobalScope::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
 {

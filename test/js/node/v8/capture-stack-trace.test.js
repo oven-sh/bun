@@ -3,7 +3,15 @@ import { noInline } from "bun:jsc";
 import { afterEach, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { totalmem } from "node:os";
-import { createContext, runInContext } from "node:vm";
+import {
+  compileFunction,
+  constants,
+  createContext,
+  runInContext,
+  runInNewContext,
+  runInThisContext,
+  Script,
+} from "node:vm";
 import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
 const storesFixture = join(import.meta.dir, "..", "..", "bun", "jsc", "stores-that-end-in-a-definition-fixture.js");
@@ -1881,6 +1889,10 @@ test.concurrent("a stack that a collection materializes reads the same as one ma
       "AggregateError": () => new AggregateError([new Error("inner")], "boom"),
       "with a cause": () => new RangeError("boom", { cause: new Error("why") }),
       "from a node:vm context": () => vm.runInNewContext("new TypeError('boom')"),
+      "captured in a node:vm context": () =>
+        vm.runInNewContext("(function inner() { const e = new RangeError('boom'); Error.captureStackTrace(e); return e; })()"),
+      "captured in a node:vm context below a function": () =>
+        vm.runInNewContext("(function outer() { function inner() { const e = new RangeError('boom'); Error.captureStackTrace(e, inner); return e; } return inner(); })()"),
       // Frames whose text says more than a function name and a position.
       "created in a constructor": () => new (class Widget { constructor() { this.error = new Error("boom"); } })().error,
       "created by eval code": () => (0, eval)("new Error('boom')"),
@@ -1921,6 +1933,8 @@ test.concurrent("a stack that a collection materializes reads the same as one ma
     };
     // The frames, from the top, whose text the test spells out.
     const framesToShow = {
+      "captured in a node:vm context": 1,
+      "captured in a node:vm context below a function": 1,
       "created in a constructor": 1,
       "created by eval code": 1,
       "created under a builtin": 2,
@@ -1978,6 +1992,8 @@ test.concurrent("a stack that a collection materializes reads the same as one ma
     "AggregateError": row("AggregateError: boom"),
     "with a cause": row("RangeError: boom"),
     "from a node:vm context": row("TypeError: boom"),
+    "captured in a node:vm context": row("RangeError: boom", ["at inner"]),
+    "captured in a node:vm context below a function": row("RangeError: boom", ["at outer"]),
     "created in a constructor": row("Error: boom", ["at new Widget"]),
     "created by eval code": row("Error: boom", ["at <anonymous>"]),
     "created under a builtin": row("Error: boom", ["at <anonymous>", "at map"]),
@@ -2477,6 +2493,267 @@ test("Error.captureStackTrace accepts objects that aren't themselves a Proxy", (
     inherits: "string",
     fn: "string",
   });
+});
+
+// A node:vm context has Bun's Error.captureStackTrace, not JavaScriptCore's. These are rows where Bun gives what
+// Node v26.3.0 gives. The differences from Node that a context has in common with the main realm are below the table.
+const firstTwoLines = `.stack.split("\\n").slice(0, 2).map(line => line.replace(/ \\(.*\\)$/, ""))`;
+const captureInContextRows = {
+  "an Error target": [`const e = new Error("m"); Error.captureStackTrace(e); e.stack.split("\\n")[0]`, "Error: m"],
+  "an object target": [`const o = {}; Error.captureStackTrace(o); o.stack.split("\\n")[0]`, "Error"],
+  // V8 and JavaScriptCore give a call a different column.
+  "the text of a frame": [
+    `function here() { const o = {}; Error.captureStackTrace(o); return o.stack; } here().split("\\n")[1].replace(/\\d+\\)$/, "column)")`,
+    "    at here (evalmachine.<anonymous>:1:column)",
+  ],
+  "Error.prepareStackTrace of the context, an object target": [
+    `Error.prepareStackTrace = (e, s) => "hook " + typeof s[0].getFileName; const o = {}; Error.captureStackTrace(o); o.stack`,
+    "hook function",
+  ],
+  "Error.prepareStackTrace of the context, an Error target": [
+    `Error.prepareStackTrace = (e, s) => "hook " + typeof s[0].getFileName; const e = new Error("m"); Error.captureStackTrace(e); e.stack`,
+    "hook function",
+  ],
+  // depd and callsites read the call sites this way.
+  "Error.prepareStackTrace that returns the call sites": [
+    `Error.prepareStackTrace = (_, s) => s;
+     function here() { const o = {}; Error.captureStackTrace(o); return o.stack; }
+     const s = here(); [Array.isArray(s), s[0].getFunctionName(), s[0].getFileName()]`,
+    [true, "here", "evalmachine.<anonymous>"],
+  ],
+  "Error.prepareStackTrace set after the capture of an Error": [
+    `const e = new Error("m"); Error.captureStackTrace(e); Error.prepareStackTrace = () => "late"; e.stack`,
+    "late",
+  ],
+  // Jest's expect makes its error this way.
+  "a function as the second argument": [
+    `class MyErr extends Error { constructor(m) { super(m); this.name = "MyErr"; Error.captureStackTrace(this, MyErr); } }
+     function make() { return new MyErr("mm"); }
+     make()${firstTwoLines}`,
+    ["MyErr: mm", "    at make"],
+  ],
+  "a function that is not on the stack as the second argument": [
+    `function notOnTheStack() {}
+     function here() { const o = {}; Error.captureStackTrace(o, notOnTheStack); return o.stack; }
+     here()`,
+    "Error",
+  ],
+  "a function of another realm as the second argument": [
+    `function inner() { const o = {}; Error.captureStackTrace(o, callFromMain); return o; }
+     function outer() { return callFromMain(inner); }
+     outer()${firstTwoLines}`,
+    ["Error", "    at outer"],
+  ],
+  "a second argument that is no function": [
+    `function here(caller) { const o = {}; Error.captureStackTrace(o, caller); return o${firstTwoLines}[1]; }
+     [here({}), here([]), here(1), here("here"), here(null)]`,
+    ["    at here", "    at here", "    at here", "    at here", "    at here"],
+  ],
+  "two captures": [
+    `const e = new Error("m"); Error.captureStackTrace(e); Error.captureStackTrace(e); e.stack.split("\\n")[0]`,
+    "Error: m",
+  ],
+  "a capture after a read of the stack": [
+    `function here() { const e = new Error("m"); e.stack; Error.captureStackTrace(e); return e; } here()${firstTwoLines}`,
+    ["Error: m", "    at here"],
+  ],
+  // The frames stay alive here. "a stack that a collection materializes" has the case where they do not.
+  "a full collection before the first read": [
+    `function here() { const e = new RangeError("m"); Error.captureStackTrace(e); return e; }
+     const e = here(); collect(); e${firstTwoLines}`,
+    ["RangeError: m", "    at here"],
+  ],
+  "TypeError.captureStackTrace": [
+    `const o = {}; TypeError.captureStackTrace(o); [TypeError.captureStackTrace === Error.captureStackTrace, o.stack.split("\\n")[0]]`,
+    [true, "Error"],
+  ],
+  "captureStackTrace of a subclass": [
+    `class E extends Error {} const e = new E("m"); E.captureStackTrace(e); e.stack.split("\\n")[0]`,
+    "Error: m",
+  ],
+  "length": ["Error.captureStackTrace.length", 2],
+  "property": [
+    `const d = Object.getOwnPropertyDescriptor(Error, "captureStackTrace"); [d.writable, d.enumerable, d.configurable]`,
+    [true, false, true],
+  ],
+  "own names of Error": [
+    `const names = Object.getOwnPropertyNames(Error); [names.includes("prepareStackTrace"), names.includes("appendStackTrace")]`,
+    [false, false],
+  ],
+  "the realm of the function": [
+    `[Error.captureStackTrace === captureStackTraceOfMain, Error.captureStackTrace instanceof Function]`,
+    [false, true],
+  ],
+  "a primitive target": [`try { Error.captureStackTrace(1); } catch (error) { error.constructor === TypeError }`, true],
+  "a Proxy target": [
+    `try { Error.captureStackTrace(new Proxy({}, {})); } catch (error) { error.constructor === TypeError }`,
+    true,
+  ],
+  "the stack property of an object target": [
+    `const o = {}; Error.captureStackTrace(o); const d = Object.getOwnPropertyDescriptor(o, "stack"); [d.enumerable, d.configurable]`,
+    [false, true],
+  ],
+};
+const globalsForCapture = () => ({
+  captureStackTraceOfMain: Error.captureStackTrace,
+  collect: () => Bun.gc(true),
+  // The finally block keeps the call out of tail position.
+  callFromMain: fn => {
+    try {
+      return fn();
+    } finally {
+    }
+  },
+});
+const scriptOptions = { filename: "evalmachine.<anonymous>" };
+
+test.each([
+  ["vm.runInContext()", code => runInContext(code, createContext(globalsForCapture()))],
+  ["vm.runInNewContext()", code => runInNewContext(code, globalsForCapture())],
+  [
+    "vm.Script#runInContext()",
+    code => new Script(code, scriptOptions).runInContext(createContext(globalsForCapture())),
+  ],
+  ["vm.Script#runInNewContext()", code => new Script(code, scriptOptions).runInNewContext(globalsForCapture())],
+  [
+    "a vm.constants.DONT_CONTEXTIFY context",
+    code => {
+      const context = createContext(constants.DONT_CONTEXTIFY);
+      Object.assign(context, globalsForCapture());
+      return runInContext(code, context);
+    },
+  ],
+])("Error.captureStackTrace in code of %s formats the stack as V8 does", (_, run) => {
+  const actual = {};
+  const expected = {};
+  for (const [name, [code, value]] of Object.entries(captureInContextRows)) {
+    actual[name] = run(code);
+    expected[name] = value;
+  }
+  expect(actual).toEqual(expected);
+});
+
+test("Error.captureStackTrace in a function of vm.compileFunction() with a parsingContext formats the stack as V8 does", () => {
+  const fn = compileFunction(
+    `Error.prepareStackTrace = (e, s) => typeof s[0].getFileName;
+     const hooked = new Error("m");
+     Error.captureStackTrace(hooked);
+     const ofHook = hooked.stack;
+     Error.prepareStackTrace = undefined;
+     const o = {}, e = new Error("m");
+     Error.captureStackTrace(o);
+     Error.captureStackTrace(e);
+     return [ofHook, o.stack.split("\\n")[0], e.stack.split("\\n")[0], Error.captureStackTrace.length];`,
+    [],
+    { parsingContext: createContext({}) },
+  );
+  expect(fn()).toEqual(["function", "Error", "Error: m", 2]);
+});
+
+// Where Bun's Error.captureStackTrace differs from Node, a node:vm context differs the same way as the main realm,
+// so a fix of the function reaches both: an Error.stackTraceLimit that is no number from 1 up
+// (https://github.com/oven-sh/bun/pull/47632), the first line for a target that is no Error
+// (https://github.com/oven-sh/bun/pull/43390), and Error.prepareStackTrace at the capture for such a target
+// (https://github.com/oven-sh/bun/issues/16418).
+test.each([
+  ...["0", "-1", "0.5", "NaN", "undefined", "null", `"5"`].map(limit => [
+    `Error.stackTraceLimit = ${limit}`,
+    `Error.stackTraceLimit = ${limit};`,
+    "{}",
+  ]),
+  ["a target with a name and a message", "", `{ name: "N", message: "M" }`],
+  [
+    "a target of a class made with a function",
+    `function Old(message) { this.message = message; }
+     Old.prototype = Object.create(Error.prototype, { name: { value: "Old" } });`,
+    `new Old("m")`,
+  ],
+  ["Error.prepareStackTrace", `Error.prepareStackTrace = () => "made by call " + ++calls;`, "{}"],
+])("Error.captureStackTrace in a node:vm context gives what the main realm gives: %s", (_, setup, target) => {
+  const code = `(() => {
+    const limit = Error.stackTraceLimit, prepareStackTrace = Error.prepareStackTrace;
+    let calls = 0;
+    try {
+      ${setup}
+      function here(target) { Error.captureStackTrace(target); return [calls, typeof target.stack, target.stack]; }
+      const [callsAtCapture, type, stack] = here(${target});
+      const lines = type === "string" ? stack.split("\\n") : [];
+      return {
+        callsAtCapture,
+        type,
+        firstLine: lines[0],
+        frames: lines.filter(line => line.includes("evalmachine")).map(line => line.trim().replace(/ \\(.*\\)$/, "")),
+      };
+    } finally {
+      Error.stackTraceLimit = limit;
+      Error.prepareStackTrace = prepareStackTrace;
+    }
+  })()`;
+  const inMain = runInThisContext(code, scriptOptions);
+  expect(inMain.type).toBe("string");
+  expect(runInNewContext(code, {}, scriptOptions)).toEqual(inMain);
+});
+
+test("the Error.captureStackTrace of a node:vm context formats a target of another realm as that realm does", () => {
+  const captureOfContext = runInContext(
+    `Error.prepareStackTrace = () => "the hook of the context"; Error.captureStackTrace`,
+    createContext({}),
+  );
+  function here() {
+    const object = {};
+    const error = new Error("m");
+    captureOfContext(object);
+    captureOfContext(error);
+    return [object.stack, error.stack].map(
+      stack => stack.split("\n")[0] + stack.split("\n")[1].replace(/ \(.*\)$/, ""),
+    );
+  }
+  expect(here()).toEqual(["Error    at here", "Error: m    at here"]);
+
+  // The workaround of https://github.com/oven-sh/bun/issues/51336 stays valid.
+  const context = createContext({});
+  runInContext("Error", context).captureStackTrace = Error.captureStackTrace;
+  expect(
+    runInContext(
+      `const e = new Error("m"); Error.captureStackTrace(e);
+       Error.prepareStackTrace = (e, s) => "hook " + typeof s[0].getFileName; const o = {}; Error.captureStackTrace(o);
+       [e.stack, o.stack]`,
+      context,
+    ),
+  ).toEqual(["hook function", "hook function"]);
+});
+
+// V8 looks for the second argument on the stack only when it is a function. kafka-node passes `this` from the
+// constructor of an error.
+test("Error.captureStackTrace keeps every frame for a second argument that is no function", () => {
+  const secondLine = stack => stack.split("\n")[1]?.replace(/ \(.*\)$/, "");
+  function here(target, caller) {
+    Error.captureStackTrace(target, caller);
+    return secondLine(target.stack);
+  }
+  function errorThatWasRead() {
+    const error = new Error("m");
+    error.stack;
+    return error;
+  }
+  for (const caller of [{}, [], { name: "here" }, 1, "here", null, Symbol("here"), 1n]) {
+    expect([here({}, caller), here(new Error("m"), caller), here(errorThatWasRead(), caller)]).toEqual([
+      "    at here",
+      "    at here",
+      "    at here",
+    ]);
+  }
+
+  class ErrorThatPassesItself extends Error {
+    constructor() {
+      super("m");
+      Error.captureStackTrace(this, this);
+    }
+  }
+  expect(secondLine(new ErrorThatPassesItself().stack)).toBe("    at new ErrorThatPassesItself");
+
+  // A function that is not on the stack still selects no frame.
+  expect(here({}, function notOnTheStack() {})).toBeUndefined();
 });
 
 function createWasmStruct() {

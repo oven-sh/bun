@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { renameSync } from "node:fs";
 import { join } from "node:path";
 import { endChildren, spawn } from "../../../cli/children";
 
@@ -634,6 +635,75 @@ describe.concurrent("an unsettled top-level await in other kinds of entry", () =
   });
 });
 
+test("an unsettled top-level await under --hot sleeps until a file changes, and the file runs then", async () => {
+  // The second one waits in another loop, because the load before it has ended.
+  const sources = [
+    `globalThis.began = { time: performance.now(), cpu: process.cpuUsage() };\nconsole.log("waits");\n${dead}\n`,
+    `console.log("ends");\n`,
+    `console.log("waits again");\n${dead}\n`,
+    `const { user, system } = process.cpuUsage(began.cpu);
+console.log("load", (user + system) / 1000 / (performance.now() - began.time));\n`,
+  ];
+  using dir = tempDir("unsettled-tla-hot", { "main.mjs": sources[0] });
+  const main = join(String(dir), "main.mjs");
+  await using proc = spawn({
+    cmd: [bunExe(), "--hot", main],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  let output = "";
+  let written = 1;
+  for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+    output += chunk;
+    // One change can reload the file twice.
+    if (!output.includes(["waits\n", "ends\n", "waits again\n", "load "][written - 1])) continue;
+    if (written === sources.length) break;
+    // Long enough for a loop that doesn't sleep to show.
+    if (written !== 2) await Bun.sleep(1000);
+    await Bun.write(join(String(dir), "next.mjs"), sources[written++]);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        renameSync(join(String(dir), "next.mjs"), main);
+        break;
+      } catch (error: any) {
+        // Windows may refuse it while --hot reads the file, which it can do twice for one change. It doesn't keep the file open.
+        if (!isWindows || error.code !== "EPERM" || attempt === 100) throw error;
+        await Bun.sleep(10);
+      }
+    }
+  }
+  expect(output).toMatch(/^waits\n(ends\n)+(waits again\n)+load [\d.e-]+\n/);
+  // It was a whole core.
+  expect(Number(output.match(/load (\S+)/)![1])).toBeLessThan(0.5);
+});
+
+test("a load of --hot waits for the top-level await of the one before it", async () => {
+  // writeFileSync() changes the file twice: it empties it first.
+  using dir = tempDir("settled-tla-hot", {
+    "main.mjs": `import { readFileSync, writeFileSync } from "node:fs";
+globalThis.loads ??= 0;
+const load = ++loads;
+console.log("begins", load);
+await Bun.sleep(40);
+console.log("ends", load);
+if (load === 6) process.exit(0);
+writeFileSync(import.meta.path, readFileSync(import.meta.path));
+`,
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "--hot", "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe([1, 2, 3, 4, 5, 6].map(load => `begins ${load}\nends ${load}\n`).join(""));
+  expect(exitCode).toBe(0);
+});
+
 describe.concurrent("a top-level await waits for ref'd work like then() does", () => {
   const child = `Bun.spawn({ cmd: [process.execPath, "-e", ""], stdio: ["ignore", "ignore", "ignore"] })`;
   test.each([
@@ -715,6 +785,31 @@ test.concurrent("a top-level await waits for a stopped dev server to finish its 
   const { stdout, exitCode } = await run(files, ["a.mjs"]);
   expect({ stdout, exitCode }).toEqual({ stdout: expect.stringMatching(/(^|\n)stopped\n$/), exitCode: 0 });
 });
+
+// Without pidfd, a thread of the process waits for children. Only the Worker whose child it is can be told of the exit.
+test.concurrent.skipIf(isWindows)(
+  "a child of a Worker that has ended doesn't keep the main thread waiting",
+  async () => {
+    const files = {
+      "main.mjs": `
+      import { Worker } from "node:worker_threads";
+      new Worker("./worker.cjs");
+      ${dead}
+    `,
+      "worker.cjs": `
+      require("node:child_process").spawn("sleep", ["0.5"], { stdio: "ignore", detached: true }).unref();
+      setTimeout(() => process.exit(0), 50);
+    `,
+    };
+    const { exitCode, signalCode } = await run(files, ["main.mjs"], {
+      BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+      BUN_GARBAGE_COLLECTOR_LEVEL: "0",
+      // This timer would wake the thread, and then it looks again.
+      BUN_GC_TIMER_DISABLE: "1",
+    });
+    expect({ exitCode, signalCode }).toEqual({ exitCode: 13, signalCode: null });
+  },
+);
 
 // The fixtures and the expectations of Node's test/es-module/test-esm-tla-unfinished.mjs. That file itself needs
 // node:test outside of a test runner, and it expects Node's name for --eval input and Node's text for an error.

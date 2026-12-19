@@ -11105,3 +11105,30 @@ describe("which prefixed names are known", () => {
     "a{-webkit-border-top-left-radius:1px;-webkit-border-top-left-radius:-1px}",
   );
 });
+
+describe("a declaration that is the fallback for one with a newer value", () => {
+  for (const property of [
+    "gap",
+    "row-gap",
+    "column-gap",
+    "flex",
+    "flex-basis",
+    "translate",
+    "border-start-start-radius",
+    "border-end-end-radius",
+  ]) {
+    const css = `.foo { ${property}: 10px; ${property}: 1lh; }`;
+    prefix_test(css, css, { chrome: 90 << 16 });
+    prefix_test(css, `.foo { ${property}: 1lh; }`, { chrome: 120 << 16 });
+  }
+  for (const css of [
+    ".foo { gap: 10px; row-gap: 1lh; }",
+    ".foo { row-gap: 10px; gap: 10px 1lh; }",
+    ".foo { flex: 10px; flex-basis: 1lh; }",
+    ".foo { translate: 10px 20px; translate: 10px 1lh; }",
+  ]) {
+    prefix_test(css, css, { chrome: 90 << 16 });
+  }
+  prefix_test(".foo { gap: 1lh; gap: 1lh; }", ".foo { gap: 1lh; }", { chrome: 90 << 16 });
+  prefix_test(".foo { gap: 1lh; gap: 10px; }", ".foo { gap: 10px; }", { chrome: 90 << 16 });
+});

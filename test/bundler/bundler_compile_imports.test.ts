@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, readFileSync, rmSync } from "fs";
+import { copyFileSync, readFileSync, realpathSync, renameSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join } from "path";
+import { basename, join } from "path";
+import { unsupported } from "../aot/harness/compiler";
 import { BundlerTestInput, itBundled as itBundledBase } from "./expectBundled";
 
 // Default to the CLI backend. We intentionally use plain `describe` here
@@ -1053,3 +1054,83 @@ test("a standalone executable does not run a synchronous full GC after loading i
   expect(stderr).not.toContain("FullCollection");
   expect(exitCode).toBe(0);
 });
+
+test.each(unsupported ? ["--compile"] : ["--compile", "--compile --aot"])(
+  "require.resolve() of a package that the executable also loads: %s",
+  async flags => {
+    using dir = tempDir("compile-resolve-loaded-package", {
+      "app.cjs": `
+        const found = {};
+        for (const [name, load, resolve] of [
+          ["main", () => require("main"), () => require.resolve("main")],
+          ["exports", () => require("exports"), () => require.resolve("exports")],
+          ["index", () => require("index"), () => require.resolve("index")],
+          ["redirect", () => require("redirect"), () => require.resolve("redirect")],
+          ["file", () => require("main/lib/other"), () => require.resolve("main/lib/other")],
+        ]) {
+          try {
+            found[name] = [load(), resolve()];
+          } catch (error) {
+            found[name] = [load(), error.code, error.message.includes(name === "file" ? "main" : name)];
+          }
+        }
+        console.log(JSON.stringify(found));
+      `,
+      "node_modules/main/package.json": JSON.stringify({ name: "main", main: "lib/main.js" }),
+      "node_modules/main/lib/main.js": `module.exports = "main";`,
+      "node_modules/main/lib/other.js": `module.exports = "file";`,
+      "node_modules/exports/package.json": JSON.stringify({
+        name: "exports",
+        exports: { require: "./dist/main.cjs", import: "./dist/main.mjs" },
+      }),
+      "node_modules/exports/dist/main.cjs": `module.exports = "exports";`,
+      "node_modules/exports/dist/main.mjs": `export default "import";`,
+      "node_modules/index/index.js": `module.exports = "index";`,
+      "node_modules/redirect/index.js": `module.exports = require("./lib/main.js");`,
+      "node_modules/redirect/lib/main.js": `module.exports = "redirect";`,
+      "elsewhere/empty.txt": "",
+    });
+    const root = realpathSync(String(dir));
+    const executable = join(root, isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", ...flags.split(" "), "./app.cjs", "--outfile", executable],
+      env: bunEnv,
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, buildStderr, buildExit] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    expect(buildStderr).not.toContain("error");
+    expect(buildExit).toBe(0);
+
+    const run = async (cwd: string, path = executable) => {
+      await using proc = Bun.spawn({ cmd: [path], env: bunEnv, cwd, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+      return JSON.parse(stdout);
+    };
+    const inPackages = (...path: string[]) => join(root, "node_modules", ...path);
+    const paths = {
+      main: ["main", inPackages("main", "lib", "main.js")],
+      exports: ["exports", inPackages("exports", "dist", "main.cjs")],
+      index: ["index", inPackages("index", "index.js")],
+      redirect: ["redirect", inPackages("redirect", "index.js")],
+      file: ["file", inPackages("main", "lib", "other.js")],
+    };
+    expect(await run(root)).toEqual(paths);
+    expect(await run(join(root, "elsewhere"))).toEqual(paths);
+
+    // Code compiled ahead of time answers with the path that the file had.
+    if (flags.includes("--aot")) return;
+    const notFound = Object.fromEntries(Object.keys(paths).map(name => [name, [name, "MODULE_NOT_FOUND", true]]));
+    const moved = join(root, "elsewhere");
+    renameSync(join(root, "node_modules"), join(moved, "node_modules"));
+    expect(await run(root)).toEqual(notFound);
+    // The path is the one of the build, so a copy of the package beside the moved executable is not found by name.
+    const name = basename(executable);
+    renameSync(executable, join(moved, name));
+    expect(await run(moved, join(moved, name))).toEqual(notFound);
+  },
+  120_000,
+);

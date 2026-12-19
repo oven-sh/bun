@@ -2168,7 +2168,8 @@ pub mod bv2_impl {
         /// to, or its specifier.
         ///
         /// An entry point keeps its specifier where that finds its output. So does a package that the
-        /// bundle also imports: its path is only good on this machine.
+        /// bundle also imports: its path is only good on this machine. An executable prints the path:
+        /// by name it would look in the folder that it is started in, and not read `package.json`.
         ///
         /// This must not depend on which file was parsed first. Once a file that only redirects
         /// (`module.exports = require("./lib")`) is parsed, imports of it get the index of its target.
@@ -2240,7 +2241,8 @@ pub mod bv2_impl {
                         && let Some(target) = target_of(record)
                         && ((entry_points.contains(record.path.text)
                             && specifier_finds_output(index, record.original_path))
-                            || (imported.is_set(target)
+                            || (!is_executable
+                                && imported.is_set(target)
                                 && record.path.is_node_module()
                                 && is_package_path(record.original_path)))
                     {

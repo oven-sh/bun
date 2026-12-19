@@ -27,7 +27,7 @@ import { shelvedCounts } from "./shelf";
 import { readerOf, tableOf, type Table } from "./table";
 
 /** The facts name functions of the runtime by their numbers. */
-export const hashOf = (source: string) => (Bun.hash.crc32(source) ^ RUNTIME.INTERFACE) >>> 0;
+export const hashOf = (source: string) => (Bun.hash.crc32(source) ^ RUNTIME.INTERFACE ^ FIRST_FUNCTION) >>> 0;
 export const [OF_OBJECT, OF_LIST, OF_STRING, OF_OTHER, RUNS_CODE, FINDS_CLOSURE, OF_ARRAY] = [1, 2, 4, 8, 16, 32, 64];
 /** Elsewhere is anything but a plain property of the object, or none at all in a plain object. */
 export const [IS_OWN, IS_ABSENT, IS_ELSEWHERE] = [1, 2, 4];

@@ -60,8 +60,8 @@ export const hashOfName = (name: string) => Bun.hash.crc32(name) >>> 1;
 
 /** As in prebuilt.h. */
 export const NO_MODULE = 1 << 24;
-/** The numbers below are those of the runtime's functions. */
-export const FIRST_FUNCTION = 1088;
+/** The numbers below are those of the runtime's functions. A multiple of 8, and as in doubts.h. */
+export const FIRST_FUNCTION = 2048;
 export const [PLAIN, INITIALIZER, MAIN, RESUME] = [0, 1, 2, 4];
 /** What the id of a plain function grows by for each `Depth` of owned.ts. */
 export const FOR_CALLER = [0, 3, 7];

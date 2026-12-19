@@ -98,6 +98,9 @@ OUTLINE V part_doubt_struct(V v, V number, V where) {
   if (is_object(v) && type_of_value(v) >> STRUCT_SHIFT != number) refute(where, "struct", number);
   return 0;
 }
+// As in src/parts/outline.ts.
+constexpr u32 FIRST_FUNCTION = 2048;
+static_assert(sizeof(State::functions) / sizeof(void*) < FIRST_FUNCTION);
 // A list of ids ends with undefined. A built-in has that of its shortcut, or else 0.
 static B lists(const V* ids, auto is_wanted) {
   for (; *ids; ids++) if (is_wanted(V_i64(*ids))) return true;
@@ -106,7 +109,7 @@ static B lists(const V* ids, auto is_wanted) {
 OUTLINE V part_doubt_function(V f, V ids, V where) {
   if (!is_function(f)) return 0;
   B is_builtin = !is_in_part(INFO(f)->direct + 1);
-  auto is_it = [&](u32 id) { return id >= 1024 ? !is_builtin && id == id_of_callee(f) : is_builtin && (!id || INFO(f)->direct == (u64)state.functions[id - 1] || id == shortcut_of(f)); };
+  auto is_it = [&](u32 id) { return id >= FIRST_FUNCTION ? !is_builtin && id == id_of_callee(f) : is_builtin && (!id || INFO(f)->direct == (u64)state.functions[id - 1] || id == shortcut_of(f)); };
   if (!lists((V*)ids, is_it)) refute(where, is_builtin ? "function: a built-in" : "function", is_builtin ? 0 : INFO(f)->from());
   return 0;
 }
@@ -208,7 +211,7 @@ OUTLINE UNSANITIZED V part_doubt_entry(V coroutine, V id, V flags, V where) {
   // What a built-in calls is not listed, and an async function runs its own frame.
   // The prelude leaves some of its work to the system library.
   B is_helper = flags & IS_OF_SYSTEM && fp != own && ids && !*ids && !(caller->flags & IS_OF_SYSTEM);
-  if (ids && !is_helper && !(coroutine && caller->id == id) && !lists(ids, [&](u32 n) { return n == id || n < 1024; })) refute(caller->calls_at, *ids ? "callees" : "runs no code", where);
+  if (ids && !is_helper && !(coroutine && caller->id == id) && !lists(ids, [&](u32 n) { return n == id || n < FIRST_FUNCTION; })) refute(caller->calls_at, *ids ? "callees" : "runs no code", where);
   if (flags & HAS_KNOWN_CALLERS && !(caller && caller->flags & IS_UNTESTED) && !(ids && ids[0] == i64_V(id) && !ids[1])) refute(where, "known callers", caller ? caller->where : 0);
   if (flags & CANNOT_RECURSE) for (u64 size = doubts->stack.size(), n = 1; n <= i64_min(size, 64); n++) if (doubts->stack[size - n].id == id) refute(where, "has recursed");
   if (caller && caller->planned_callee == id && !coroutine) a.depth = caller->planned.result;

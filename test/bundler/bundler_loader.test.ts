@@ -52,6 +52,19 @@ describe("bundler", async () => {
         run: { file: "/out/entry.js", stdout: `[["a",[1]],["b",2]] true` },
       });
     }
+    itBundled("loader/ExportStarFromCSSModule", {
+      files: {
+        "/entry.js": /* js */ `
+          import * as ns from "./star.js";
+          import styles from "./styles.module.css";
+          console.log(Object.keys(ns).sort().join(), ns.a === styles.a, ns["b-c"] === styles["b-c"]);
+        `,
+        "/star.js": `export * from "./styles.module.css";`,
+        "/styles.module.css": `.a { color: red } .b-c { composes: a; color: blue }`,
+      },
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "a,b-c true true" },
+    });
     itBundled("loader/ExportStarInCycle", {
       files: {
         "/entry.js": `import "./first.js"; import { a } from "./second.js"; console.log(a);`,

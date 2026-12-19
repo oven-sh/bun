@@ -936,6 +936,46 @@ static JSValue changedBuiltinExport(JSGlobalObject* globalObject, JSObject* expo
     RELEASE_AND_RETURN(scope, bindInheritedMethod(globalObject, exports, name, asObject(inherited)));
 }
 
+// Empty if nothing has read the property yet: reading it can load another module.
+static JSValue builtinExportIfRead(JSC::VM& vm, JSObject* exports, const Identifier& name)
+{
+    JSValue value = exports->getDirect(vm, name);
+    return value && !value.isGetterSetter() && !value.isCustomGetterSetter() ? value : JSValue();
+}
+
+// syncBuiltinESMExports() is for what the program has assigned to the object of a built-in module. A spy on the namespace and a mock of a
+// module that passes the export on assign nothing there, so the object is compared with the export that they replaced.
+void saveBuiltinExport(Zig::GlobalObject* globalObject, JSModuleNamespaceObject* moduleNamespace, const Identifier& name)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto resolution = moduleNamespace->moduleRecord()->resolveExport(globalObject, name);
+    RETURN_IF_EXCEPTION(scope, );
+    if (resolution.type != AbstractModuleRecord::Resolution::Type::Resolved)
+        return;
+    auto* record = dynamicDowncast<SyntheticModuleRecord>(resolution.moduleRecord);
+    if (!record || resolution.localName == vm.propertyNames->starNamespacePrivateName || !record->moduleKey().string().startsWith("node:"_s))
+        return;
+    auto& saved = globalObject->onLoadPlugins.savedBuiltinExports;
+    if (saved.containsIf([&](auto& it) { return it.record.get() == record && it.name == resolution.localName; }))
+        return;
+    auto* environment = record->moduleEnvironmentMayBeNull();
+    if (!environment)
+        return;
+    SymbolTableEntry::Fast variable = environment->symbolTable()->get(resolution.localName.impl());
+    JSValue value = variable.isNull() ? JSValue() : environment->variableAt(variable.scopeOffset()).get();
+    if (!value) {
+        auto* builtinNamespace = record->getModuleNamespace(globalObject);
+        RETURN_IF_EXCEPTION(scope, );
+        JSValue exports = builtinNamespace->get(globalObject, vm.propertyNames->defaultKeyword);
+        RETURN_IF_EXCEPTION(scope, );
+        if (exports.isObject())
+            value = builtinExportIfRead(vm, asObject(exports), resolution.localName);
+    }
+    saved.append({ Strong<JSCell> { vm, record }, resolution.localName, Strong<Unknown> { vm, value } });
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
@@ -977,10 +1017,23 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
             if (!current)
                 continue;
 
+            auto& saved = defaultGlobalObject(globalObject)->onLoadPlugins.savedBuiltinExports;
+            auto isSaved = [&](auto& it) { return it.record.get() == record && it.name == name; };
+            if (size_t index = saved.findIf(isSaved); index != notFound) {
+                current = saved[index].value.get();
+                if (!current) {
+                    // What the first read has left there isn't a change by the program.
+                    if (JSValue value = builtinExportIfRead(vm, exports, name))
+                        saved[index].value.set(vm, value);
+                    continue;
+                }
+            }
+
             JSValue value = changedBuiltinExport(globalObject, exports, name, current);
             RETURN_IF_EXCEPTION(scope, {});
             if (!value)
                 continue;
+            saved.removeFirstMatching(isSaved);
             moduleNamespace->overrideExportValue(globalObject, name, value);
             RETURN_IF_EXCEPTION(scope, {});
         }

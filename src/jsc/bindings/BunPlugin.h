@@ -153,6 +153,14 @@ public:
         WTF::HashMap<String, JSC::Strong<JSC::JSObject>> loadRootFetches = {};
         // Preload mocks that the running test file replaced or removed. Restored when the file ends.
         Vector<JSC::Strong<JSC::JSObject>> displacedPreloadModuleMocks = {};
+        // See Bun::saveBuiltinExport().
+        struct SavedBuiltinExport {
+            JSC::Strong<JSC::JSCell> record;
+            JSC::Identifier name;
+            // Empty while nothing has read the export: see Bun::builtinExportIfRead().
+            JSC::Strong<JSC::Unknown> value;
+        };
+        Vector<SavedBuiltinExport> savedBuiltinExports = {};
         // Modules a preload loaded that the running test file evicted. Restored when the file ends.
         WTF::HashMap<String, JSC::Strong<JSC::JSCell>> evictedPreloadModules = {};
         WTF::HashMap<String, JSC::Strong<JSC::JSCell>> evictedPreloadCommonJSModules = {};
@@ -505,6 +513,8 @@ JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject*, JSC::JSModu
 // The same for the namespace object of a compiled module. Null for any other object.
 JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* moduleNamespace, const JSC::Identifier& name);
 #endif
+// Call this before a spy or a mock takes the place of an export, which may be one that the module passes on from a built-in module.
+void saveBuiltinExport(Zig::GlobalObject*, JSC::JSModuleNamespaceObject*, const JSC::Identifier& name);
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);

@@ -3159,6 +3159,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
     // True if the object is a module namespace object. Its exports are replaced in the module that declares them.
     auto replaceExport = [&](JSValue replacement) {
         if (JSModuleNamespaceObject* moduleNamespaceObject = tryJSDynamicCast<JSModuleNamespaceObject*>(object)) {
+            Bun::saveBuiltinExport(defaultGlobalObject(globalObject), moduleNamespaceObject, propertyKey);
+            RETURN_IF_EXCEPTION(scope, true);
             moduleNamespaceObject->overrideExportValue(globalObject, propertyKey, replacement);
             return true;
         }

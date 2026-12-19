@@ -270,3 +270,76 @@ test.concurrent("syncBuiltinESMExports() keeps the mock of a module", async () =
   expect(stderr).toContain("1 pass");
   expect(exitCode).toBe(0);
 });
+
+test.concurrent("syncBuiltinESMExports() keeps spies on a namespace and mocks of re-exports", async () => {
+  const source = `
+    import { expect, mock, spyOn, test } from "bun:test";
+    import { syncBuiltinESMExports } from "node:module";
+    import os, { hostname } from "node:os";
+    import * as namespace from "node:os";
+    import fs from "node:fs";
+    import { existsSync } from "./files.mjs";
+    import * as streams from "./streams.mjs";
+    const original = hostname();
+
+    test("a spy", () => {
+      const spy = spyOn(namespace, "hostname").mockReturnValue("spy");
+      syncBuiltinESMExports();
+      expect([hostname(), namespace.hostname()]).toEqual(["spy", "spy"]);
+      spy.mockRestore();
+      syncBuiltinESMExports();
+      expect([hostname(), namespace.hostname()]).toEqual([original, original]);
+    });
+
+    test("what the program assigns wins", () => {
+      const spy = spyOn(namespace, "hostname").mockReturnValue("spy");
+      const { hostname: before } = os;
+      os.hostname = () => "assigned";
+      syncBuiltinESMExports();
+      expect(hostname()).toBe("assigned");
+      os.hostname = before;
+      syncBuiltinESMExports();
+      expect(hostname()).toBe(original);
+      spy.mockRestore();
+    });
+
+    test("a spy on the object reaches the imports until it's restored", () => {
+      const spy = spyOn(os, "hostname").mockReturnValue("spy");
+      syncBuiltinESMExports();
+      expect(hostname()).toBe("spy");
+      spy.mockRestore();
+      syncBuiltinESMExports();
+      expect(hostname()).toBe(original);
+    });
+
+    test("a mock", async () => {
+      await mock.module("./files.mjs", () => ({ existsSync: () => "mock" }));
+      syncBuiltinESMExports();
+      expect(existsSync("/")).toBe("mock");
+    });
+
+    test("a mock of an export that nothing has read", async () => {
+      const isRead = () => "value" in Object.getOwnPropertyDescriptor(fs, "ReadStream");
+      await mock.module("./streams.mjs", () => ({ ReadStream: "mock" }));
+      syncBuiltinESMExports();
+      expect([streams.ReadStream, isRead()]).toEqual(["mock", false]);
+      expect(fs.ReadStream).toBeFunction();
+      syncBuiltinESMExports();
+      expect([streams.ReadStream, isRead()]).toEqual(["mock", true]);
+    });
+  `;
+  using dir = tempDir("sync-builtin-esm-exports-spy", {
+    "spy.test.mjs": source,
+    "files.mjs": `export { existsSync } from "node:fs";`,
+    "streams.mjs": `export { ReadStream } from "node:fs";`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "spy.test.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain("5 pass");
+  expect(exitCode).toBe(0);
+});

@@ -1010,6 +1010,10 @@ static void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModul
         variable.environment->variableAt(variable.offset).set(vm, variable.environment, value);
         return;
     }
+    if (variable.record && variable.record->inherits<JSC::SyntheticModuleRecord>()) {
+        Bun::saveBuiltinExport(defaultGlobalObject(globalObject), moduleNamespace, name);
+        RETURN_IF_EXCEPTION(scope, );
+    }
     scope.release();
     moduleNamespace->overrideExportValue(globalObject, name, value);
 }

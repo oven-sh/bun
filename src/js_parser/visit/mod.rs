@@ -395,6 +395,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.react_compiler_candidate_name = Some(id.r#ref);
                     self.react_compiler_in_react_hoc = in_hoc;
                 }
+                // `s_local` leaves out "var require = require || fn", which reads nothing but "require"
+                let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
+                if self.leaves_out_var_require
+                    && matches!(decl.binding.data, BData::BIdentifier(id) if self.is_var_require(id.r#ref))
+                {
+                    self.enter_dead_clause();
+                }
                 self.visit_expr_as(
                     &mut val,
                     if matches!(decl.binding.data, BData::BObject(_)) {
@@ -403,6 +410,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         UsedAs::Initializer
                     },
                 );
+                (self.is_control_flow_dead, self.is_in_dead_clause) = was_dead;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
                 if let BData::BIdentifier(_) = decl.binding.data {

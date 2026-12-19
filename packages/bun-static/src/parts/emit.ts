@@ -55,11 +55,11 @@ import {
   TAKES_ITEM,
   variantOf,
 } from "./futures";
+import { ANY_NUMBER, Hints, REFERENCE, type Hunch } from "./graph";
 import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
 import { replacesWith, spreadOf, testOf } from "./idioms";
 import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
 import type { IrInstr } from "./ir";
-import { ANY_NUMBER, Hints, REFERENCE, type Hunch } from "./graph";
 import { flagsOf, IS_ASYNC, IS_ROOT } from "./ir";
 import type { Scan } from "./loops";
 import { CAPTURES, HOLE, idOf, Link } from "./lower";

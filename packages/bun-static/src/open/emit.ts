@@ -15,7 +15,6 @@ import {
   bitOr,
   call,
   choose,
-  constant,
   eq,
   goto,
   int,

@@ -1,7 +1,7 @@
 // Whole-program type inference. Starts from "nothing runs" and grows until no type changes.
 
-import { directionOf } from "./direction";
 import { types } from "node:util";
+import { directionOf } from "./direction";
 import { admits, ANY_KEY, isFinite, isNumeric, keysOf, type Keys } from "./keys";
 import {
   ABOVE,

@@ -29,10 +29,10 @@ import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
 import {
+  functions as allFunctions,
   awaits,
   boundNames,
   children,
-  functions as allFunctions,
   HIDDEN,
   isClass,
   isFunction,

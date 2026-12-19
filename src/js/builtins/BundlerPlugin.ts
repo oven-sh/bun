@@ -45,9 +45,10 @@ export function loadAndResolvePluginsForServe(
   plugins: Array<string | $Node.BundlerPlugin.Plugin>,
   bunfig_folder: string,
   runSetupFn: typeof runSetupFunction,
+  buildConfig?: $Node.BundlerPlugin.Config,
 ) {
   // Same config as created in HTMLBundle.init
-  let config: $Node.BundlerPlugin.Config = {
+  let config: $Node.BundlerPlugin.Config = buildConfig ?? {
     experimentalCss: true,
     experimentalHtml: true,
     target: "browser",
@@ -105,6 +106,17 @@ export function loadAndResolvePluginsForServe(
       const messages = $bindgen("bundler_plugin.bind.ts", "toBuildMessages")(startMessages) as unknown[];
       if (startMessages.errors.length > 0) throw new AggregateError(messages, "Bundle failed");
       for (const warning of messages) console.warn(warning);
+    }
+    if (buildConfig !== undefined) {
+      const disposeEarlier = bundlerPlugin.dispose;
+      const disposed = new Promise<void>(resolve => {
+        bundlerPlugin.dispose = (running = bundlerPlugin.promises ?? []) => {
+          disposeEarlier?.(running);
+          Promise.allSettled(running).$then(() => setTimeout(resolve, 0));
+        };
+      });
+      // In an array, because an async function that returns a promise adopts it.
+      return [disposed];
     }
   })(plugins, bunfig_folder, runSetupFn, bundlerPlugin);
 

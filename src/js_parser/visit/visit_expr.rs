@@ -2155,7 +2155,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return None;
         };
         let symbol = &self.symbols[ident.ref_.inner_index() as usize];
-        (symbol.kind == js_ast::symbol::Kind::Unbound).then(|| symbol.original_name.as_slice())
+        (symbol.kind == js_ast::symbol::Kind::Unbound).then(|| symbol.original_name)
     }
 
     /// `--compile`: rewrite `new URL("./file", import.meta.url)` to `new URL(require("./file"), import.meta.url)`

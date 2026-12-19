@@ -62,6 +62,8 @@ const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeT
 const setImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetImmediate", 1);
 const setNativeImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetNativeImmediate", 1);
 
+const isRunningImmediates = $bindgen("ipc_host.bind.ts", "isRunningImmediates");
+
 const MAX_BUFFER = 1024 * 1024;
 
 const childProcessChannel = builtinChannel("child_process");
@@ -1688,7 +1690,7 @@ class ChildProcess extends EventEmitter {
         this.#pendingMessages = [];
         this.on("newListener", event => {
           if (event !== "message") return;
-          this.#nextReadIsFlush = $bindgen("ipc_host.bind.ts", "isPollOverdue")();
+          this.#nextReadIsFlush = isRunningImmediates();
           if (this.#pendingMessages?.length) process.nextTick(() => this.#emitPendingMessages());
         });
         if (options[kFromNode]) this.#closesNeeded += 1;

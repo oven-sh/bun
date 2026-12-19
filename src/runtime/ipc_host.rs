@@ -520,17 +520,17 @@ pub(crate) fn global_object_connected_ipc(global: &JSGlobalObject) -> bool {
     global.bun_vm().pending_ipc.get().is_some()
 }
 
-/// Node polls before its immediates and Bun after them, so Node may already have the messages of the next read.
-pub(crate) fn is_poll_overdue() -> bool {
+pub(crate) fn is_running_immediates() -> bool {
     let vm = bun_jsc::virtual_machine::VirtualMachine::get();
     vm.event_loop().is_running_immediates.get()
 }
 
+/// Node polls before its immediates and Bun after them, so Node may already have the messages of the next read.
 /// `opens_on_demand`: the channel has missed the polls before it was opened.
 // HOST_EXPORT(Bun__isProcessIPCReadOverdue, c)
 pub(crate) fn is_process_ipc_read_overdue(global: &JSGlobalObject, opens_on_demand: bool) -> bool {
     let turn = global.bun_vm().uws_loop().iteration_number();
-    is_poll_overdue()
+    is_running_immediates()
         || (opens_on_demand
             && turn > 0
             && CHANNEL.get().is_some_and(|it| it.opened_in_turn == turn))

@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
-import { canTrim } from "../bundler/compile-trim-features";
+import { canTrim, model } from "../bundler/compile-trim-features";
 import { built, spawned, unsupported, withoutDebugInformation } from "./harness/commands";
 import { test } from "./harness/default-timeout";
+import { readRemovedFeatures } from "./trimmed-against-whole/removed-features";
 
 type Completeness = "Complete" | "Incomplete";
 
@@ -153,8 +154,17 @@ function programOf(runsUnseenCode: string | undefined) {
       });
       const folder = String(dir);
       built(await trimmedIn(folder));
+      const removed = readRemovedFeatures(join(folder, "trimmed")) ?? [];
+      const has = (name: string) => !removed.includes(model.features.find(feature => feature.name === name)!.index);
       const ran = await spawned([join(folder, "trimmed")], folder, env);
-      expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+      expect({
+        typeChecker: has("Check"),
+        compiler: has("AotCompiler"),
+        stdout: ran.stdout,
+        exitCode: ran.exitCode,
+      }).toEqual({
+        typeChecker: true,
+        compiler: false,
         stdout: "true entry-point ts,declaration ts,aot-source ts\n\n",
         exitCode: 0,
       });

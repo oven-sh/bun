@@ -223,3 +223,11 @@ for (const [mode, flags] of Object.entries(MODES))
     },
     900_000,
   );
+
+for (const [mode, flags] of Object.entries(MODES))
+  check(
+    "Buffer.from refuses a length that it cannot have, " + mode,
+    `for (const length of [2, -1, 1e11])
+      try { console.log(Buffer.from(JSON.parse('{"length":' + (length + zero) + "}")).length); } catch (error) { console.log(String(error)); }`,
+    flags,
+  );

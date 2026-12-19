@@ -3042,7 +3042,7 @@ describe("a fork that did not start", () => {
       const child = fork("child.js", options).on("error", () => {});
       await new Promise(resolve => child.send("socket", socket, { keepOpen }, resolve));
       if (keepOpen) socket.end("open");
-      expect((await client.toArray()).join("")).toBe(keepOpen ? "open" : "");
+      expect((await Array.fromAsync(client)).join("")).toBe(keepOpen ? "open" : "");
     } finally {
       socket.destroy();
     }
@@ -3079,5 +3079,5 @@ it.concurrent.each(["child", "ChildProcess.prototype", "Subclass.prototype"])(
 it("assigning stdout leaves stdio as it is", async () => {
   const child: ChildProcess = spawn(bunExe(), ["-e", "console.log('hello')"], { env: bunEnv, stdio: ["ignore"] });
   child.stdout = null;
-  expect([child.stdout, (await child.stdio[1]!.toArray()).join("")]).toEqual([null, "hello\n"]);
+  expect([child.stdout, (await Array.fromAsync(child.stdio[1]!)).join("")]).toEqual([null, "hello\n"]);
 });

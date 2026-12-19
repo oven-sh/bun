@@ -1028,7 +1028,10 @@ fn edge_of_record(
     let other = record.source_index.get();
     if !c.is_external_dynamic_import(record, source_index) {
         Edge::Import(other)
-    } else if record.kind == ImportKind::Require && !part_has_no_side_effects(part) {
+    } else if record.kind == ImportKind::Require
+        && (part.keeps_chunk_order || !part_has_no_side_effects(part))
+    {
+        // `[-1n, () => require("./a.js")]` is ordered like a part with side effects.
         Edge::LoadNow(other)
     } else {
         Edge::LoadLater(other)
@@ -1512,7 +1515,11 @@ fn reached_chunks_in_order(
     let mut roots: Vec<IndexInt> = chunk.files_with_parts_in_chunk.keys().to_vec();
     roots.sort_by_number(|&source_index| order.entered[source_index as usize]);
     let entry_point = chunk.entry_point.source_index();
-    if chunk.is_entry_point() && !chunk.files_with_parts_in_chunk.contains(&entry_point) {
+    // If entry point index.js imports entry point client.js, the code of client.js is in a shared chunk.
+    // Its own chunk has only imports, so there is no file in it to start from.
+    let is_entry_point_shared =
+        chunk.is_entry_point() && !chunk.files_with_parts_in_chunk.contains(&entry_point);
+    if is_entry_point_shared {
         roots.insert(0, entry_point);
     }
 
@@ -1531,6 +1538,10 @@ fn reached_chunks_in_order(
                     if other != u32::MAX
                         && other != chunk_index
                         && !reached_set.is_set(other as usize)
+                        // A shared entry point skips files without real side effects (the call is true for those).
+                        // Say it imports util.js (only `-1n`), config.js and api.js, and util.js is in the chunk of api.js.
+                        // Ranking that chunk here would run api.js before config.js. Bun 1.4.5 did not rank these imports.
+                        && !(is_entry_point_shared && c.loading_file_side_effects(source_index, None))
                     {
                         reached_set.set(other as usize);
                         reached.push(other);

@@ -4936,7 +4936,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // shared), then decay it to a raw `*mut` for storage in `Part` so no
             // outstanding `&mut` aliases the stored pointer afterwards.
             let final_stmts = bun_ast::StoreSlice::from_bump(part_stmts);
-            let can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
+            let mut can_be_removed_if_unused =
+                self.stmts_can_be_removed_if_unused(final_stmts.slice());
+
+            // With splitting, the check above also says no to `const a = -1n` (see `affects_chunk_order`).
+            // Ask again with splitting off, to tell that from a real side effect such as `const a = f()`.
+            // If the answer is now yes, the part is removable and only has to keep the order.
+            let mut keeps_chunk_order = false;
+            if !can_be_removed_if_unused && self.options.code_splitting {
+                self.options.code_splitting = false;
+                can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
+                self.options.code_splitting = true;
+                keeps_chunk_order = can_be_removed_if_unused;
+            }
 
             let symbol_uses = self.take_symbol_uses();
             parts.push(js_ast::Part {
@@ -4964,6 +4976,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 },
                 scopes: [first_scope, self.current_scope.next_child],
                 can_be_removed_if_unused,
+                keeps_chunk_order,
                 tag: if self.had_commonjs_named_exports_this_visit {
                     bun_ast::PartTag::CommonjsNamedExport
                 } else {
@@ -5560,6 +5573,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .then_some(symbol.original_name)
     }
 
+    /// Whether this is top-level code of a split build, where a chunk whose parts are all removable runs last.
+    /// Callers then treat `-1n`, `Symbol()` and the like as side effects. See `Part::keeps_chunk_order`.
+    #[inline]
+    fn affects_chunk_order(&self) -> bool {
+        self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+    }
+
+    /// The reads of known globals that Bun 1.4.5 took for side effects: `Math?.PI`, and the names added since.
+    /// `const escape = RegExp.escape` keeps its file in import order. `const keys = Object.keys` never
+    /// did, and must not start to: its whole chunk would move ahead of others.
+    fn may_be_polyfilled(&self, dot: &E::Dot) -> bool {
+        dot.optional_chain.is_some()
+            || matches!(
+                (self.unbound_name(&dot.target), dot.name.slice()),
+                (Some(b"Array"), b"fromAsync")
+                    | (Some(b"JSON"), b"isRawJSON" | b"rawJSON")
+                    | (Some(b"Map"), b"groupBy")
+                    | (Some(b"Math"), b"sumPrecise")
+                    | (Some(b"RegExp"), b"escape")
+            )
+    }
+
     /// `Symbol.iterator` or `Symbol["iterator"]`
     pub(crate) fn is_symbol_instance(&self, expr: &Expr) -> bool {
         let is_symbol = |target| self.unbound_name(target) == Some(b"Symbol");
@@ -5580,8 +5615,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// `bun run` makes every call that is not written with `@__PURE__`. So does a function that is not mangled: libraries read `fn.toString()`.
     #[inline]
     pub(crate) fn infers_pure_calls(&self) -> bool {
-        // The linker runs a chunk whose parts are all removable in any order
-        if self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow {
+        if self.affects_chunk_order() {
             return false;
         }
         self.should_mangle()
@@ -5744,8 +5778,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         | js_ast::ExprData::ECommonjsExportIdentifier(_)
                         | js_ast::ExprData::EDot(_)
                 );
+                // `[Symbol["iterator"]]` keeps the chunk order. `[Symbol.iterator]` is a reference, and never did.
                 if !key.is_primitive_literal()
-                    && !self.is_symbol_instance(&key)
+                    && (!self.is_symbol_instance(&key)
+                        || (!is_reference && self.affects_chunk_order()))
                     && !(is_reference
                         && !self.classes_may_throw
                         && self.expr_can_be_removed_if_unused_without_dce_check(&key))
@@ -5818,7 +5854,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return self.expr_can_be_removed_if_unused_without_dce_check(&e.value);
             }
 
-            js_ast::ExprData::EDot(ex) => return ex.can_be_removed_if_unused,
+            js_ast::ExprData::EDot(ex) => {
+                return ex.can_be_removed_if_unused
+                    && !(self.affects_chunk_order() && self.may_be_polyfilled(ex));
+            }
             js_ast::ExprData::EClass(ex) => return self.class_can_be_removed_if_unused(&**ex),
             js_ast::ExprData::EIdentifier(ex) => {
                 debug_assert!(!ex.ref_.is_source_contents_slice()); // was not visited
@@ -5885,6 +5924,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Spread of an inline array such as "[...[x]]" is side-effect free
                     if let js_ast::ExprData::ESpread(spread) = &item.data
                         && matches!(spread.value.data, js_ast::ExprData::EArray(_))
+                        && !self.affects_chunk_order()
                     {
                         item = &spread.value;
                     }
@@ -5904,7 +5944,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         || (property.flags.contains(Flags::Property::IsComputed)
                             && !property.key.is_some_and(|key| {
                                 key.unwrap_inlined().is_primitive_literal()
-                                    || self.is_symbol_instance(&key)
+                                    || (self.is_symbol_instance(&key)
+                                        && !self.affects_chunk_order())
                             }))
                         || property.flags.contains(Flags::Property::IsSpread)
                     {
@@ -5963,7 +6004,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return self.expr_can_be_removed_if_unused_without_dce_check(&ex.value);
                 }
 
-                js_ast::op::Code::UnNeg => {
+                js_ast::op::Code::UnNeg if !self.affects_chunk_order() => {
                     return matches!(ex.value.data, js_ast::ExprData::EBigInt(_));
                 }
 

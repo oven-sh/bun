@@ -1061,6 +1061,15 @@ pub struct Part {
     /// don't have this flag enabled must be included.
     pub can_be_removed_if_unused: bool,
 
+    /// With code splitting, a chunk without side effects is imported last. Bun 1.4.5 took
+    /// `{ [Symbol.iterator]: f }`, `-1n`, `[...[x]]` and `RegExp.escape` for side effects, so a
+    /// `const saved = setTimeout` in the same file ran before a later import patched it.
+    /// Such a part is removable, but its file still runs in import order, even once it is removed.
+    pub keeps_chunk_order: bool,
+
+    /// Not removed after all. See `mark_parts_that_order_other_chunks`.
+    pub orders_other_chunks: bool,
+
     /// This is used for generated parts that we don't want to be present if they
     /// aren't needed. This enables tree shaking for these parts even if global
     /// tree shaking isn't enabled.
@@ -1153,6 +1162,8 @@ impl Default for Part {
             import_symbol_property_uses: None,
             dependencies: Vec::new_in(bun_alloc::AstAlloc),
             can_be_removed_if_unused: false,
+            keeps_chunk_order: false,
+            orders_other_chunks: false,
             force_tree_shaking: false,
             tag: PartTag::None,
         }

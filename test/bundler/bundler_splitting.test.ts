@@ -1935,6 +1935,233 @@ describe("bundler", () => {
     });
   }
 
+  const runsBeforePatch = (code: string, files = {}) => ({
+    files: {
+      "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,
+      "/first.js": `export { value } from "./natives.js"`,
+      "/second.js": `import "./patch.js"`,
+      "/natives.js": `${code}; export const native = setTimeout`,
+      "/patch.js": `globalThis.setTimeout = function patched() {}`,
+      ...files,
+    },
+    entryPoints: ["/both.js", "/first.js", "/second.js"],
+    splitting: true,
+    run: { file: "/out/both.js", stdout: "setTimeout" },
+  });
+  for (const [name, value] of Object.entries({
+    SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
+    SymbolKeyOfClass: `class { [Symbol["iterator"]]() {} }`,
+    NegativeBigInt: `-1n`,
+    SpreadArray: `[...[1]]`,
+    RecentGlobal: `RegExp.escape`,
+    RecentGlobalFromAsync: `Array.fromAsync`,
+    RecentGlobalIsRawJSON: `JSON.isRawJSON`,
+    RecentGlobalRawJSON: `JSON.rawJSON`,
+    RecentGlobalGroupBy: `Map.groupBy`,
+    RecentGlobalSumPrecise: `Math.sumPrecise`,
+    OptionalGlobal: `Math?.PI`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfFileWith${name}`, runsBeforePatch(`export const value = ${value}`));
+    itBundled(`splitting/EvaluationOrderOfFileWithUnused${name}`, {
+      ...runsBeforePatch(`export const REMOVE = ${value}, value = 1`),
+      onAfterBundle(api) {
+        for (const file of readdirSync(api.outdir)) api.expectFile(`/out/${file}`).not.toContain("REMOVE");
+      },
+    });
+  }
+
+  const inputsOfNativesChunk = (metafile: string) =>
+    Object.values<{ inputs: Record<string, unknown> }>(JSON.parse(metafile).outputs)
+      .map(({ inputs }) => Object.fromEntries(Object.entries(inputs).map(([path, it]) => [path.split("/").pop(), it])))
+      .filter(inputs => "natives.js" in inputs);
+  const someBytes = { bytesInOutput: expect.any(Number) };
+
+  itBundled("splitting/EvaluationOrderOfFileWithEmptyBarrel", {
+    ...runsBeforePatch(`export * from "./barrel.js"`, {
+      "/barrel.js": `export * from "./value.js"; export const unused = { [Symbol.toStringTag]: "x" }`,
+      "/value.js": `export const value = {}`,
+    }),
+    metafile: true,
+    onAfterBundle(api) {
+      expect(inputsOfNativesChunk(api.readFile("/metafile.json"))).toEqual([
+        { "natives.js": someBytes, "value.js": someBytes, "barrel.js": { bytesInOutput: 0 } },
+      ]);
+    },
+  });
+
+  itBundled("splitting/EvaluationOrderOfFileWithRemovedNeighbor", {
+    ...runsBeforePatch(`import "./removed.js"; export const value = 1`, { "/removed.js": `export const unused = -1n` }),
+    metafile: true,
+    onAfterBundle(api) {
+      expect(inputsOfNativesChunk(api.readFile("/metafile.json"))).toEqual([{ "natives.js": someBytes }]);
+    },
+  });
+
+  itBundled(
+    "splitting/EvaluationOrderOfFileWithUnusedReader",
+    runsBeforePatch(`export const value = 1`, {
+      "/patch.js": /* js */ `
+        import { value } from "./natives.js";
+        export const unused = [-1n, value];
+        globalThis.setTimeout = function patched() {};
+      `,
+    }),
+  );
+
+  for (const [name, code] of Object.entries({
+    DynamicImport: `export const unused = { [Symbol.toStringTag]: () => import("./lazy.js") }`,
+    ReaderOfDynamicImport: `const load = () => import("./lazy.js"); export const unused = { [Symbol.toStringTag]: load }`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfFileWithUnused${name}`, {
+      files: {
+        "/entry.js": `import "./a.js"; import "./lazy.js"; import("./a.js").then(a => (globalThis.a = a))`,
+        "/a.js": `import "./util.js"; import "./first.cjs"`,
+        "/first.cjs": `exports.a = console.log("first")`,
+        "/lazy.js": `import "./second.js"`,
+        "/second.js": `import "./util.js"; console.log("second")`,
+        "/util.js": code,
+      },
+      splitting: true,
+      target: "node",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "first\nsecond" },
+    });
+  }
+
+  itBundled("splitting/EvaluationOrderOfFileWithAccessor", {
+    files: {
+      "/a.js": `import { Model } from "./model.js"; import "./app.js"; new Model()`,
+      "/b.js": `import "./app.js"`,
+      "/c.js": `import "./setup.js"`,
+      "/model.js": `export class Model { accessor count = 0 }`,
+      "/app.js": `import "./setup.js"; import { Model } from "./model.js"; console.log(lib.name, new Model().count)`,
+      "/setup.js": `import lib from "./lib.cjs"; globalThis.lib = lib`,
+      "/lib.cjs": `module.exports = { name: "lib" }`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    run: { file: "/out/a.js", stdout: "lib 0" },
+  });
+
+  for (const [name, value] of Object.entries({
+    SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
+    StaticBlock: `class { static { Symbol("brand") } }`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfSharedEntryPointWith${name}`, {
+      files: {
+        "/index.js": `export * from "./client.js"`,
+        "/client.js": `import "./config.js"; export { url } from "./api.js"`,
+        "/worker.js": `import "./util.js"; import "./api.js"`,
+        "/config.js": `import "./util.js"; globalThis.config = { url: "ok" }`,
+        "/api.js": `export const url = globalThis.config.url; console.log(url)`,
+        "/util.js": `export const unused = ${value}`,
+      },
+      entryPoints: ["/index.js", "/client.js", "/worker.js"],
+      splitting: true,
+      minifyRestructure: true,
+      run: { file: "/out/client.js", stdout: "ok" },
+    });
+  }
+
+  itBundled("splitting/UnusedRequireBesideSymbolKeyInOneChunk", {
+    files: {
+      "/entry.js": `const REMOVE = { [Symbol.toStringTag]: () => require("./lib.cjs") }; console.log(1)`,
+      "/lib.cjs": `exports.REMOVE = 1`,
+    },
+    splitting: true,
+    outdir: "/out",
+    onAfterBundle: api => api.expectFile("/out/entry.js").not.toContain("REMOVE"),
+  });
+
+  for (const [name, code] of Object.entries({
+    "": `import { a } from "./s.module.css"`,
+    ThroughReExport: `import { a } from "./re-export.js"`,
+    ThroughFunction: `import { a } from "./function.js"`,
+    ThroughOwnPart: `import { a as b } from "./re-export.js"; const a = () => [a, b]`,
+    ThroughRedeclaredVar: `import { a as b } from "./re-export.js"; var a; var a = [b]`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfFileWithUnusedReaderOfCssModule${name}`, {
+      files: {
+        "/main.js": `import "./first.js"; import "./second.js"`,
+        "/first.js": `${code}; const unused = [...[a]]; console.log("first")`,
+        "/second.js": `export { b } from "./s.module.css"; export const lazy = () => import("./first.js"); console.log("second")`,
+        "/re-export.js": `export { a } from "./s.module.css"`,
+        "/function.js": `import s from "./s.module.css"; export const a = () => s.a`,
+        "/s.module.css": `.a { color: red } .b { color: blue }`,
+      },
+      entryPoints: ["/main.js", "/second.js"],
+      splitting: true,
+      run: { file: "/out/main.js", stdout: "first\nsecond" },
+    });
+  }
+
+  itBundled("splitting/DiscardedClassWithSymbolKey", {
+    files: { "/entry.js": `console.log(!class { [Symbol.iterator]() {} })` },
+    splitting: true,
+    minifySyntax: true,
+    outdir: "/out",
+    onAfterBundle: api => api.expectFile("/out/entry.js").toContain("console.log(!1)"),
+  });
+
+  const purePackage = { "/node_modules/pure/package.json": `{ "type": "module", "sideEffects": false }` };
+  for (const [name, options] of Object.entries({
+    NoImports: runsBeforePatch(`export const value = {}, REMOVE = [-1n, value]`),
+    PurePackage: runsBeforePatch(`export { value } from "pure"; export const unused = -1n`, {
+      ...purePackage,
+      "/node_modules/pure/index.js": `import { a } from "./a.js"; export const value = [a], REMOVE = [-1n, a]`,
+      "/node_modules/pure/a.js": `export const a = {}`,
+    }),
+  })) {
+    itBundled(`splitting/UnusedReaderIsRemovedWith${name}`, {
+      ...options,
+      onAfterBundle(api) {
+        for (const file of readdirSync(api.outdir)) api.expectFile(`/out/${file}`).not.toContain("REMOVE");
+      },
+    });
+  }
+
+  // "late.js" is in the chunk of the first import, which must not take it ahead of "patch.js".
+  for (const [name, path] of Object.entries({ Wrapper: "./wrapped.cjs", PurePackage: "pure" })) {
+    itBundled(`splitting/EvaluationOrderIsNotKeptBy${name}`, {
+      files: {
+        ...purePackage,
+        "/both.js": `import f from "${path}"; import "./patch.js"; import "./late.js"; globalThis.f = f`,
+        "/first.js": `export { default } from "${path}"; import "./late.js"`,
+        "/second.js": `import "./patch.js"`,
+        "/wrapped.cjs": `const unused = [-1n]; module.exports = () => {}`,
+        "/node_modules/pure/index.js": `const unused = [-1n]; export default () => {}`,
+        "/patch.js": `globalThis.setTimeout = function patched() {}`,
+        "/late.js": `console.log(setTimeout.name)`,
+      },
+      entryPoints: ["/both.js", "/first.js", "/second.js"],
+      splitting: true,
+      run: { file: "/out/both.js", stdout: "patched" },
+    });
+  }
+
+  // "late.js" is large enough for "natives.js" to be folded into its chunk.
+  itBundled("splitting/EvaluationOrderWithMinChunkSize", {
+    ...runsBeforePatch(`export const unused = -1n, value = 1`, {
+      "/both.js": `import { native } from "./natives.js"; import "./patch.js"; import "./late.js"; console.log(native.name)`,
+      "/first.js": `export { value } from "./natives.js"; import "./late.js"`,
+      "/third.js": `import "./late.js"`,
+      "/late.js": `console.log(setTimeout.name); globalThis.text = "${Buffer.alloc(40_000, "x")}"`,
+    }),
+    entryPoints: ["/both.js", "/first.js", "/second.js", "/third.js"],
+    minChunkSize: 1024,
+    run: { file: "/out/both.js", stdout: "patched\nsetTimeout" },
+  });
+
+  // "both.js" uses nothing from the chunk of "natives.js". Without a bare import of it, it would first run for "lazy.js".
+  itBundled(
+    "splitting/EvaluationOrderOfFileWithRemovedNeighborAndLazyReader",
+    runsBeforePatch(`import "./removed.js"; export const value = 1`, {
+      "/removed.js": `export const unused = -1n`,
+      "/both.js": `import "./natives.js"; import "./patch.js"; await import("./lazy.js")`,
+      "/lazy.js": `import { native } from "./natives.js"; console.log(native.name)`,
+    }),
+  );
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

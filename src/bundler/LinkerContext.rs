@@ -351,6 +351,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         true
     }
 
+    /// False for a file such as `import "./a.js"; const unused = 1`, which has no part left to print.
+    pub(crate) fn contributes_code(&self, source_index: crate::IndexInt) -> bool {
+        let parts = &self.graph.ast.items_parts()[source_index as usize];
+        let parts_live = &self.graph.parts_live[source_index as usize];
+        !self.is_copied_css_stub(source_index)
+            && (parts.iter().enumerate()).any(|(i, part)| {
+                parts_live.is_set(i) && self.should_include_part(source_index, part)
+            })
+    }
+
     pub(crate) fn load(
         bundle: &'l BundleV2<'a>,
         mut graph: LinkerGraph<'a>,
@@ -739,6 +749,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
         compute_cross_chunk_dependencies(self, &mut chunks)?;
 
+        // `compute_chunks` adds a file such as `const unused = -1n` to a chunk only to order that chunk.
+        // The order is known now, and the metafile must not list the file as an input.
+        for chunk in chunks.iter_mut() {
+            if self.graph.code_splitting
+                && matches!(chunk.content, crate::chunk::Content::Javascript(_))
+            {
+                (chunk.files_with_parts_in_chunk).retain(|&file, _| self.contributes_code(file));
+            }
+        }
+
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
             self.check_for_memory_corruption();
         }
@@ -834,6 +854,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         let entry_points_len = self.graph.entry_points.len();
+        if self.graph.code_splitting && entry_points_len > 1 {
+            self.mark_parts_that_order_other_chunks();
+        }
 
         {
             let _trace2 = bun::perf::trace("Bundler.markFileLiveForTreeShaking");
@@ -2462,6 +2485,43 @@ impl LinkerContext<'_, '_> {
         Ok(())
     }
 
+    /// Keeps an unused `Part::keeps_chunk_order` part if removing it could move other chunks:
+    ///
+    /// ```js
+    /// import { a } from "./a.js";
+    /// const x = [-1n, a]; // This chunk imports the one of a.js, so that one runs first
+    /// const y = [-1n, () => import("./b.js")]; // b.js gets a chunk of its own
+    /// ```
+    fn mark_parts_that_order_other_chunks(&mut self) {
+        let mut kept = Vec::new();
+        for file in self.graph.reachable_files.iter().map(|it| it.get()) {
+            if self.file_has_no_side_effects(file)
+                || self.graph.ast.items_import_records()[file as usize].is_empty()
+            {
+                continue;
+            }
+            for (index, part) in (0..).zip(self.graph.ast.items_parts()[file as usize].iter()) {
+                // Any other part counts, since it can lead to an import in turn.
+                let is_other_part = |it: &bun_ast::Dependency| {
+                    it.source_index.get() != file
+                        || it.target != bun_ast::DependencyTarget::Part(index)
+                };
+                if part.keeps_chunk_order
+                    && (!part.import_record_indices.is_empty()
+                        || part.dependencies.iter().any(is_other_part))
+                {
+                    kept.push((file, index));
+                }
+            }
+        }
+        // Class names can be in the chunk of an unrelated file, which would then run early. See `find_copied_css_stubs`.
+        self.remove_readers_of_css_modules(&mut kept);
+        for (file, index) in kept {
+            self.graph.ast.items_parts_mut()[file as usize][index as usize].orders_other_chunks =
+                true;
+        }
+    }
+
     pub(crate) fn mark_file_live_for_tree_shaking(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
@@ -2563,7 +2623,8 @@ impl LinkerContext<'_, '_> {
 
         let parts = self.graph.ast.items_parts()[source_index as usize].as_slice();
         for (part_index, part) in parts.iter().enumerate() {
-            let mut can_be_removed_if_unused = part.can_be_removed_if_unused;
+            let mut can_be_removed_if_unused =
+                part.can_be_removed_if_unused && !part.orders_other_chunks;
 
             if can_be_removed_if_unused && part.tag == bun_ast::PartTag::CommonjsNamedExport {
                 if self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::Cjs {

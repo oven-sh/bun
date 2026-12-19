@@ -147,7 +147,6 @@ pub mod js_meta {
         pub(crate) needs_exports_variable: bool,
         pub(crate) force_include_exports_for_entry_point: bool,
         pub(crate) needs_export_symbol_from_runtime: bool,
-        pub(crate) did_wrap_dependencies: bool,
         pub(crate) needs_synthetic_default_export: bool,
         /// The chunk of this `import()`ed file exports its namespace object as `default`: only that has all the exports.
         pub(crate) default_export_is_namespace: bool,

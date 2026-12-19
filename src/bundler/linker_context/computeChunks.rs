@@ -290,22 +290,14 @@ pub(crate) fn compute_chunks<'a>(
     // such chunks share a content hash.
     let contributes_code = {
         let mut bits = AutoBitSet::init_empty(this.graph.files.len())?;
-        let parts = this.graph.ast.items_parts();
         let reachable: &[Index] = if this.graph.code_splitting {
             this.graph.reachable_files.slice()
         } else {
             &[]
         };
         for source_index in reachable {
-            if this.is_copied_css_stub(source_index.get()) {
-                continue;
-            }
-            let i = source_index.get() as usize;
-            let parts_live = &this.graph.parts_live[i];
-            if parts[i].as_slice().iter().enumerate().any(|(p, part)| {
-                parts_live.is_set(p) && this.should_include_part(source_index.get(), part)
-            }) {
-                bits.set(i);
+            if this.contributes_code(source_index.get()) {
+                bits.set(source_index.get() as usize);
             }
         }
         bits
@@ -314,6 +306,7 @@ pub(crate) fn compute_chunks<'a>(
     let file_entry_bits: &[AutoBitSet] = this.graph.files.items_entry_bits();
 
     // Figure out which JS files are in which chunk
+    let mut files_without_code = Vec::new();
     if js_chunks.count() > 0 {
         for source_index in this.graph.reachable_files.slice() {
             if this.graph.files_live.is_set(source_index.get() as usize) {
@@ -322,6 +315,7 @@ pub(crate) fn compute_chunks<'a>(
 
                     if this.graph.code_splitting {
                         if !contributes_code.is_set(source_index.get() as usize) {
+                            files_without_code.push(source_index.get());
                             continue;
                         }
                         let js_chunk_key =
@@ -400,6 +394,18 @@ pub(crate) fn compute_chunks<'a>(
                     }
                 }
             }
+        }
+    }
+
+    // A file with only `const unused = -1n` prints nothing, so it gets no chunk of its own. If other files
+    // make the chunk that it would be in, it joins them so that they run in its place. See `Part::keeps_chunk_order`.
+    for source_index in files_without_code {
+        let i = source_index as usize;
+        if this.file_keeps_chunk_order(source_index)
+            && let key = this.graph.files.items_entry_bits()[i].bytes(this.graph.entry_points.len())
+            && let Some(chunk) = js_chunks.get_ptr_mut(&&*temp.alloc_slice_copy(key))
+        {
+            chunk.files_with_parts_in_chunk.put(source_index, ());
         }
     }
 

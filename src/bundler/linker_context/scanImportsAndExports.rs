@@ -435,6 +435,9 @@ pub(crate) fn scan_imports_and_exports(
                 export_star_map: HashMap::default(),
                 export_star_records: ast.export_star_import_records,
                 output_format,
+                did_wrap_dependencies: bun_collections::AutoBitSet::init_empty(
+                    ast.import_records.len(),
+                )?,
                 wrap_stack: Vec::new(),
                 export_star_stack: Vec::new(),
             };
@@ -1610,6 +1613,7 @@ struct DependencyWrapper<'a> {
     export_star_map: HashMap<IndexInt, ()>,
     export_star_records: &'a [bun_alloc::AstVec<u32>],
     output_format: options::Format,
+    did_wrap_dependencies: bun_collections::AutoBitSet,
     wrap_stack: Vec<IndexInt>,
     export_star_stack: Vec<ExportStarFrame>,
 }
@@ -1731,10 +1735,10 @@ impl DependencyWrapper<'_> {
         while let Some(source_index) = self.wrap_stack.pop() {
             let flag = &mut self.flags[source_index as usize];
 
-            if flag.did_wrap_dependencies {
+            if self.did_wrap_dependencies.is_set(source_index as usize) {
                 continue;
             }
-            flag.did_wrap_dependencies = true;
+            self.did_wrap_dependencies.set(source_index as usize);
 
             // Never wrap the runtime file since it always comes first
             if source_index == Index::RUNTIME.get() {
@@ -1751,7 +1755,7 @@ impl DependencyWrapper<'_> {
 
             for record in self.import_records[source_index as usize].as_slice() {
                 if record.source_index.is_valid()
-                    && !self.flags[record.source_index.get() as usize].did_wrap_dependencies
+                    && !(self.did_wrap_dependencies).is_set(record.source_index.get() as usize)
                 {
                     self.wrap_stack.push(record.source_index.get());
                 }

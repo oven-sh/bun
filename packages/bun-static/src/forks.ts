@@ -7,10 +7,13 @@ import { contentsByAOT } from "./computed";
 
 export const CODE_FILE = /\.[cm]?[jt]sx?$/;
 
+export const seemsToFork = (source: string) =>
+  source.length < MAX_ASKED_SOURCE &&
+  /["':](child_process|cluster)["']/.test(source) &&
+  /\bfork(\d*\)?\(| as |: )/.test(source);
 /** Undefined if the program does not seem to fork. */
 export async function forkedBy(entry: string, { source }: Bundle) {
-  if (source.length >= MAX_ASKED_SOURCE || !/["':](child_process|cluster)["']/.test(source)) return;
-  if (!/\bfork(\d*\)?\(| as |: )/.test(source)) return;
+  if (!seemsToFork(source)) return;
   const contents = await contentsByAOT([entry]);
   if (!contents) return [];
   // AOT does not say which files it has taken for that reason.

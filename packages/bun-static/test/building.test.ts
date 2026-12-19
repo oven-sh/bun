@@ -1,0 +1,168 @@
+// What makes a build faster must not show in its result.
+
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(cwd: string, ...cmd: string[]) {
+  if (isASAN) cmd.unshift("setarch", "-R");
+  const env = { ...bunEnv, BUN_STATIC_STATS: cmd.includes("-o") ? "1" : undefined };
+  await using proc = Bun.spawn({ cmd, cwd: String(cwd), stderr: "pipe", env });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  return { stdout, stderr };
+}
+const build = (cwd: string, ...flags: string[]) =>
+  run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...flags);
+
+const LARGE = `// a comment of the source\nconsole.log("${Buffer.alloc(2.1e6, "x")}".slice(process.argv.length).length);`;
+const COMMAND = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "out/main"];
+
+describe.concurrent.skipIf(!hasTier)("building", () => {
+  test("the files of a compiled compiler do not become assets", async () => {
+    using cwd = tempDir("bun-static-building", { "main.mjs": LARGE, "out/page.html": "" });
+    expect((await run(cwd, ...COMMAND, "--asset", "out", "--no-function-source")).stderr).toContain(
+      "compiled the compiler",
+    );
+    const bytes = readFileSync(`${cwd}/out/main`);
+    expect(["a comment of the source", "BUN_STATIC_HOME"].filter(text => bytes.includes(text))).toEqual([]);
+    expect(await run(cwd, "out/main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test("there is no compiled compiler if the temporary directory is an asset", async () => {
+    using cwd = tempDir("bun-static-building", { "main.mjs": LARGE, "public/temporary/page.html": "" });
+    await run(cwd, "env", `TMPDIR=${cwd}/public/temporary`, ...COMMAND, "--asset", "public");
+    expect(readFileSync(`${cwd}/out/main`).includes("BUN_STATIC_HOME")).toBe(false);
+  });
+
+  test("a killed command leaves no compiled compiler behind", async () => {
+    using cwd = tempDir("bun-static-building", { "main.mjs": LARGE });
+    const env = { ...bunEnv, BUN_STATIC_STATS: "1", TMPDIR: `${cwd}/temporary` };
+    mkdirSync(env.TMPDIR);
+    const left = () => readdirSync(env.TMPDIR).filter(name => name.startsWith("bun-static-"));
+    await using proc = Bun.spawn(COMMAND, { cwd: String(cwd), env, stderr: "pipe", detached: true });
+    for await (const bytes of proc.stderr)
+      if (Buffer.from(bytes).includes("top-level")) {
+        expect(left()).toHaveLength(1);
+        process.kill(-proc.pid, "SIGKILL");
+      }
+    expect(await proc.exited).not.toBe(0);
+    while (left().length) await Bun.sleep(10);
+  });
+
+  test("a promise job of an attempt that was given up", async () => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `
+        const twice = new Function("x", "return 2 * x");
+        async function start(count = process.argv.length) { console.log(twice(count)); }
+        start().catch(error => [].map(() => error));`,
+    });
+    await build(cwd);
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test("a setter that makes much data is left to run time", async () => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `
+        const store = { set room(n) { this.bytes = new Uint8Array(n); } };
+        store.room = 1e8;
+        console.log(store.bytes.length, store.bytes[process.argv.length]);`,
+    });
+    expect((await build(cwd)).stderr).toContain("ran 1 statements, 2 are left");
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test.each([[[]], [["--without", "closed"]]])("no promise job runs between inference and emission %j", async flags => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `
+        import { type } from "node:os";
+        const names = ["first", "second"];
+        async function open({ path }) {}
+        open().catch(() => { names[0] = "late"; names.push("later"); });
+        console.log(type(), names[process.argv.length - 2], names.length);`,
+    });
+    expect((await build(cwd, ...flags)).stderr).toMatch(/starts on the engine[^]*inferred ownership/);
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test("a statement that makes much data in no time is left to run time", async () => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `
+        const maker = { get bytes() { return new Uint8Array(1e8); } };
+        var bytes = maker.bytes;
+        console.log(bytes.length, bytes[process.argv.length]);`,
+    });
+    expect((await build(cwd)).stderr).toContain("ran 1 statements, 2 are left");
+    expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test.each([[[]], [["--keep", "kept"]]])(
+    "an attempt that fails after it has started on the engine %j",
+    async flags => {
+      using cwd = tempDir("bun-static-building", {
+        "main.mjs": `
+        import { EOL, type } from "node:os";
+        class Wide { constructor(x) { ${Array.from({ length: 1100 }, (_, n) => `this.f${n} = x + ${n};`).join("")} } }
+        const all = process.argv.map((_, n) => new Wide(n + 0.5));
+        let sum = 0;
+        for (const o of all) { ${Array.from({ length: 1100 }, (_, n) => `sum += o.f${n}++;`).join("")} }
+        console.log(sum, type(), EOL);`,
+      });
+      expect((await build(cwd, ...flags)).stderr).toMatch(/starts on the engine[^]*starts on the engine/);
+      expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+      expect(readdirSync(String(cwd)).sort()).toEqual([...flags.slice(1), "main", "main.mjs"]);
+    },
+  );
+
+  test.each([[[]], [["--sealed", "--no-function-source"]]])(
+    "a compiled compiler gets all that the bundler has found %j",
+    async flags => {
+      const files = {
+        "main.mjs": `
+        import { fork } from "node:child_process";
+        import { once } from "node:events";
+        import { readFileSync } from "node:fs";
+        import { fileURLToPath } from "node:url";
+        import { Worker } from "node:worker_threads";
+        import data from "reader";
+        import asset from "./asset.txt" with { type: "file" };
+        import plain from "./plain.cjs";
+        import { where as typed } from "./typed.ts";
+        function where() { return new Error("é€").stack; }
+        for (const stack of [where(), typed(), plain.stack]) console.error(stack.split("\\n", 2).join());
+        console.error(String(where));
+        console.log(where.name, typed.name, plain.text.length);
+        console.log(readFileSync(asset, "utf8"), data);
+        console.log((await once(new Worker(new URL("./worker.mjs", import.meta.url)), "message"))[0]);
+        await once(fork(fileURLToPath(new URL("./child.mjs", import.meta.url))), "exit");`,
+        "typed.ts": `
+        import { createRequire } from "node:module";
+        type Stack = string;
+
+        const load = createRequire(import.meta.url);
+        export function where(): Stack { return new Error(load("node:path").sep).stack!; }`,
+        "plain.cjs": `module.exports = { stack: new Error("top").stack, text: "${Buffer.alloc(2.1e6, "x")}" };`,
+        "worker.mjs": `import { parentPort } from "node:worker_threads"; parentPort.postMessage("a worker");`,
+        "child.mjs": `console.log("a child");`,
+        "asset.txt": "an asset",
+        "node_modules/reader/package.json": "{}",
+        "node_modules/reader/index.js": `module.exports = require("fs").readFileSync(require("path").join(__dirname, "data.txt"), "utf8");`,
+        "node_modules/reader/data.txt": "some data",
+      };
+      using cwd = tempDir("bun-static-building", files);
+      const [report, expected] = [await build(cwd, ...flags, "--without", "bootstrap"), await run(cwd, "./main")];
+      const before = readdirSync(String(cwd)).sort();
+      expect(report.stderr).not.toContain("compiled the compiler");
+      expect(expected.stdout).toBe((await run(cwd, bunExe(), "main.mjs")).stdout);
+      expect(await build(cwd, ...flags)).toEqual({
+        ...report,
+        stderr: expect.stringContaining("compiled the compiler"),
+      });
+      expect(await run(cwd, "./main")).toEqual(expected);
+      expect(readdirSync(String(cwd)).sort()).toEqual(before);
+    },
+  );
+});

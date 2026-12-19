@@ -17,7 +17,6 @@ import {
   needsCell,
   originalNames,
   privateMembers,
-  says,
 } from "./scope";
 import { UNREACHED } from "./signatures";
 import type { Closure, Global, Key, Snapshot } from "./snapshot";
@@ -117,7 +116,10 @@ export const takesKey = (fn: Fn) =>
   fn.node.params?.some((p: Node) => p.v?.refs.some(({ node }: Var["refs"][0]) => node.parent.property === node));
 /** The methods of an array that `walkHost` has. */
 export const WALKERS = /^(forEach|map|filter|some|every|find|findIndex|reduce)$/;
-export const hasDirective = (fn: Fn, text: string) => fn.prelude && says(fn.node, text);
+const prologueOf = ({ body }: Node): string[] =>
+  body?.type === "BlockStatement" ? body.body.flatMap((s: Node) => s.directive || []) : [];
+export const hasDirective = (fn: Fn, text: string) =>
+  fn.prelude && (fn.prologue ??= prologueOf(fn.node)).includes(text);
 
 let nextSite = 1;
 /** Lets go of the trees that have been lowered. */

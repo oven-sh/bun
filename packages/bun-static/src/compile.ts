@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -29,7 +30,7 @@ import {
   onlyPassesFiles,
   runningInWorkers,
 } from "./engine";
-import { CODE_FILE, forkedBy, otherSpellings } from "./forks";
+import { CODE_FILE, forkedBy, otherSpellings, seemsToFork } from "./forks";
 import { FrameTable, linkProcedures, ownerOf } from "./frames";
 import { TARGET } from "./home";
 import { Inference } from "./infer";
@@ -38,8 +39,9 @@ import { virtualPath } from "./loader";
 import { define } from "./modules/file";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
+import { numberBuiltins } from "./open/image";
 import { OpenInference } from "./open/infer";
-import type { Origins } from "./origins";
+import { Origins } from "./origins";
 import { Ownership } from "./ownership";
 import { showPositions } from "./parts/annotations";
 import { Front, type PartOptions } from "./parts/front";
@@ -49,9 +51,10 @@ import { placeAt } from "./places";
 import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
 import { RUNTIME } from "./runtime";
+import { originalNames, useNames } from "./scope";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
 import { NeedsRunTime, SHARES_HASHES, Snapshot, type Changes } from "./snapshot";
-import type { Instr } from "./ssa";
+import { EMPTY, type Instr } from "./ssa";
 import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
 import {
   assembleUnlinked,
@@ -105,9 +108,11 @@ export interface CompileOptions extends PartOptions {
   origins?: Origins;
   /** What the entry is called at run time. */
   script?: string;
-  /** Starts the build of the engine's program while the rest is being compiled. */
+  /** A program in parts that has this many characters is only bundled, and thrown as `Bundled`. */
+  stopsFrom?: number;
   /** For the fuzzers, which may stop the build here. */
   beforeOpening?(reason: string): void;
+  /** Starts the build of the engine's program while the rest is being compiled. */
   takeEngine?(bundle: Bundle, program: string, order?: string): void;
 }
 
@@ -253,6 +258,44 @@ export async function compileBundle(entry: string, signatures: string, options: 
   const system = options.prepared?.system ?? systemLibrary();
   return { ...(await compileInParts(bundle, bundle.source, options, system)), reason: "it was asked for" };
 }
+/** A program that bootstrap.ts takes from the bundler to the compiled compiler. */
+export class Bundled {
+  constructor(
+    public bundle: Bundle,
+    public flat: string,
+    public reason: string,
+    public rules: string,
+  ) {}
+  /** In this process after all. */
+  compile(entry: string, given: CompileOptions) {
+    return makeExecutable(entry, given, async (_entry, _rules, options) => ({
+      ...(await compileInParts(this.bundle, this.flat, options, systemLibrary())),
+      reason: this.reason,
+    }));
+  }
+  async pack() {
+    const { bundle, flat, reason } = this;
+    const assets = await Promise.all(
+      bundle.assets.map(async blob => ({ path: blob.path, bytes: await blob.arrayBuffer() })),
+    );
+    return {
+      ...bundle,
+      metafile: undefined,
+      origins: bundle.origins.pack(),
+      assets,
+      flat,
+      reason,
+      names: originalNames,
+    };
+  }
+}
+export async function compilePacked(packed: Awaited<ReturnType<Bundled["pack"]>>, options: CompileOptions) {
+  const { flat, reason, names, ...rest } = packed;
+  const assets = rest.assets.map(({ path, bytes }) => Object.assign(new Blob([bytes]), { path }));
+  const bundle = { ...rest, origins: Origins.unpack(rest.origins), assets };
+  useNames(names);
+  return { ...(await compileInParts(bundle, flat, options, options.prepared!.system)), reason };
+}
 /** What the program throws is of another realm. */
 const isOwnFault = (error: any) =>
   error instanceof TypeError ||
@@ -271,7 +314,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       options.origins = bundle.origins;
       return {
         ...bundle,
-        ...(await compileImage(planClosed(bundle.source, signatures, options), options)),
+        ...(await compileImage(bundle, planClosed(bundle.source, signatures, options), options)),
         reason: undefined,
       };
     } catch (error: any) {
@@ -296,9 +339,11 @@ export async function compileProgram(entry: string, signatures: string, options:
     hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
   );
   progress(`bundled ${flat.length} characters`);
+  if (hasSystem && flat.length >= (options.stopsFrom ?? Infinity)) throw new Bundled(bundle, flat, reason, signatures);
   if (wantsParts || isLarge)
     return { ...(await compileInParts(bundle, flat, options, hasSystem ? systemLibrary() : undefined)), reason };
-  const attempt = (runsNothing?: boolean) => compileImage(planOpen(flat, signatures, options, runsNothing), options);
+  const attempt = (runsNothing?: boolean) =>
+    compileImage(bundle, planOpen(flat, signatures, options, runsNothing), options);
   try {
     const image = await attempt(options.without?.includes("snapshot")).catch(error =>
       error instanceof NeedsRunTime ? attempt(true) : Promise.reject(error),
@@ -310,7 +355,8 @@ export async function compileProgram(entry: string, signatures: string, options:
   }
 }
 
-async function compileImage(plan: Plan, options: CompileOptions) {
+/** Nothing may be awaited until the data is written: promise jobs of the program would change the heap that has been inferred. */
+async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions) {
   const { source, open } = plan.inference.snapshot;
   const check = (errors: [Instr, string][], Failure: new (message: string) => Error = Error) => {
     const shown = options.strict || open ? errors : errors.slice(0, 1);
@@ -320,6 +366,9 @@ async function compileImage(plan: Plan, options: CompileOptions) {
   if (!options.allowTraps || !(options.strict || open))
     check(plan.errors.map(([i, what]) => [i, `unsupported: ${what}`]));
   progress(`planned ${plan.tags.size} classes`);
+  if (open) numberBuiltins(plan.inference as OpenInference);
+  const likelyEngine = !options.image && engineSource(plan);
+  if (likelyEngine) options.takeEngine?.({ ...bundle, source }, likelyEngine);
   const ownership = new Ownership(plan);
   progress("inferred ownership");
   check(brokenNoHeapContracts(ownership), BrokenRule);
@@ -327,6 +376,7 @@ async function compileImage(plan: Plan, options: CompileOptions) {
   const emitter = new (open ? OpenEmitter : Emitter)(ownership);
   emitter.checking = !!options.check;
   const { text, names, order, data, notes: chains, ...fields } = emitter.program();
+  if (EMPTY.length) throw new ToolFailure("the compiler has added to its shared empty list");
   if (options.noCollector) check(leftToCollector(emitter));
   progress(`emitted ${names.length} procedures and ${data.length} bytes of data`);
   if (options.keep) await Bun.write(join(options.keep, "program.ir"), text);
@@ -368,16 +418,32 @@ async function compileImage(plan: Plan, options: CompileOptions) {
   return { emitter, source, image, engine, summary, caveats: caveats(plan), inParts: undefined };
 }
 
+function findInFile(fd: number, text: string) {
+  const piece = Buffer.alloc(1 << 20);
+  for (let from = 0; ; from += piece.length - text.length) {
+    const count = readSync(fd, piece, 0, piece.length, from);
+    const at = piece.subarray(0, count).indexOf(text);
+    if (at >= 0) return from + at;
+    if (count < piece.length) return -1;
+  }
+}
 /** Appends the image to an executable of this Bun, and fills in `embedded` of BunStaticTier.cpp. What it returns does the rest of that. */
 function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions: boolean, mapsByPage = false) {
   if (!hasPayload) copyFileSync(TARGET, file);
   chmodSync(file, 0o777 & ~process.umask());
-  const executable = readFileSync(file);
   const name = "bun static tier image:\0\0";
-  const at = executable.indexOf(name);
+  const fd = openSync(file, "r");
+  const [at, { size }] = [findInFile(fd, name), statSync(file)];
+  const read = (from: number, count: number, bytes = Buffer.alloc(count)) => (
+    readSync(fd, bytes, 0, count, from),
+    bytes
+  );
+  const [elf, fields] = [read(0, 64), read(at + name.length, 40)];
+  const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
+  closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
-  for (let n = 0, header = executable.readUInt32LE(32); n < executable.readUInt16LE(56); n++, header += 56) {
-    const end = Number(executable.readBigUInt64LE(header + 16) + executable.readBigUInt64LE(header + 40));
+  for (let header = 0; header < headers.length; header += 56) {
+    const end = Number(headers.readBigUInt64LE(header + 16) + headers.readBigUInt64LE(header + 40));
     if (end <= RUNTIME.LARGE_TABLES) continue;
     rmSync(file);
     throw new Error(
@@ -386,14 +452,14 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   }
   // Of the code.
   const alignment = fieldOf(image, "reads") ? HUGE_PAGE : RUNTIME.SEGMENT;
-  const padding = Buffer.alloc(-(executable.length + image[0].length + image[1].length) & (alignment - 1));
-  executable.writeBigUInt64LE(BigInt(executable.length + padding.length), at + name.length);
-  executable[at + name.length + 8] = +hasPayload;
-  executable[at + name.length + 16] = fieldOf(image, "has_system") + +hasOptions;
+  const padding = Buffer.alloc(-(size + image[0].length + image[1].length) & (alignment - 1));
+  fields.writeBigUInt64LE(BigInt(size + padding.length));
+  fields[8] = +hasPayload;
+  fields[16] = fieldOf(image, "has_system") + +hasOptions;
   function write(plansReads: number) {
     const fd = openSync(file, "r+");
-    executable[at + name.length + 24] = plansReads;
-    writeSync(fd, executable.fill(0, at + name.length + 32, at + name.length + 40), at, name.length + 40, at);
+    fields[24] = plansReads;
+    writeSync(fd, fields.fill(0, 32), 0, fields.length, at + name.length);
     closeSync(fd);
   }
   // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.
@@ -424,13 +490,13 @@ function runsAsWorker(entry: string, { origins, cuts }: Bundle) {
           return STARTS_GIVEN_FILE.test(other) && asksForThread(other);
         });
 }
-/** Makes "file" an executable of AOT with the engine's program, the workers and the assets. */
+/** Makes "file" an executable of AOT with the engine's program, the workers and the assets. With nothing to copy, that has started when the call returns. */
 async function buildEngine(
   file: string,
   entry: string,
   bundle: Bundle,
   program: string,
-  given: CompileOptions & { order?: string; forked?: string[] },
+  given: CompileOptions & { order?: string; forked?: string[]; isRepeated: boolean },
 ) {
   const [{ execArgv = [], script = "" }, others] = [given, embeddedEntries(entry, given)];
   // Both tiers have to see the same environment, and the static one reads neither file.
@@ -445,10 +511,15 @@ async function buildEngine(
   if (startsItself) program = runningInWorkers(program, realpathSync(entry));
   // frames.h knows the frames of the bridge by this name.
   const home = resolve(realpathSync(given.keep ?? dirname(file)), `${basename(file)}-static-engine`);
-  const write = async (name: string, contents: string | Blob) => {
+  if (given.isRepeated) rmSync(home, { recursive: true, force: true });
+  const copying: Promise<unknown>[] = [];
+  const write = (name: string, contents: string | Blob) => {
     const path = resolve(home, name);
     mkdirSync(dirname(path), { recursive: true });
-    return (typeof contents === "string" ? writeFileSync(path, contents) : await Bun.write(path, contents), path);
+    return (
+      typeof contents === "string" ? writeFileSync(path, contents) : copying.push(Bun.write(path, contents)),
+      path
+    );
   };
   const files = new Map<string, Blob>(bundle.assets.map(asset => [join(asset.path), asset]));
   const [workers, names, unwrapped] = [new Map<string, string>(), [] as string[][], [] as string[]];
@@ -488,7 +559,8 @@ async function buildEngine(
     for (const name of files.keys()) if (!name.endsWith(".node")) files.delete(name);
   const [imports, copies]: string[][] = [[], []];
   // All at once, since this thread may be too busy for many turns.
-  const paths = await Promise.all(Array.from(files, ([name, contents]) => write(name, contents)));
+  const paths = Array.from(files, ([name, contents]) => write(name, contents));
+  if (copying.length) await Promise.all(copying.splice(0));
   for (const [n, name] of [...files.keys()].entries()) {
     const path = paths[n];
     if (name.endsWith(".node"))
@@ -499,10 +571,10 @@ async function buildEngine(
     }
   }
   // Static code has one thread, so the engine runs the workers.
-  const entries = await Promise.all([
+  const entries = [
     write(script, `// @ts-nocheck\n${assets}${imports.join("")}${program}`),
     ...[...workers].map(([name, path]) => write(name, `import ${JSON.stringify(path)};`)),
-  ]);
+  ];
   const data = new Map(bundle.data);
   for (const path of given.assets?.map(path => realpathSync(path)) ?? [])
     for (const name of statSync(path).isFile() ? [""] : new Bun.Glob("**").scanSync(path))
@@ -511,7 +583,8 @@ async function buildEngine(
   for (const [path, hasContents] of data) {
     const name = virtualPath(path, realpathSync(entry)).slice(EMBEDDED.length);
     if (name === script) continue;
-    await write(name, hasContents ? Bun.file(path) : "");
+    write(name, hasContents ? Bun.file(path) : "");
+    if (hasContents) await copying.pop();
     roots.add(`--asset=${join(home, name.split("/")[0])}`);
   }
   // A worker may also start from an asset.
@@ -520,7 +593,7 @@ async function buildEngine(
   const ordering: string[] = [];
   if (!given.without?.includes("order")) {
     if (given.record) ordering.push("--aot-record-order");
-    else if (given.order) ordering.push(`--aot-order=${await write("static-engine.order", given.order)}`);
+    else if (given.order) ordering.push(`--aot-order=${write("static-engine.order", given.order)}`);
   }
   const build = (...naming: string[]) =>
     runBun(
@@ -549,7 +622,7 @@ async function buildEngine(
   // The files above have their names already, but two assets of workers may need their hashes.
   await build("--asset-naming=[name].[ext]").catch(async error => {
     if (!error.message.includes("TS100054")) throw error;
-    await write(script, `// @ts-nocheck\n${assets}${program}`);
+    write(script, `// @ts-nocheck\n${assets}${program}`);
     await build(...copies, ...(given.assetNaming ? [`--asset-naming=${given.assetNaming}`] : []));
   });
   progress("has the engine");
@@ -569,25 +642,29 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     if (/\s/.test(word) || !OPTIONS.includes(word.split("=")[0])) throw new Error(`static code would ignore ${word}`);
   const imageOnly = given.image;
   const strict = !!(given.strict || imageOnly || given.noCollector);
-  const signatures = given.signatures === undefined ? "" : await Bun.file(given.signatures).text();
+  const signatures = given.rules ?? (given.signatures === undefined ? "" : await Bun.file(given.signatures).text());
   // As in AOT, unless the engine's program cannot have that name.
   const own = basename(realpathSync(entry));
   const isFree = /\.[cm]?[jt]sx?$/.test(own) && !others.has(own.replace(/\w+$/, "js"));
   const script = isFree ? own : `${basename(outfile)}.mjs`;
   // The previous output may be running, and has its file mapped.
   mkdirSync(dirname(outfile), { recursive: true });
+  if (given.keep) mkdirSync(given.keep, { recursive: true });
   const directory = mkdtempSync(`${outfile}.`);
   const file = join(directory, basename(outfile));
   /** The latest build. An early guess at the program may have been wrong. */
-  let engine: { program: string; order?: string; done: Promise<boolean> } | undefined;
+  let engine: { origins: Origins; program: string; order?: string; done: Promise<boolean> } | undefined;
   let forked: string[] | undefined;
   function takeEngine(bundle: Bundle, program: string, order = engine?.order) {
-    if (program === engine?.program) return;
-    const done = Promise.allSettled([engine?.done]).then(async () => {
-      if (!given.noBundle) forked ??= await forkedBy(realpathSync(entry), bundle);
-      return buildEngine(file, entry, bundle, program, { ...given, script, order, forked });
-    });
-    (engine = { program, order, done }).done.catch(() => {});
+    const [{ origins }, before] = [bundle, engine];
+    if (program === before?.program && origins === before.origins) return;
+    const asks = !given.prepared && !given.noBundle && seemsToFork(bundle.source);
+    async function build() {
+      if (before || asks) await Promise.allSettled([before?.done]);
+      forked = asks ? await forkedBy(realpathSync(entry), bundle) : given.prepared?.forked;
+      return buildEngine(file, entry, bundle, program, { ...given, script, order, forked, isRepeated: !!before });
+    }
+    (engine = { origins, program, order, done: build() }).done.catch(() => {});
   }
   try {
     const result = await makeImage(resolve(entry), signatures, {
@@ -602,6 +679,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     if (given.noFunctionSource && result.inParts === undefined)
       throw new Error("--no-function-source needs a build in parts, which --without inference gives");
     if (result.engine) takeEngine(result, result.engine);
+    else (await Promise.allSettled([engine?.done]), (engine = forked = undefined));
     const startsItself = await engine?.done;
     let finish;
     if (imageOnly) {

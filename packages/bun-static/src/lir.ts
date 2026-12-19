@@ -59,9 +59,9 @@ const mix = (hash: number, n: number) => (Math.imul(hash ^ (hash >>> 15) ^ n, 0x
 const NO_ARGUMENTS: Node[] = [];
 export function node(op: string, kind: Kind, args = NO_ARGUMENTS, x: unknown = ""): Node {
   let hash = mix(op.charCodeAt(0) + (op.length << 8), kind.charCodeAt(0) << 16);
-  if (Array.isArray(x)) for (const part of x) hash = mix(hash, numberOf(part));
-  else if (x !== "")
-    hash = mix(hash, typeof x === "bigint" ? (Number(x) / 2 ** 32) ^ Number(x) : numberOf(x as string));
+  if (typeof x === "string" || typeof x === "number") hash = mix(hash, numberOf(x));
+  else if (typeof x === "bigint") hash = mix(hash, (Number(x) / 2 ** 32) ^ Number(x));
+  else for (const part of x as (string | number)[]) hash = mix(hash, numberOf(part));
   for (let n = 0; n < args.length; n++) hash = mix(hash, args[n].id);
   hash ^= hash >>> 15;
   let at = hash & (table.length - 2);
@@ -130,9 +130,9 @@ export const set = (to: Node, value: Operand): Node =>
 
 /** Evaluates `value` once. `body` must not assign a variable that it is given. */
 export function once(value: Node, body: (value: Node) => Code): Node {
-  if (!value.args.length) return seq(body(value));
-  const name = parameter(`#${value.id}`, value.kind);
-  const result = seq(body(name));
+  if (!value.args.length) return sequence(body(value));
+  const name = node("bound", value.kind, undefined, value.id);
+  const result = sequence(body(name));
   return result === NOTHING ? result : node("let", result.kind, [name, value, result]);
 }
 function flatten(code: Code[], parts: Node[]) {
@@ -144,13 +144,15 @@ function flatten(code: Code[], parts: Node[]) {
   return parts;
 }
 /** Has the value of its last part. */
-export function seq(...code: Code[]): Node {
+export const seq = (...code: Code[]) => sequence(code);
+function sequence(code: Code): Node {
+  if (!Array.isArray(code)) return code || NOTHING;
   const parts = flatten(code, []);
   if (!parts.length) return NOTHING;
   return parts.length === 1 ? parts[0] : node("seq", parts[parts.length - 1].kind, parts);
 }
 export function when(condition: Node, then: Code, otherwise?: Code): Node {
-  const [a, b] = [seq(then), seq(otherwise)];
+  const [a, b] = [sequence(then), sequence(otherwise)];
   return condition === YES ? a : condition === NO ? b : node("if", "v", [condition, a, b]);
 }
 export function choose(condition: Node, a: Node, other: Operand): Node {

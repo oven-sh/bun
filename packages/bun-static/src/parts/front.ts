@@ -51,7 +51,7 @@ export interface PartOptions {
   without?: string[];
   keep?: string;
   /** By bootstrap.ts. */
-  prepared?: { cuts: number[]; system: SystemLibrary };
+  prepared?: { cuts?: number[]; forked?: string[]; system: SystemLibrary };
 }
 
 /** Without a profile, a larger program only has fast paths in short loops. */

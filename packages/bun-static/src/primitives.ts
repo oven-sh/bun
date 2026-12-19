@@ -62,6 +62,8 @@ export const shaped = (rep: Rep, word: (kind: Kind, n: number) => Node) =>
   STRUCTS.has(rep) ? tuple(STRUCTS.get(rep)!.map((w, n) => word(KINDS[w.rep] ?? "i", n))) : word(KINDS[rep] ?? "i", 0);
 export const zero = (rep: Rep) => shaped(rep, kind => constant(kind, 0));
 export const local = (name: string, rep: Rep) => shaped(rep, (kind, n) => variable(`${name}.${n}`, kind));
+export const numberedLocal = (id: number, rep: Rep) =>
+  STRUCTS.has(rep) ? local(`v${id}`, rep) : node("variable", KINDS[rep] ?? "i", undefined, id);
 
 /** Places with different heaps or representations never overlap, except within "bytes". One without a heap may overlap any. */
 export interface Place {

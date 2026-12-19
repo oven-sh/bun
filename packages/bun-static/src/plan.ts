@@ -52,12 +52,14 @@ export const isVisible = (slot: Slot) =>
 const NONE: never[] = [];
 const WRITES = new Set(["set", "store", "take", "delete", "copy", ...ELEMENT_WRITES]);
 export function targets(i: Instr): Instance[] {
+  if (!i.arms.length) return NONE;
   let all: Instance[] | undefined;
   for (const { target } of i.arms) if (target) (all ??= []).push(target);
   return all ?? NONE;
 }
 export function created(i: Instr): Class[] {
   if (i.cls) return [i.cls];
+  if (!i.arms.length) return NONE;
   let all: Class[] | undefined;
   for (const { creates } of i.arms) if (creates) (all ??= []).push(creates);
   return all ?? NONE;
@@ -66,15 +68,14 @@ export function created(i: Instr): Class[] {
 /** The storage that an instruction itself writes. */
 export function written(i: Instr, arms = i.arms): [Class, Slot][] {
   if (!arms.length || !WRITES.has(i.op)) return NONE;
-  return arms.flatMap(arm => {
+  const all: [Class, Slot][] = [];
+  for (const arm of arms) {
     const c = arm.type.cls[0];
-    if (arm.target || arm.how === "trap") return [];
-    const slots =
-      arm.how === "computed"
-        ? (arm.slots ?? [c.computed, c.elements, ...c.fields.values()])
-        : [arm.field ?? c.elements];
-    return slots.map(slot => [c, slot] as [Class, Slot]);
-  });
+    if (arm.target || arm.how === "trap") continue;
+    if (arm.how !== "computed") all.push([c, arm.field ?? c.elements]);
+    else for (const slot of arm.slots ?? [c.computed, c.elements, ...c.fields.values()]) all.push([c, slot]);
+  }
+  return all;
 }
 
 /** A literal that is destructured or iterated goes through a choice that only has one outcome. Without that, it can be on the stack. */
@@ -141,9 +142,9 @@ function forgetNegativeZero(instrs: Instr[]) {
 
 /** The operands whose lengths together may be more than the language allows, which throws a `RangeError`. */
 export function measuredOperands(i: Instr): Instr[] {
-  if (i.op === "call" || i.op === "new") return i.x?.spread && !i.x.target ? i.args.slice(-1) : [];
+  if (i.op === "call" || i.op === "new") return i.x?.spread && !i.x.target ? i.args.slice(-1) : NONE;
   const joins = i.op === "concat" || (i.op === "binary" && i.x === "+");
-  if (!joins) return [];
+  if (!joins) return NONE;
   const texts = i.args.filter(v => v.type.bits & T.STR && !(v.op === "tostring" && !(v.args[0].type.bits & T.STR)));
   // One that only adds a few characters, and not over and over, aborts instead, so that it needs no way out.
   const grows = i.block.guarded || [i.node, i.node?.parent].some(n => n?.type === "AssignmentExpression");
@@ -219,8 +220,10 @@ export class Plan {
       bypassPhis(instance);
       for (const i of instance.instrs()) {
         this.owner.set(i, instance);
-        if (targets(i).some(f => active.has(f))) this.recursions.add(i);
-        targets(i).forEach(visit);
+        if (!i.arms.length && !i.cls && !i.error) continue;
+        const callees = targets(i);
+        if (callees.some(f => active.has(f))) this.recursions.add(i);
+        callees.forEach(visit);
         if (i.error) this.errors.push([i, i.error]);
         for (const c of created(i)) this.allocated.set(c, i);
         for (const [c, slot] of i.init ? [] : written(i)) {
@@ -402,6 +405,7 @@ export class Plan {
   #findArenas() {
     const { arena, inference } = this;
     for (const c of this.allocated.keys()) if (c.region && !this.values.has(c)) arena.add(c);
+    if (!arena.size) return;
     const heldIn = (region: Region | null, t: Type, reason: string) => {
       for (const c of this.pointees(t)) {
         let r = region;
@@ -429,11 +433,11 @@ export class Plan {
     return this.allocated.has(c) && !this.values.has(c) && !this.arena.has(c);
   }
   valueClass(t: Type): Class | undefined {
-    return this.values.has(t.cls[0]) ? t.cls[0] : undefined;
+    return t.cls.length && this.values.has(t.cls[0]) ? t.cls[0] : undefined;
   }
   /** Whether a value of this type may be of a class that has one owner. */
   isTracked(t: Type): boolean {
-    if (t.only !== undefined) return false;
+    if (t.only !== undefined || !t.cls.length) return false;
     const value = this.valueClass(t);
     if (value) return this.slots(value).some(s => this.isTracked(s.type));
     return t.cls.some(c => this.mayBeOwned(c));

@@ -291,7 +291,8 @@ export class OpenInference extends Inference {
   }
   /** Returns whether that changed anything. */
   #normalize(holder: { type: Type }) {
-    return holder.type !== (holder.type = this.normal(holder.type));
+    const type = this.normal(holder.type);
+    return type !== holder.type && !!(holder.type = type);
   }
   #normalizeInstance(f: Instance) {
     this.#normalized.set(f, this.escapes.length);
@@ -601,7 +602,7 @@ export class OpenInference extends Inference {
     if (!fn.prelude) return this.isCoarse || isGeneral ? `g${fn.id}` : undefined;
     for (let f: Fn | null = fn; f; f = f.parent) if (hasDirective(f, "use single")) return `g${fn.id}`;
     const isPrecise = operands.some(t => t.cls.some(canEscape));
-    const isCopied = !caller.prelude || context.includes("/");
+    const isCopied = !caller.prelude || this.current.depth > 1;
     const isShared = hasDirective(fn, "use shared");
     if (hasDirective(fn, "use reserve") || (isShared && isGeneral && !isPrecise && fn.node.end - fn.node.start > 300))
       return `g${fn.id}`;
@@ -610,7 +611,7 @@ export class OpenInference extends Inference {
       !this.isCoarse &&
       (isPrecise || !isGeneral) &&
       !hasDirective(fn, "use shared") &&
-      context.split("/").length < 8
+      this.current.depth < 8
     )
       return;
 

@@ -53,6 +53,8 @@ export interface Fn {
   isSloppy: boolean;
   /** See parts/declared.ts. */
   directives?: any[];
+  /** The directives that it starts with, once `hasDirective` has asked. */
+  prologue?: string[];
   /** Set on constructors. */
   classNode?: Node;
   /** A constructor that parts/records has made a plain function. */
@@ -244,6 +246,13 @@ function mayChangeElements(n: Node) {
 }
 
 export const functions: Fn[] = [];
+/** Lets go of the trees of all other programs. The numbers stay as they are. */
+export function keepFunctionsOf(...programs: Fn[]) {
+  functions.forEach((fn, id) => {
+    while (fn.parent) fn = fn.parent;
+    if (!programs.includes(fn)) delete functions[id];
+  });
+}
 let nextVar = 0;
 /** With more captured variables than this in a scope, closures point at records of them instead of having copies. */
 const MAX_COPIED = 24;
@@ -273,8 +282,18 @@ export function resolve(program: Node, prelude: boolean, open = false, topLevel?
     return scope;
   }
   function newVar(scope: Scope, name: string, kind: Var["kind"], ready: number): Var {
-    const flags = { reassigned: false, captured: false, early: false };
-    return { id: nextVar++, name, kind, fn: scope.fn, scope, refs: [], ready, ...flags };
+    return {
+      id: nextVar++,
+      name,
+      kind,
+      fn: scope.fn,
+      scope,
+      refs: [],
+      ready,
+      reassigned: false,
+      captured: false,
+      early: false,
+    };
   }
   function declare(scope: Scope, name: string, kind: Var["kind"], ready: number): Var {
     let v = scope.vars.get(name);
@@ -293,6 +312,7 @@ export function resolve(program: Node, prelude: boolean, open = false, topLevel?
       name: inferredName(node, prelude),
       parent: outer?.fn ?? null,
       prelude,
+      prologue: undefined,
     } as Fn;
     functions.push(fn);
     fn.free = new Set();

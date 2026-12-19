@@ -102,6 +102,11 @@ function align(a: string, b: string, skipped: number) {
   return { starts, ends, shifts };
 }
 
+interface PackedOrigins extends Pick<Origins, "text" | "map" | "commonJS"> {
+  columns: Int32Array[];
+  earlier: (readonly [string, PackedOrigins])[];
+  shown: Map<string, string>;
+}
 export class Origins {
   /** Of each mapping: where it is in the text, then its file, line and column. */
   #columns: Int32Array[];
@@ -138,6 +143,27 @@ export class Origins {
     const at = output.lastIndexOf("\n//# sourceMappingURL=");
     const map = at < 0 ? { mappings: "" } : JSON.parse(atob(output.slice(output.indexOf(",", at) + 1)));
     return new Origins(at < 0 ? output : output.slice(0, at), { ...map, sources: [file] });
+  }
+  /** As plain data, for another process. */
+  pack(): PackedOrigins {
+    const { text, map, commonJS } = this;
+    const earlier = Array.from(this.earlier, ([file, origins]) => [file, origins.pack()] as const);
+    const shown = new Map(map.sources.map(file => [file, this.pathOf(file)]));
+    return {
+      text,
+      map: { ...map, mappings: "" },
+      columns: this.#columns.map(c => c.slice()),
+      earlier,
+      commonJS,
+      shown,
+    };
+  }
+  static unpack({ text, map, columns, earlier, commonJS, shown }: PackedOrigins) {
+    const origins = Object.assign(new Origins(text, map), { commonJS });
+    origins.#columns = columns;
+    origins.pathOf = file => shown.get(file)!;
+    for (const [file, packed] of earlier) origins.earlier.set(file, Origins.unpack(packed));
+    return origins;
   }
 
   protected pathOf = shownPath;

@@ -32,11 +32,12 @@ import {
   awaits,
   boundNames,
   children,
-  functions,
+  functions as allFunctions,
   HIDDEN,
   isClass,
   isFunction,
   isHoistedClass,
+  keepFunctionsOf,
   originalNames,
   prefixOfName,
   privateMembers,
@@ -48,9 +49,9 @@ import {
 } from "./scope";
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
 import { ProgramText } from "./text";
-import { MAX_BYTES, MAX_LENGTH } from "./types";
+import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
 import { EmbeddedModules } from "./wasm";
-import { conform } from "./wording";
+import { conform, finerNodes } from "./wording";
 
 const READS_BYTES =
   /\b(readFile(Sync)?\d*\((?![^\n;()]*(\([^\n()]*\))?[^\n;()]*"utf-?8")|readSync|createReadStream)|\.(bytes|arrayBuffer)\(\)|\bprocess\.stdin\b/;
@@ -215,12 +216,16 @@ const ENV = "(__build_code,__build_value)=>eval(__build_code)";
 const timeLimit = (source: string) => 5000 + Math.floor(source.length / 200);
 /** In bytes of the engine's heap. More data takes minutes to compile, and is made about as fast as it is paged in. */
 const heapLimit = (source: string) => 48e6 + 40 * source.length;
-/** The function says whether what is alive has grown by that much. Of many calls, only those behind a slow statement look. */
-function watchHeap(growth: number) {
+/**
+ * The function says whether what is alive has grown by that much. Of many calls, only those behind a slow statement look.
+ * The first `known` statements have been seen to fit in an earlier run.
+ */
+function watchHeap(growth: number, known: number) {
   const limit = fullGC() + growth;
-  let [calls, last] = [0, 0];
-  return () => {
-    const hasGrown = (calls++ < 100 || performance.now() > last + 5) && edenGC() > limit && fullGC() > limit;
+  let last = Infinity;
+  return (done: number) => {
+    const looks = (done > known && done < 100) || performance.now() > last + 5;
+    const hasGrown = looks && edenGC() > limit && fullGC() > limit;
     return ((last = performance.now()), hasGrown);
   };
 }
@@ -295,7 +300,7 @@ function instrumentUses(n: Node, source: string): string {
       ? n.left
       : n.type === "UpdateExpression"
         ? n.argument
-        : /^For(In|Of)/.test(n.parent.type) && n.parent.right === n && n.parent.left;
+        : n.parent.right === n && /^For(In|Of)/.test(n.parent.type) && n.parent.left;
   for (const { v } of target ? boundNames(target) : []) {
     if (!v?.isUndeclared) continue;
     const isStore = target !== (n.left ?? n.argument) || n.operator === "=";
@@ -304,12 +309,14 @@ function instrumentUses(n: Node, source: string): string {
   const isNeeded = n.v?.isUndeclared && n.isUse && !n.written && n.parent.operator !== "typeof";
   if (isNeeded) text = `${n.parent.shorthand && !n.v.postponed ? `${n.name}:` : ""}(__build_need(${n.v.id}),${text})`;
   const isRead = n.v?.postponed && !n.written && n.v.refs.some((r: Var["refs"][0]) => r.node === n);
+  if (!target && !isRead) return text;
   const used = [...(target ? boundNames(target) : []), ...(isRead ? [n] : [])].filter(id => id.v?.postponed);
   return used.length
     ? `${n.parent.shorthand ? `${n.name}:` : ""}(${used.map(id => `__build_use(${id.v.id})`)},${text})`
     : text;
 }
 function instrumentParts(n: Node, source: string): string {
+  if ((n.type === "Identifier" || n.type === "Literal") && n.parent.body !== n) return source.slice(n.start, n.end);
   // A private method cannot be reached without an instance, so it starts as a public one. See `privateAccessors`.
   if (n.private && !n.private.field && n.parent.key === n) return `[Symbol.for("${n.slot}")]`;
   if (n.type === "TaggedTemplateExpression") {
@@ -567,6 +574,8 @@ export class Snapshot {
     { signatures = "", runsNothing, ...options }: SnapshotOptions,
   ) {
     const { open } = Object.assign(this, options);
+    // What an earlier attempt has left.
+    (keepFunctionsOf(), forgetClasses(), finerNodes.clear());
     this.isSigned = !!signatures;
     const read = (...files: string[]) => files.map(f => readFileSync(ownFile("../runtime", f), "utf8")).join("\n");
     this.wasm = new EmbeddedModules(this.text.own);
@@ -589,8 +598,9 @@ export class Snapshot {
     const intrinsics = new Set(preludeSource.match(/\$[a-z]\w+(?=\()/g));
     let program = load(source, false, open, namesForEngine(signatures));
     if (rulesOf(signatures).includes(EARLY_CLOCK)) this.#buildTime = Date.now();
-    const run = (statements: Node[], timeout?: number) =>
-      this.#run(intrinsics, prelude.script(prelude.statements), program.script(statements), timeout);
+    const preludeScript = new vm.Script(prelude.script(prelude.statements));
+    const run = (statements: Node[], timeout?: number, known = 0) =>
+      this.#run(intrinsics, preludeScript, program.script(statements), timeout, known);
 
     // A statement that stops halfway has already changed the heap, so the prefix runs again in a new realm.
     let count = runsNothing ? 0 : run(program.statements, timeLimit(source));
@@ -611,9 +621,10 @@ export class Snapshot {
         : "";
       if (!next) break;
       const before = program;
+      keepFunctionsOf(prelude.main, first.program.main, before.main);
       program = load(next.source, false, open, namesForEngine(signatures));
       this.source = next.source;
-      const reached = run(program.statements, timeLimit(source));
+      const reached = run(program.statements, timeLimit(source), count);
       if (this.#keepsOrder()) [source, count, running] = [next.source, reached, this.#running];
       else (rejected.add(next.statement), (program = before));
     }
@@ -658,6 +669,7 @@ export class Snapshot {
         constant: false,
       });
     this.main = program.main;
+    keepFunctionsOf(prelude.main, program.main);
     // A variable may be all that keeps the target of a weak reference.
     if (open && this.#mentions!.weak) for (const v of this.main.scope.vars.values()) v.captured = true;
     this.forEngine = program.moved;
@@ -818,7 +830,15 @@ export class Snapshot {
       return before && now?.length === before.length && now.every((x, n) => Object.is(x, before[n]));
     });
   }
-  #run(intrinsics: Set<string>, prelude: string, program: string, timeout?: number): number {
+  #run(
+    intrinsics: Set<string>,
+    prelude: vm.Script,
+    program: string,
+    timeout: number | undefined,
+    fitting: number,
+  ): number {
+    // A promise job may still make closures in this realm when the attempt has been given up.
+    const functions = allFunctions.slice();
     const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
     const realm = (this.realm = vm.runInContext("globalThis", context));
     const closures = (this.closures = new Map());
@@ -872,7 +892,7 @@ export class Snapshot {
     }
     let reached = 0;
     let stopped = false;
-    let holdsTooMuch: (() => boolean) | undefined;
+    let holdsTooMuch: ((done: number) => boolean) | undefined;
     let thrown: unknown;
     const running: number[] = [];
     this.#running = [];
@@ -1144,7 +1164,7 @@ export class Snapshot {
         return (this.#mendStack(o), o);
       },
       __build_env: (env: Env) => (this.env = env),
-      __build_at: (index: number) => (stopped || holdsTooMuch?.() ? outside() : (reached = index)),
+      __build_at: (index: number) => (stopped || holdsTooMuch?.(index) ? outside() : (reached = index)),
       __build_threw: (error: unknown) => (thrown = error),
       __build_fn(f: Function, id: number, env: Env) {
         closures.set(f, { fn: functions[id], env });
@@ -1187,7 +1207,7 @@ export class Snapshot {
         return host;
       },
     });
-    vm.runInContext(prelude, context);
+    prelude.runInContext(context);
     if (thrown) throw thrown;
     conform(realm, f => closures.has(f));
     const [evaluate, known] = [this.env, new Map<string, unknown>()];
@@ -1255,7 +1275,7 @@ export class Snapshot {
     this.library = new Map(library.map(o => [o, Object.getOwnPropertyDescriptors(o)]));
     if (!this.open) (delete this.library.get(realm.Math).random, delete this.library.get(realm.Date).now);
     reached = 0;
-    if (timeout) holdsTooMuch = watchHeap(heapLimit(this.source));
+    if (timeout) holdsTooMuch = watchHeap(heapLimit(this.source), fitting);
     try {
       vm.runInContext(`/^/.test("")`, context);
       [this.#script, this.#mender] = [program, undefined];

@@ -13,7 +13,8 @@ export interface Keys {
 }
 
 export const ANY_KEY: Keys = { names: [], numbers: true, strings: true, symbols: true };
-export const isNumeric = (key: Key) => typeof key === "string" && String(+key) === key;
+/** No number is spelled with a first letter behind that of NaN. */
+export const isNumeric = (key: Key) => typeof key === "string" && key.charCodeAt(0) <= 0x4e && String(+key) === key;
 export const isFinite = (keys: Keys) => !keys.numbers && !keys.strings && !keys.symbols;
 
 export function keysOf(t: T.Type): Keys {

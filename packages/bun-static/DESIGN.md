@@ -82,7 +82,7 @@ Assemble     machine code                                        `bun --static-t
 ```
 
 The output is an ordinary Bun executable with the image appended, so it is as large as Bun. If anything can reach the engine,
-that executable comes from `bun compile` of the bridge and the units.
+that executable comes from `bun compile` of the bridge and the units. That starts once there is a plan, and is repeated if the bridge turns out differently.
 
 At run time:
 
@@ -540,7 +540,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 - **Every build starts from nothing.** `skim.ts` cuts the text without parsing it. The prelude is compiled meanwhile in a process of its own, from the words of the text, and again if the parts turn out to need more.
 - **Each function is lowered once, and any thread emits it.** To save memory, between the phases (`phases.ts`) it only exists as shared words: `ir.ts` has what analyses read, and `shelf.ts` the rest.
 - **The solver and the planner have one thread each, so the others work ahead.** With a profile, functions that have never run are emitted without facts, and linked once the solver has said what to [remove](#removal). Those that have hardly run do not wait for plans. Drafts of the others tell the linker what data they need. If the real ones need more of the prelude, the build starts again `--without overlap`. No proof may rely on how another function is emitted.
-- **The compiler of a large bundle is itself compiled by AOT** (`bootstrap.ts`), in each build, since with a JIT each thread warms up alone. The compiler therefore finds its files and Bun through `home.ts`, never through `import.meta` or `process.execPath`.
+- **The compiler of a large program is itself compiled by AOT** (`bootstrap.ts`), in each build, since with a JIT each thread warms up alone. The compiler therefore finds its files and Bun through `home.ts`, never through `import.meta` or `process.execPath`. It has no bundler, so whatever the later stages need from that has to be in `Bundled`. A dynamic `import()` of its own modules would make it much slower.
   The prelude mirrors its host, which is then the same as the engine: it has no `ShadowRealm`, and two classes of `node:crypto` have no number in their names.
 - **A saved profile** knows a place by its declaration and the text of its line (`chunks.ts`, `anchors.ts`). Everything that it says is tested at run time.
 - **Exceptions unwind by tables**, since such a frame has nothing to release. The unwinder stops at a handler or at inferred code, which tests the flag as before.

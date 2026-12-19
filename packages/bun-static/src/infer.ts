@@ -20,7 +20,7 @@ import { COUNT_BYTES, NATIVES } from "./natives";
 import { RUNTIME } from "./runtime";
 import { HIDDEN, isFunction, prefixOfName, type Fn, type Node } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
-import { base, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
+import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
 import { constantOf, filter, instanceOf, isNever, join, make, NEVER, type Type } from "./types";
 import { refusalOfCall } from "./wording";
@@ -34,9 +34,11 @@ export class Slot {
   id = nextSlot++;
   type = NEVER;
   growth = 0;
-  readers = new Set<Instr>();
+  /** One may be there several times. Sorting those out now and then takes less than a set. */
+  readers?: Instr[];
+  distinctReaders = 0;
   /** Slots that hold whatever this one does. */
-  into: Slot[] = [];
+  into?: Slot[];
   /** The rule by which it does not own its value. */
   weak?: string;
 }
@@ -155,6 +157,10 @@ export class Instance {
   isNamed = false;
   /** Its function, or for a built-in that has one caller, the function that calls it. */
   origin?: Fn;
+  /** Of its procedure. */
+  name?: string;
+  /** The number of steps in `context`. */
+  depth: number;
   constructor(
     public id: number,
     public callee: Class,
@@ -165,6 +171,7 @@ export class Instance {
     /** The class of `this`, while `this` is still under construction. */
     public constructs?: Class,
   ) {
+    this.depth = context.split("/").length;
     const used = new Set<Instr>();
     for (const b of blocks)
       for (const list of [b.phis, b.instrs])
@@ -255,6 +262,9 @@ const LOOP_REQUESTS = /^(return|endTopLevel|prepareTicks|(start|stop|change)Time
 const MAX_KEY_ARMS = 4;
 /** As the key of an arm: any string or symbol that is no index. */
 export const ANY_NAME = Symbol("any name");
+const KEYED = new Set(["get", "set", "has", "delete"]);
+const CONVERTS = new Set(["binary", "tonumber", "tostring", "lt", "le", "gt", "ge", "leq", "seq", "instanceof"]);
+const INSPECTING = new Set(["keys", "copy", "attributes", "freeze", "create", "prototypeOf"]);
 const CACHED = new Set(["get", "set", "has", "call", "new", "pi", "is", "seq", "typeof", "instanceof"]);
 export const isIndex = (key: unknown) =>
   typeof key === "string" && (isNumeric(key) || /^(undefined|null|true|false)$/.test(key));
@@ -361,13 +371,13 @@ function textOf({ args }: Instr) {
   if (text.length < 2000 && !isHidden(text)) return T.primitive(text);
 }
 
+const PRIMITIVES = [T.STRING, T.NUMBER, T.BOOL];
 /** Splits a type into the parts that have their own prototype or layout. */
 export function parts(t: Type): Type[] {
-  const primitives = [T.STRING, T.NUMBER, T.BOOL].filter(bits => t.bits & bits).map(bits => filter(t, bits, false));
-  return [
-    ...primitives,
-    ...t.cls.map(c => (t.only === undefined ? (c.type ??= instanceOf(c)) : instanceOf(c, t.only))),
-  ];
+  const all: Type[] = [];
+  for (const bits of PRIMITIVES) if (t.bits & bits) all.push(filter(t, bits, false));
+  for (const c of t.cls) all.push(t.only === undefined ? (c.type ??= instanceOf(c)) : instanceOf(c, t.only));
+  return all;
 }
 
 export class Inference {
@@ -403,6 +413,7 @@ export class Inference {
   #builtinMembers = new Map<object, { opaque: Map<Key, object>; others: Map<Key, PropertyDescriptor>; type?: Type }>();
 
   constructor(public snapshot: Snapshot) {
+    T.forgetClasses();
     this.#environment = snapshot.prelude("ENVIRONMENT");
     this.#accessor = snapshot.prelude("Accessor").prototype;
     this.#steps = snapshot.prelude("Steps").prototype;
@@ -434,14 +445,18 @@ export class Inference {
     while (this.#findShrunkWalks());
     return this;
   }
+  #walks = new Set<Instr>();
   /** The result of `map` only gets holes for lost elements if its callback can remove some. */
   #findShrunkWalks() {
     const [callers, removers] = [new Map<Instance, Instance[]>(), new Map<Class | undefined, Set<Instance>>()];
-    const walks: Instr[] = [];
+    const walks = [...this.#walks].filter(
+      i => i.x === "walked" && i.block.instrs.indexOf(i) < i.block.length && i.args[0].type.cls.some(c => c.shrinks),
+    );
+    if (!walks.length) return false;
+    walks.sort((a, b) => a.instance.id - b.instance.id);
     for (const f of this.instances.values())
       for (const b of f.blocks)
         for (const i of b.instrs.slice(0, b.reached ? b.length : 0)) {
-          if (i.op === "present" && i.x === "walked") walks.push(i);
           if (i.dynamic === "runs") removers.getOrInsert(undefined, new Set()).add(f);
           for (const { target, how, type } of i.arms) {
             if (target) callers.getOrInsert(target, []).push(f);
@@ -512,7 +527,8 @@ export class Inference {
             `unsupported: ${i.error}\n  in ${f.fn.prelude ? "the built-in " : ""}${f.fn.name || "<anonymous>"}`,
           );
         if (i.error) failed.add(i);
-        for (const { target } of i.arms) if (target && target.fn.name !== "awaitEngine") reached.add(target);
+        for (const { target } of i.arms)
+          if (target && !reached.has(target) && target.fn.name !== "awaitEngine") reached.add(target);
       }
     this.#checkpoint = { work: (failed.size ? 1.3 : 2) * this.snapshot.work, failed };
   }
@@ -559,24 +575,29 @@ export class Inference {
     return this.#ids.get(o)!;
   }
   protected read(slot: Slot) {
-    if (this.instr) slot.readers.add(this.instr);
+    const [i, readers] = [this.instr, slot.readers];
+    if (!i) return slot.type;
+    if (!readers) slot.readers = [i];
+    else if (readers[readers.length - 1] !== i && readers.push(i) > 2 * slot.distinctReaders + 4)
+      slot.distinctReaders = dropRepeated(readers);
     return slot.type;
   }
   protected wake(slot: Slot) {
+    if (!slot.readers) return;
     for (const reader of slot.readers) {
       reader.inputs = undefined;
       this.queue.add(reader.instance);
     }
-    slot.readers.clear();
+    slot.readers = undefined;
   }
   protected write(slot: Slot, t: Type) {
     this.snapshot.work++;
     if (!T.widenInto(slot, t)) return;
     this.wake(slot);
-    for (const next of slot.into) this.write(next, slot.type);
+    if (slot.into) for (const next of slot.into) this.write(next, slot.type);
   }
   #connect(from: Slot, to: Slot) {
-    from.into.push(to);
+    (from.into ??= []).push(to);
     this.write(to, from.type);
   }
   #exceptions(to: Block | Instance) {
@@ -1579,12 +1600,12 @@ export class Inference {
     const costly =
       (large && !fn.prelude) ||
       fromEngine ||
-      current.context.split("/").length > MAX_CONTEXT ||
+      current.depth > MAX_CONTEXT ||
       operands.some(a => a.type.cls.length > MEGAMORPHIC);
     const generic =
       (this.snapshot.signatures.generic.has(fn) || hasDirective(fn, "use generic")) &&
       !c.code.resume &&
-      current.context.split("/").length <= MAX_CONTEXT;
+      current.depth <= MAX_CONTEXT;
     const common = delegated || c.code.resume ? undefined : this.sharedContext(fn, [receiver, ...args]);
     const perSite =
       !common &&
@@ -1619,7 +1640,8 @@ export class Inference {
     if (!(caught.from ??= new Set()).has(target))
       this.#connect(this.#exceptions(target), (caught.from.add(target), caught));
     const values = [callee, receiver, ...args];
-    target.params.forEach((slot, n) => this.write(slot!, values[n] ?? UNDEFINED));
+    for (let n = 0; n < target.params.length; n++)
+      if (target.params[n]) this.write(target.params[n]!, values[n] ?? UNDEFINED);
     // Without this, a function would be evaluated again from the top for each call that it gets past.
     if (!target.blocks[0].reached && this.#depth < 200) {
       this.#depth++;
@@ -1785,6 +1807,21 @@ export class Inference {
 
   // Functions
 
+  /** Returns whether an earlier block has to be evaluated again. */
+  #take(b: Block, to: Block) {
+    let again = to.id <= b.id && !b.taken.has(to);
+    b.taken.add(to);
+    to.reached = true;
+    if (!to.phis.length) return again;
+    const loop = to.preds.some(p => p.id >= to.id);
+    const n = to.preds.indexOf(b);
+    for (const phi of to.phis) {
+      const type = this.normal(phi.args[n].type);
+      if (!loop) phi.type = join(phi.type, type);
+      else if (T.widenInto(phi, type) && to.id <= b.id) again = true;
+    }
+    return again;
+  }
   protected evaluate(instance: Instance) {
     this.checkBudget();
     this.queue.delete(instance);
@@ -1794,26 +1831,15 @@ export class Inference {
       again = false;
       for (const b of instance.blocks) {
         if (!b.reached) continue;
-        const take = (to: Block) => {
-          again ||= to.id <= b.id && !b.taken.has(to);
-          b.taken.add(to);
-          to.reached = true;
-          if (!to.phis.length) return;
-          const loop = to.preds.some(p => p.id >= to.id);
-          const n = to.preds.indexOf(b);
-          for (const phi of to.phis) {
-            const type = this.normal(phi.args[n].type);
-            if (!loop) phi.type = join(phi.type, type);
-            else if (T.widenInto(phi, type) && to.id <= b.id) again = true;
-          }
-        };
-        if (b.handler) take(b.handler);
+        if (b.handler) again = this.#take(b, b.handler) || again;
         let i: Instr;
         b.length = 0;
         do {
           b.length = this.convertObjects(b.instrs[b.length]) ?? b.length;
           i = this.instr = b.instrs[b.length++];
           i.instance = instance;
+          if (i.op === "jmp" && ++this.snapshot.work) break;
+          if (i.op === "present") this.#walks.add(i);
           if ((i.op === "const" && i.type.bits) || this.isUnchanged(i)) continue;
           i.arms = [];
           i.error = undefined;
@@ -1834,12 +1860,17 @@ export class Inference {
             i = callee[0];
             continue;
           }
+          // `isUnchanged` tells by the list of a read whether that has been evaluated again.
+          if (!i.arms.length && i.op !== "get") i.arms = EMPTY;
           i.type = join(i.type, type);
           if (i.type.cls !== before.cls) this.noteMixing(i);
           this.snapshot.work += 1 + i.arms.length * (4 + Math.floor(i.type.cls.length / CLASSES_PER_WORK));
         } while (!isNever(i.type));
-        if (i.op === "jmp") take(b.succs[0]);
-        else if (i.op === "br") b.succs.forEach((s, n) => isNever(T.truthy(i.args[0].type, !n)) || take(s));
+        if (i.op === "jmp") again = this.#take(b, b.succs[0]) || again;
+        else if (i.op === "br")
+          for (let n = 0; n < b.succs.length; n++)
+            if (b.taken.has(b.succs[n]) && !b.succs[n].phis.length) continue;
+            else if (!isNever(T.truthy(i.args[0].type, !n))) again = this.#take(b, b.succs[n]) || again;
       }
     }
     if (!instance.constructs) return;
@@ -1850,8 +1881,8 @@ export class Inference {
 
   #isAccessor = (t: Type) => t.cls.some(c => c.proto === this.#accessor);
   protected findsAccessor(i: Instr, result: Type) {
-    if (i.node?.access) return false;
-    if (i.op === "get" || i.op === "ownValue") return this.#isAccessor(result);
+    if (i.op === "get" || i.op === "ownValue") return !i.node?.access && this.#isAccessor(result);
+    if ((i.op !== "copy" && i.op !== "set") || i.node?.access) return false;
     const mayHave = (key: Key) => i.args[1].type.cls.some(c => c.fields.has(key) || !isNever(c.computed.type));
     if (
       i.op === "copy" &&
@@ -1877,7 +1908,9 @@ export class Inference {
 
   /** Most of the time goes into instructions that see many classes, so those remember their inputs. */
   protected isUnchanged(i: Instr): boolean {
-    if (!i.args.some(a => a.type.cls.length > 3) || !CACHED.has(i.op)) return false;
+    let most = 0;
+    for (let n = 0; n < i.args.length; n++) most = Math.max(most, i.args[n].type.cls.length);
+    if (most <= 3 || !CACHED.has(i.op)) return false;
     if (i.op === "set" && keyOf(i.args[1]) === undefined) return false;
     const read = i.op === "call" && base(i.args[0]);
     const inputs = [
@@ -1891,12 +1924,9 @@ export class Inference {
 
   /** Inserts a call to ToPrimitive in front of an operator, once an object reaches it, and returns where. */
   protected convertObjects(i: Instr): number | undefined {
-    const keyed = ["get", "set", "has", "delete"].includes(i.op);
-    if (
-      !keyed &&
-      !["binary", "tonumber", "tostring", "lt", "le", "gt", "ge", "leq", "seq", "instanceof"].includes(i.op)
-    )
-      return;
+    const keyed = KEYED.has(i.op);
+    if (keyed ? !i.args[1].type.cls.length : !CONVERTS.has(i.op)) return;
+    if (i.op !== "instanceof" && !i.args.some(a => a.type.cls.length)) return;
     const { block } = i;
     // The right operand may have got its conversion in an earlier round, and the left one goes first.
     const position = i.args[1]?.site === i.site ? i.args[1].args[0] : i;
@@ -2008,7 +2038,22 @@ export class Inference {
   }
 
   protected transfer(i: Instr): Type {
-    const [a, b] = i.args.map(v => v.type);
+    // These are most of a function.
+    switch (i.op) {
+      case "const":
+        return isNever(i.type) ? this.typeOf(i.x) : i.type;
+      case "param":
+        return this.current.params[i.x] ? this.read(this.current.params[i.x]!) : UNDEFINED;
+      case "pi":
+        return this.narrow(i.args[0].type, i.x);
+      case "br":
+        return NEVER;
+      case "nonnull":
+        return T.within(i.args[0].type, T.NULLISH) ? NEVER : UNDEFINED;
+    }
+    return this.#transferOther(i, i.args[0]?.type, i.args[1]?.type);
+  }
+  #transferOther(i: Instr, a: Type, b: Type): Type {
     const { realm } = this.snapshot;
     const arrays = () => {
       i.arms = a.cls.filter(c => c.indexed).map(c => ({ type: instanceOf(c), how: "element" }));
@@ -2028,17 +2073,11 @@ export class Inference {
     };
     const test = (part: (holds: boolean) => Type) => T.bool(!isNever(part(true)), !isNever(part(false)));
 
-    const inspected = /^(keys|copy|attributes|freeze|create|prototypeOf)$/.test(i.op) && (i.op === "keys" ? b : a);
+    const inspected = INSPECTING.has(i.op) && (i.op === "keys" ? b : a);
     if (inspected && inspected.cls.some(c => c.host)) return this.fail("this operation on an object of the engine");
     switch (i.op) {
       case "box":
         return create(this.boxClass(i.x.name), i.x.keys);
-      case "const":
-        return isNever(i.type) ? this.typeOf(i.x) : i.type;
-      case "param":
-        return this.current.params[i.x] ? this.read(this.current.params[i.x]!) : UNDEFINED;
-      case "pi":
-        return this.narrow(a, i.x);
       case "catch":
         return T.joinAll(
           [this.#exceptions(i.block), this.roots.newTypeError.result, this.roots.newStackOverflow.result].map(slot =>
@@ -2054,13 +2093,9 @@ export class Inference {
             this.#exceptions(i.block.handler ?? this.current),
             a.bits & T.NUMBER ? join(a, filter(this.thrown.type, T.NUMBER, false)) : a,
           );
-      case "jmp":
-      case "br":
         return NEVER;
       case "unsupported":
         return this.fail(i.x);
-      case "nonnull":
-        return T.within(a, T.NULLISH) ? NEVER : UNDEFINED;
       case "callable":
         return a.cls.some(c => c.kind === "function") ? UNDEFINED : NEVER;
       case "keep":

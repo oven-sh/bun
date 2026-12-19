@@ -61,8 +61,11 @@ const ranged = (t: Type, lo: number, hi: number) => make(t.bits, lo, hi, t.cls, 
 const withAtoms = (t: Type, keep: (atom: string) => unknown) =>
   t.atoms ? make(t.bits, t.lo, t.hi, t.cls, t.only, subset(t.atoms, keep)) : t;
 function subset<E>(list: E[], keep: (item: E) => unknown) {
-  const kept = list.filter(keep);
-  return kept.length === list.length ? list : kept;
+  let kept: E[] | undefined;
+  for (let n = 0; n < list.length; n++)
+    if (keep(list[n])) kept?.push(list[n]);
+    else kept ??= list.slice(0, n);
+  return kept ?? list;
 }
 export const NEVER = make(0);
 export const int = (lo: number, hi: number, extra = 0) => make(INT | extra, lo, hi);
@@ -71,16 +74,17 @@ export const LENGTH = int(0, MAX_LENGTH);
 /** Of an array that may be sparse. */
 export const ARRAY_LENGTH = int(0, 2 ** 32 - 1);
 export const instanceOf = (c: Class, only: unknown = c.singleton) => make(0, 0, 0, [c], only);
-export const bool = (canBeTrue: unknown, canBeFalse: unknown) =>
-  make((canBeTrue ? TRUE : 0) | (canBeFalse ? FALSE : 0));
+const BOOLEANS = [0, TRUE, FALSE, BOOL].map(bits => make(bits));
+export const bool = (canBeTrue: unknown, canBeFalse: unknown) => BOOLEANS[(canBeTrue ? 1 : 0) | (canBeFalse ? 2 : 0)];
 
 export const isNever = (t: Type) => !t.bits && !t.cls.length;
 export const hasRef = (t: Type) => !!(t.bits & STRING) || t.cls.length > 0;
 export const within = (t: Type, bits: number) => !(t.bits & ~bits) && !t.cls.length;
 
 export function filter(t: Type, bits: number, keep: boolean | ((c: Class) => boolean)): Type {
-  const cls = keep === true ? t.cls : keep === false ? NONE : interned(subset(t.cls, keep));
+  const cls = keep === true ? t.cls : keep === false || !t.cls.length ? NONE : interned(subset(t.cls, keep));
   const only = cls.length === 1 && !(t.bits & bits & STRING) ? (t.only ?? cls[0].singleton) : t.only;
+  if (cls === t.cls && only === t.only && !(t.bits & ~bits)) return t;
   return make(t.bits & bits, t.lo, t.hi, cls, only, t.atoms);
 }
 
@@ -101,6 +105,8 @@ function union<E>(a: E[], b: E[], before: (x: E, y: E) => boolean): E[] {
 const LARGE = 12;
 const setsByHash = new Map<number, Class[]>();
 const unions = new WeakMap<Class[], WeakMap<Class[], Class[]>>();
+/** A class leads to all that its run of inference has found. */
+export const forgetClasses = () => setsByHash.clear();
 export function interned(cls: Class[]): Class[] {
   if (cls.length < LARGE) return cls;
   let hash = 0;
@@ -111,15 +117,23 @@ export function interned(cls: Class[]): Class[] {
   setsByHash.set(hash, cls);
   return cls;
 }
-function contains(cls: Class[], c: Class) {
+/** Of the last class that does not come after it, or 0. */
+function positionOf(cls: Class[], c: Class) {
   let at = 0;
   for (let step = 1 << (31 - Math.clz32(cls.length)); step; step >>= 1)
     if (at + step < cls.length && cls[at + step].id <= c.id) at += step;
-  return cls[at] === c;
+  return at;
+}
+function withClass(cls: Class[], c: Class) {
+  const at = positionOf(cls, c);
+  return cls[at] === c ? cls : cls.toSpliced(at + +(cls[at].id < c.id), 0, c);
 }
 function unionOfClasses(a: Class[], b: Class[]): Class[] {
   if (a === b || a.length < LARGE) return union(a, b, byId);
-  if (b.length < LARGE) return b.every(c => contains(a, c)) ? a : interned(union(a, b, byId));
+  if (b.length < LARGE) {
+    const both = b.reduce(withClass, a);
+    return both === a ? a : interned(both);
+  }
   let known = unions.get(a);
   if (!known) unions.set(a, (known = new WeakMap()));
   let both = known.get(b);
@@ -132,6 +146,7 @@ const byText = (x: string, y: string) => x < y;
 /** Returns `a` itself when it already covers `b`. */
 export function join(a: Type, b: Type): Type {
   if (a === b || b === NEVER) return a;
+  if (a === NEVER) return isNever(b) ? a : b;
   const isSame = a.bits === b.bits && a.cls === b.cls && a.only === b.only && a.atoms === b.atoms;
   if (isSame && a.lo <= b.lo && a.hi >= b.hi) return a;
   const only = !hasRef(a) ? b.only : !hasRef(b) || a.only === b.only ? a.only : undefined;
@@ -383,18 +398,19 @@ export const TYPEOF = Object.keys(KINDS).filter(k => k[0] !== "%");
 /** A type of a signature. */
 export interface Kind {
   bits: number;
-  has(c: Class): boolean;
+  has: (c: Class) => boolean;
 }
 
+const NAMED_KINDS = new Map<string, Kind>();
+for (const [name, [bits, kinds]] of Object.entries(KINDS)) {
+  const [members, takesArguments] = [new Set(kinds), name !== "%array"];
+  NAMED_KINDS.set(name, { bits, has: c => members.has(c.kind) && (takesArguments || !c.isArguments) });
+}
+for (const [name, test] of Object.entries(CLASS_TESTS)) NAMED_KINDS.set(name, { bits: 0, has: c => !!test(c) });
+
 export function kindPart(t: Type, kind: string | Kind, holds: boolean): Type {
-  if (typeof kind !== "string") return filter(t, holds ? kind.bits : ~kind.bits, c => kind.has(c) === holds);
-  if (kind in CLASS_TESTS) return filter(t, holds ? 0 : ~0, c => !!CLASS_TESTS[kind](c) === holds);
-  const [bits, kinds] = KINDS[kind];
-  return filter(
-    t,
-    holds ? bits : ~bits,
-    c => (kinds.includes(c.kind) && !(kind === "%array" && c.isArguments)) === holds,
-  );
+  const { bits, has } = typeof kind === "string" ? NAMED_KINDS.get(kind)! : kind;
+  return filter(t, holds ? bits : ~bits, t.cls.length > 0 && (c => has(c) === holds));
 }
 
 export function show(t: Type): string {

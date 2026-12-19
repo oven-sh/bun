@@ -13,6 +13,21 @@ interface Loan {
   path: bigint;
 }
 
+interface Body {
+  calls: Instr[];
+  callees: Set<Instance>;
+  callers: Instance[];
+}
+function withBitsOf(callees: Iterable<Instance>, known: Map<Instance, bigint>, bits: bigint) {
+  let last = 0n;
+  for (const f of callees) {
+    const more = known.get(f)!;
+    // Each operation makes a number of thousands of bits.
+    if (more && more !== last) bits |= last = more;
+  }
+  return bits;
+}
+
 const NONE = new Set<Instr>();
 const LOADS = ["get", "load", "at", "gget", "ownValue"];
 const CONSTRUCTS = ["object", "array", "closure", "cell", "box"];
@@ -95,25 +110,13 @@ export class Ownership {
       }
     }
     this.#guardClosings();
-    const size = () => this.guarded.size + this.throws.size + this.ownedParams.size + this.#escaping.size;
-    if (snapshot.open) this.#summarizeOpen(size);
-    for (let changed = !snapshot.open; changed;) {
-      const before = size();
-      changed = plan.instances.map(instance => this.#summarize(instance)).includes(true) || size() !== before;
-    }
+    this.#summarizeAll();
     // The frame may be left before the callee is done.
     for (const i of this.tails.rings) for (const v of i.args) this.#escaping.add(base(v));
     for (const i of plan.options.without.includes("stack") ? [] : plan.owner.keys()) {
+      if (!created(i).length) continue;
       const [c, other] = created(i);
-      if (
-        !c ||
-        c.dynamic ||
-        other ||
-        i.arms.length > 1 ||
-        i.op === "typed" ||
-        !plan.mayBeOwned(c) ||
-        this.#escaping.has(i)
-      )
+      if (c.dynamic || other || i.arms.length > 1 || i.op === "typed" || !plan.mayBeOwned(c) || this.#escaping.has(i))
         continue;
       if (i.args.length <= 32 && !targets(i).some(t => this.#escaping.has(t.params[1]!) || t.result.type.cls.length))
         this.onStack.add(i);
@@ -152,16 +155,42 @@ export class Ownership {
     }
   }
 
-  /** With `guarded` known from the start, facts only flow from callees to callers. */
-  #summarizeOpen(size: () => number) {
-    const callers = new Map(this.plan.instances.map(f => [f, new Set([f])]));
-    for (const [i, f] of this.plan.owner) for (const arm of i.arms) if (arm.target) callers.get(arm.target)!.add(f);
-    const pending = new Set(this.plan.instances);
-    for (const f of pending) {
-      pending.delete(f);
-      const before = size();
-      if (this.#summarize(f) || size() !== before) for (const caller of callers.get(f)!) pending.add(caller);
+  /** Once `guarded` is known, facts only flow from callees to callers. */
+  #summarizeAll() {
+    const { instances } = this.plan;
+    const bodies = new Map(instances.map(f => [f, this.#survey(f)]));
+    for (const [f, { callees }] of bodies) for (const t of callees) bodies.get(t)!.callers.push(f);
+    for (const f of this.guarded) for (const t of bodies.get(f)!.callees) this.guarded.add(t);
+    const spread = (learns: (f: Instance, body: Body) => boolean) => {
+      const pending = new Set(instances);
+      for (const f of pending) {
+        pending.delete(f);
+        if (learns(f, bodies.get(f)!)) for (const caller of bodies.get(f)!.callers) pending.add(caller);
+      }
+    };
+    spread((f, body) => this.#summarizeStores(f, body));
+    spread((f, { calls }) => calls.reduce((learns, i) => this.#followOperands(i, f) || learns, false));
+    spread(f => {
+      if (!this.guarded.has(f) || this.throws.has(f)) return false;
+      return (
+        f.instrs().some(i => !i.block.handler && this.mayThrow(i) && this.#canRun(i.block)) && !!this.throws.add(f)
+      );
+    });
+  }
+  /** Finds what does not depend on its callees. */
+  #survey(f: Instance): Body {
+    const body: Body = { calls: [], callees: new Set(), callers: [] };
+    let overwrites = 0n;
+    for (const i of f.instrs()) {
+      if (i.op === "const" || i.op === "jmp") continue;
+      const [stored, callees] = [this.#stores(i, false), targets(i)];
+      if (stored) overwrites |= stored;
+      for (const t of callees) (body.callees.add(t), i.block.guarded && this.guarded.add(t));
+      callees.length ? body.calls.push(i) : this.#followOperands(i, f);
     }
+    this.#overwrites.set(f, overwrites);
+    this.#initializes.set(f, overwrites);
+    return body;
   }
   #bit(slot: Slot): bigint {
     if (this.#changing)
@@ -170,55 +199,59 @@ export class Ownership {
       this.#bits.set(slot, this.plan.isTracked(slot.type) ? 1n << BigInt(this.#bits.size) : 0n);
     return this.#bits.get(slot)!;
   }
-  /** Storage whose old value this instruction may drop. */
-  #kills(i: Instr, includeInit = true): bigint {
+  #stores(i: Instr, includeInit: boolean): bigint {
     if (i.dynamic === "runs") return -1n;
     let bits = i.op === "gset" ? this.#bit(this.plan.inference.globals.get(i.x)!) : 0n;
     if (i.op !== "push" && i.op !== "swap" && (includeInit || !i.init))
       for (const [, slot] of written(i)) bits |= this.#bit(slot);
-    for (const t of targets(i))
-      bits |= (includeInit && i.op === "call" ? this.#initializes : this.#overwrites).get(t) ?? 0n;
     return bits;
   }
-  #summarize(instance: Instance): boolean {
-    let overwrites = 0n;
-    let initializes = 0n;
-    for (const i of instance.instrs()) {
-      if (i.op === "const" || i.op === "jmp") continue;
-      if (overwrites !== -1n) overwrites |= this.#kills(i, false);
-      if (instance.constructs) initializes |= this.#kills(i);
-      if (i.block.guarded || this.guarded.has(instance)) for (const t of targets(i)) this.guarded.add(t);
-      if (this.guarded.has(instance) && !i.block.handler && this.mayThrow(i) && this.#canRun(i.block))
-        this.throws.add(instance);
-      i.args.forEach((operand, n) => {
-        if (i.op === "phi" && !i.block.preds[n].taken.has(i.block)) return;
-        const v = base(operand);
-        const param = v.op === "param" ? instance.params[v.x] : undefined;
-        if (
-          param &&
-          this.#borrow &&
-          i.op !== "ret" &&
-          this.consumes(i, n) &&
-          this.tracked(operand) &&
-          !instance.isNewThis(v)
-        )
-          this.ownedParams.add(param);
-        const stays =
-          INSPECTS.includes(i.op) ||
-          i.op === "keys" ||
-          (i.op === "native" && /^(str_join|text_order|array_find|reflect_count|address_of)$/.test(i.x)) ||
-          (ACCESSES.includes(i.op) && !n) ||
-          i.op === "call" ||
-          (i.op === "new" && (n > 0 || !i.arms.some(arm => arm.field)));
-        if (!stays || targets(i).some(t => this.#escaping.has(t.params[parameterOf(i, n)]!)))
-          this.#escaping.add(param ?? v);
-      });
-    }
-    initializes |= overwrites;
+  /** Storage whose old value this instruction may drop. */
+  #kills(i: Instr): bigint {
+    return withBitsOf(targets(i), i.op === "call" ? this.#initializes : this.#overwrites, this.#stores(i, true));
+  }
+  #summarizeStores(instance: Instance, { callees }: Body): boolean {
+    const overwrites = withBitsOf(callees, this.#overwrites, this.#overwrites.get(instance)!);
+    let initializes = overwrites;
+    if (instance.constructs) for (const i of instance.instrs()) initializes |= this.#kills(i);
     const changed = overwrites !== this.#overwrites.get(instance) || initializes !== this.#initializes.get(instance);
     this.#overwrites.set(instance, overwrites);
     this.#initializes.set(instance, initializes);
     return changed;
+  }
+  /** Finds those that escape or are taken over. Returns whether that is news about a parameter. */
+  #followOperands(i: Instr, instance: Instance): boolean {
+    let isNews = false;
+    for (let n = 0; n < i.args.length; n++) {
+      const operand = i.args[n];
+      const v = base(operand);
+      const param = v.op === "param" ? instance.params[v.x] : undefined;
+      // Nothing else could be on the stack.
+      if (!param && !created(v).length) continue;
+      if (i.op === "phi" && !i.block.preds[n].taken.has(i.block)) continue;
+      if (
+        param &&
+        this.#borrow &&
+        i.op !== "ret" &&
+        !this.ownedParams.has(param) &&
+        this.consumes(i, n) &&
+        this.tracked(operand) &&
+        !instance.isNewThis(v)
+      )
+        isNews = !!this.ownedParams.add(param);
+      if (this.#escaping.has(param ?? v)) continue;
+      const stays =
+        INSPECTS.includes(i.op) ||
+        i.op === "keys" ||
+        (i.op === "native" && /^(str_join|text_order|array_find|reflect_count|address_of)$/.test(i.x)) ||
+        (ACCESSES.includes(i.op) && !n) ||
+        i.op === "call" ||
+        (i.op === "new" && (n > 0 || !i.arms.some(arm => arm.field)));
+      if (stays && !targets(i).some(t => this.#escaping.has(t.params[parameterOf(i, n)]!))) continue;
+      this.#escaping.add(param ?? v);
+      isNews ||= !!param;
+    }
+    return isNews;
   }
   /** False inside a handler that nothing throws to. */
   #canRun(b: Block | null): boolean {
@@ -301,7 +334,7 @@ export class Ownership {
       const origin = i.op !== "pi" && this.tracked(i) && this.#origin(i, instance);
       if (origin) origins.set(i, { ...origin, from: origin.from.filter(v => this.tracked(v)).map(base) });
     }
-    const kills = instrs.map(i => this.#kills(i));
+    let kills: bigint[] | undefined;
     for (;;) {
       for (const [v, { path }] of origins) loans.set(v, { owners: new Set(), path });
       for (let changed = true; changed;) {
@@ -331,7 +364,7 @@ export class Ownership {
         const atRisk = origins.keys().reduce((path, v) => path | loans.get(v)!.path, 0n);
         for (let at = 0; atRisk && at < instrs.length; at++) {
           const i = instrs[at];
-          const killed = kills[at];
+          const killed = (kills ??= instrs.map(i => this.#kills(i)))[at];
           if (!killed) continue;
           const during =
             i.dynamic || targets(i).length || !(i.op in STORED_OPERAND)
@@ -380,7 +413,7 @@ export class Ownership {
         const add = (v: Instr) => {
           if (!live.has(v)) ((live = isOwn ? live : new Set(live)).add(v), (isOwn = true));
         };
-        for (const to of b.taken)
+        for (const to of b.taken.list())
           if (to.phis.length) this.liveOnEdge(b, to).forEach(add);
           else if (live.size) this.liveIn.get(to)!.forEach(add);
           else live = this.liveIn.get(to)!;

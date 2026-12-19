@@ -109,6 +109,7 @@ import {
   newCell,
   newInArena,
   NO_INDEX,
+  numberedLocal,
   place,
   plainStore,
   primitive,
@@ -188,7 +189,7 @@ const spellings = (key: Key, t: Type) => [
 ];
 const identifier = (name: string) => name.replace(/\W/g, "_").slice(0, 40);
 export const nameOf = (f: Instance) =>
-  `${identifier(f.fn.name || (f.fn.node.parent?.left?.property?.name ?? "")).replace(/^(?=\d|$)/, "fn")}_js${f.id}`;
+  (f.name ??= `${identifier(f.fn.name || (f.fn.node.parent?.left?.property?.name ?? "")).replace(/^(?=\d|$)/, "fn")}_js${f.id}`);
 export function as(v: Value, rep: Rep) {
   // The conversion from 32 bits does not wait for the old contents of its register.
   const isNarrow = v.integer
@@ -233,6 +234,7 @@ export class Emitter {
   #aliased: boolean;
   protected instance!: Instance;
   protected instr!: Instr;
+  #firstValue = 0;
   /** Set while the copy of a function that guesses integers is emitted. */
   #integers?: Integers;
   protected held = new Set<Instr>();
@@ -288,7 +290,8 @@ export class Emitter {
     return { code: convert(code, rep, this.plan.rep(type)), rep: this.plan.rep(type), type };
   }
   protected variable(v: Instr) {
-    return local(`v${v.id}`, this.plan.rep(v.type));
+    // The instances of a function get the same names, and so share most of their trees.
+    return numberedLocal(v.id - this.#firstValue, this.plan.rep(v.type));
   }
   #guessed(v: Instr) {
     if (!this.#integers!.guessed.has(v)) return variable(`d${v.id}`, "d");
@@ -322,10 +325,15 @@ export class Emitter {
     return v === HOLE ? NO : v.type.bits & T.HOLE ? not(this.#isSpecial(v, 4)) : YES;
   }
   #tagsOf(t: Type): number[] {
-    const primitives = [0, 1, 2, 3, 4].filter(n => t.bits & (1 << n));
-    if (t.bits & T.NUMBER) primitives.push(NUMBER_TAG);
-    if (t.bits & T.STRING) primitives.push(STRING_TAG);
-    return [...primitives, ...t.cls.flatMap(c => this.plan.tags.get(c) ?? [])];
+    const tags: number[] = [];
+    for (let n = 0; n < 5; n++) if (t.bits & (1 << n)) tags.push(n);
+    if (t.bits & T.NUMBER) tags.push(NUMBER_TAG);
+    if (t.bits & T.STRING) tags.push(STRING_TAG);
+    for (const c of t.cls) {
+      const tag = this.plan.tags.get(c);
+      if (tag) tags.push(tag);
+    }
+    return tags;
   }
   protected tagAt(p: Node) {
     return bitAnd(low(load(HEADER(p))), 0xffff);
@@ -606,6 +614,8 @@ export class Emitter {
   }
   #edge(from: Block, to: Block): Code {
     const { ownership } = this;
+    this.#jumpedTo.add(to);
+    if (!this.held.size && !to.phis.length) return goto(this.#label(to));
     const live = ownership.liveIn.get(to)!;
     const dying = new Set([...this.held].filter(v => !live.has(v) || (v.op === "phi" && v.block === to)));
     const copies: Code[] = [];
@@ -621,7 +631,6 @@ export class Emitter {
       if (live.has(phi) && ownership.isOwned(phi) && ownership.tracked(input) && !dying.delete(base(input)))
         copies.push(this.share(this.value(input)));
     }
-    this.#jumpedTo.add(to);
     return [copies, [...dying].map(v => this.drop(v)), assignments, goto(this.#label(to))];
   }
   /** A `switch` is a chain of comparisons with constants. After the first, this goes straight to the next that can hold. */
@@ -740,8 +749,8 @@ export class Emitter {
     ];
   }
   #checkLength(i: Instr): Code {
+    if (!measuredOperands(i).length) return;
     const operands = measuredOperands(i).map(v => this.value(v));
-    if (!operands.length) return;
     if (i.op === "call" || i.op === "new") {
       // The lists are on the heap, which a recursion that passes long ones fills before the stack.
       // Lists that keep growing do not fit the holes between the earlier ones, and get to its end sooner.
@@ -1312,6 +1321,7 @@ export class Emitter {
 
   protected operation(i: Instr): Code {
     const { plan } = this;
+    if (i.op === "const" && !i.error) return;
     const args = i.args.map(v => this.value(v));
     const [a, b, c] = args;
     const absent = () => this.result(this.literal(undefined));
@@ -2035,6 +2045,7 @@ export class Emitter {
   protected smallProcedure = 450;
   protected function(f: Instance): Procedure {
     this.instance = f;
+    this.#firstValue = f.blocks[0].instrs[0].id;
     this.owner = ownerOfCode(f.callee, this.plan.inference.snapshot);
     const integers = new Integers(
       f,

@@ -28,12 +28,16 @@ export interface RegBlock {
   walk?: number;
 }
 
+/** Most instructions have no arms and most blocks no phis. They share this list, which nothing may add to. */
+export const EMPTY: never[] = [];
+if (process.env.BUN_STATIC_VERIFY) Object.freeze(EMPTY);
+
 let nextValue = 0;
 export class Instr {
   id = nextValue++;
   type: Type = NEVER;
   growth = 0;
-  arms: Arm[] = [];
+  arms: Arm[] = EMPTY;
   /** Which operand selects the arm. */
   on = 0;
   cls?: Class;
@@ -47,6 +51,8 @@ export class Instr {
   inputs?: unknown[];
   /** The tracked values that are still needed, once ownership has been inferred. */
   liveAfter!: Set<Instr>;
+  /** The last one that has come by. */
+  walk = 0;
   constructor(
     public op: string,
     public args: Instr[],
@@ -57,17 +63,35 @@ export class Instr {
   ) {}
 }
 
+/** The successors of a block and its handler, in the order in which they were added. A `Set` is ten times as large. */
+class Exits {
+  first: Block | null = null;
+  second: Block | null = null;
+  third: Block | null = null;
+  has(b: Block) {
+    return b === this.first || b === this.second || b === this.third;
+  }
+  add(b: Block) {
+    if ((this.first ??= b) !== b && (this.second ??= b) !== b && (this.third ??= b) !== b)
+      throw new TypeError("a block with more than three exits");
+  }
+  list(): Block[] {
+    const { first, second, third } = this;
+    return !first ? EMPTY : !second ? [first] : !third ? [first, second] : [first, second, third];
+  }
+}
+
 export class Block {
-  phis: Instr[] = [];
-  instrs: Instr[] = [];
-  preds: Block[] = [];
-  succs: Block[] = [];
+  phis: Instr[] = EMPTY;
+  instrs: Instr[] = EMPTY;
+  preds: Block[] = EMPTY;
+  succs: Block[] = EMPTY;
   handler: Block | null = null;
   guarded = false;
   idom: Block | null = null;
   reached = false;
   /** Successors that inference found reachable, and how many instructions run. */
-  taken = new Set<Block>();
+  taken = new Exits();
   length = 0;
   constructor(public id: number) {}
 }
@@ -85,6 +109,13 @@ export function dominates(a: Block, b: Block | null): boolean {
 export const exits = (b: RegBlock) => (b.handler ? [...b.succs, b.handler] : b.succs);
 
 let walks = 0;
+/** Keeps the first of each, and returns how many are left. */
+export function dropRepeated(list: Instr[]) {
+  const walk = ++walks;
+  let kept = 0;
+  for (const i of list) if (i.walk !== walk) (list[kept++] = i).walk = walk;
+  return (list.length = kept);
+}
 export function reversePostorder(entry: RegBlock): RegBlock[] {
   const order: RegBlock[] = [];
   const walk = (entry.walk = ++walks);
@@ -128,10 +159,10 @@ export function liveRegisters(entry: RegBlock): Map<RegBlock, Set<number>> {
   return liveIn;
 }
 
-const livenessCache = new Map<RegBlock, Map<RegBlock, Set<number>>>();
+const livenessCache = new WeakMap<RegBlock, Map<RegBlock, Set<number>>>();
 
 /** Of a function with several instances: a form that nothing changes, and the ids that it has used up. */
-const models = new Map<RegBlock, { blocks: Block[]; first: number; count: number }>();
+const models = new WeakMap<RegBlock, { blocks: Block[]; first: number; count: number }>();
 
 export function toSSA(entry: RegBlock): Block[] {
   if (!models.has(entry)) {
@@ -150,13 +181,13 @@ export function toSSA(entry: RegBlock): Block[] {
   };
   const withOperands = (i: Instr) => {
     const copy = instr(i);
-    copy.args = i.args.map(instr);
+    copy.args = i.args.length ? i.args.map(instr) : EMPTY;
     if (i.op === "pi") copy.x = { ...i.x, other: i.x.other instanceof Instr ? instr(i.x.other) : i.x.other };
     return copy;
   };
   for (const from of model) {
     const b = block(from);
-    b.phis = from.phis.map(withOperands);
+    if (from.phis.length) b.phis = from.phis.map(withOperands);
     b.instrs = from.instrs.map(withOperands);
     b.preds = from.preds.map(block);
     b.succs = from.succs.map(block);
@@ -172,6 +203,7 @@ function construct(liveIn: Map<RegBlock, Set<number>>): Block[] {
   const order = [...liveIn.keys()];
   const copy = new Map(order.map((b, i) => [b, new Block(i)]));
   const blocks = [...copy.values()];
+  for (const b of blocks) ((b.phis = []), (b.instrs = []), (b.preds = []));
   for (const [from, b] of copy) {
     b.succs = from.succs.map(s => copy.get(s)!);
     b.handler = from.handler && copy.get(from.handler)!;

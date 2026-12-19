@@ -197,10 +197,9 @@ export class Integers {
     for (let changed = true; changed;) {
       changed = false;
       for (const b of blocks) {
-        const out = [...b.taken].flatMap(to => [
-          ...liveIn.get(to)!,
-          ...to.phis.map(phi => phi.args[to.preds.indexOf(b)]),
-        ]);
+        const out = b.taken
+          .list()
+          .flatMap(to => [...liveIn.get(to)!, ...to.phis.map(phi => phi.args[to.preds.indexOf(b)])]);
         const live = new Set(out.filter(v => this.has(v)));
         for (const i of b.instrs.slice(0, b.length).reverse()) {
           live.delete(i);

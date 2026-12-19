@@ -1,7 +1,5 @@
-import { statSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { bootstrap, GIVEN_COMPILER } from "./src/bootstrap";
-import type { compile } from "./src/compile";
+import { compileFastest } from "./src/bootstrap";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -66,14 +64,8 @@ if (
   process.exit(2);
 }
 
-/** A smaller bundle is done before that pays. */
-const BOOTSTRAPS_FROM = 4e6;
-
 try {
-  const isLarge = values["no-bundle"] && (GIVEN_COMPILER || statSync(positionals[0]).size >= BOOTSTRAPS_FROM);
-  const build: typeof compile =
-    isLarge && !without.includes("bootstrap") ? bootstrap : (await import("./src/compile")).compile;
-  const result = await build(positionals[0], {
+  const result = await compileFastest(positionals[0], {
     outfile: values.outfile,
     otherEntries: positionals.slice(1),
     allowCodeFromDisk: values["allow-code-from-disk"],

@@ -50,7 +50,7 @@ export interface Bundle {
   source: string;
   /** The entry points of worker threads. */
   workers: string[];
-  assets: Bun.BuildArtifact[];
+  assets: (Blob & { path: string })[];
   /** Files that the program reads, and whether it needs more than their names. */
   data?: Map<string, boolean>;
   origins: Origins;

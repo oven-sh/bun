@@ -170,7 +170,7 @@ impl ImportOrder {
     /// A plugin answers for `key` later. What that imports waits for what stands before it.
     /// Nothing waits for the plugin, which may itself be waiting for a file that stands behind `key`.
     pub(crate) fn add_pending(&mut self, graph: GraphID, key: String, importer: String) {
-        if self.unfinished > 0 {
+        if self.unfinished > 0 || self.may_go_on {
             self.events.push(Event::AskedOfPlugin {
                 graph,
                 key,

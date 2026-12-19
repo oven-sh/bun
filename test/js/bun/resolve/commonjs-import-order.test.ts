@@ -459,6 +459,19 @@ describe.concurrent("a plugin answers later for a module", () => {
     expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
   });
 
+  test("what two modules of the last file lead to runs in order", async () => {
+    const result = await run(["--preload", "./plugin.js", "main.mjs"], {
+      "plugin.js": plugin("0"),
+      "main.mjs": `import "./app.mjs";`,
+      "app.mjs": `import "./first.ts"; import "./second.ts";`,
+      "first.ts": `import "./a.cjs";`,
+      "second.ts": `import "./b.cjs";`,
+      "a.cjs": says("a") + long,
+      "b.cjs": says("b"),
+    });
+    expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+  });
+
   test("the plugin can wait for a file behind it", async () => {
     const result = await run(["--preload", "./plugin.js", "main.mjs"], {
       "plugin.js": plugin(`import("./b.cjs")`),

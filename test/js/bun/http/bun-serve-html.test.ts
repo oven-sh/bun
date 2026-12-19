@@ -2915,7 +2915,13 @@ test.skipIf(isASAN)("the development server's memory does not grow with every sa
       const updates = new WebSocket(new URL("/_bun/hmr", server.url).href.replace("http", "ws"));
       let updated;
       updates.binaryType = "arraybuffer";
-      updates.onmessage = ({ data }) => typeof data !== "string" && new Uint8Array(data)[0] === 117 && updated();
+      updates.onmessage = ({ data }) => {
+        if (typeof data === "string" || new Uint8Array(data)[0] !== 117) return;
+        // As a page does, give the source map of the update back.
+        const id = Buffer.from(data).toString().match(/"([0-9a-f]{16})"\\)/)[1];
+        updates.send(Buffer.concat([Buffer.from("u"), Buffer.from(id, "hex")]));
+        updated();
+      };
       await new Promise(resolve => (updates.onopen = resolve));
       updates.send("she");
       const functions = Array.from({ length: 3000 }, (_, i) => "export function f" + i + "() {}").join("\\n");

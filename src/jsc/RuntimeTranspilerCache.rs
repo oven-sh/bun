@@ -109,7 +109,9 @@ bun_core::declare_scope!(cache, visible);
 /// Version 69: The computed key of a member with an experimental decorator is evaluated once.
 /// `var arguments` is printed in a function with a block function of that name beside parameters that are not simple.
 /// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
-const EXPECTED_VERSION: u32 = 70;
+/// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
+/// Version 72: Code ruled out by a define that is read with `?.` or `[]` still keeps a file CommonJS.
+const EXPECTED_VERSION: u32 = 72;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

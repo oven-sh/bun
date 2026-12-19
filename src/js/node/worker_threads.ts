@@ -180,8 +180,12 @@ function setupWorkerStdio(stdio) {
   void process.stdin;
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
-  const { Console } = require("node:console");
+  const { Console, profile, profileEnd, timeStamp } = require("node:console");
   const namespace: any = new Console(stdoutStream, stderrStream);
+  namespace.profile = profile;
+  namespace.profileEnd = profileEnd;
+  // The console of a test run has none.
+  if (timeStamp) namespace.timeStamp = timeStamp;
   namespace.Console = Console;
   if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
     // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.

@@ -213,6 +213,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
+    /// See `fold_commonjs_check_in_esm`.
+    pub(crate) folds_commonjs_checks: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
     pub(crate) trivia: crate::trivia::TriviaBuilder,
@@ -2853,7 +2855,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .generated
             .ensure_unused_capacity(generated_symbols_count as usize * 3);
 
-        self.declare_exports_and_module();
+        self.declare_exports_and_module(stmts);
 
         // In Node.js these are parameters, and a `var` of the same name keeps the value of a parameter.
         self.require_ref = match var_require {
@@ -8619,6 +8621,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
             has_commonjs_check_in_esm: false,
+            folds_commonjs_checks: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
             trivia: Default::default(),

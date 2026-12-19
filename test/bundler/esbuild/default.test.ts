@@ -5983,6 +5983,10 @@ describe.concurrent("bundler", () => {
     minifySyntax: true,
     run: { stdout: "123" },
   });
+  itBundled("default/TypeofExportsInTypeScriptWithTopLevelAwait", {
+    files: { "/entry.ts": `console.log(typeof exports, typeof module); await 0` },
+    run: { stdout: "undefined undefined" },
+  });
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`default/TypeofExportsBesideTypeExport-${format}`, {
       files: {
@@ -5991,6 +5995,46 @@ describe.concurrent("bundler", () => {
       },
       format,
       run: { stdout: "1" },
+    });
+    const typescriptFiles = [
+      ["const.ts", `export const a = 1`, "global"],
+      ["function.ts", `export function a() {}`, "global"],
+      ["class.tsx", `export class A {}`, "global"],
+      ["namespace.ts", `export namespace A { export const a = 1 }`, "global"],
+      ["clause.ts", `type A = 1; const a = 1; export { A, a }`, "global"],
+      ["default.ts", `export default 1`, "global"],
+      ["default-name.ts", `const a = 1; export default a`, "global"],
+      ["star-as.ts", `export * as all from "./const.ts"`, "global"],
+      ["commonjs/value.ts", `export const a = 1`, "global"],
+      ["by-extension.mts", `export {}`, "global"],
+      ["by-extension.cts", `export const a = 1`, "exports"],
+      ["empty-clause.ts", `export {}`, "exports"],
+      ["type-clause.ts", `type A = 1; export { A }`, "exports"],
+      ["type-default.ts", `type A = 1; export default A`, "exports"],
+      ["type-namespace.ts", `export namespace A { export type B = 1 }`, "exports"],
+      ["module/type.ts", `export interface A {}`, "exports"],
+      ["import-equals.ts", `export import A = Intl.Collator`, "exports"],
+      ["default-exports.ts", `export default exports`, "exports"],
+      ["enum.ts", `export const enum A { a } const enum B { b } export { B }`, "exports"],
+      ["declare.ts", `export declare const a: 1`, "exports"],
+      ["imported.ts", `import { A } from "./class.tsx"; export { A }`, "exports"],
+    ];
+    itBundled(`default/TypeofExportsInTypeScript-${format}`, {
+      files: {
+        "/entry.js": typescriptFiles.map(([name]) => `import "./${name}"`).join("\n"),
+        "/commonjs/package.json": `{ "type": "commonjs" }`,
+        "/module/package.json": `{ "type": "module" }`,
+        ...Object.fromEntries(
+          typescriptFiles.map(([name, source]) => [
+            `/${name}`,
+            `if (typeof exports === "object") console.log("${name}", exports.lib = "exports")
+            else console.log("${name}", "global")
+            ${source}`,
+          ]),
+        ),
+      },
+      format,
+      run: { stdout: typescriptFiles.map(([name, , branch]) => `${name} ${branch}`).join("\n") },
     });
     itBundled(`default/NoExportsOrModuleInESM-${format}`, {
       files: {

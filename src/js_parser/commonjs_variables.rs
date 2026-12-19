@@ -3,13 +3,13 @@
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
 use bun_ast::symbol::{Kind, follow_symbols};
-use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
+use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData, StmtOrExpr, flags};
 use bun_core::strings;
 
 use crate::p::P;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    pub(crate) fn declare_exports_and_module(&mut self) {
+    pub(crate) fn declare_exports_and_module(&mut self, stmts: &[Stmt]) {
         // You can still use "require" in ESM, just not "module" or "exports". Unlike
         // esbuild, only syntax counts: Bun runs CommonJS in a "type": "module" package.
         let kind = match self.why_es_module() {
@@ -23,6 +23,51 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && kind == Kind::Hoisted
             && (strings::contains(self.source.contents(), b"exports")
                 || strings::contains(self.source.contents(), b"module"));
+        self.folds_commonjs_checks = self.options.bundle
+            && kind == Kind::Unbound
+            && !(TYPESCRIPT && self.may_be_commonjs_in_typescript(stmts));
+    }
+
+    /// CommonJS that is written in TypeScript has "export" too, if only for its types.
+    fn may_be_commonjs_in_typescript(&self, stmts: &[Stmt]) -> bool {
+        self.top_level_await_keyword.is_empty()
+            && match self.source.path.name().ext {
+                b".cts" => true,
+                b".mts" => false,
+                _ => !stmts.iter().any(|it| self.exports_own_value(it)),
+            }
+    }
+
+    /// Before the visit pass. What comes from another file can be a type, and an enum can be "const".
+    fn exports_own_value(&self, stmt: &Stmt) -> bool {
+        let is_value = |name| {
+            (self
+                .module_scope()
+                .members
+                .get(self.load_name_from_ref(name)))
+            .is_some_and(|it| {
+                !matches!(
+                    self.symbols[it.ref_.inner_index() as usize].kind,
+                    Kind::Import | Kind::Unbound | Kind::TsEnum
+                )
+            })
+        };
+        match stmt.data {
+            StmtData::SLocal(s) => s.is_export && !s.origin.is_ts_import_equals(),
+            StmtData::SClass(s) => s.is_export,
+            StmtData::SNamespace(s) => s.is_export,
+            StmtData::SFunction(s) => s.func.flags.contains(flags::Function::IsExport),
+            StmtData::SExportStar(s) => s.alias.is_some(),
+            StmtData::SExportClause(s) => s.items.iter().any(|it| is_value(it.name.ref_)),
+            StmtData::SExportDefault(s) => match s.value {
+                StmtOrExpr::Expr(Expr {
+                    data: ExprData::EIdentifier(id),
+                    ..
+                }) => is_value(id.ref_),
+                _ => true,
+            },
+            _ => false,
+        }
     }
 
     /// After "var exports = {}", "exports" is not "module.exports". Runs after `scan_for_hidden_module`, before `stmts` are visited.
@@ -159,12 +204,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
-        // CommonJS that is written in TypeScript has "export" too, if only for its types.
-        if !TYPESCRIPT
-            && self.options.bundle
+        if self.folds_commonjs_checks
             && let ExprData::EIdentifier(id) = operand.data
             && (id.ref_.eql(self.exports_ref) || id.ref_.eql(self.module_ref))
-            && self.why_es_module().is_some()
         {
             self.ignore_usage(id.ref_);
             operand.data = ExprData::EUndefined(bun_ast::E::Undefined {});

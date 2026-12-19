@@ -5032,20 +5032,30 @@ fn write_embedded_sqlite_extension(
         return Ok(Some(written));
     }
     // SQLite adds the suffix to a path that it can't open.
-    let mut with_suffix = bun_paths::StackPath::<{ bun_paths::MAX_PATH_BYTES }>::new();
-    let is_built = with_suffix.extend_from_slice(path).is_ok()
-        && with_suffix.extend_from_slice(b".").is_ok()
-        && with_suffix.extend_from_slice(SUFFIX).is_ok();
-    if !is_built {
+    let mut with_suffix = bun_paths::Path::from(path);
+    with_suffix.extend_from_slice(b".");
+    with_suffix.extend_from_slice(SUFFIX);
+    let Ok(with_suffix) = with_suffix.check_len() else {
         return Ok(None);
-    }
+    };
     let is_embedded = bun_standalone_graph::find_written_code(&with_suffix).is_some()
         || graph.find_library(&with_suffix).is_some();
-    // The disk can have a file at a source path, and SQLite opens the path as it is first.
-    if !is_embedded || (!is_under_root && bun_sys::exists(path)) {
+    if !is_embedded || (!is_under_root && sqlite_loads_from_disk(path)) {
         return Ok(None);
     }
     resolve_embedded_file(&with_suffix, SUFFIX)
+}
+
+/// Whether the loader of the system has a file to open at `path` as it is, which SQLite tries before it adds the suffix.
+/// The disk can have one at a source path. A name without a separator is looked for in the folders of the loader, and
+/// only Windows and macOS have the working directory among them.
+fn sqlite_loads_from_disk(path: &[u8]) -> bool {
+    let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
+    let is_looked_for_here = cfg!(any(windows, target_os = "macos"))
+        || bun_core::strings::index_of_any(path, separators).is_some();
+    is_looked_for_here
+        && bun_sys::stat(&bun_paths::Path::from(path))
+            .is_ok_and(|found| bun_sys::is_regular_file(found.st_mode as bun_sys::Mode))
 }
 
 /// The entry points that `sqlite3_load_extension()` looks for when it is given none, in its order: a fixed one, then

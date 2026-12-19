@@ -229,12 +229,12 @@ fn import_record_key_loader(
     import_record: &mut bun_ast::ImportRecord,
     path_loader: bun_ast::Loader,
     target: Target,
-    for_dev_server: bool,
+    untyped_in_dev_server: bool,
 ) -> Option<bun_ast::Loader> {
     use bun_ast::Loader;
     let loader = import_record.loader.unwrap_or(path_loader);
-    // The dev server's incremental graph is keyed by path alone.
-    let bare_path_only = for_dev_server
+    // In the dev server only a `type` that the source has gives a module a key.
+    let bare_path_only = untyped_in_dev_server
         // The linker finds a server-side HTML import's manifest and browser entry point by bare path.
         || (loader == Loader::Html && target.is_server_side());
     if bare_path_only || is_path_loader(loader, path_loader) {
@@ -6111,6 +6111,9 @@ pub mod bv2_impl {
                                     bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
                                 );
                                 import_record.source_index = Index::INVALID;
+                // Read before `resolve_import`, which gives some records without a `type` a loader.
+                let typed = for_dev_server && import_record.loader.is_some();
+
                             } else {
                                 if is_server {
                                     self.graph.kit_referenced_server_data = true;
@@ -6255,7 +6258,7 @@ pub mod bv2_impl {
                             import_record,
                             path_loader,
                             target,
-                            for_dev_server,
+                            for_dev_server && !typed,
                         );
 
                         if let Some(id) = self
@@ -6622,6 +6625,22 @@ pub mod bv2_impl {
                         if loader.is_css() {
                             // Do not use cached files for CSS.
                             break 'brk;
+                // A disabled module is empty under any `type`: it stays one module.
+                let typed = typed && path.namespace != crate::resolve_import::DISABLED_NAMESPACE;
+                // The path's loader and the key of a record with a written `type`. A record that the
+                // dev server's cache answers below leaves with its loader and `KEYED_BY_LOADER` set.
+                let typed_key = if typed {
+                    let path_loader = path
+                        .loader(&self.transpiler_for_target(target).options.loaders)
+                        .unwrap_or(Loader::File);
+                    import_record.loader = Some(path_loader.overridden_by(import_record.loader));
+                    let key_loader =
+                        super::import_record_key_loader(import_record, path_loader, target, false);
+                    Some((path_loader, key_loader))
+                } else {
+                    None
+                };
+
                         }
 
                         import_record.source_index = Index::INVALID;
@@ -6684,9 +6703,12 @@ pub mod bv2_impl {
                     }
                 }
 
-                let path_loader = path
-                    .loader(&self.transpiler_for_target(target).options.loaders)
-                    .unwrap_or(Loader::File);
+                let path_loader = match typed_key {
+                    Some((path_loader, _)) => path_loader,
+                    None => path
+                        .loader(&self.transpiler_for_target(target).options.loaders)
+                        .unwrap_or(Loader::File),
+                };
                 let import_record_loader = 'brk: {
                     let resolved_loader = path_loader.overridden_by(import_record.loader);
                     // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
@@ -6714,12 +6736,15 @@ pub mod bv2_impl {
                     html_import = HtmlImport::Manifest;
                 }
 
-                let key_loader = super::import_record_key_loader(
-                    import_record,
-                    path_loader,
-                    target,
-                    for_dev_server,
-                );
+                let key_loader = match typed_key {
+                    Some((_, key_loader)) => key_loader,
+                    None => super::import_record_key_loader(
+                        import_record,
+                        path_loader,
+                        target,
+                        for_dev_server && !typed,
+                    ),
+                };
 
                 if let Some(id) = self
                     .path_to_source_index_map(target)
@@ -6965,11 +6990,7 @@ pub mod bv2_impl {
             // so borrowck sees it as disjoint from `self.graph.input_files` above.
             let path_to_source_index_map = &mut self.graph.build_graphs[ctx.target];
             let mut patch = |i: usize, record: &mut ImportRecord| {
-                let key_loader = record.loader.filter(|_| {
-                    record
-                        .flags
-                        .contains(bun_ast::ImportRecordFlags::KEYED_BY_LOADER)
-                });
+                let key_loader = record.key_loader();
                 if let Some(source_index) =
                     path_to_source_index_map.get_keyed(&record.path, key_loader)
                     && !record.flags.intersects(

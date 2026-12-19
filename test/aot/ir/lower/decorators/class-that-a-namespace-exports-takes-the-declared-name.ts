@@ -2,19 +2,19 @@
 // RUN: lower
 // CHECK-LABEL: function {{*}}kind=Module
 // CHECK: [[declared]] = String string="Declared"
-// CHECK: = Call {{*}}, -, {{*}}, {{*}}, [[declared]],
+// CHECK: = NewObject -, {{*}}, [[declared]],
 // CHECK: PropSet {{*}}key="Declared"
 // CHECK: [[asserted]] = String string="Asserted"
-// CHECK: = Call {{*}}, -, {{*}}, {{*}}, [[asserted]],
+// CHECK: = NewObject -, {{*}}, [[asserted]],
 // CHECK: PropSet {{*}}key="Asserted"
 // CHECK: [[inList]] = String string="InList"
-// CHECK: = Call {{*}}, -, {{*}}, {{*}}, [[inList]],
+// CHECK: = NewObject -, {{*}}, [[inList]],
 // CHECK: PropSet {{*}}key="InList"
 // CHECK: [[inRecord]] = String string="InRecord"
-// CHECK: = Call {{*}}, -, {{*}}, {{*}}, [[inRecord]],
+// CHECK: = NewObject -, {{*}}, [[inRecord]],
 // CHECK: PropSet {{*}}key="InRecord"
 // CHECK: [[inAssignedList]] = String string="InAssignedList"
-// CHECK: = Call {{*}}, -, {{*}}, {{*}}, [[inAssignedList]],
+// CHECK: = NewObject -, {{*}}, [[inAssignedList]],
 // CHECK: PropSet {{*}}key="InAssignedList"
 
 // An assignment to such a name is a store when the transpiler comes to it. So is a target in an assigned record. In an assigned list the transpiler reads the name first.

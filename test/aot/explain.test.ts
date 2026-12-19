@@ -2001,6 +2001,64 @@ console.log(total);
       expect(await withFix("(by: number) => counter.add(by)")).toEqual([]);
     }));
 
+  test("a class keeps its types where its decorators only look at it", () =>
+    slot(async () => {
+      const program = (body: string) => ({
+        "main.ts": `const seen: Function[] = [];
+function entity(target: Function): void {
+  ${body}
+}
+function log(method: Function, context: ClassMethodDecoratorContext): void {
+  context.addInitializer(() => {});
+}
+@entity
+class Counter {
+  total = 0;
+  @log
+  add(by: number) {
+    this.total += by;
+  }
+}
+const counter = new Counter();
+for (let i = 0; i < 1000; i++) counter.add(i);
+console.log(counter.total, seen.length);
+`,
+      });
+      const sectionsFor = async (body: string) => (await explain(program(body))).causes.map(sectionOf);
+      expect(await sectionsFor("seen.push(target);")).not.toContain("decorator");
+      const changes = `Object.defineProperty(target.prototype, "add", { value() {} });`;
+      expect(await sectionsFor(changes)).toContain("decorator");
+    }));
+
+  test("a class that a decorated class extends keeps its types", () =>
+    slot(async () => {
+      const { causes } = await explain({
+        "main.ts": `const seen: Function[] = [];
+function entity(target: Function): void {
+  seen.push(target);
+}
+class Base {
+  id = 1;
+  hit() {
+    return this.id;
+  }
+}
+@entity
+class Counter extends Base {
+  total = 0;
+  add(by: number) {
+    this.total += by;
+  }
+}
+const counter = new Counter();
+for (let i = 0; i < 1000; i++) counter.add(i);
+console.log(counter.total, counter.hit(), seen.length);
+`,
+      });
+      const sections = causes.map(sectionOf);
+      for (const section of ["decorator", "exposed-object", "outside-caller"]) expect(sections).not.toContain(section);
+    }));
+
   test("names and paths don't control the terminal", () =>
     slot(async () => {
       const { stdout, lines, causes } = await check(withControlCharacters, ...textAndJSON);

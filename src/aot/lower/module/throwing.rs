@@ -70,7 +70,9 @@ fn lower_function_of_throwing_file(
         | FunctionKey::ModuleRequest { .. }
         | FunctionKey::CopiedGetter { .. }
         | FunctionKey::PrototypeMaker(_)
-        | FunctionKey::ExportSetter { .. } => {
+        | FunctionKey::ExportSetter { .. }
+        | FunctionKey::InitializerAdder(_)
+        | FunctionKey::DecoratorAccess { .. } => {
             lower_function_that_throws(file, function, message);
         }
         FunctionKey::Signature(_) | FunctionKey::ClassSignature(_) => {

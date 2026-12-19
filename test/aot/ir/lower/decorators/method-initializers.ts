@@ -7,14 +7,17 @@
 // METHOD: [[found]] = ElemGet
 // METHOD: = TypeTest [[found]] testedType=undefined
 // METHOD: b{{*}}([[list]]):
-// METHOD: [[run]] = Builtin builtin=CompilerHelpersRunInitializers
-// METHOD: = Call [[run]], -, [[list]], [[this]]
+// METHOD: [[item]] = ElemGet [[list]],
+// METHOD: = TypeTest [[item]] testedType=undefined
+// METHOD: = Call {{*}}, [[this]] @
 // METHOD: PropDefine [[this]], {{*}}key="x"
 
 // RUN(FIELD): link
 // FIELD: layout [[layout]] kind=Instance name="WithField"
 // FIELD: function {{*}}kind=Initializer{{*}}thisType={type=[[layout]]}
-// FIELD-NOT: CompilerHelpersRunInitializers
+// FIELD: b0([[received]]
+// FIELD: [[this]] = Convert [[received]] declared={type=object flags=[IsFromCompiler, IsClaim]}
+// FIELD-NOT: = Call {{*}}, [[this]] @
 // FIELD: PropDefine {{*}}key="f"
 
 declare const d: any;

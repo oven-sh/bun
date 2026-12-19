@@ -804,3 +804,34 @@ fn the_names_behind_the_first_of_a_path_written_for_jsx_are_names_that_the_text_
         });
     }
 }
+
+#[test]
+fn key_of_metadata_comes_from_symbol_for_alone() {
+    let may_make = |source: &str| {
+        with_case(PROGRAM, source, |case| {
+            case.resolved.may_make_key_of_metadata() || case.resolved.may_set_symbol_metadata()
+        })
+    };
+    for source in [
+        "Symbol.for('Symbol.metadata');",
+        "Symbol.for('Symbol.' + 'metadata');",
+        "Symbol.for(f);",
+        "Symbol['for'](f);",
+        "Symbol[f](g);",
+        "g(Symbol.for);",
+        "const register = Symbol.for; register(f);",
+        "f.constructor.for('Symbol.metadata');",
+        "const register = f.constructor.for;",
+    ] {
+        assert!(may_make(source), "{source}");
+    }
+    for source in [
+        "Symbol.for('nodejs.util.inspect.custom');",
+        "typeof Symbol.for;",
+        "Symbol('Symbol.metadata');",
+        "Symbol.iterator;",
+        "f.metadata;",
+    ] {
+        assert!(!may_make(source), "{source}");
+    }
+}

@@ -957,7 +957,9 @@ JSValue fetchCommonJSModule(
             return requireVirtualModule(globalObject, scope, loader, target, virtualModuleResult, res, &specifier, specifierWtfString, referrer, fetch, wasModuleMock);
     }
 
-    auto builtin = fetchBuiltinModuleWithoutResolution(globalObject, &specifier, res);
+    // Not `specifier`: runVirtualModule() turns the key of a mocked builtin's original into the key of the mock.
+    BunString requiredKey = Bun::toString(specifierWtfString);
+    auto builtin = fetchBuiltinModuleWithoutResolution(globalObject, &requiredKey, res);
     RETURN_IF_EXCEPTION(scope, {});
     switch (builtin.kind) {
     case BuiltinModule::Kind::Source: {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4669d4e72afcc283efffa8c3ed04bb8ef0e9700742d38bdb2e71d505b0f77ca6.
+// Written against that file with the SHA-256 642d0ec514a1b85c3af66e76cb4f7bba64634a27647ed1fd4ccea5667a9cd3d3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -42,6 +42,7 @@ const {
   stopPerf,
   isStoppedModuleGraphRunning,
   builtinChannel,
+  reportUncaughtException,
 } = require("internal/shared");
 const timers = require("internal/timers");
 const kTimeout: typeof timers.kTimeout = timers.kTimeout;
@@ -527,7 +528,6 @@ const ArrayPrototypePush = Array.prototype.push;
 const MathMax = Math.max;
 const MathMin = Math.min;
 const ObjectHasOwn = Object.hasOwn;
-const reportError = globalThis.reportError;
 
 interface UVErrnos {
   UV_EBADF: number;
@@ -1113,7 +1113,7 @@ function onClientHandshake(
   self.servername ||= false;
   self.alpnProtocol = socket.alpnProtocol;
   // Node has no try/catch around these emits; a listener throw reaches
-  // InternalCallbackScope as uncaughtException. reportError mirrors that
+  // InternalCallbackScope as uncaughtException. reportUncaughtException mirrors that
   // without changing Bun.connect's handshake-throw-to-error-handler contract.
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1107
   try {
@@ -1176,7 +1176,7 @@ function onClientHandshake(
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1810
     self.emit("secure", self);
   } catch (err) {
-    reportError(err);
+    reportUncaughtException(err);
   }
 }
 // Unlike node, a wrap rejects a bad certificate: node leaves that check to the app, and a forgotten check accepts anything.
@@ -1462,7 +1462,7 @@ const SocketHandlers = {
       full = self.push(buffer) === false;
     } catch (e) {
       // Node reports a throwing 'data' listener as uncaughtException and keeps reading.
-      reportError(e);
+      reportUncaughtException(e);
     }
     readInProgress.socket = readInProgress.chunk = undefined;
     if (full) readStop(self, socket);
@@ -1744,7 +1744,7 @@ const SocketHandlers = {
       try {
         onUpgradedConnect(self, self[kupgraded]!);
       } catch (err) {
-        reportError(err);
+        reportUncaughtException(err);
       }
     }
     const pauseOnConnect = server?.pauseOnConnect;
@@ -1790,7 +1790,7 @@ const SocketHandlers = {
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1810
       if (!server) self.emit("secure", self);
     } catch (err) {
-      reportError(err);
+      reportUncaughtException(err);
     }
   },
   error(this: $Node.SocketHandle<$Node.TLSSocket>, socket: $Node.SocketHandle<$Node.TLSSocket>, error) {
@@ -1964,7 +1964,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
   } catch (e) {
     // Thrown on, it would end at a TLSSocket's own 'error' listener.
     clientHandle.end();
-    reportError(e);
+    reportUncaughtException(e);
     return;
   }
 
@@ -1998,7 +1998,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
     options[kOnAccepted]?.(self, _socket);
     self.emit("connection", _socket);
   } catch (e) {
-    reportError(e);
+    reportUncaughtException(e);
   }
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: _socket });
   startPsk(_socket, clientHandle);
@@ -2337,7 +2337,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
             // The native data dispatch would otherwise route a throw to the
             // socket error handler; hand it to the uncaught-exception path
             // synchronously the way node's bare call does.
-            reportError(e);
+            reportUncaughtException(e);
           }
           if (self.destroyed) return;
           if (ret === false || self.isPaused()) {
@@ -2367,7 +2367,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
         } catch (e) {
           // Same as above: report then fall through so the next slice is
           // delivered, matching node's per-onStreamRead behavior.
-          reportError(e);
+          reportUncaughtException(e);
         }
         if (self.destroyed) return;
         if (ret === false || self.isPaused()) {
@@ -3754,7 +3754,7 @@ function afterOpenFd(_status, handle) {
     self.emit("connect", self);
     self.emit("ready");
   } catch (e) {
-    reportError(e);
+    reportUncaughtException(e);
   }
 }
 
@@ -3807,7 +3807,7 @@ function afterConnect(
       self.emit("connect");
       self.emit("ready");
     } catch (e) {
-      reportError(e);
+      reportUncaughtException(e);
     }
 
     if (self[kPerfHooksNetConnectContext] && hasObserver("net")) {

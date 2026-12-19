@@ -41,7 +41,7 @@ fn with_bound_run<R>(
     let project = project_of_run(files, listed);
     run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
         build.with_loaded_projects(|build, loaded| {
-            let bound = build.bind_modules(&loaded)?;
+            let bound = build.bind_modules(&loaded);
             let files = loaded.project(ProjectId::Application).loaded.files();
             let graph = &bound.projects.get(ProjectId::Application).graph;
             Ok(then(files, graph))
@@ -158,6 +158,47 @@ fn a_file_that_the_runner_starts_is_of_the_tests_whoever_else_imports_it() {
         assert_eq!(whose(files, run, "checks/plain.ts"), WhoseFile::OfTests);
         assert_eq!(whose(files, run, "src/app.ts"), WhoseFile::OfProduct);
     });
+}
+
+#[test]
+fn import_cycles_belong_to_the_product_if_it_imports_any_member() {
+    let of_run = [
+        (
+            "a.test.ts",
+            "import { test } from 'bun:test';\nimport { one } from './one';\ntest('a', () => { one(); });\n",
+        ),
+        (
+            "one.ts",
+            "import { two } from './two';\nexport const one = () => two;\n",
+        ),
+        (
+            "two.ts",
+            "import { three } from './three';\nexport const two = () => three;\n",
+        ),
+        (
+            "three.ts",
+            "import { one } from './one';\nimport { below } from './below';\nexport const three = () => [one, below];\n",
+        ),
+        ("below.ts", "export const below = 1;\n"),
+        MANIFEST,
+    ];
+    for imported in ["one", "two", "three"] {
+        for (importer, is_of_product) in [("main.ts", true), ("b.test.ts", false)] {
+            let text = format!("import './{imported}';\nimport 'bun:test';\n");
+            let text = match is_of_product {
+                true => text.lines().next().unwrap(),
+                false => &text,
+            };
+            let mut files = of_run.to_vec();
+            files.push((importer, text));
+            with_run(&files, (1, 0), |files, run| {
+                for name in ["one.ts", "two.ts", "three.ts", "below.ts"] {
+                    let is_found = whose(files, run, name) == WhoseFile::OfProduct;
+                    assert_eq!(is_found, is_of_product, "{name} {imported} {importer}");
+                }
+            });
+        }
+    }
 }
 
 #[test]
@@ -1574,13 +1615,13 @@ fn what_a_file_of_the_product_writes_on_a_built_in_opens_nothing_and_a_text_goes
 }
 
 #[test]
-fn statements_ask_where_a_plugin_a_loader_or_a_copy_may_come_before_them() {
+fn statements_check_for_earlier_replacements() {
     let binds = |files: &[(&str, &str)], listed: (usize, usize), runs_in_several_realms: bool| {
         let mut project = project_of_run(files, listed);
         project.aot.runs_in_several_realms = runs_in_several_realms;
         run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
             build.with_loaded_projects(|build, loaded| {
-                let bound = build.bind_modules(&loaded)?;
+                let bound = build.bind_modules(&loaded);
                 let files = loaded.project(ProjectId::Application).loaded.files();
                 let graph = &bound.projects.get(ProjectId::Application).graph;
                 let imported = ModuleRef::File(file_at(files, "x.ts"));

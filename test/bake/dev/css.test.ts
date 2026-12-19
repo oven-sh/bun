@@ -1,7 +1,7 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
+import { devTest, emptyHtmlFile, imageFixtures, minimalFramework, type Dev } from "../bake-harness";
 
 devTest("css file with syntax error does not kill old styles", {
   files: {
@@ -164,6 +164,30 @@ devTest("css import another css file", {
     await c.style("body").color.expect.toBe("red");
   },
 });
+devTest("css imported on the server is compiled for the browser", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import "../styles.css";
+      export default (req, meta) => Response.json(meta.styles);
+    `,
+    "styles.css": `.a { width: stretch; .b { color: red } }`,
+  },
+  async test(dev) {
+    const served = async () => {
+      const styles = await (await dev.fetch("/")).json();
+      expect(styles).toHaveLength(1);
+      return (await (await dev.fetch(styles[0])).text()).replace(/\s+/g, " ");
+    };
+    const compiled = (color: string) =>
+      `/* styles.css */ .a { width: -webkit-fill-available; width: -moz-available; width: stretch; } .a .b { color: ${color}; } `;
+    expect(await served()).toBe(compiled("red"));
+    await dev.write("styles.css", `.a { width: stretch; .b { color: tan } }`);
+    expect(await served()).toBe(compiled("tan"));
+    await dev.patch("routes/index.ts", { find: "export default", replace: "/* edited */ export default" });
+    expect(await served()).toBe(compiled("tan"));
+  },
+});
 devTest("asset referenced in css", {
   files: {
     "index.html": emptyHtmlFile({
@@ -257,6 +281,118 @@ devTest("css url resolve error on hot reload is recoverable", {
       `,
     );
     expect((await dev.fetch("/")).status).toBe(200);
+  },
+});
+/** The status of a page that fails, or the rules of its stylesheets. */
+async function rulesOf(dev: Dev, url: string) {
+  const page = await dev.fetch(url);
+  const html = await page.text();
+  if (page.status !== 200) return page.status;
+  const rules: string[] = [];
+  for (const [, href] of html.matchAll(/<link[^>]*href="([^"]+)"/g))
+    for (const [, name, width] of (await dev.fetch(href).text()).matchAll(/\.(\w) \{[^}]*width: (\w+)/g))
+      rules.push(name + width);
+  return rules.sort();
+}
+const aliasPlugin = {
+  "bunfig.toml": `
+    [serve.static]
+    plugins = ["./plugin.ts"]
+  `,
+  "plugin.ts": `
+    import { join } from "node:path";
+    export default {
+      name: "alias",
+      setup(build) {
+        build.onResolve({ filter: /alias\\.css$/ }, () => ({ path: join(import.meta.dir, "a.css") }));
+      },
+    };
+  `,
+};
+for (const [name, href, broken, files] of [
+  ["an @import is missing", "./a.css", `@import "./missing.css";`],
+  ["a url() is missing", "./a.css", `.a { background-image: url(./missing.png); }`],
+  ["a syntax error", "./a.css", `.a { width: 2px; }}}`],
+  ["a plugin resolves it", "./alias.css", `.a { width: 2px; }}}`, aliasPlugin],
+] as const) {
+  devTest(`a page keeps a stylesheet that is rebuilt with it and fails: ${name}`, {
+    files: { ...files, "a.css": `.a { width: 1px; }`, "index.html": emptyHtmlFile({ styles: [href] }) },
+    async test(dev) {
+      expect(await rulesOf(dev, "/")).toEqual(["a1px"]);
+      // A request for the page that fails bundles it once more.
+      for (const isRequested of [false, true]) {
+        {
+          await using batch = await dev.batchChanges({ errors: null });
+          await dev.write("index.html", emptyHtmlFile({ styles: [href], body: `${isRequested}` }));
+          await dev.write("a.css", broken);
+        }
+        if (isRequested) expect(await rulesOf(dev, "/")).toBe(500);
+        await dev.write("a.css", `.a { width: 3px; }`);
+        expect(await rulesOf(dev, "/")).toEqual(["a3px"]);
+      }
+    },
+  });
+}
+devTest("a page links the stylesheet of another page as it fails", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: ["./a.css", "./b.css"] }),
+    "about.html": emptyHtmlFile({}),
+    "a.css": `@import "./b.css";\n.a { width: 1px; }`,
+    "b.css": `.b { width: 1px; }`,
+  },
+  async test(dev) {
+    const load = async () => [await rulesOf(dev, "/about"), await rulesOf(dev, "/index")];
+    expect(await load()).toEqual([[], ["a1px", "b1px", "b1px"]]);
+    {
+      await using batch = await dev.batchChanges({ errors: null });
+      await dev.write("about.html", emptyHtmlFile({ styles: ["./b.css"] }));
+      await dev.write("b.css", `.b { width: 2px; }}}`);
+    }
+    expect(await load()).toEqual([500, 500]);
+    await dev.write("b.css", `.b { width: 3px; }`);
+    expect(await load()).toEqual([["b3px"], ["a1px", "b3px", "b3px"]]);
+  },
+});
+devTest("a page keeps what it imports after another page links that as it fails", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    // The link is resolved once the @import is.
+    "plugin.ts": `
+      import { join } from "node:path";
+      const failing = Promise.withResolvers();
+      export default {
+        name: "alias",
+        setup(build) {
+          build.onLoad({ filter: /b\\.css$/ }, async ({ path }) => {
+            const contents = await Bun.file(path).text();
+            if (contents.includes("}}}")) failing.resolve();
+            return { contents, loader: "css" };
+          });
+          build.onResolve({ filter: /alias\\.css$/ }, async () => {
+            await failing.promise;
+            return { path: join(import.meta.dir, "b.css") };
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ styles: ["./a.css"] }),
+    "about.html": emptyHtmlFile({}),
+    "a.css": `@import "./b.css";\n.a { width: 1px; }`,
+    "b.css": `.b { width: 1px; }`,
+  },
+  async test(dev) {
+    expect([await rulesOf(dev, "/index"), await rulesOf(dev, "/about")]).toEqual([["a1px", "b1px"], []]);
+    {
+      await using batch = await dev.batchChanges({ errors: null });
+      await dev.write("about.html", emptyHtmlFile({ styles: ["./alias.css"] }));
+      await dev.write("b.css", `.b { width: 2px; }}}`);
+    }
+    await dev.fetch("/about").text();
+    await dev.write("b.css", `.b { width: 3px; }`);
+    expect(await rulesOf(dev, "/index")).toEqual(["a1px", "b3px"]);
   },
 });
 devTest("circular css imports handle hot reload", {
@@ -437,8 +573,7 @@ devTest("css hot update carries the edited stylesheet when another root fails in
     }
   },
 });
-// The incremental graph's stale bitset grows in steps of 512 files.
-const modulesPastFirstBitsetStep = Array.from({ length: 520 }, (_, i) => `m${i}`);
+const manyModules = Array.from({ length: 520 }, (_, i) => `m${i}`);
 devTest("css file imported from css first, then from a second page's script", {
   files: {
     "first.html": emptyHtmlFile({
@@ -462,18 +597,17 @@ devTest("css file imported from css first, then from a second page's script", {
       import "./child.css";
       console.log("second");
     `,
-    ...Object.fromEntries(modulesPastFirstBitsetStep.map(name => [`modules/${name}.ts`, `export default "${name}";`])),
+    ...Object.fromEntries(manyModules.map(name => [`modules/${name}.ts`, `export default "${name}";`])),
   },
   async test(dev) {
     await using c1 = await dev.client("/first");
     await c1.expectMessage("first");
 
-    // A bundle without css pushes the client graph past 512 files, so the bitset
-    // grows at the end of the bundle and the new bits mean "cached".
+    // A bundle without css pushes the client graph past 512 files.
     await dev.write(
       "first.ts",
       [
-        ...modulesPastFirstBitsetStep.map(name => `import "./modules/${name}";`),
+        ...manyModules.map(name => `import "./modules/${name}";`),
         `console.log("first with modules");`,
         `import.meta.hot.accept();`,
       ].join("\n"),

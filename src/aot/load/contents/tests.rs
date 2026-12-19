@@ -27,10 +27,11 @@ use crate::builtins::RuntimeModule::{
 use crate::builtins::{BuiltinId, Mutability, Resolved};
 use crate::compile::testing::{BUNDLED_LIBS, TestProject, default_settings, run_build};
 use crate::compile::{Build, LoadedBuild};
+use crate::ir::run_serially;
 use crate::load::ProjectId;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    SourceFile, SourceProvider, WithoutServices,
+    SourceFile, SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::load::sources::parsed_source;
 use crate::module_keys::name_of_text;
@@ -167,7 +168,8 @@ impl SourceProvider for EmbedsWhatPluginMakes {
             true => Ok(Loaded::Source {
                 contents: Cow::Borrowed(TEXT_MADE_BY_PLUGIN),
                 loader: Loader::File,
-                is_from_plugin: true,
+                origin: SourceOrigin::Plugin,
+                resolve_dir: None,
             }),
             false => EmbedsFiles.load(request, log),
         }
@@ -274,7 +276,9 @@ fn describe_starts(files: &Files<'_>, name: &str, are_given_to_constructor: bool
     let file = file_named(files, name);
     let starts = contents_of(files, name).worker_starts.iter();
     starts
-        .filter(|start| (start.place == PlaceOfName::Constructor) == are_given_to_constructor)
+        .filter(|start| {
+            matches!(start.place, PlaceOfName::Constructor { .. }) == are_given_to_constructor
+        })
         .map(|start| describe_start(files, file, start))
         .collect()
 }
@@ -331,8 +335,8 @@ fn flags_of(loaded: &LoadedBuild<'_, '_>) -> [bool; 7] {
         contents.loads_by_unknown_name,
         contents.loads_by_unknown_path,
         names_plugin(files_of(loaded)),
-        contents.names_worker_constructor,
-        contents.hands_worker_constructor_on,
+        contents.worker_constructor.is_named(),
+        contents.worker_constructor.is_handed_on(),
     ]
 }
 
@@ -360,8 +364,8 @@ fn describe_file_contents(files: &Files<'_>, file: FileId, contents: &FileConten
         names.loads_by_unknown_name,
         names.loads_by_path_alone,
         names.loads_by_unknown_path,
-        contents.names_worker_constructor,
-        contents.hands_worker_constructor_on,
+        contents.worker_constructor.is_named(),
+        contents.worker_constructor.is_handed_on(),
         contents.starts_worker_out_of_sight,
     ];
     format!(
@@ -494,7 +498,7 @@ fn each_form_of_a_name_finds_the_file_that_the_worker_starts_from() {
 
 #[test]
 fn preloads_are_entry_points() {
-    let rows: [(&str, &str, &[&str]); 8] = [
+    let rows: [(&str, &str, &[&str]); 13] = [
         ("", r#"{ preload: "./first.ts" }"#, &["first.ts"]),
         (
             "",
@@ -525,6 +529,32 @@ fn preloads_are_entry_points() {
             r#"const options: object = { ...options, preload: "./first.ts" };"#,
             "options",
             &["first.ts"],
+        ),
+        (
+            r#"const second = new URL("./second.ts", import.meta.url);"#,
+            r#"{ preload: [new URL("./first.ts", import.meta.url).href, second] }"#,
+            &["first.ts", "second.ts"],
+        ),
+        (
+            r#"import { fileURLToPath } from "node:url";
+            const first = fileURLToPath(new URL("./first.ts", import.meta.url));"#,
+            "{ preload: first }",
+            &["first.ts"],
+        ),
+        (
+            r#"import { join } from "node:path";"#,
+            r#"{ preload: [join(import.meta.dir, "first.ts"), `${import.meta.dir}/second.ts`] }"#,
+            &["first.ts", "second.ts"],
+        ),
+        (
+            "",
+            r#"{ preload: import.meta.resolve("./first.ts") }"#,
+            &["first.ts"],
+        ),
+        (
+            r#"const some = ["./first.ts"];"#,
+            r#"{ preload: process.argv[2] ? [...some] : "./second.ts" }"#,
+            &["first.ts", "second.ts"],
         ),
         ("", r#"{ name: "./first.ts" }"#, &[]),
     ];
@@ -568,7 +598,7 @@ fn file_whose_copy_a_worker_starts_from_is_compiled() {
         let site = files.analysis(main).import_sites[site as usize];
         assert!(matches!(site.kind, ImportSiteKind::Import(_)));
         assert_eq!(describe_name(files, main, &site.specifier), "./w.ts");
-        assert_eq!(start.place, PlaceOfName::Constructor);
+        assert!(matches!(start.place, PlaceOfName::Constructor { .. }));
         let [found] = &loaded.contents.found_entry_points[..] else {
             panic!("one file is found");
         };
@@ -656,6 +686,49 @@ fn build_outside_the_root_directory_looks_from_the_working_directory_first() {
                 "{given} beside {on_disk:?}"
             );
             assert_found_follow_written(loaded, 1);
+        });
+    }
+}
+
+#[test]
+fn name_like_text_leads_only_to_root_directory_files() {
+    let rows: [(&str, &[&str], &[&str], &str); 8] = [
+        ("./w.ts", &["src/w.ts"], &["w.ts"], ""),
+        ("./w.ts", &["w.ts"], &[], "w.ts (named \"./w.ts\" at "),
+        ("./w.ts", &["w.ts", "src/w.ts"], &["w.ts"], ""),
+        ("./src/w.ts", &["src/w.ts"], &["w.ts"], ""),
+        ("../w.ts", &["w.ts"], &[], "w.ts (named \"../w.ts\" at "),
+        ("../src/w.ts", &["src/w.ts"], &["w.ts"], ""),
+        (
+            "./lib/w.ts",
+            &["lib/w.ts"],
+            &[],
+            "lib/w.ts (named \"./lib/w.ts\" at ",
+        ),
+        ("./absent.ts", &["w.ts", "src/w.ts"], &[], ""),
+    ];
+    for (text, on_disk, found, left_out) in rows {
+        let main = format!("import {{ start }} from \"./pool.ts\";\nstart(\"{text}\");\n");
+        let pool = "export const start = (entry: string) => new Worker(entry);\n";
+        let mut files = vec![("src/main.ts", &main[..]), ("src/pool.ts", pool)];
+        files.extend(on_disk.iter().map(|&file| (file, WORKER)));
+        let mut project = executable(&files);
+        project.root_directory = Some(b"/project/src");
+        load_from(&project, &EmbedsFiles, |build, loaded| {
+            let expected = found.iter().map(|name| format!("{name} MayStartWorker"));
+            assert_eq!(
+                describe_found(&loaded.contents.found_entry_points),
+                expected.collect::<Vec<String>>(),
+                "{text} beside {on_disk:?}"
+            );
+            let said = &build.started_workers.names_left_out;
+            assert_eq!(
+                said.is_empty(),
+                left_out.is_empty(),
+                "{text} beside {on_disk:?}"
+            );
+            let said = BStr::new(said).to_string();
+            assert!(said.contains(left_out), "{text} beside {on_disk:?}: {said}");
         });
     }
 }
@@ -788,12 +861,12 @@ fn worker_constructor_is_recognized_by_binding() {
         load(&project, |loaded| {
             let files = files_of(loaded);
             let contents = contents_of(files, "main.ts");
-            assert_eq!(contents.names_worker_constructor, is_worker, "{text}");
+            assert_eq!(contents.worker_constructor.is_named(), is_worker, "{text}");
             let starts = describe_starts(files, "main.ts", true);
             assert_eq!(!starts.is_empty(), is_worker, "{text}");
-            assert!(!contents.hands_worker_constructor_on, "{text}");
+            assert!(!contents.worker_constructor.is_handed_on(), "{text}");
             let program = loaded.contents;
-            assert_eq!(program.names_worker_constructor, is_worker, "{text}");
+            assert_eq!(program.worker_constructor.is_named(), is_worker, "{text}");
             assert_eq!(find_file(files, "w.ts").is_some(), is_worker, "{text}");
         });
     }
@@ -810,10 +883,18 @@ fn worker_constructor_used_as_a_value_is_handed_on() {
         let project = executable(&[("main.ts", text), ("w.ts", WORKER)]);
         load(&project, |loaded| {
             let contents = contents_of(files_of(loaded), "main.ts");
-            assert!(contents.names_worker_constructor, "{text}");
-            assert_eq!(contents.hands_worker_constructor_on, is_handed_on, "{text}");
+            assert!(contents.worker_constructor.is_named(), "{text}");
+            assert_eq!(
+                contents.worker_constructor.is_handed_on(),
+                is_handed_on,
+                "{text}"
+            );
             let program = loaded.contents;
-            assert_eq!(program.hands_worker_constructor_on, is_handed_on, "{text}");
+            assert_eq!(
+                program.worker_constructor.is_handed_on(),
+                is_handed_on,
+                "{text}"
+            );
         });
     }
 }
@@ -900,8 +981,12 @@ fn constructor_that_is_looked_up_at_run_time_counts_as_the_global() {
         load(&project, |loaded| {
             let files = files_of(loaded);
             let contents = contents_of(files, "main.cjs");
-            assert!(contents.names_worker_constructor, "{text}");
-            assert_eq!(contents.hands_worker_constructor_on, is_handed_on, "{text}");
+            assert!(contents.worker_constructor.is_named(), "{text}");
+            assert_eq!(
+                contents.worker_constructor.is_handed_on(),
+                is_handed_on,
+                "{text}"
+            );
             assert_eq!(contents.worker_starts.is_empty(), is_handed_on, "{text}");
             assert_eq!(find_file(files, "w.ts").is_some(), !is_handed_on, "{text}");
         });
@@ -964,7 +1049,7 @@ fn worker_start_with_an_unknown_name_is_recorded() {
         let [start] = contents_of(files_of(loaded), "main.ts").worker_starts[..] else {
             panic!("the file has one start");
         };
-        assert_eq!(start.place, PlaceOfName::Constructor);
+        assert!(matches!(start.place, PlaceOfName::Constructor { .. }));
         assert_eq!(start.name, ImportSpecifier::Unknown);
         assert!(loaded.contents.found_entry_points.is_empty());
     });
@@ -1343,13 +1428,13 @@ fn url_counts_whichever_file_names_the_constructor() {
             let files = files_of(loaded);
             let starts = describe_starts(files, "url.ts", false);
             assert_eq!(starts, ["FromOwnFolder ./w.ts"], "{main}");
-            assert!(!contents_of(files, "url.ts").names_worker_constructor);
+            assert!(!contents_of(files, "url.ts").worker_constructor.is_named());
             let found: &[&str] = match is_found {
                 true => &["w.ts MayStartWorker"],
                 false => &[],
             };
             let program = loaded.contents;
-            assert_eq!(program.names_worker_constructor, is_found, "{main}");
+            assert_eq!(program.worker_constructor.is_named(), is_found, "{main}");
             assert_eq!(describe_found(&program.found_entry_points), found, "{main}");
             assert_eq!(find_file(files, "w.ts").is_some(), is_found, "{main}");
         });
@@ -1481,6 +1566,105 @@ fn file_whose_path_is_written_elsewhere_counts_where_a_start_is_out_of_sight() {
             });
         }
     }
+}
+
+#[test]
+fn path_without_extension_counts_where_a_start_is_out_of_sight() {
+    let table = r#"const entry = (path: string) => new URL(`../${path}.ts`, import.meta.url);
+export const entries: Record<string, URL> = {
+  joined: entry("state/w.worker"),
+  own: entry("jobs/own"),
+  ofPackage: entry("tools/packed"),
+  above: entry("lib/above"),
+  missing: entry("state/missing"),
+  test: entry("state/w.test"),
+  outside: entry("../../outside/w"),
+  installed: entry("node_modules/dep/w"),
+  installedAlone: entry("node_modules/alone/w"),
+  inner: entry("inner/in/w"),
+  type: entry("text/html"),
+};
+"#;
+    let main = r#"import { start } from "./pool.ts";
+import { entries } from "./app/src/infra/table.ts";
+start(entries[process.argv[2]]);
+"#;
+    let starts: [(&str, &[&str]); 2] = [
+        (
+            "new Worker(entry)",
+            &[
+                "app/src/infra/jobs/own.ts MayStartWorker",
+                "app/src/state/w.worker.ts MayStartWorker",
+                "app/tools/packed.ts MayStartWorker",
+            ],
+        ),
+        (
+            r#"new Worker(new URL("./other.ts", import.meta.url))"#,
+            &["other.ts StartsWorker"],
+        ),
+    ];
+    for (start, expected) in starts {
+        let pool = format!("export const start = (entry: URL) => {start};\n");
+        let files = [
+            ("main.ts", main),
+            ("pool.ts", &pool),
+            ("other.ts", WORKER),
+            ("outside/w.ts", WORKER),
+            ("app/package.json", r#"{ "name": "app" }"#),
+            ("app/inner/package.json", r#"{ "name": "inner" }"#),
+            ("app/inner/in/w.ts", WORKER),
+            ("lib/above.ts", WORKER),
+            ("app/node_modules/alone/w.js", WORKER),
+            ("app/node_modules/dep/package.json", r#"{ "name": "dep" }"#),
+            ("app/node_modules/dep/w.js", WORKER),
+            ("app/src/infra/table.ts", table),
+            ("app/src/infra/jobs/own.ts", WORKER),
+            ("app/src/state/w.test.ts", WORKER),
+            ("app/src/state/w.worker.ts", WORKER),
+            ("app/tools/packed.ts", WORKER),
+        ];
+        load(&executable(&files), |loaded| {
+            let mut found = describe_found(&loaded.contents.found_entry_points);
+            found.sort();
+            assert_eq!(found, expected, "{start}");
+        });
+    }
+}
+
+#[test]
+fn test_run_guesses_no_file_that_the_package_publishes() {
+    let package = r#"{ "name": "project", "type": "module", "main": "dist/index.js", "exports": { ".": { "import": "./dist/index.js" }, "./sdk": ["./dist/sdk.js"] } }"#;
+    let pool = "export const start = (entry: string | URL) => new Worker(entry);\n";
+    let test_file = r#"import { start } from "./pool.ts";
+export const manifest = { main: "./dist/index.js", exports: "./dist/sdk.js" };
+export const other = "./dist/other.js";
+start(new URL("./w.ts", import.meta.url));
+"#;
+    let files = [
+        ("a.test.ts", test_file),
+        ("pool.ts", pool),
+        ("w.ts", WORKER),
+        ("dist/index.js", WORKER),
+        ("dist/sdk.js", WORKER),
+        ("dist/other.js", WORKER),
+        ("package.json", package),
+    ];
+    let found_in = |project: TestProject| {
+        load(&project, |loaded| {
+            let mut found = describe_found(&loaded.contents.found_entry_points);
+            found.sort();
+            found
+        })
+    };
+    let not_published = ["dist/other.js MayStartWorker", "w.ts MayStartWorker"];
+    assert_eq!(found_in(test_run(&files)), not_published);
+    let all = [
+        "dist/index.js MayStartWorker",
+        "dist/other.js MayStartWorker",
+        "dist/sdk.js MayStartWorker",
+        "w.ts MayStartWorker",
+    ];
+    assert_eq!(found_in(executable(&files)), all);
 }
 
 #[test]
@@ -1656,7 +1840,7 @@ fn file_found_for_a_load_is_read_as_that_load_reads_it() {
                 ("setup.cjs", NO_KIND),
             ],
             "setup.cjs",
-            Esm,
+            CommonJs,
         ),
         (
             &[
@@ -1672,7 +1856,7 @@ fn file_found_for_a_load_is_read_as_that_load_reads_it() {
                 ("setup.cjs", NO_KIND),
             ],
             "setup.cjs",
-            Esm,
+            CommonJs,
         ),
         (
             &[
@@ -2030,7 +2214,7 @@ fn name_known_in_part_brings_no_library_module() {
             assert!(!holds_library_module(loaded, BunWrap), "{name}");
             assert_eq!(found.written_as_values, [NodeDgram], "{name}");
             assert_eq!(found.loads_by_unknown_name, fits, "{name}");
-            let held = find_library_modules_that_unknown_names_may_stand_for(files);
+            let held = find_library_modules_that_unknown_names_may_stand_for(files, &run_serially);
             assert_eq!(held.contains(&NodeDgram), fits, "{name}");
             assert!(!fits || holds_library_module(loaded, NodeDgram), "{name}");
             assert!(found.loads_by_unknown_path, "{name}");
@@ -2125,7 +2309,7 @@ export const os = { os: 1 }.os;"#;
             written.sort_unstable_by_key(|module| module.registry_id());
             let names = &contents_of(files, "writes.ts").names;
             assert_eq!(names.written_as_values, written);
-            let held = find_library_modules_that_unknown_names_may_stand_for(files);
+            let held = find_library_modules_that_unknown_names_may_stand_for(files, &run_serially);
             for module in written {
                 assert_eq!(held.contains(&module), are_held, "{module:?}");
                 assert!(
@@ -2162,7 +2346,7 @@ export interface Told { "node:http2": 9 }"#;
             let names = &contents_of(files, "writes.ts").names;
             assert_eq!(names.written_as_keys, written);
             assert!(names.written_as_values.is_empty());
-            let held = find_library_modules_that_unknown_names_may_stand_for(files);
+            let held = find_library_modules_that_unknown_names_may_stand_for(files, &run_serially);
             for module in written {
                 assert_eq!(held.contains(&module), are_held, "{module:?}");
                 assert!(
@@ -2177,7 +2361,14 @@ export interface Told { "node:http2": 9 }"#;
 
 #[test]
 fn text_made_by_folding_is_written_as_a_value() {
-    let texts: [(&str, &[RuntimeModule]); 4] = [
+    let texts: [(&str, &[RuntimeModule]); 8] = [
+        (r#"JSON.parse('["node:dgram"]')"#, &[NodeDgram]),
+        (
+            r#"JSON.parse('{ "node:dgram": 1, "os" : 2 }')"#,
+            &[NodeDgram],
+        ),
+        (r#"JSON.parse('{ "held": "dgram" }')"#, &[NodeDgram]),
+        (r#"JSON.parse('"node:dgram" [') "#, &[]),
         (r#"["node:d", "gram"].join("")"#, &[NodeDgram]),
         (r#"["node", "dgram"].join(":")"#, &[NodeDgram]),
         (r#"["node:d", process.argv[2]].join("")"#, &[]),
@@ -2220,7 +2411,10 @@ console.log(createRequire(import.meta.url)(names.list[JSON.parse("1")]));"#;
                     .all(|&module| holds_library_module(loaded, module))
             );
             assert!(holds_library_module(loaded, NodeVm));
-            let held = find_library_modules_that_unknown_names_may_stand_for(files_of(loaded));
+            let held = find_library_modules_that_unknown_names_may_stand_for(
+                files_of(loaded),
+                &run_serially,
+            );
             assert!(held.contains(&NodeVm) && !held.contains(&NodeDgram));
         },
     );
@@ -2534,6 +2728,27 @@ fn a_name_that_a_test_adds_to_a_builtin_counts_as_a_replacement_for_the_library(
                 loaded.contents.can_replace_builtins(),
                 can_replace,
                 "{write}"
+            );
+        });
+    }
+}
+
+#[test]
+fn prototype_functions_are_replaced_where_a_test_gets_at_them_or_at_process() {
+    let head = "import { test } from \"bun:test\";\ntest(\"t\", () => {});\n";
+    for (text, can_replace) in [
+        ("[1].map(String);\n", false),
+        ("Array.from = () => [];\n", false),
+        ("Object.getPrototypeOf = () => null;\n", true),
+        ("globalThis.process = {};\n", true),
+        ("[1].map(it => it(globalThis));\n", true),
+    ] {
+        let source = format!("{head}{text}");
+        load(&test_run(&[("a.test.ts", &source)]), |loaded| {
+            assert_eq!(
+                loaded.contents.can_replace_prototype_functions(),
+                can_replace,
+                "{text}"
             );
         });
     }

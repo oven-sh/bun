@@ -1,7 +1,8 @@
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsResult};
+use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsClass as _, JsResult};
 
-use super::super::jest::{FileColumns as _, Jest};
+use super::super::bun_test;
+use super::super::jest::Jest;
 use crate::generated_bindgen::expect::js_ExpectMatcherUtils as js;
 use super::{Expect, ExpectMatcherContext, ExpectMatcherUtils, Flags};
 
@@ -9,34 +10,42 @@ impl Expect {
     /// The first call in a new test file drops the testers that the previous file registered itself.
     pub(crate) fn equality_testers(global: &JSGlobalObject) -> JsResult<Option<JSValue>> {
         let utils_value = ExpectMatcherUtils::singleton(global);
-        let Some(utils) = ExpectMatcherUtils::from_js(utils_value) else { return Ok(None) };
-        // SAFETY: `utils_value` is on the stack and owns the payload.
-        let utils = unsafe { &*utils };
+        let Some(utils) = ExpectMatcherUtils::from_js(&utils_value) else { return Ok(None) };
 
-        let file = Jest::file_generation(global);
+        let file = Jest::file_generation();
         let same_file = utils.testers_file.replace(file) == file;
         let Some(testers) = js::equality_testers_get_cached(utils_value) else { return Ok(None) };
         if same_file || !utils.testers_of_file.get().contains(&true) {
             return Ok(Some(testers));
         }
+        Self::drop_registered_by_file(global, utils_value, testers, &utils.testers_of_file, js::equality_testers_set_cached)
+    }
 
-        let of_file = utils.testers_of_file.replace(Vec::new());
+    /// Stores and returns what is left of the array `registered` without the items that `of_file` marks.
+    pub(crate) fn drop_registered_by_file(
+        global: &JSGlobalObject,
+        utils_value: JSValue,
+        registered: JSValue,
+        of_file: &JsCell<Vec<bool>>,
+        set_cached: fn(JSValue, &JSGlobalObject, JSValue),
+    ) -> JsResult<Option<JSValue>> {
+        let were_of_file = of_file.replace(Vec::new());
         let kept = JSValue::create_empty_array(global, 0)?;
         let mut count = 0;
-        let mut iter = testers.array_iterator(global)?;
-        for is_of_file in of_file {
-            let Some(tester) = iter.next()? else { break };
+        let mut iter = registered.array_iterator(global)?;
+        for is_of_file in were_of_file {
+            let Some(item) = iter.next()? else { break };
             if !is_of_file {
-                kept.put_index(global, count, tester)?;
+                kept.put_index(global, count, item)?;
                 count += 1;
             }
         }
-        utils.testers_of_file.set(vec![false; count as usize]);
+        of_file.set(vec![false; count as usize]);
         if count == 0 {
-            js::equality_testers_set_cached(utils_value, global, JSValue::ZERO);
+            set_cached(utils_value, global, JSValue::ZERO);
             return Ok(None);
         }
-        js::equality_testers_set_cached(utils_value, global, kept);
+        set_cached(utils_value, global, kept);
         Ok(Some(kept))
     }
 
@@ -44,7 +53,7 @@ impl Expect {
     /// register their equality testers and snapshot serializers again.
     #[optimize(size)]
     pub(crate) fn reset_for_test_isolation(global: &JSGlobalObject) {
-        if !global.bun_vm().test_isolation_state.shares_global {
+        if !global.bun_vm().test_isolation_state.shares_global.get() {
             return;
         }
         let utils_value = ExpectMatcherUtils::singleton(global);
@@ -57,10 +66,8 @@ impl Expect {
 
     #[optimize(size)]
     pub(crate) fn is_called_by_test_file(global: &JSGlobalObject) -> bool {
-        let Some(runner) = Jest::runner() else { return false };
-        let Some(buntest) = runner.bun_test_root.clone_active_file() else { return false };
-        let path = runner.files.items_source()[buntest.get().file_id as usize].path.text;
-        global.get_caller_src_loc().str.eql_utf8(path)
+        let Some(buntest) = bun_test::clone_active_strong() else { return false };
+        global.get_caller_src_loc().str.eql_utf8(buntest.file.path)
     }
 
     pub(crate) fn add_equality_testers(cx: &mut JsScope<'_>, testers: JsLocal<'_>) -> JsResult<()> {
@@ -71,9 +78,7 @@ impl Expect {
         }
 
         let utils_value = ExpectMatcherUtils::singleton(global);
-        let Some(utils) = ExpectMatcherUtils::from_js(utils_value) else { return Ok(()) };
-        // SAFETY: `utils_value` is on the stack and owns the payload.
-        let utils = unsafe { &*utils };
+        let Some(utils) = ExpectMatcherUtils::from_js(&utils_value) else { return Ok(()) };
 
         // Build a new array, because script may still hold the old one through `this.customTesters`.
         let all = JSValue::create_empty_array(global, 0)?;

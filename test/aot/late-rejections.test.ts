@@ -1,5 +1,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { raiseDefaultTimeout } from "./harness/default-timeout";
 import { run } from "./harness/run";
 import { test } from "./supported";
@@ -39,7 +41,20 @@ const unseen: Record<string, string> = {
   "timer-throws": `setTimeout(() => { throw new Error("late"); }, 1)`,
   worker: `new Worker("data:text/javascript,throw new Error('late')")`,
 };
+// On a busy machine 100 ms are not enough for the other thread, so the test first waits until that thread has done what it was asked to do after the call: the thread pool has
+// written files, and the HTTP thread has sent a request to the server of this file, which writes one. All of the tests run in one process.
+const onPool = (name: string, call: string) => `
+  ${call};
+  const files = Array.from({ length: 4 * navigator.hardwareConcurrency }, (_, i) => "${name}-" + process.pid + "-" + i);
+  for (const file of files) writeLater(file, "");
+  while (!files.every(file => existsSync(file)));`;
+const onHTTPThread = (call: string, server: URL) => `
+  ${call};
+  fetch("${server}" + process.pid);
+  while (!existsSync("http-" + process.pid));`;
 const fileOf = (name: string, call: string, then: string) => `import { test } from "bun:test";
+import { existsSync } from "node:fs";
+import { writeFile as writeLater } from "node:fs/promises";
 ${name in fromFs ? `import { ${name} } from "node:fs/promises";` : ""}
 test("t", () => { ${call}; ${then} });`;
 
@@ -60,8 +75,18 @@ async function filesWithError(cwd: string, flags: string[], words = "") {
 const forms: [string, string][] = [["as one program", "TestRunLayers:0"]];
 
 test.each(forms)("an answer that is there when the last test ends is an error of its file, %s", async (_, words) => {
-  const files = Object.entries(seen).map(([name, call]) => [`${name}.test.mjs`, fileOf(name, call, goesOn)]);
-  using dir = tempDir("aot-late-rejections", { "package.json": `{ "name": "p" }`, ...Object.fromEntries(files) });
+  using server = Bun.serve({
+    port: 0,
+    fetch(request) {
+      writeFileSync(join(String(dir), "http-" + new URL(request.url).pathname.slice(1)), "");
+      return new Response();
+    },
+  });
+  const tests = Object.entries(seen).map(([name, call]) => {
+    const answered = name === "fetch" ? onHTTPThread(call, server.url) : onPool(name, call);
+    return [`${name}.test.mjs`, fileOf(name, answered, goesOn)];
+  });
+  using dir = tempDir("aot-late-rejections", { "package.json": `{ "name": "p" }`, ...Object.fromEntries(tests) });
   const plain = await filesWithError(String(dir), []);
   expect(plain).toEqual({ withError: Object.keys(seen).sort(), exitCode: 1 });
   expect(await filesWithError(String(dir), ["--aot"], words)).toEqual(plain);

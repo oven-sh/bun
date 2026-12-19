@@ -28,7 +28,9 @@ pub enum BoxSizing {
 // Hand-written (only two variants) so the inherent `parse`/`to_css` participate in
 // `impl_parse_tocss_via_inherent!` without a derive-coherence clash.
 impl BoxSizing {
-    pub(crate) fn parse(input: &mut css::Parser) -> css::Result<BoxSizing> {
+    pub(crate) fn parse<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> css::Result<'bump, BoxSizing> {
         let location = input.current_source_location();
         let ident = input.expect_ident()?;
         if bun_core::eql_case_insensitive_ascii(ident, b"content-box", true) {
@@ -81,7 +83,7 @@ macro_rules! size_ident_match {
 }
 
 impl Size {
-    pub(crate) fn parse(input: &mut css::Parser) -> css::Result<Size> {
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Size> {
         let res = input.try_parse(|i: &mut css::Parser| -> css::Result<Size> {
             let ident = i.expect_ident()?;
             size_ident_match!(ident, {
@@ -215,7 +217,7 @@ pub enum MaxSize {
 }
 
 impl MaxSize {
-    pub(crate) fn parse(input: &mut css::Parser) -> css::Result<MaxSize> {
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, MaxSize> {
         let res = input.try_parse(|i: &mut css::Parser| -> css::Result<MaxSize> {
             let ident = i.expect_ident()?;
             size_ident_match!(ident, {
@@ -337,7 +339,9 @@ pub struct AspectRatio {
 }
 
 impl AspectRatio {
-    pub(crate) fn parse(input: &mut css::Parser) -> css::Result<AspectRatio> {
+    pub(crate) fn parse<'bump>(
+        input: &mut css::Parser<'_, 'bump>,
+    ) -> css::Result<'bump, AspectRatio> {
         let location = input.current_source_location();
         let mut auto = input.try_parse(|i| i.expect_ident_matching(b"auto"));
 
@@ -379,7 +383,9 @@ impl AspectRatio {
     }
 }
 
-fn parse_fit_content(input: &mut css::Parser) -> css::Result<LengthPercentage> {
+fn parse_fit_content<'bump>(
+    input: &mut css::Parser<'_, 'bump>,
+) -> css::Result<'bump, LengthPercentage> {
     input.expect_function_matching(b"fit-content")?;
     input.parse_nested_block(LengthPercentage::parse)
 }
@@ -404,7 +410,7 @@ bitflags::bitflags! {
 }
 
 impl SizeProperty {
-    fn try_from_property_id_tag(property_id: PropertyIdTag) -> Option<SizeProperty> {
+    fn try_from_physical_tag(property_id: PropertyIdTag) -> Option<SizeProperty> {
         match property_id {
             PropertyIdTag::Width => Some(SizeProperty::WIDTH),
             PropertyIdTag::Height => Some(SizeProperty::HEIGHT),
@@ -412,12 +418,6 @@ impl SizeProperty {
             PropertyIdTag::MinHeight => Some(SizeProperty::MIN_HEIGHT),
             PropertyIdTag::MaxWidth => Some(SizeProperty::MAX_WIDTH),
             PropertyIdTag::MaxHeight => Some(SizeProperty::MAX_HEIGHT),
-            PropertyIdTag::BlockSize => Some(SizeProperty::BLOCK_SIZE),
-            PropertyIdTag::InlineSize => Some(SizeProperty::INLINE_SIZE),
-            PropertyIdTag::MinBlockSize => Some(SizeProperty::MIN_BLOCK_SIZE),
-            PropertyIdTag::MinInlineSize => Some(SizeProperty::MIN_INLINE_SIZE),
-            PropertyIdTag::MaxBlockSize => Some(SizeProperty::MAX_BLOCK_SIZE),
-            PropertyIdTag::MaxInlineSize => Some(SizeProperty::MAX_INLINE_SIZE),
             _ => None,
         }
     }
@@ -473,13 +473,11 @@ macro_rules! property_helper {
 }
 
 macro_rules! logical_unparsed_helper {
-    ($this:expr, $unparsed:expr, $physical_id:expr, $physical_flag:expr, $logical_supported:expr, $dest:expr, $context:expr) => {{
+    ($this:expr, $unparsed:expr, $flag:expr, $physical_id:expr, $physical_flag:expr, $logical_supported:expr, $dest:expr, $context:expr) => {{
         $this.flush($dest, $context);
         let bump = $dest.bump();
         if $logical_supported {
-            $this.flushed_properties.insert(
-                SizeProperty::try_from_property_id_tag($unparsed.property_id.tag()).unwrap(),
-            );
+            $this.flushed_properties.insert($flag);
             // The matched payload is `Unparsed`, so reconstruct directly.
             $dest.push(Property::Unparsed($unparsed.deep_clone(bump)));
         } else {
@@ -537,12 +535,12 @@ impl_prefixed_keyword!(Size);
 impl_prefixed_keyword!(MaxSize);
 
 #[inline(never)]
-fn flush_size_property<T: PrefixedKeyword>(
+fn flush_size_property<'bump, T: PrefixedKeyword>(
     flushed_properties: &mut SizeProperty,
     val: Option<T>,
     flag: SizeProperty,
-    property: fn(T) -> Property,
-    dest: &mut DeclarationList,
+    property: fn(T) -> Property<'bump>,
+    dest: &mut DeclarationList<'bump>,
     context: &PropertyHandlerContext,
 ) {
     let Some(val) = val else {
@@ -564,10 +562,10 @@ fn flush_size_property<T: PrefixedKeyword>(
 }
 
 impl SizeHandler {
-    pub(crate) fn handle_property(
+    pub(crate) fn handle_property<'bump>(
         &mut self,
-        property: &Property,
-        dest: &mut DeclarationList,
+        property: &Property<'bump>,
+        dest: &mut DeclarationList<'bump>,
         context: &mut PropertyHandlerContext,
     ) -> bool {
         let logical_supported = !context.should_compile_logical(Feature::LogicalSize);
@@ -706,22 +704,16 @@ impl SizeHandler {
                 )
             }
             Property::Unparsed(unparsed) => match unparsed.property_id.tag() {
-                PropertyIdTag::Width
-                | PropertyIdTag::Height
-                | PropertyIdTag::MinWidth
-                | PropertyIdTag::MaxWidth
-                | PropertyIdTag::MinHeight
-                | PropertyIdTag::MaxHeight => {
+                tag if let Some(flag) = SizeProperty::try_from_physical_tag(tag) => {
                     self.flush(dest, context);
-                    self.flushed_properties.insert(
-                        SizeProperty::try_from_property_id_tag(unparsed.property_id.tag()).unwrap(),
-                    );
+                    self.flushed_properties.insert(flag);
                     let bump = dest.bump();
                     dest.push(Property::Unparsed(unparsed.deep_clone(bump)));
                 }
                 PropertyIdTag::BlockSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::BLOCK_SIZE,
                     PropertyId::Height,
                     SizeProperty::HEIGHT,
                     logical_supported,
@@ -731,6 +723,7 @@ impl SizeHandler {
                 PropertyIdTag::MinBlockSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MIN_BLOCK_SIZE,
                     PropertyId::MinHeight,
                     SizeProperty::MIN_HEIGHT,
                     logical_supported,
@@ -740,6 +733,7 @@ impl SizeHandler {
                 PropertyIdTag::MaxBlockSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MAX_BLOCK_SIZE,
                     PropertyId::MaxHeight,
                     SizeProperty::MAX_HEIGHT,
                     logical_supported,
@@ -749,6 +743,7 @@ impl SizeHandler {
                 PropertyIdTag::InlineSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::INLINE_SIZE,
                     PropertyId::Width,
                     SizeProperty::WIDTH,
                     logical_supported,
@@ -758,6 +753,7 @@ impl SizeHandler {
                 PropertyIdTag::MinInlineSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MIN_INLINE_SIZE,
                     PropertyId::MinWidth,
                     SizeProperty::MIN_WIDTH,
                     logical_supported,
@@ -767,6 +763,7 @@ impl SizeHandler {
                 PropertyIdTag::MaxInlineSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MAX_INLINE_SIZE,
                     PropertyId::MaxWidth,
                     SizeProperty::MAX_WIDTH,
                     logical_supported,

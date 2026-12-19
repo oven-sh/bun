@@ -138,7 +138,7 @@ JSC::JSString* streamingUTF8Decode(JSGlobalObject* globalObject, std::span<const
         return nullptr;
     }
     // Bun's simdutf-backed Buffer.toString('utf8') path: SIMD ASCII check,
-    // external UTF-16 for non-ASCII, replacement chars for invalid sequences.
+    // external Latin-1 or UTF-16 for non-ASCII, replacement chars for invalid sequences.
     JSValue decoded = JSValue::decode(Bun__encoding__toStringUTF8(toDecode.data(), toDecode.size(), globalObject));
     RETURN_IF_EXCEPTION(scope, nullptr);
     return asString(decoded);
@@ -197,21 +197,25 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(!buffer.isDetached());
-    if (!buffer.isDetachable()) [[unlikely]] {
+    const bool isDetachable = buffer.isDetachable();
+    if (!isDetachable && (buffer.isShared() || buffer.isWasmMemory())) [[unlikely]] {
         throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
         return nullptr;
     }
-    if (buffer.isResizableNonShared()) [[unlikely]] {
+    if (!isDetachable || buffer.isResizableNonShared()) [[unlikely]] {
         // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
-        // fixed-length block, then detach the original.
+        // fixed-length block, then detach the original. One that is pinned, for example while
+        // fs.write() reads it, stays attached, as in ArrayBuffer::transferTo().
         RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
         if (!copy) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return nullptr;
         }
-        JSC::ArrayBufferContents droppedContents;
-        bool detached = buffer.transferTo(vm, droppedContents);
-        ASSERT_UNUSED(detached, detached);
+        if (isDetachable) {
+            JSC::ArrayBufferContents droppedContents;
+            bool detached = buffer.transferTo(vm, droppedContents);
+            ASSERT_UNUSED(detached, detached);
+        }
         return copy;
     }
     JSC::ArrayBufferContents contents;
@@ -418,17 +422,6 @@ JSPromise* invokeCallbackReturningPromiseFast(JSGlobalObject* globalObject, JSOb
         RETURN_IF_EXCEPTION(scope, nullptr);
         RELEASE_AND_RETURN(scope, promiseResolvedWithFast(globalObject, result));
     });
-}
-
-// Shared [bound-convention] wrapper: target(contextCell, ...callArgs).
-JSC::JSBoundFunction* createStreamsBoundHandler(JSGlobalObject* globalObject, JSFunction* target, JSCell* context)
-{
-    auto& vm = getVM(globalObject);
-    MarkedArgumentBuffer boundArgs;
-    boundArgs.append(context);
-    ASSERT(!boundArgs.hasOverflowed());
-    return JSBoundFunction::create(vm, globalObject, target, jsUndefined(), ArgList(boundArgs), 1, nullptr,
-        makeSource("streamsBoundHandler"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
 }
 
 JSPromise* promiseFulfilledWith(JSGlobalObject* globalObject, JSValue value)

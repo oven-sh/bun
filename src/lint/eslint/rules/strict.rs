@@ -97,9 +97,16 @@ fn is_simple_parameter_list(func: Func<'_>) -> bool {
 struct Surroundings {
     /// The body of a class.
     is_in_class: bool,
-    is_in_function: bool,
-    /// A function with a `'use strict'` directive.
-    is_in_strict_function: bool,
+    functions: OuterFunctions,
+}
+
+/// Whether there are any, and whether one of them has a `'use strict'` directive.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum OuterFunctions {
+    #[default]
+    None,
+    WithoutDirective,
+    WithDirective,
 }
 
 /// Maps a node to the innermost enclosing function with a body, or class whose body contains the node.
@@ -116,8 +123,10 @@ impl Surroundings {
         }) {
             match container {
                 Node::Func(outer) => {
-                    surroundings.is_in_function = true;
-                    surroundings.is_in_strict_function |= has_use_strict_directive(outer);
+                    surroundings.functions = surroundings.functions.max(match has_use_strict_directive(outer) {
+                        true => OuterFunctions::WithDirective,
+                        false => OuterFunctions::WithoutDirective,
+                    });
                 }
                 _ => surroundings.is_in_class = true,
             }
@@ -148,7 +157,7 @@ impl Strict {
             return;
         }
         let surroundings = Surroundings::of(func, &mut cx.state.containers);
-        if surroundings.is_in_function || surroundings.is_in_class {
+        if surroundings.functions != OuterFunctions::None || surroundings.is_in_class {
             return;
         }
         if is_simple_parameter_list(func) {
@@ -213,7 +222,7 @@ impl Rule for Strict {
             return;
         } else {
             let surroundings = Surroundings::of(func, &mut cx.state.containers);
-            if surroundings.is_in_strict_function {
+            if surroundings.functions == OuterFunctions::WithDirective {
                 report_directive(cx, first, UNNECESSARY, true);
             } else if surroundings.is_in_class {
                 report_directive(cx, first, UNNECESSARY_IN_CLASSES, true);

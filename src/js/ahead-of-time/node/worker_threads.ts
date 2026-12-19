@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4b1d2dfce35036bd4b694be3a8983426d217479f024b4892787b351a84305ca9.
+// Written against that file with the SHA-256 6d899583d6b2a78b67a16e9e437f8b5350b8c67995c8f19210f59a57eedf5e41.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -10,7 +10,7 @@ type WebWorker = globalThis.Worker;
 
 const EventEmitter = require("node:events");
 const { SafeMap } = require("internal/primordials");
-const { throwNotImplemented, warnNotImplementedOnce } = require("internal/shared");
+const { throwNotImplemented, warnNotImplementedOnce, builtinChannel } = require("internal/shared");
 const {
   validateString,
   validateObject,
@@ -83,7 +83,7 @@ const {
   13: _MessagePort,
   14: MessageChannel,
   15: BroadcastChannel,
-} = $cpp("Worker.cpp", "createNodeWorkerThreadsBinding") as [
+} = $bindgen("Worker.bind.ts", "binding") as [
   unknown,
   number,
   (port: unknown) => unknown,
@@ -660,11 +660,12 @@ if (
   if (transferredParentPort) {
     parentPort = transferredParentPort;
     // node auto-starts parentPort, but delivery waits until the entry module has
-    // evaluated (registering it natively is how start() knows to defer). Only
-    // parentPort receives what the parent posts: `self.onmessage` on the global
-    // scope is not a channel in a node worker, as in node. The port arrives
-    // without a loop ref, so an unlistened parentPort does not by itself keep
-    // the thread alive (a 'message' listener refs it, as in node).
+    // evaluated (registering it natively is how start() knows to defer). What the
+    // parent posts goes to the listeners of parentPort. Only without one does it go
+    // to `self.onmessage` and the listeners of the global scope, which node lacks:
+    // libraries take that for a web worker's. The port arrives without a loop ref,
+    // so an unlistened parentPort does not by itself keep the thread alive (a
+    // 'message' listener refs it, as in node).
     _setParentPort(parentPort);
     parentPort.start();
   }
@@ -696,7 +697,7 @@ function fakeParentPort() {
     },
   });
 
-  const postMessage = $newCppFunction("Worker.cpp", "jsFunctionPostMessage", 1);
+  const postMessage = $bindgen("Worker.bind.ts", "postMessageToParent");
   Object.defineProperty(fake, "postMessage", {
     value(...args: [any, any]) {
       return postMessage.$apply(null, args);
@@ -847,6 +848,8 @@ function moveMessagePortToContext(port, _context) {
   throwNotImplemented("worker_threads.moveMessagePortToContext");
 }
 
+const workerThreadsChannel = builtinChannel("worker_threads");
+
 class Worker extends EventEmitter {
   #worker: WebWorker;
   #performance;
@@ -976,7 +979,7 @@ class Worker extends EventEmitter {
         options = { ...options, shareEnv: undefined } as NodeWorkerOptions;
       }
       // Also the intrinsic constructor. Read here, so that importing this module is not starting a worker.
-      const WebWorker = $cpp("Worker.cpp", "createNodeWorkerConstructor") as WebWorkerConstructor;
+      const WebWorker = $bindgen("Worker.bind.ts", "nodeWorkerConstructor") as WebWorkerConstructor;
       this.#worker = new WebWorker(filename, options as Bun.WorkerOptions, this);
       // Create the readables eagerly so the worker's writev is ack'd even when
       // worker.stdout/stderr is never touched; only captured streams ref their
@@ -1038,6 +1041,10 @@ class Worker extends EventEmitter {
         });
       }
       urlRevokeRegistry.register(this.#worker, this.#urlToRevoke);
+    }
+
+    if (workerThreadsChannel.hasSubscribers) {
+      workerThreadsChannel.publish({ worker: this });
     }
   }
 
@@ -1272,11 +1279,11 @@ class Worker extends EventEmitter {
     if (message !== "") {
       error = new Error(message, { cause: event });
     }
-    // Reshape the native 'ModuleNotFound ... (entry point)' error into node's
+    // Reshape the native 'Could not find the entry point "..."' error into node's
     // "Cannot find module '<path>'" (MODULE_NOT_FOUND).
     const errorMessage = error?.message;
-    if (typeof errorMessage === "string" && errorMessage.includes("(entry point)")) {
-      const m = /ModuleNotFound resolving "(.+?)"/.exec(errorMessage);
+    if (typeof errorMessage === "string") {
+      const m = /Could not find the entry point "(.+?)"/.exec(errorMessage);
       if (m) {
         error = new Error(`Cannot find module '${m[1]}'`, { cause: error });
         (error as any).code = "MODULE_NOT_FOUND";

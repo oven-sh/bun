@@ -12,7 +12,7 @@ pub struct Locator<'t, 's> {
 
 impl<'t, 's> Locator<'t, 's> {
     pub fn new(files: &'t Files<'s>, file: FileId) -> Locator<'t, 's> {
-        let text = &files.module(file).hir.text[..];
+        let text = &files.hir(file).text[..];
         Locator {
             files,
             file,
@@ -59,6 +59,10 @@ impl<'t> TextLocator<'t> {
             file: None,
             ..located_after(&self.counted, path, text, starts, start, end, reported)
         }
+    }
+
+    pub fn line(&self, offset: u32) -> u32 {
+        self.starts.partition_point(|&start| start <= offset) as u32
     }
 
     pub fn line_and_column(&self, offset: u32) -> (u32, u32) {

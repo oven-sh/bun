@@ -10,7 +10,7 @@ use bun_sema::fold::{FoldInputs, FoldOptions};
 use bun_sema::import_sites::JsxMode;
 use bun_sema::module_format::{DeclaredModuleType, ModuleFormat};
 use bun_sema::session::{Arena, Session};
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::fold_inputs::create_application_fold_inputs;
 use crate::builtins::Platforms;
@@ -54,7 +54,8 @@ fn is_commonjs_to_build<'s>(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text.as_bytes(), atoms);
@@ -179,7 +180,8 @@ const ARGUMENTS: &[&str] = &[
 #[rustfmt::skip]
 const EVIDENCE: &[&str] = &[
     "exports.a = 1;", "module;", "exports;", "typeof module;", "typeof exports;", "require(\"./x\");", "require;", "typeof require;", "require.main;",
-    "require.resolve(\"./x\");", "require.cache;", "__filename;", "__dirname;", "console.log(__filename);", "console.log(module);", "console.log(exports);",
+    "require.resolve(\"./x\");", "require.cache;", "module.require(\"./x\");", "module.require(unknown);", "module[\"require\"](\"./x\");", "module.require?.(\"./x\");",
+    "module?.require(\"./x\");", "module.require;", "module.require.resolve(\"./x\");", "__filename;", "__dirname;", "console.log(__filename);", "console.log(module);", "console.log(exports);",
     "console.log(require);", "console.log(this);", "this.a = 1;", "return;", "import.meta.url;", "console.log(import.meta.url);", "console.log(import.meta);", "await 0;",
     "import(\"./x\");", "module.exports;", "module.id;", "delete module.exports;", "module = 1;", "exports = 1;", "require = 1;", "var module;", "var exports = 1;",
     "let a = module;", "function module() {}", "arguments;", "console.log(arguments);", "eval(\"module\");", "with (unknown) module;", "new.target;",
@@ -347,7 +349,7 @@ fn write_cells() -> Vec<String> {
 fn find_partings(cells: &[String]) -> (usize, Vec<String>) {
     let session = Session::new();
     let (arena, atoms) = (session.arena(), Interner::new_in(&session));
-    let define = Define::with_pure_globals(false, true);
+    let define = Define::with_pure_globals(/* omit_unused_global_calls */ true);
     let builds = [
         ("in place", true, false),
         ("executable", false, false),

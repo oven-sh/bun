@@ -1,10 +1,10 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{PrivateMembers, PrivateNameId};
-use bun_sema::hir::{ClassId, ExprId, ExprKind, MemberId, UnOp};
+use bun_sema::hir::{ClassId, ClassSide, ExprId, ExprKind, MemberId, UnOp};
 
 use super::{PrivateBinding, PrivateHolder, StoredValue};
 use crate::ir::generated::RuntimeErrorKind;
-use crate::ir::{ClassSlot, Edge, TypeTable, ValueId};
+use crate::ir::{ClassSlot, Edge, LayoutId, TypeTable, ValueId};
 use crate::lower::member::PropertyName;
 use crate::lower::{FunctionLowering, call, class, convert, layouts};
 
@@ -18,7 +18,7 @@ impl StoredValue {
         }
     }
 
-    fn written_as(self, name: Atom) -> StoredValue {
+    fn written_as(self, name: PrivateNameId) -> StoredValue {
         StoredValue {
             written: Some(name),
             ..self
@@ -53,7 +53,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         class: ClassId,
         object: ValueId,
         error: RuntimeErrorKind,
-        field: Option<Atom>,
+        field: Option<PrivateNameId>,
     ) {
         let is_class_object = self.emit_class_object_comparison(class, object);
         let admitted = self.create_block();
@@ -64,13 +64,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let Some(name) = field {
             let split = self.split_on_type(object, TypeTable::NULLISH);
             self.builder.switch_to(split.taken);
-            let key = self.file.name_key(name);
+            let key = self.file.shown_private_key(name);
             self.builder.prop_get(split.taken_value, key, false, false);
             self.builder.unreachable();
             self.builder.switch_to(split.not_taken);
         }
         self.emit_throw_runtime_error(error, None);
         self.continue_in(admitted);
+    }
+
+    fn get_token(&mut self, class: ClassId, layout: LayoutId) -> ValueId {
+        let slot = self.file.token_slot(layout);
+        self.get_class_slot(class, slot)
     }
 
     fn emit_admission(
@@ -82,7 +87,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) {
         match holder {
             PrivateHolder::Instance { layout, field } => {
-                let token = self.get_class_slot(class, ClassSlot::ClassToken);
+                let token = self.get_token(class, layout);
                 self.builder.private_get(object, token, layout, field);
             }
             PrivateHolder::ClassObject => self.emit_class_object_test(class, object, error, None),
@@ -112,7 +117,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         match stored.holder {
             PrivateHolder::Instance { layout, field } => {
-                let token = self.get_class_slot(stored.class, ClassSlot::ClassToken);
+                let token = self.get_token(stored.class, layout);
                 self.builder.private_get(object, token, layout, field)
             }
             PrivateHolder::ClassObject => {
@@ -132,7 +137,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             PrivateHolder::Instance { layout, field } => {
                 let position = self.file.field_position(layout, field);
                 let value = convert::convert(self, value, position, source);
-                let token = self.get_class_slot(stored.class, ClassSlot::ClassToken);
+                let token = self.get_token(stored.class, layout);
                 self.builder
                     .private_set(object, token, layout, field, value);
             }
@@ -155,7 +160,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) {
         match stored.holder {
             PrivateHolder::Instance { layout, field } => {
-                let token = self.get_class_slot(stored.class, ClassSlot::ClassToken);
+                let token = self.get_token(stored.class, layout);
                 self.builder
                     .private_define(object, token, layout, field, value);
             }
@@ -180,8 +185,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 call::emit_call(self, getter, Some(object), &[])
             }
             PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
-                let written = self.file.bound.private_name(name).name;
-                let stored = StoredValue::of_name(binding, member).written_as(written);
+                let stored = StoredValue::of_name(binding, member).written_as(name);
                 self.emit_stored_read(stored, object)
             }
             PrivateMembers::Method(member) => {
@@ -215,8 +219,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 call::emit_call(self, setter, Some(object), &[value]);
             }
             PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
-                let written = self.file.bound.private_name(name).name;
-                let stored = StoredValue::of_name(binding, member).written_as(written);
+                let stored = StoredValue::of_name(binding, member).written_as(name);
                 self.emit_stored_write(stored, object, value, source);
             }
             PrivateMembers::Method(_) => {
@@ -259,7 +262,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let binding = self.file.resolve_private_name(name);
         match binding.holder {
             PrivateHolder::Instance { layout, field } => {
-                let token = self.get_class_slot(binding.class, ClassSlot::ClassToken);
+                let token = self.get_token(binding.class, layout);
                 self.builder.private_has(object, token, layout, field)
             }
             PrivateHolder::ClassObject => match binding.members {
@@ -287,8 +290,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         let split = self.split_on_type(object, TypeTable::OBJECT);
         self.builder.switch_to(split.not_taken);
-        let name = self.file.bound.private_name(name).name;
-        let key = self.file.name_key(name);
+        let key = self.file.shown_private_key(name);
         self.builder.prop_has(split.not_taken_value, key);
         self.builder.unreachable();
         self.builder.switch_to(split.taken);
@@ -323,15 +325,31 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn emit_brand_definition(&mut self, class: ClassId, object: ValueId) {
-        let layout = self.file.own_class_layout(class);
-        let brand = layouts::own_fields(self.file, layout).brand();
-        let brand = brand.expect("a class with instance private state has a brand");
-        let token = self.get_class_slot(class, ClassSlot::ClassToken);
         let mut names = self.file.bound.private_names_of_class(class);
         let fails_at_first_private_field = class::is_derived_class(self.file.hir, class)
             && !names.any(|(_, name)| {
-                !name.is_static && !matches!(name.members, PrivateMembers::Field(_))
+                name.side == ClassSide::Instance
+                    && !matches!(name.members, PrivateMembers::Field(_))
             });
+        let layout = self.file.own_class_layout(class);
+        self.emit_brand_of_layout(class, layout, object, fails_at_first_private_field);
+        for first in class::list_more_private_names(self.file.hir, class) {
+            let reference = self.file.own_class(class);
+            let layout = self.file.layout_of_more_private_names(reference, first);
+            self.emit_brand_of_layout(class, layout, object, fails_at_first_private_field);
+        }
+    }
+
+    fn emit_brand_of_layout(
+        &mut self,
+        class: ClassId,
+        layout: LayoutId,
+        object: ValueId,
+        fails_at_first_private_field: bool,
+    ) {
+        let brand = layouts::own_fields(self.file, layout).brand();
+        let brand = brand.expect("a class with instance private state has a brand");
+        let token = self.get_token(class, layout);
         if !fails_at_first_private_field {
             self.builder
                 .private_define(object, token, layout, brand, token);

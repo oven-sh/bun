@@ -304,9 +304,12 @@ mod tests {
             reparses_function_sources: false,
             removable: Default::default(),
             minifies_identifiers: false,
+            minifies_whitespace: false,
             obfuscates: false,
+            lists_names_in_map: false,
             counts_executions: false,
             runs_tests: false,
+            divides_small_files: false,
         };
         let mut lowered = lower_program(&[("main.ts", source)], options);
         assert_eq!(lowered.len(), 1);

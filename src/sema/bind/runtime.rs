@@ -25,6 +25,7 @@ mod type_only_code;
 use self::declaration_kinds::{Declaration, FunctionPosition, statement_position};
 pub use self::queries::is_among_parameters;
 pub use self::storage::RuntimeTablesIn;
+pub use self::stores::is_condition_or_unused;
 use super::decorator_metadata::MetadataReference;
 use super::{BoundBuilder, Decl, ScopeId, SymbolId};
 use crate::atom::{Atom, Intern, known};
@@ -155,6 +156,21 @@ pub enum BindingInitializer {
     Opaque,
 }
 
+impl BindingInitializer {
+    pub fn function(&self, hir: &File<'_>) -> Option<FnId> {
+        match *self {
+            BindingInitializer::Function(function) => Some(function),
+            BindingInitializer::Expression(value) => {
+                match hir[hir.skip_type_assertions(value)].kind {
+                    ExprKind::Fn(function) => Some(function),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
     pub struct FunctionFlags: u16 {
@@ -166,6 +182,7 @@ bitflags::bitflags! {
         const HANDS_ARGUMENTS_ON = 1 << 5;
         const READS_ELEMENTS_OF_ARGUMENTS = 1 << 6;
         const MAY_READ_ABOVE_ARGUMENTS = 1 << 7;
+        /// A function expression whose body or parameters mention its own name.
         const MENTIONS_OWN_NAME = 1 << 8;
     }
 }
@@ -205,9 +222,16 @@ pub struct EarlyRedeclaration {
 pub struct EvalScope {
     pub scope: ScopeId,
     pub symbols: IdList<SymbolId>,
-    pub file_symbols: IdList<SymbolId>,
+    /// `None` in global code, which sees no name of the file.
+    pub file_symbols: Option<IdList<SymbolId>>,
     pub constructor_symbols: IdList<SymbolId>,
     pub is_sloppy: bool,
+}
+
+impl EvalScope {
+    pub fn names_of_file(&self) -> IdList<SymbolId> {
+        self.file_symbols.unwrap_or(IdList::EMPTY)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -215,11 +239,13 @@ pub struct AnnexBFunction {
     pub function: FnId,
     pub block_symbol: SymbolId,
     pub var_symbol: SymbolId,
+    pub arguments_of: Option<CodeUnit>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ParameterVarCopy {
     pub function: FnId,
+    /// `NONE` where the variable is `arguments` and begins as the arguments object.
     pub parameter: SymbolId,
     pub variable: SymbolId,
 }
@@ -250,7 +276,7 @@ pub struct PrivateName {
     pub name: Atom,
     pub first_member: MemberId,
     pub members: PrivateMembers,
-    pub is_static: bool,
+    pub side: ClassSide,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -356,9 +382,9 @@ pub fn has_simple_parameter_list(hir: &File<'_>, function: FnId) -> bool {
 
 pub fn has_mapped_arguments(hir: &File<'_>, unit: CodeUnit) -> bool {
     match unit {
-        CodeUnit::File => !hir.is_strict,
+        CodeUnit::File => !hir.is_strict(),
         CodeUnit::Function(function) => {
-            !hir[function].is_strict && has_simple_parameter_list(hir, function)
+            !hir[function].is_strict() && has_simple_parameter_list(hir, function)
         }
         CodeUnit::FieldInitializer(_) => false,
     }

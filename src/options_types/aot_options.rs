@@ -4,6 +4,7 @@ use core::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use bun_core::CodeGenerationFromStrings;
+use bun_core::env::OperatingSystem;
 
 use crate::trim::{Feature, TrimRequest};
 
@@ -12,6 +13,26 @@ pub enum HeapSize {
     #[default]
     Standard,
     Huge,
+}
+
+/// What the build writes to its output file.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum CompiledOutput {
+    /// The program and Bun, in one executable.
+    #[default]
+    WithRuntime,
+    /// `--no-compile-runtime`: the program without Bun. `bun --aot-program-file` runs it.
+    ProgramFile,
+}
+
+impl CompiledOutput {
+    /// What the build adds to any name that doesn't end with it.
+    pub fn required_extension(self, os: OperatingSystem) -> &'static [u8] {
+        match (self, os) {
+            (CompiledOutput::WithRuntime, OperatingSystem::Windows) => b".exe",
+            _ => b"",
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -57,6 +78,7 @@ impl fmt::Debug for Preload {
 
 #[derive(Clone, Debug)]
 pub struct AotOptions {
+    pub output: CompiledOutput,
     pub heap: HeapSize,
     pub embeds_function_source: bool,
     pub explain: ExplainSet,
@@ -83,12 +105,18 @@ pub struct AotOptions {
     /// `bun test --aot` without `--aot-allow-code-from-disk`: `loads_code_from_disk` holds for the files of the tests. A file that an executable would hold too finds what it finds there.
     pub only_tests_load_code_from_disk: bool,
     pub ir_output_path: Option<Box<[u8]>>,
+    pub order_files: Vec<u8>,
+    pub records_order: bool,
     /// The absolute paths of what the build writes besides the executable: the metafiles, the map of `--sourcemap=external`. What an earlier build left there is not what a computed path means.
     pub other_products: Vec<Vec<u8>>,
     /// `--aot-testing=NoExecutable`: the build runs as always and writes no executable.
     pub writes_no_executable: bool,
     /// `--aot-testing=DiscardsFirstVisits`: the first visit of every file is thrown away, as one is that ends with an invalid commit, and the file is visited again. The program is the same.
     pub discards_first_visits: bool,
+    /// `--aot-testing=LowersInParts`: a JavaScript file that nobody checks is lowered in parts, however small it is, as a large one always is.
+    pub lowers_small_files_in_parts: bool,
+    /// `--aot-testing=CheckOrder=<odd number>`: the order in which the checker's threads take the files. 1: as always. 4294967295: the last file first. Any other number: a fixed permutation. The program and its type errors are the same.
+    pub check_order: u32,
     /// `--aot-testing=TypeErrorsWarn`: a type error is printed as `bun test --aot` prints it, and the executable is built. What is compiled is the same.
     pub type_errors_warn: bool,
     pub runs_in_place: bool,
@@ -120,6 +148,8 @@ pub struct AotOptions {
     pub platform: Option<TargetPlatform>,
     /// What `--define` or bunfig.toml names, without what the build defines by itself. `bun run` replaces these too.
     pub user_defined_names: Vec<Box<[u8]>>,
+    /// The bunfig.toml file that names them.
+    pub file_with_defines: Option<Box<[u8]>>,
     pub option_words: Vec<Box<[u8]>>,
     pub hardening_names: Vec<Box<[u8]>>,
     /// Option words that only `hardening_names` ask for.
@@ -164,6 +194,7 @@ impl AotOptions {
 impl Default for AotOptions {
     fn default() -> AotOptions {
         AotOptions {
+            output: CompiledOutput::WithRuntime,
             heap: HeapSize::Standard,
             embeds_function_source: true,
             explain: ExplainSet::empty(),
@@ -183,9 +214,13 @@ impl Default for AotOptions {
             isolates_code_from_disk: false,
             only_tests_load_code_from_disk: false,
             ir_output_path: None,
+            order_files: Vec::new(),
+            records_order: false,
             other_products: Vec::new(),
             writes_no_executable: false,
             discards_first_visits: false,
+            lowers_small_files_in_parts: false,
+            check_order: 1,
             type_errors_warn: false,
             runs_in_place: false,
             missing_tsconfig_override: None,
@@ -204,6 +239,7 @@ impl Default for AotOptions {
             thread_count: None,
             platform: None,
             user_defined_names: Vec::new(),
+            file_with_defines: None,
             option_words: Vec::new(),
             hardening_names: Vec::new(),
             hardening_words: Vec::new(),
@@ -229,6 +265,7 @@ mod tests {
     #[test]
     fn default_is_plain_compile() {
         let AotOptions {
+            output,
             heap,
             embeds_function_source,
             explain,
@@ -248,9 +285,13 @@ mod tests {
             isolates_code_from_disk,
             only_tests_load_code_from_disk,
             ir_output_path,
+            order_files,
+            records_order,
             other_products,
             writes_no_executable,
             discards_first_visits,
+            lowers_small_files_in_parts,
+            check_order,
             type_errors_warn,
             runs_in_place,
             missing_tsconfig_override,
@@ -269,6 +310,7 @@ mod tests {
             thread_count,
             platform,
             user_defined_names,
+            file_with_defines,
             option_words,
             hardening_names,
             hardening_words,
@@ -279,6 +321,7 @@ mod tests {
             preloads,
         } = replaced_by_tests;
         assert_eq!(platform, None);
+        assert_eq!(output, CompiledOutput::WithRuntime);
         assert_eq!(heap, HeapSize::Standard);
         assert_eq!(heap, HeapSize::default());
         assert!(embeds_function_source);
@@ -304,9 +347,13 @@ mod tests {
         assert!(!isolates_code_from_disk);
         assert!(!only_tests_load_code_from_disk);
         assert!(ir_output_path.is_none());
+        assert!(order_files.is_empty());
+        assert!(!records_order);
         assert!(other_products.is_empty());
         assert!(!writes_no_executable);
         assert!(!discards_first_visits);
+        assert!(!lowers_small_files_in_parts);
+        assert_eq!(check_order, 1);
         assert!(!type_errors_warn);
         assert!(!runs_in_place);
         assert!(missing_tsconfig_override.is_none());
@@ -326,6 +373,7 @@ mod tests {
         assert!(preload.is_none());
         assert!(thread_count.is_none());
         assert!(user_defined_names.is_empty());
+        assert!(file_with_defines.is_none());
         assert!(option_words.is_empty());
         assert!(hardening_names.is_empty());
         assert!(hardening_words.is_empty());

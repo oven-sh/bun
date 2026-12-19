@@ -1,7 +1,7 @@
 // docs/compiler/debugging.mdx, "Minified executables and external source maps": --sourcemap=external moves what stack frames show out of the
 // executable. What the program itself reads stays: `name` of a function or a class is what `bun run` and an executable built without --aot
 // say. It used to be "", as with --obfuscate: `this.name = new.target.name` printed "gone" for "NotFound: gone".
-// With --minify the names of bindings are short, as in every minified build, each its own, and the map has them as they are written.
+// With --minify the names of bindings and private names are short, as in every minified build, each its own, and the map has them as they are written.
 // --obfuscate, asked for by name, empties them.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
@@ -91,6 +91,49 @@ show("built-ins", [Map.name, parseInt.name, Array.prototype.map.name, Promise.pr
 `,
 };
 
+const underKeys = {
+  "app.ts": `const table = {
+  Same: function Same() {},
+  Other: function Written() {},
+  later: async function asynchronous() {},
+  made: function* generator() {},
+  Class: class Class {},
+  "with spaces": class Quoted {},
+  0: function numbered() {},
+};
+const nested = { Inner: class Nested { x = 1; } };
+console.log(JSON.stringify([...Object.values(table), nested.Inner].map(value => value.name)));
+console.log(JSON.stringify(Bun.inspect(new nested.Inner())));
+const heir: object = { __proto__: function Prototype() {} };
+console.log(Object.getPrototypeOf(heir).name === "__proto__");
+`,
+};
+
+const readInside = {
+  "app.ts": `const table = {
+  Unread: function UnreadOfTheTest() {},
+  UnreadClass: class UnreadClassOfTheTest {},
+  Hidden: function HiddenOfTheTest(HiddenOfTheTest: number) {
+    return HiddenOfTheTest;
+  },
+  Read: function ReadOfTheTest(count: number): number {
+    return count > 0 ? ReadOfTheTest(count - 1) : count;
+  },
+  ReadInside: function ReadInsideOfTheTest() {
+    return () => ReadInsideOfTheTest.length;
+  },
+  ReadClass: class ReadClassOfTheTest {
+    next() {
+      return new ReadClassOfTheTest();
+    }
+  },
+};
+const named = Object.entries(table).filter(([key, value]) => value.name === key);
+console.log(JSON.stringify(named.map(([key]) => key)));
+console.log(Object.values(table).filter(value => value.name.includes("OfTheTest")).length);
+`,
+};
+
 const written = [
   "NotFoundOfTheTest",
   "PointOfTheTest",
@@ -141,8 +184,8 @@ describe.concurrent("names that the program reads", () => {
         const plain = linesOf((await spawned([bunExe(), "app.ts"], folder, env)).stdout);
         const { executable, stdout } = await run(folder, "app", ["--aot", "--minify", "--sourcemap=external"]);
         const lines = linesOf(stdout);
-        const isOfBinding = (line: string) => line.startsWith("binding: ");
-        expect(lines.filter(line => !isOfBinding(line))).toEqual(plain.filter(line => !isOfBinding(line)));
+        const isShortened = (line: string) => /^(binding: |private )/.test(line);
+        expect(lines.filter(line => !isShortened(line))).toEqual(plain.filter(line => !isShortened(line)));
 
         const rows = rowsOf(stdout);
         const short = /^"[A-Za-z_$][\w$]{0,5}"$/;
@@ -151,6 +194,8 @@ describe.concurrent("names that the program reads", () => {
         const shown = names.map(name => rows["binding: " + name]);
         expect(shown).toEqual(names.map(() => expect.stringMatching(short)));
         expect(new Set(shown).size).toBe(names.length);
+        expect(rows["private method"]).toMatch(/^"#[A-Za-z_$][\w$]{0,5}"$/);
+        expect(rows["private method"]).not.toBe('"#hidden"');
         expect(rows["binding: constructor of an instance"]).toBe(rows["binding: class"]);
         expect(rows["binding: String(error)"]).toBe(JSON.stringify(JSON.parse(rows["binding: class"]) + ": gone"));
         expect(rows["binding: bound"]).toBe(JSON.stringify("bound " + JSON.parse(rows["binding: function"])));
@@ -163,6 +208,42 @@ describe.concurrent("names that the program reads", () => {
         const restored = [...map.names, ...map.x_facebook_sources.flatMap(([functions]) => functions.names)];
         expect(restored).toEqual(expect.arrayContaining(["NotFoundOfTheTest", "arrowOfTheTest"]));
         expect(restored.filter(name => shown.includes(JSON.stringify(name)))).toEqual([]);
+      }),
+    buildLimit,
+  );
+
+  // Sass, which is compiled Dart, looks classes up by name. It didn't start when it was built with --aot --minify.
+  test.each([
+    ["--minify", ["--minify"]],
+    ["--aot --minify", ["--aot", "--minify"]],
+    ["--aot --minify --sourcemap=external", ["--aot", "--minify", "--sourcemap=external"]],
+  ] as [string, string[]][])(
+    "are the keys that functions and classes are under, built with %s",
+    (_, flags) =>
+      slot(async () => {
+        using dir = tempDir("aot-names-under-keys", underKeys);
+        const { stdout } = await run(String(dir), "app", flags);
+        expect(linesOf(stdout)).toEqual([
+          '["0","Same","Other","later","made","Class","with spaces","Inner"]',
+          '"Inner {\\n  x: 1,\\n}"',
+          "false",
+        ]);
+      }),
+    buildLimit,
+  );
+
+  test.each([
+    ["--minify", ["--minify"], '["Unread","UnreadClass","Hidden"]'],
+    ["--aot --minify", ["--aot", "--minify"], '["Unread","UnreadClass","Hidden"]'],
+    ["--minify-identifiers", ["--minify-identifiers"], "[]"],
+    ["--aot --minify-identifiers", ["--aot", "--minify-identifiers"], "[]"],
+  ] as [string, string[], string][])(
+    "are short and not the keys where the functions and classes read their own names, built with %s",
+    (_, flags, keys) =>
+      slot(async () => {
+        using dir = tempDir("aot-names-read-inside", readInside);
+        const { stdout } = await run(String(dir), "app", flags);
+        expect(linesOf(stdout)).toEqual([keys, "0"]);
       }),
     buildLimit,
   );

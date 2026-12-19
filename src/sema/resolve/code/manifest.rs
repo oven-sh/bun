@@ -1,6 +1,7 @@
 use super::*;
 use crate::fold::slice_in;
 use crate::module_format::DeclaredModuleType;
+use crate::resolve::{basename, parent_directory};
 use bun_collections::index_sort;
 use bun_core::StackCheck;
 
@@ -78,6 +79,18 @@ impl<'h> Resolver<'h> {
         ancestors(directory).find_map(|ancestor| self.code_manifest(ancestor))
     }
 
+    fn nearest_named_manifest(&self, directory: &[u8]) -> Option<&'h CodeManifest<'h>> {
+        let by_directory = &self.code_state().named_manifests;
+        if let Some(&known) = by_directory.get_ref(directory) {
+            return known;
+        }
+        let nearest = ancestors(directory).find_map(|ancestor| {
+            let manifest = self.code_manifest(ancestor);
+            manifest.filter(|manifest| !manifest.name.is_empty())
+        });
+        *by_directory.insert_ref(self.keep(directory), nearest)
+    }
+
     pub(super) fn module_type_manifest(&self, directory: &[u8]) -> Option<&'h CodeManifest<'h>> {
         let directory = strings::without_trailing_slash(directory);
         if directory.len() == root_length(directory) || !self.is_dir(directory) {
@@ -95,7 +108,7 @@ impl<'h> Resolver<'h> {
         if !path.starts_with(b"/") {
             return None;
         }
-        ancestors(dirname::<Posix>(path))
+        ancestors(parent_directory(path))
             .find_map(|ancestor| self.code_manifest(ancestor)?.package())
     }
 
@@ -107,8 +120,18 @@ impl<'h> Resolver<'h> {
         if !path.starts_with(b"/") {
             return None;
         }
-        let manifest = ancestors(dirname::<Posix>(path))
-            .take_while(|&ancestor| strings::basename_posix(ancestor) != b"node_modules")
+        let directory = parent_directory(path);
+        let by_directory = &self.code_state().aot_package_directories;
+        if let Some(&known) = by_directory.get_ref(directory) {
+            return known;
+        }
+        let found = self.find_aot_package_directory(directory);
+        *by_directory.insert_ref(self.keep(directory), found)
+    }
+
+    fn find_aot_package_directory(&self, directory: &[u8]) -> Option<&'h [u8]> {
+        let manifest = ancestors(directory)
+            .take_while(|&ancestor| basename(ancestor) != b"node_modules")
             .find_map(|ancestor| {
                 self.code_manifest(ancestor)
                     .filter(|it| it.exports.is_some() || it.names_aot_condition)
@@ -120,7 +143,7 @@ impl<'h> Resolver<'h> {
         if !importer.starts_with(b"/") {
             return false;
         }
-        let nearest = |file: &[u8]| self.nearest_code_manifest(dirname::<Posix>(file));
+        let nearest = |file: &[u8]| self.nearest_code_manifest(parent_directory(file));
         let Some(manifest) = nearest(importer) else {
             return false;
         };
@@ -133,32 +156,20 @@ impl<'h> Resolver<'h> {
         if !path.starts_with(b"/") {
             return DeclaredSideEffects::Unspecified;
         }
-        let named_manifest = |ancestor| {
-            let manifest = self.code_manifest(ancestor);
-            manifest.filter(|manifest| !manifest.name.is_empty())
-        };
-        let directory = dirname::<Posix>(path);
-        let declared = match ancestors(directory).find_map(named_manifest) {
+        let directory = parent_directory(path);
+        let declared = match self.nearest_named_manifest(directory) {
             Some(manifest) => manifest.side_effects,
             None => DeclaredSideEffects::Unspecified,
         };
         if declared == DeclaredSideEffects::Unspecified {
             return declared;
         }
-        let lists = |declared: &DeclaredSideEffects<'h>, file: &[u8]| match *declared {
-            DeclaredSideEffects::Listed { directory, entries } => {
-                let host = self.code_host();
-                let mut entries = entries.iter();
-                entries.any(|entry| host.names_file_with_side_effects(directory, entry, file))
-            }
-            DeclaredSideEffects::Unspecified | DeclaredSideEffects::None => false,
-        };
-        let folders_below_node_modules = || {
-            ancestors(directory)
-                .take_while(|&ancestor| strings::basename_posix(ancestor) != b"node_modules")
-        };
+        let lists =
+            |declared: &DeclaredSideEffects<'h>, file: &[u8]| self.lists_file(*declared, file);
+        let folders_below_node_modules =
+            || ancestors(directory).take_while(|&ancestor| basename(ancestor) != b"node_modules");
         let installed_package = folders_below_node_modules()
-            .filter(|&folder| !strings::basename_posix(folder).starts_with(b"@"))
+            .filter(|&folder| !basename(folder).starts_with(b"@"))
             .last()
             .filter(|_| search::is_in_node_modules(path));
         if let Some(own) = installed_package.and_then(|package| self.code_manifest(package))
@@ -181,6 +192,25 @@ impl<'h> Resolver<'h> {
             .unwrap_or(declared)
     }
 
+    pub fn is_free_of_side_effects(&self, path: &[u8]) -> bool {
+        let declared = self.declared_side_effects(path);
+        declared != DeclaredSideEffects::Unspecified
+            && !self.lists_file(declared, path)
+            && !self.is_found_with_side_effects(path)
+    }
+
+    fn lists_file(&self, declared: DeclaredSideEffects<'h>, file: &[u8]) -> bool {
+        match declared {
+            DeclaredSideEffects::Listed { directory, entries } => {
+                let host = self.code_host();
+                let mut entries = entries.iter();
+                entries.any(|entry| host.names_file_with_side_effects(directory, entry, file))
+            }
+            DeclaredSideEffects::Unspecified | DeclaredSideEffects::None => false,
+        }
+    }
+
+    /// The file that "main" names in `manifest`, if an import of its directory takes `module` for "module".
     fn find_main_beside_module(
         &self,
         manifest: &CodeManifest<'h>,
@@ -1106,6 +1136,7 @@ mod tests {
                     directory: b"/p",
                     kind: CodeImportKind::Import,
                     form: CodeImportForm::Static,
+                    attributes: &[],
                 })
             };
             let noted = || {

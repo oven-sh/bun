@@ -3,6 +3,9 @@
 
 #![feature(linkage)]
 
+// Defines the `__bun_crash_handler_*` symbols that `bun_alloc` and `bun_core` declare.
+use bun_crash_handler as _;
+
 pub mod native;
 pub mod native_libraries;
 #[cfg(any(test, feature = "test_support"))]
@@ -41,15 +44,8 @@ pub fn for_each_parallel(threads: usize, count: usize, work: impl Fn(usize) + Sy
 
 /// Returns the column count of the terminal attached to standard output, or 0 if it isn't a terminal.
 pub fn terminal_width() -> usize {
-    #[cfg(unix)]
-    {
-        let mut size: libc::winsize = bun_core::ffi::zeroed();
-        // SAFETY: the call fills in `size`.
-        if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &raw mut size) } == 0 {
-            return usize::from(size.ws_col);
-        }
-    }
-    0
+    let size = bun_core::output::File::from(bun_core::Fd::stdout()).winsize();
+    size.map_or(0, |size| usize::from(size.col))
 }
 
 /// Returns the process's peak memory as the operating system accounts for it. Excludes memory that
@@ -70,31 +66,24 @@ pub fn peak_memory() -> u64 {
 }
 
 /// Returns the process's peak resident memory in bytes.
+#[cfg(unix)]
 fn peak_rss() -> u64 {
-    #[repr(C)]
-    struct Rusage {
-        times: [i64; 4],
-        max_rss: i64,
-        rest: [i64; 13],
-    }
-    unsafe extern "C" {
-        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-    }
-    let mut usage = Rusage {
-        times: [0; 4],
-        max_rss: 0,
-        rest: [0; 13],
-    };
-    // SAFETY: `usage` has the layout of `struct rusage` on 64-bit macOS and Linux, and outlives the call.
-    if unsafe { getrusage(0, &raw mut usage) } != 0 {
+    let mut usage: libc::rusage = bun_core::ffi::zeroed();
+    if bun_sys::c::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
         return 0;
     }
     // `ru_maxrss` is in bytes on macOS and in kilobytes on Linux.
     if cfg!(target_os = "macos") {
-        usage.max_rss as u64
+        usage.ru_maxrss as u64
     } else {
-        usage.max_rss as u64 * 1024
+        usage.ru_maxrss as u64 * 1024
     }
+}
+
+/// Windows has no `getrusage`.
+#[cfg(windows)]
+fn peak_rss() -> u64 {
+    0
 }
 
 // These tests aren't next to the code they test because only this crate has what a test binary

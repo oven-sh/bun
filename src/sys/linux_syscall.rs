@@ -1,7 +1,7 @@
-//! Raw Linux syscalls via `rustix` (linux_raw backend — no libc trampoline).
+//! Raw Linux syscalls (no libc trampoline).
 //!
 //! Every function here issues the kernel
-//! syscall directly (inline asm via rustix's `linux_raw` backend) instead of
+//! syscall directly (inline asm, or libc's thin `syscall(2)`) instead of
 //! going through glibc's `open(3)`/`read(3)`/etc wrappers. This eliminates the
 //! PLT hop, the `errno` TLS write, and the pthread cancellation-point check
 //! that glibc adds to every blocking syscall.
@@ -18,35 +18,23 @@
 //! `linux`/`android`, so the gate must list both.
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
-use rustix::fd::{BorrowedFd, IntoRawFd, OwnedFd};
-use rustix::io::Errno;
+use core::ffi::c_char;
+use core::mem::MaybeUninit;
 
-use crate::{Fd, Mode};
+use crate::{Fd, IoVec, IoVecMut, Mode};
 use bun_core::ZStr;
 
 // ──────────────────────────────────────────────────────────────────────────
-// Glue: rustix ↔ bun_sys primitive types
+// Glue
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Reinterpret a raw posix fd as a `BorrowedFd` for the duration of a single
-/// rustix call. SAFETY: `fd` must be a valid open descriptor (and ≠ -1; that
-/// value is `BorrowedFd`'s niche) for the duration of the call. Caller-owned;
-/// rustix never closes a `BorrowedFd`.
-///
-/// The lifetime is unbounded (chosen by inference at each call site) rather
-/// than `'static` — every use in this module is a single-expression borrow,
-/// so inference picks a local lifetime and the wrapper cannot accidentally
-/// outlive the real fd.
-#[inline(always)]
-unsafe fn bfd<'a>(fd: i32) -> BorrowedFd<'a> {
-    // SAFETY: forwarded — see fn doc.
-    unsafe { BorrowedFd::borrow_raw(fd) }
-}
-
-/// rustix `Errno` → raw positive errno (matches `libc::E*` constants on Linux).
-#[inline(always)]
-fn raw(e: Errno) -> i32 {
-    e.raw_os_error()
+#[inline]
+fn c_path(path: &ZStr) -> *const c_char {
+    debug_assert!(
+        !bun_core::strings::contains_char(path, 0),
+        "interior NUL would truncate the C view",
+    );
+    path.as_ptr()
 }
 
 /// Read the calling thread's `errno`. Canonical target_os→symbol ladder lives
@@ -57,24 +45,95 @@ fn errno() -> i32 {
     bun_core::ffi::errno()
 }
 
-/// EINTR-retry a rustix call.
 #[inline(always)]
-fn retry<T>(mut f: impl FnMut() -> rustix::io::Result<T>) -> Result<T, i32> {
+#[cfg(all(target_os = "linux", not(miri)))]
+fn fd_register(fd: i32) -> usize {
+    debug_assert!(fd >= 0 || fd == libc::AT_FDCWD, "invalid fd {fd}");
+    fd as u32 as usize
+}
+
+/// For a syscall without a path. `-errno` on failure.
+#[inline(always)]
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe fn syscall(number: libc::c_long, fd: i32, [b, c, d]: [usize; 3]) -> isize {
+    let result;
+    let a = fd_register(fd);
+    // SAFETY: the caller passes what the syscall takes, and memory that it may read or write.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall", inlateout("rax") number as isize => result,
+            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
+            lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc 0", in("x8") number,
+            inlateout("x0") a => result, in("x1") b, in("x2") c, in("x3") d,
+            options(nostack, preserves_flags),
+        );
+    }
+    result
+}
+
+/// [`syscall`] with a path. Gives up the registers that the kernel keeps: PRoot (Termux) leaves them changed.
+#[inline(always)]
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe fn syscall_at(number: libc::c_long, dir: Fd, path: &ZStr, [c, d]: [usize; 2]) -> isize {
+    let result;
+    let dir = fd_register(dir.native());
+    // SAFETY: as in `syscall`, and `path` is NUL-terminated.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall", inlateout("rax") number as isize => result,
+            inlateout("rdi") dir => _, inlateout("rsi") c_path(path) => _, inlateout("rdx") c => _,
+            inlateout("r10") d => _, lateout("r8") _, lateout("r9") _,
+            lateout("rcx") _, lateout("r11") _, options(nostack, preserves_flags),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc 0", inlateout("x8") number => _,
+            inlateout("x0") dir => result, inlateout("x1") c_path(path) => _, inlateout("x2") c => _,
+            inlateout("x3") d => _, lateout("x4") _, lateout("x5") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    result
+}
+
+/// `$raw`, or `$libc` on Android, where people preload shims (#39060), and under Miri. `-errno` on failure.
+macro_rules! raw_or_libc {
+    ($raw:expr, $libc:expr $(,)?) => {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => $raw,
+            _ => match $libc as isize {
+                -1 => -(errno() as isize),
+                result => result,
+            },
+        }
+    };
+}
+
+#[inline(always)]
+fn once(result: isize) -> Result<usize, i32> {
+    usize::try_from(result).map_err(|_| -result as i32)
+}
+
+/// EINTR-retry a call that returns `-errno`.
+#[inline(always)]
+fn retry(mut f: impl FnMut() -> isize) -> Result<usize, i32> {
     loop {
-        match f() {
-            Ok(v) => return Ok(v),
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(raw(e)),
+        let result = f();
+        if result != -(libc::EINTR as isize) {
+            return once(result);
         }
     }
 }
 
-/// Single-shot (no EINTR retry). Used for `close` and any path where EINTR
-/// is surfaced to the caller.
 #[inline(always)]
-#[cfg(target_os = "linux")]
-fn once<T>(r: rustix::io::Result<T>) -> Result<T, i32> {
-    r.map_err(raw)
+fn to_fd(fd: usize) -> Fd {
+    Fd::from_native(fd as i32)
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -83,10 +142,20 @@ fn once<T>(r: rustix::io::Result<T>) -> Result<T, i32> {
 
 #[inline]
 pub(crate) fn openat(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> Result<Fd, i32> {
-    let oflags = rustix::fs::OFlags::from_bits_retain(flags as u32);
-    let mode = rustix::fs::Mode::from_raw_mode(mode);
-    let dir = dir.as_borrowed_fd();
-    retry(|| rustix::fs::openat(dir, path.as_cstr(), oflags, mode)).map(own_fd)
+    let mode = mode & !libc::S_IFMT;
+    // SAFETY: `path` is NUL-terminated.
+    retry(|| unsafe {
+        raw_or_libc!(
+            syscall_at(
+                libc::SYS_openat,
+                dir,
+                path,
+                [flags as u32 as usize, mode as usize]
+            ),
+            libc::openat(dir.native(), c_path(path), flags, mode),
+        )
+    })
+    .map(to_fd)
 }
 
 /// Android's seccomp answers `openat2`/`fchmodat2` with SIGSYS; Termux runs the linux build.
@@ -103,7 +172,24 @@ pub(crate) fn is_android_kernel() -> bool {
     })
 }
 
-pub(crate) use rustix::fs::ResolveFlags;
+bitflags::bitflags! {
+    /// `RESOLVE_*` of `<linux/openat2.h>`, which the `libc` crate lacks for Android.
+    #[derive(Clone, Copy)]
+    pub(crate) struct ResolveFlags: u64 {
+        const NO_MAGICLINKS = 0x02;
+        const NO_SYMLINKS = 0x04;
+        const BENEATH = 0x08;
+        const IN_ROOT = 0x10;
+    }
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    ResolveFlags::NO_MAGICLINKS.bits() == libc::RESOLVE_NO_MAGICLINKS
+        && ResolveFlags::NO_SYMLINKS.bits() == libc::RESOLVE_NO_SYMLINKS
+        && ResolveFlags::BENEATH.bits() == libc::RESOLVE_BENEATH
+        && ResolveFlags::IN_ROOT.bits() == libc::RESOLVE_IN_ROOT
+);
 
 #[inline]
 pub(crate) fn openat2(
@@ -117,34 +203,87 @@ pub(crate) fn openat2(
     if is_android_kernel() || DISABLED.get().unwrap_or(false) {
         return Err(libc::ENOSYS);
     }
-    let oflags = rustix::fs::OFlags::from_bits_retain(flags as u32);
-    let mode = rustix::fs::Mode::from_raw_mode(mode);
-    let dir = dir.as_borrowed_fd();
-    retry(|| rustix::fs::openat2(dir, path.as_cstr(), oflags, mode, resolve)).map(own_fd)
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: u64::from(flags as u32),
+        mode: u64::from(mode & !libc::S_IFMT),
+        resolve: resolve.bits(),
+    };
+    let (how, size) = (&raw const how, size_of::<OpenHow>());
+    // SAFETY: `path` is NUL-terminated, and `how` is readable for `size` bytes.
+    retry(|| unsafe {
+        raw_or_libc!(
+            syscall_at(
+                libc::SYS_openat2,
+                dir,
+                path,
+                [how.expose_provenance(), size]
+            ),
+            libc::syscall(libc::SYS_openat2, dir.native(), c_path(path), how, size),
+        )
+    })
+    .map(to_fd)
 }
 
 #[inline]
-pub(crate) fn read(fd: Fd, buf: &mut [u8]) -> Result<usize, i32> {
-    let fd = fd.as_borrowed_fd();
-    retry(|| rustix::io::read(fd, buf))
+pub(crate) fn read(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Result<usize, i32> {
+    let (fd, ptr, len) = (fd.native(), buf.as_mut_ptr(), buf.len());
+    // SAFETY: `buf` is writable for `len` bytes.
+    retry(|| unsafe {
+        raw_or_libc!(
+            syscall(libc::SYS_read, fd, [ptr.expose_provenance(), len, 0]),
+            libc::read(fd, ptr.cast(), len),
+        )
+    })
 }
 
 #[inline]
 pub(crate) fn write(fd: Fd, buf: &[u8]) -> Result<usize, i32> {
-    let fd = fd.as_borrowed_fd();
-    retry(|| rustix::io::write(fd, buf))
+    let (fd, ptr, len) = (fd.native(), buf.as_ptr(), buf.len());
+    // SAFETY: `buf` is readable for `len` bytes.
+    retry(|| unsafe {
+        raw_or_libc!(
+            syscall(libc::SYS_write, fd, [ptr.expose_provenance(), len, 0]),
+            libc::write(fd, ptr.cast(), len),
+        )
+    })
 }
 
 #[inline]
-pub(crate) fn pread(fd: Fd, buf: &mut [u8], off: i64) -> Result<usize, i32> {
-    let fd = fd.as_borrowed_fd();
-    retry(|| rustix::io::pread(fd, buf, off as u64))
+pub(crate) fn pread(fd: Fd, buf: &mut [MaybeUninit<u8>], off: i64) -> Result<usize, i32> {
+    let (fd, ptr, len) = (fd.native(), buf.as_mut_ptr(), buf.len());
+    // SAFETY: `buf` is writable for `len` bytes.
+    retry(|| unsafe {
+        raw_or_libc!(
+            syscall(
+                libc::SYS_pread64,
+                fd,
+                [ptr.expose_provenance(), len, off as usize]
+            ),
+            libc::pread(fd, ptr.cast(), len, off),
+        )
+    })
 }
 
 #[inline]
 pub(crate) fn pwrite(fd: Fd, buf: &[u8], off: i64) -> Result<usize, i32> {
-    let fd = fd.as_borrowed_fd();
-    retry(|| rustix::io::pwrite(fd, buf, off as u64))
+    let (fd, ptr, len) = (fd.native(), buf.as_ptr(), buf.len());
+    // SAFETY: `buf` is readable for `len` bytes.
+    retry(|| unsafe {
+        raw_or_libc!(
+            syscall(
+                libc::SYS_pwrite64,
+                fd,
+                [ptr.expose_provenance(), len, off as usize]
+            ),
+            libc::pwrite(fd, ptr.cast(), len, off),
+        )
+    })
 }
 
 /// `close(2)` — single shot, never retried (Linux may have already released
@@ -152,20 +291,12 @@ pub(crate) fn pwrite(fd: Fd, buf: &[u8], off: i64) -> Result<usize, i32> {
 /// `Err(EBADF)` etc. on failure; callers only surface `EBADF`.
 #[inline]
 pub(crate) fn close(fd: i32) -> Result<(), i32> {
-    // rustix's safe `io::close(OwnedFd)` is infallible by design (it swallows
-    // the rc because POSIX says "the fd is released regardless"), and
-    // constructing an `OwnedFd` from a possibly-invalid int is UB — but we
-    // *need* the rc to surface `EBADF` (debug double-close detection).
-    //
-    // rustix has no public generic `syscall!`, so go through `libc::syscall`
-    // with `SYS_close`. This is *not* the glibc `close(3)` wrapper: `syscall(2)`
+    // This is *not* the glibc `close(3)` wrapper: `syscall(2)`
     // is a thin register-shuffle + `syscall` instruction with no pthread
     // cancellation point and no per-call PLT entry beyond `syscall` itself.
     // glibc still translates the kernel `-errno` return into `-1`+TLS-errno,
     // so decode via `last_errno`-equivalent here.
-    //
-    // PERF: replace with inline-asm `syscall` (or rustix fallible close
-    // once it lands) to drop the last libc touch on this path.
+    // Tests interpose `syscall()` to watch or fail this, `getdents64` and `epoll_ctl`.
     // SAFETY: raw `close(2)`; `fd` is caller-owned (or already invalid, which
     // is exactly the EBADF case we want to detect).
     let rc = unsafe { libc::syscall(libc::SYS_close, fd) };
@@ -177,112 +308,87 @@ pub(crate) fn close(fd: i32) -> Result<(), i32> {
 // stays unchanged for downstream callers.
 // ──────────────────────────────────────────────────────────────────────────
 
+// The syscalls write the `struct stat` of the kernel's `asm/stat.h`, which every libc copies on x86_64 and aarch64.
+const _: () = assert!(
+    size_of::<libc::stat>()
+        == cfg_select! {
+            target_arch = "x86_64" => 144,
+            target_arch = "aarch64" => 128,
+        }
+);
+
+/// `f` has to fill its argument unless it fails.
+#[inline(always)]
+unsafe fn retry_stat(mut f: impl FnMut(*mut libc::stat) -> isize) -> Result<libc::stat, i32> {
+    let mut stat = MaybeUninit::uninit();
+    retry(|| f(stat.as_mut_ptr()))?;
+    // SAFETY: `f` did not fail.
+    Ok(unsafe { stat.assume_init() })
+}
+
 #[inline]
 pub(crate) fn fstat(fd: Fd) -> Result<libc::stat, i32> {
-    let fd = fd.as_borrowed_fd();
-    retry(|| rustix::fs::fstat(fd)).map(stat_to_libc)
+    let fd = fd.native();
+    // SAFETY: `out` is writable, and the call fills it.
+    unsafe {
+        retry_stat(|out| {
+            raw_or_libc!(
+                syscall(libc::SYS_fstat, fd, [out.expose_provenance(), 0, 0]),
+                libc::fstat(fd, out),
+            )
+        })
+    }
 }
 
 #[inline]
 pub(crate) fn stat(path: &ZStr) -> Result<libc::stat, i32> {
-    retry(|| rustix::fs::stat(path.as_cstr())).map(stat_to_libc)
+    fstatat(Fd::cwd(), path, 0)
 }
 
 #[inline]
 pub(crate) fn lstat(path: &ZStr) -> Result<libc::stat, i32> {
-    retry(|| rustix::fs::lstat(path.as_cstr())).map(stat_to_libc)
+    fstatat(Fd::cwd(), path, libc::AT_SYMLINK_NOFOLLOW)
 }
 
 #[inline]
-pub(crate) fn fstatat(dir: i32, path: &ZStr, flags: i32) -> Result<libc::stat, i32> {
-    // SAFETY: `dir` is caller-owned (or AT_FDCWD) for the call.
-    let dir = unsafe { bfd(dir) };
-    let at = rustix::fs::AtFlags::from_bits_retain(flags as u32);
-    retry(|| rustix::fs::statat(dir, path.as_cstr(), at)).map(stat_to_libc)
+pub(crate) fn fstatat(dir: Fd, path: &ZStr, flags: i32) -> Result<libc::stat, i32> {
+    // SAFETY: `path` is NUL-terminated. `out` is writable, and the call fills it.
+    unsafe {
+        retry_stat(|out| {
+            raw_or_libc!(
+                syscall_at(
+                    libc::SYS_newfstatat,
+                    dir,
+                    path,
+                    [out.expose_provenance(), flags as u32 as usize]
+                ),
+                libc::fstatat(dir.native(), c_path(path), out, flags),
+            )
+        })
+    }
 }
 
-/// `faccessat(2)`, the syscall without a `flags` argument. Do not use libc's
+/// `faccessat(2)`, the syscall without a `flags` argument. Do not use glibc's
 /// `faccessat()` for this: glibc 2.33+ issues `faccessat2` first even for
 /// `flags == 0` and falls back on ENOSYS only, so a seccomp filter that
 /// answers the newer call with any other errno (EPERM from a profile written
-/// before Linux 5.8) fails every check. With empty flags rustix goes straight
-/// to `faccessat`.
+/// before Linux 5.8) fails every check. Bionic's is already flag-less.
 #[inline]
 pub(crate) fn faccessat(dir: Fd, path: &ZStr, mode: i32) -> Result<(), i32> {
-    // `Access` is `c_uint` bits on rustix's linux_raw backend, `c_int` on its
-    // libc backend (Android, where bionic's `faccessat` is already flag-less).
-    let access = rustix::fs::Access::from_bits_retain(mode as _);
-    let dir = dir.as_borrowed_fd();
-    retry(|| rustix::fs::accessat(dir, path.as_cstr(), access, rustix::fs::AtFlags::empty()))
-}
-
-/// Map rustix's kernel `struct stat` → `libc::stat`.
-///
-/// On Bun's tier-1 Linux targets (x86_64, aarch64 — gnu/musl/bionic alike),
-/// `rustix::fs::Stat` (= `linux_raw_sys::general::stat`, bindgen'd from the
-/// kernel UAPI `asm/stat.h`) and `libc::stat` are *the same struct*: every
-/// libc on those arches defines its userspace `struct stat` as a verbatim
-/// copy of the kernel layout so the syscall can write into it directly. The
-/// conversion is therefore a no-op `transmute` — no `zeroed()` memset, no
-/// 16-field move chain. The const assert turns any future layout divergence into
-/// a compile error rather than silent field corruption.
-///
-/// (Perf: the previous field-by-field copy showed up in `bun install` profiles
-/// as `write_bytes<stat>` — the 144-byte memset behind `zeroed()` — plus the
-/// move chain, on a path that runs once per installed file.)
-#[inline(always)]
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn stat_to_libc(s: rustix::fs::Stat) -> libc::stat {
-    const _: () = assert!(
-        core::mem::size_of::<rustix::fs::Stat>() == core::mem::size_of::<libc::stat>()
-            && core::mem::align_of::<rustix::fs::Stat>() == core::mem::align_of::<libc::stat>(),
-        "rustix::fs::Stat / libc::stat layout mismatch on this target — \
-         drop it from the cfg above so it takes the field-copy fallback",
-    );
-    // SAFETY: identical layout (both are the per-arch kernel UAPI `struct stat`;
-    // see doc comment + const assert). All-integer POD — every bit-pattern is
-    // valid for every field, so no invalid-value hazard either way.
-    unsafe { core::mem::transmute::<rustix::fs::Stat, libc::stat>(s) }
-}
-
-/// Fallback for arches where userspace `libc::stat` is *not* guaranteed
-/// layout-identical to the kernel struct (e.g. mips64 glibc reorders fields).
-/// Field-by-field copy by name — both expose every public `st_*` field, only
-/// padding/reserved names differ. Compiles to straight moves.
-#[inline]
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn stat_to_libc(s: rustix::fs::Stat) -> libc::stat {
-    // SAFETY: `libc::stat` is POD; zero is a valid bit-pattern for every field
-    // (all integers). We overwrite every meaningful field below.
-    let mut out: libc::stat = bun_core::ffi::zeroed();
-    out.st_dev = s.st_dev as _;
-    out.st_ino = s.st_ino as _;
-    out.st_nlink = s.st_nlink as _;
-    out.st_mode = s.st_mode as _;
-    out.st_uid = s.st_uid as _;
-    out.st_gid = s.st_gid as _;
-    out.st_rdev = s.st_rdev as _;
-    out.st_size = s.st_size as _;
-    out.st_blksize = s.st_blksize as _;
-    out.st_blocks = s.st_blocks as _;
-    out.st_atime = s.st_atime as _;
-    out.st_atime_nsec = s.st_atime_nsec as _;
-    out.st_mtime = s.st_mtime as _;
-    out.st_mtime_nsec = s.st_mtime_nsec as _;
-    out.st_ctime = s.st_ctime as _;
-    out.st_ctime_nsec = s.st_ctime_nsec as _;
-    out
+    // SAFETY: `path` is NUL-terminated.
+    retry(|| unsafe {
+        raw_or_libc!(
+            syscall_at(libc::SYS_faccessat, dir, path, [mode as u32 as usize, 0]),
+            libc::faccessat(dir.native(), c_path(path), mode, 0),
+        )
+    })
+    .map(drop)
 }
 
 // ──────────────────────────────────────────────────────────────────────────
 // vectored I/O
 //
-// `readv`/`preadv` cannot route through rustix's typed `io::readv` because
-// that API requires `&mut [IoSliceMut]`, and our callers (lib.rs:3211/3258)
-// hand us `vecs.as_ptr()` derived from a *shared* `&[PlatformIoVec]` —
-// fabricating a `&mut` slice from that pointer is UB under Stacked/Tree
-// Borrows regardless of whether rustix actually writes to the iovec array.
-// Instead pass the raw pointer straight to the kernel via `libc::syscall`.
+// The raw pointer goes straight to the kernel via `libc::syscall`.
 // `syscall(2)` is a thin
 // register-shuffle (no PLT entry per call, no pthread cancellation point);
 // glibc translates the kernel `-errno` to `-1`+TLS-errno, which `sys_retry`
@@ -306,89 +412,44 @@ fn sys_retry(mut f: impl FnMut() -> libc::c_long) -> Result<usize, i32> {
     }
 }
 
-/// Raw `readv(2)`. `vecs` is `*const libc::iovec` (the public `PlatformIoVec`
-/// alias). The kernel reads the iovec array and writes through each
-/// `iov_base`; the array itself is never mutated.
+/// Raw `readv(2)`.
 #[inline]
-pub(crate) unsafe fn readv(fd: Fd, vecs: *const libc::iovec, n: usize) -> Result<usize, i32> {
-    sys_retry(|| {
-        // SAFETY: caller guarantees `vecs[..n]` are valid iovecs whose
-        // `iov_base` are writable for `iov_len` bytes.
-        unsafe { libc::syscall(libc::SYS_readv, fd.native(), vecs, n as libc::c_long) }
-    })
+pub(crate) fn readv(fd: Fd, vecs: &[IoVecMut<'_>]) -> Result<usize, i32> {
+    let (raw, n) = (IoVecMut::as_raw(vecs), vecs.len());
+    // SAFETY: `n` buffers, which may be written.
+    sys_retry(|| unsafe { libc::syscall(libc::SYS_readv, fd.native(), raw, n) })
 }
 
 /// Raw `writev(2)`.
 #[inline]
-pub(crate) unsafe fn writev(fd: Fd, vecs: *const libc::iovec, n: usize) -> Result<usize, i32> {
-    // Same shape as `readv` above: hand the raw `(iovec*, n)` pair straight to
-    // the kernel rather than fabricating a `&[IoSlice]` just to satisfy
-    // rustix's typed wrapper. The caller already owns a `&[PlatformIoVec]`;
-    // round-tripping through a reconstructed borrowed slice buys nothing.
-    sys_retry(|| {
-        // SAFETY: caller guarantees `vecs[..n]` are valid `iovec`s whose
-        // `iov_base` are readable for `iov_len` bytes.
-        unsafe { libc::syscall(libc::SYS_writev, fd.native(), vecs, n as libc::c_long) }
-    })
+pub(crate) fn writev(fd: Fd, vecs: &[IoVec<'_>]) -> Result<usize, i32> {
+    let (raw, n) = (IoVec::as_raw(vecs), vecs.len());
+    // SAFETY: `n` buffers, which may be read.
+    sys_retry(|| unsafe { libc::syscall(libc::SYS_writev, fd.native(), raw, n) })
+}
+
+/// As in glibc's `LO_HI_LONG`. On LP64 the kernel's `pos_from_hilo` shifts it out.
+#[inline(always)]
+fn high_half(off: i64) -> libc::c_long {
+    ((off as u64) >> 32) as libc::c_long
 }
 
 /// Raw `preadv(2)`.
 #[inline]
-pub(crate) unsafe fn preadv(
-    fd: Fd,
-    vecs: *const libc::iovec,
-    n: usize,
-    off: i64,
-) -> Result<usize, i32> {
-    // The kernel `preadv` ABI splits the offset into (lo, hi) longs on every
-    // arch; on LP64 the kernel's `pos_from_hilo` shifts `hi` out entirely, so
-    // `lo` carries the full 64-bit offset. Mirror glibc's `LO_HI_LONG` for
-    // documentation fidelity.
-    let lo = off as libc::c_long;
-    let hi = ((off as u64) >> 32) as libc::c_long;
-    sys_retry(|| {
-        // SAFETY: caller guarantees `vecs[..n]` are valid iovecs whose
-        // `iov_base` are writable for `iov_len` bytes.
-        unsafe {
-            libc::syscall(
-                libc::SYS_preadv,
-                fd.native(),
-                vecs,
-                n as libc::c_long,
-                lo,
-                hi,
-            )
-        }
-    })
+pub(crate) fn preadv(fd: Fd, vecs: &[IoVecMut<'_>], off: i64) -> Result<usize, i32> {
+    let (raw, n) = (IoVecMut::as_raw(vecs), vecs.len());
+    let hi = high_half(off);
+    // SAFETY: `n` buffers, which may be written.
+    sys_retry(|| unsafe { libc::syscall(libc::SYS_preadv, fd.native(), raw, n, off, hi) })
 }
 
 /// Raw `pwritev(2)`.
 #[inline]
-pub(crate) unsafe fn pwritev(
-    fd: Fd,
-    vecs: *const libc::iovec,
-    n: usize,
-    off: i64,
-) -> Result<usize, i32> {
-    // Mirror `preadv`: split offset per the kernel `pwritev` ABI and pass the
-    // raw `(iovec*, n)` straight through instead of reconstructing a borrowed
-    // `&[IoSlice]` for rustix's typed wrapper.
-    let lo = off as libc::c_long;
-    let hi = ((off as u64) >> 32) as libc::c_long;
-    sys_retry(|| {
-        // SAFETY: caller guarantees `vecs[..n]` are valid `iovec`s whose
-        // `iov_base` are readable for `iov_len` bytes.
-        unsafe {
-            libc::syscall(
-                libc::SYS_pwritev,
-                fd.native(),
-                vecs,
-                n as libc::c_long,
-                lo,
-                hi,
-            )
-        }
-    })
+pub(crate) fn pwritev(fd: Fd, vecs: &[IoVec<'_>], off: i64) -> Result<usize, i32> {
+    let (raw, n) = (IoVec::as_raw(vecs), vecs.len());
+    let hi = high_half(off);
+    // SAFETY: `n` buffers, which may be read.
+    sys_retry(|| unsafe { libc::syscall(libc::SYS_pwritev, fd.native(), raw, n, off, hi) })
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -401,7 +462,6 @@ pub(crate) unsafe fn pwritev(
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Raw `read(2)` — libc-convention return (for `linux::read`).
-/// Not rustix: `BorrowedFd` cannot hold `-1`, for which callers expect EBADF.
 #[inline]
 pub(crate) fn read_raw(fd: i32, buf: &mut [u8]) -> isize {
     // SAFETY: `buf` is writable for `buf.len()` bytes; the kernel validates `fd`.
@@ -409,17 +469,6 @@ pub(crate) fn read_raw(fd: i32, buf: &mut [u8]) -> isize {
 }
 
 /// Raw `epoll_ctl(2)` — libc-convention return.
-///
-/// Routed via `libc::syscall(SYS_epoll_ctl, ..)` rather than rustix's typed
-/// `epoll::add/modify/delete` because the typed API would require:
-///   (a) constructing `BorrowedFd` for `epfd`/`fd` — UB if a caller probes
-///       with `-1` (the niche value), whereas the kernel returns EBADF;
-///   (b) reinterpreting `libc::epoll_event` as rustix's `Event` and
-///       reading its fields — a cross-crate layout pun whose soundness
-///       depends on `EventData`/`EventFlags` having no invalid bit-patterns;
-///   (c) synthesizing EINVAL for unknown `op` values ourselves rather than
-///       letting the kernel reject them.
-/// Passing the raw quad straight through avoids all three.
 ///
 /// # Safety
 /// As for `linux::epoll_ctl`.
@@ -437,11 +486,6 @@ pub(crate) unsafe fn epoll_ctl(
 }
 
 /// Raw `sendfile(2)` — libc-convention return.
-///
-/// Routed via `libc::syscall(SYS_sendfile, ..)` rather than rustix's
-/// `fs::sendfile` so that (a) `out_fd`/`in_fd == -1` yield EBADF instead of
-/// constructing a niche-invalid `BorrowedFd`, and (b) `offset` is passed as
-/// `*mut loff_t` with no `&mut u64` type-pun.
 #[inline]
 pub(crate) fn sendfile(out_fd: i32, in_fd: i32, offset: Option<&mut i64>, count: usize) -> isize {
     // libc 0.2.186 omits `SYS_sendfile` from its aarch64 syscall tables (gnu,
@@ -459,24 +503,26 @@ pub(crate) fn sendfile(out_fd: i32, in_fd: i32, offset: Option<&mut i64>, count:
     unsafe { libc::syscall(SYS_SENDFILE, out_fd, in_fd, offset, count) as isize }
 }
 
+/// Where `copy_file_range` reads and writes, in place of the file positions. It advances both.
+#[derive(Default)]
+pub struct CopyOffsets {
+    input: i64,
+    output: i64,
+}
+
 /// Raw `copy_file_range(2)` — libc-convention return.
-///
-/// Routed via `libc::syscall(SYS_copy_file_range, ..)` rather than rustix's
-/// `fs::copy_file_range` because the rustix wrapper hard-codes `flags = 0`.
-/// The pre-refactor path forwarded `flags` verbatim so the kernel can EINVAL
-/// future flag bits; preserve that behavior exactly. Also avoids the `BorrowedFd` niche hazard
-/// and `&mut i64 → &mut u64` type-pun on the offsets.
 #[inline]
 pub(crate) fn copy_file_range(
     in_: i32,
-    off_in: Option<&mut i64>,
     out: i32,
-    off_out: Option<&mut i64>,
+    offsets: Option<&mut CopyOffsets>,
     len: usize,
     flags: u32,
 ) -> isize {
-    let off_in = off_in.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-    let off_out = off_out.map_or(core::ptr::null_mut(), core::ptr::from_mut);
+    let (off_in, off_out) = match offsets {
+        Some(offsets) => (&raw mut offsets.input, &raw mut offsets.output),
+        None => (core::ptr::null_mut(), core::ptr::null_mut()),
+    };
     // SAFETY: the kernel validates the fds; each offset is null or live.
     unsafe {
         libc::syscall(
@@ -493,53 +539,26 @@ pub(crate) fn copy_file_range(
 
 /// `pidfd_open(2)` — `Result` shape (caller maps to `bun_sys::Error`).
 #[inline]
-#[cfg(target_os = "linux")]
-pub(crate) fn pidfd_open(pid: i32, flags: u32) -> Result<Fd, i32> {
-    let pid = rustix::process::Pid::from_raw(pid).ok_or(libc::EINVAL)?;
-    let flags = rustix::process::PidfdFlags::from_bits_retain(flags);
-    once(rustix::process::pidfd_open(pid, flags)).map(own_fd)
-}
-/// Android: rustix 0.38 gates `process::pidfd_open` behind
-/// `cfg(target_os = "linux")`, but the kernel ABI is identical (same generic
-/// syscall number 434 since Linux 5.3, before any Android NDK target shipped).
-/// Raw-syscall it like the other shims here.
-#[inline]
-#[cfg(target_os = "android")]
 pub(crate) fn pidfd_open(pid: i32, flags: u32) -> Result<Fd, i32> {
     if pid <= 0 {
         return Err(libc::EINVAL);
     }
-    // libc 0.2.x doesn't expose `SYS_pidfd_open` for Android either, so use
-    // the kernel constant. `pidfd_open` has the same number on every arch.
-    const SYS_PIDFD_OPEN: libc::c_long = 434;
-    // SAFETY: raw `pidfd_open(2)`; kernel validates pid/flags.
-    let rc = unsafe { libc::syscall(SYS_PIDFD_OPEN, pid, flags) };
-    if rc < 0 {
-        return Err(errno());
-    }
-    Ok(Fd::from_native(rc as i32))
+    // SAFETY: the kernel validates both.
+    once(unsafe {
+        raw_or_libc!(
+            syscall(libc::SYS_pidfd_open, pid, [flags as usize, 0, 0]),
+            libc::syscall(libc::SYS_pidfd_open, pid, flags),
+        )
+    })
+    .map(to_fd)
 }
 
 /// `getdents64(2)` into a caller-provided byte buffer — libc-convention return
 /// (matches the existing `WrappedIterator` parser which decodes the raw
 /// `linux_dirent64` records itself).
 #[inline]
-pub(crate) unsafe fn getdents64(fd: i32, buf: *mut u8, len: usize) -> isize {
-    // rustix only exposes `RawDir` (which owns the parse loop). We need the
-    // raw byte fill to keep the existing record parser, so issue the syscall
-    // via `libc::syscall(SYS_getdents64, ..)`. This is a thin trampoline (no
-    // errno-on-return mangling beyond the standard `-1`/errno convention).
-    // PERF: switch to `rustix::fs::RawDir` once `WrappedIterator` is
-    // reworked to consume `RawDirEntry` instead of hand-parsing bytes.
-    // SAFETY: raw `getdents64(2)`; caller guarantees `buf[..len]` is writable;
-    // kernel validates `fd`.
-    unsafe { libc::syscall(libc::SYS_getdents64, fd as libc::c_long, buf, len) as isize }
-}
-
-#[inline(always)]
-fn own_fd(fd: OwnedFd) -> Fd {
-    // rustix returns `OwnedFd` (close-on-Drop). bun_sys manages fd lifetime
-    // explicitly via `Fd` + `close()`, so leak the RAII wrapper and hand back
-    // the raw int. `into_raw_fd` is the canonical leak-and-return.
-    Fd::from_native(fd.into_raw_fd())
+pub(crate) fn getdents64(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> isize {
+    let (fd, ptr) = (libc::c_long::from(fd.native()), buf.as_mut_ptr());
+    // SAFETY: `buf` is writable for `buf.len()` bytes; the kernel validates `fd`.
+    unsafe { libc::syscall(libc::SYS_getdents64, fd, ptr, buf.len()) as isize }
 }

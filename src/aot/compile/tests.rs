@@ -17,7 +17,7 @@ use crate::link::LinkedFunctions;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    SourceFile, SourceProvider, WithoutServices,
+    SourceFile, SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::load::{ProjectId, host_platform};
 use crate::report::ModuleOrigin;
@@ -101,7 +101,8 @@ fn link_successfully(files: &[(&str, &str)]) -> LinkedProgram {
 }
 
 fn has_message(log: &Log, kind: Kind, prefix: &str) -> bool {
-    let mut messages = log.msgs.iter().filter(|message| message.kind == kind);
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let mut messages = msgs.iter().filter(|message| message.kind == kind);
     messages.any(|message| message.data.text.starts_with(prefix.as_bytes()))
 }
 
@@ -315,11 +316,11 @@ fn only_an_executable_refuses_a_store_to_an_import() {
     let mut project = TestProject::new(&files, &default_settings());
     let (result, log) = link_project(&project, &WithoutServices);
     expect_success(result, &log);
-    assert_eq!(log.errors, 0);
+    assert_eq!(log.errors.get(), 0);
     project.builds_executable = true;
     let (result, log) = link_project(&project, &WithoutServices);
     assert_eq!(expect_failure(result).stage, Stage::Lower);
-    assert_eq!(log.errors, 4);
+    assert_eq!(log.errors.get(), 4);
     assert!(has_code(&log, Kind::Err, 2632));
 }
 
@@ -410,7 +411,9 @@ fn a_store_to_a_name_of_the_runner_costs_no_test_file() {
         assert!(!is_lost(name, stores), "{name}");
     }
     let own = "const own = 1;\nfunction never() { own = 2; }\ntest('a', () => {});\n";
-    assert!(is_lost("a.test.cjs", own));
+    assert!(!is_lost("a.test.cjs", own));
+    let property = "// @ts-nocheck\nnamespace N { export const a = 1; a = 2; }\n";
+    assert!(is_lost("a.test.ts", property));
 }
 
 #[test]
@@ -418,11 +421,11 @@ fn type_error_stops_the_build_of_typescript_alone() {
     let typed = "const x: number = \"a\";\nconsole.log(x);";
     let (result, log) = link_files(&[("a.ts", typed)]);
     assert_eq!(expect_failure(result).stage, Stage::Lower);
-    assert_eq!(log.errors, 1);
+    assert_eq!(log.errors.get(), 1);
     let annotated = "/** @type {number} */\nconst x = \"a\";\nconsole.log(x);";
     let (result, log) = link_files(&[("a.js", annotated)]);
     expect_success(result, &log);
-    assert_eq!(log.errors, 0);
+    assert_eq!(log.errors.get(), 0);
 }
 
 #[test]
@@ -430,14 +433,14 @@ fn reports_all_stage_errors() {
     let text = "again: {\n  again: {}\n}\nmore: {\n  more: {}\n}\n";
     let (result, log) = link_files(&[("a.ts", text)]);
     assert_eq!(expect_failure(result).stage, Stage::Lower);
-    assert_eq!(log.errors, 2);
+    assert_eq!(log.errors.get(), 2);
 }
 
 #[test]
 fn successful_build_logs_warnings() {
     let (result, log) = link_files(&[("a.js", "try {\n  require(\"./nope\");\n} catch {}")]);
     expect_success(result, &log);
-    assert_eq!(log.errors, 0);
+    assert_eq!(log.errors.get(), 0);
     assert!(has_code(&log, Kind::Warn, Code::ModuleNotFound.number()));
 }
 
@@ -464,7 +467,7 @@ fn failed_import_statement_ships_nothing() {
     ];
     let (result, log) = link_files(&files);
     assert_eq!(expect_failure(result).stage, Stage::BindModules);
-    assert_eq!(log.errors, 1);
+    assert_eq!(log.errors.get(), 1);
     assert!(has_code(&log, Kind::Err, Code::ModuleNotFound.number()));
     assert!(has_code(&log, Kind::Warn, Code::ModuleNotFound.number()));
 }
@@ -702,7 +705,8 @@ impl SourceProvider for CollidingPluginModule {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(b"export {};"),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         })
     }
 
@@ -893,7 +897,8 @@ impl SourceProvider for AssetPlugin {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(b"export default 1;"),
             loader: self.answers_with,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         })
     }
 
@@ -944,7 +949,8 @@ fn plugin_that_answers_code_for_a_file_asset_fails_the_build() {
     let (result, log) = link_project(&project, &AssetPlugin { answers_with });
     assert!(!expect_failure(result).is_internal_error);
     let prefix = format!("TS{}: ", Code::UnsupportedOption.number());
-    let mut errors = log.msgs.iter().filter(|message| message.kind == Kind::Err);
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let mut errors = msgs.iter().filter(|message| message.kind == Kind::Err);
     let names_the_asset = errors.any(|message| {
         let text = &message.data.text;
         text.starts_with(prefix.as_bytes()) && text.contains_str("logo.png")
@@ -1268,7 +1274,7 @@ fn file_that_exports_the_object_of_a_module_under_a_name_is_evaluated() {
 fn import_of_uncompiled_code_lets_code_load_at_run_time() {
     let can_load_code = |source: &str| {
         with_loaded_build(&[("a.js", source)], &default_settings(), |_, loaded| {
-            loaded.can_load_code_at_run_time
+            loaded.can_load_code_at_run_time()
         })
     };
     assert!(can_load_code("import \"https://example.com/a.js\";\n"));
@@ -1439,7 +1445,7 @@ fn test_file_with_syntax_error_yields_a_program() {
     project.aot.runs_in_place = true;
     let (result, log) = link_project(&project, &WithoutServices);
     let program = expect_success(result, &log).program;
-    assert_eq!(log.errors, 0, "{}", describe_messages(&log));
+    assert_eq!(log.errors.get(), 0, "{}", describe_messages(&log));
     let print_body = |module: ModuleId| {
         let body = program.modules[module.index()].body;
         let body = body.expect("a test file has a body");
@@ -1693,7 +1699,7 @@ fn function_source_folds_constants() {
         return [1 && o.a, \"\" || o.b, void 0 ?? o.c, 0n || o.d, !0 && o.e, -1 && o.f, /x/ && o.g,\n  \
         typeof 1 === \"number\" && o.h, (o.i++, true) ? o.j : o.k, (o.i++, 1) && o.l, [] && o.m];\n}\n\
         console.log(shown);";
-    let text = "export function sloppy(this: unknown): unknown {\n  \
+    let text = "export function typed(this: unknown): unknown {\n  \
         type Gone = number;\n  \
         \"use strict\";\n  \
         return this;\n}\n\
@@ -1701,7 +1707,7 @@ fn function_source_folds_constants() {
         export function made(this: unknown): unknown {\n  \"use strict\" as string;\n  return this;\n}\n\
         export function read(this: unknown): unknown {\n  \"text\".length;\n  return this;\n}\n\
         export function later(this: unknown): unknown {\n  let kept = 1;\n  \"use strict\";\n  return this;\n}\n\
-        console.log(sloppy, strict, made, read, later);";
+        console.log(typed, strict, made, read, later);";
     let texts_of = |path: &str, text: &str| -> Vec<String> {
         let linked = link_successfully(&[(path, text), GLOBALS]);
         let (program, texts) = (&linked.program, &linked.summary.texts);
@@ -1721,9 +1727,9 @@ fn function_source_folds_constants() {
     assert!(shown.iter().any(|it| it == expected), "{shown:#?}");
     let shown = texts_of("a.ts", text);
     for expected in [
-        "function sloppy() {\n  \n  ;\"use strict\";\n  return this;\n}",
-        "function strict() {\n  ;\"use strict\";\n  return this;\n}",
-        "function made() {\n  ;\"use strict\";\n  return this;\n}",
+        "function typed() {\n  \n  \"use strict\";\n  return this;\n}",
+        "function strict() {\n  \"use strict\";\n  return this;\n}",
+        "function made() {\n  \"use strict\";\n  return this;\n}",
         "function read() {\n  ;\"text\".length;\n  return this;\n}",
         "function later() {\n  let kept = 1;\n  \"use strict\";\n  return this;\n}",
     ] {

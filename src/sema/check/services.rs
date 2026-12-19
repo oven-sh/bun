@@ -13,6 +13,9 @@
 //!   come up, so equal numbers mean the same `ts.Symbol` object in TypeScript.
 
 mod jsdoc;
+#[cfg(feature = "baselines")]
+#[path = "../standalone/questions.rs"]
+pub mod questions;
 pub(in crate::check) mod symbol_at_location;
 mod symbols;
 mod type_at_location;
@@ -266,7 +269,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             es_module_interop: true,
             allow_js: options.allow_js,
             check_js: options.check_js == Some(true),
-            use_case_sensitive_file_names: options.use_case_sensitive_file_names,
+            case_sensitivity: options.case_sensitivity,
             target: options.target,
             module: options.module,
         }
@@ -287,18 +290,16 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                 file_name: b"",
                 is_default_library: false,
                 is_from_external_library: false,
-                is_declaration_file: false,
-                is_javascript: false,
+                kind: FileKind::default(),
                 package_name: None,
             };
         }
         let module = self.c.files().module(file);
         FileInfo {
             file_name: module.file_name(),
-            is_default_library: module.is_lib,
+            is_default_library: module.is_lib(),
             is_from_external_library: module.is_from_external_library,
-            is_declaration_file: module.hir.kind == FileKind::Declaration,
-            is_javascript: module.hir.is_js,
+            kind: module.facts.kind,
             package_name: match path_in_node_modules(module.file_name()) {
                 Some(path) => Some(path),
                 None if module.is_from_external_library => self
@@ -565,10 +566,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         let Some((hir, node)) = self.valid(node) else {
             return b"";
         };
-        match hir.text(node) {
-            Atom::NONE => b"",
-            text => self.c.atoms().bytes(text),
-        }
+        self.c.atoms().bytes(hir.text(node))
     }
 
     /// `checker.getAccessedPropertyName(node)`: the name as written for a property access, or what
@@ -926,6 +924,24 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             }
             _ => self.c.context_free_type_of_expression(node.file, e),
         }
+    }
+
+    /// The type that the expression `node` would have in a place where `contextual_type` is expected.
+    pub fn type_of_expression_in_context(
+        &mut self,
+        node: NodeRef,
+        contextual_type: Option<TypeId>,
+    ) -> TypeId {
+        match self.expr_of(node) {
+            Some(e) => (self.c).type_of_expression_in_context(node.file, e, contextual_type),
+            None => TypeId::ERROR,
+        }
+    }
+
+    /// `isContextSensitive`
+    pub fn is_context_sensitive(&mut self, node: NodeRef) -> bool {
+        self.expr_of(node)
+            .is_some_and(|e| self.c.is_context_sensitive(node.file, e))
     }
 
     /// The scope in which names at `node` are resolved.

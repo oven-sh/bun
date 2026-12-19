@@ -1,10 +1,12 @@
-use bun_sema::atom::known;
+use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingInitializer, CodeUnit, FnOwner, Parent, SymbolId};
 use bun_sema::check::aot::{
-    ClassRef, FunctionRef, GaveUp, PositionTypes, ShapeKind, SignatureShape, WrittenType,
+    ClassDeclaration, ClassParent, ClassRef, FunctionRef, GaveUp, PositionTypes, ShapeKind,
+    SignatureShape, WrittenType,
 };
 use bun_sema::hir::{
-    ClassId, ExprKind, Flags, FnId, FnKind, Member, MemberId, MemberKind, StmtKind,
+    ClassId, ExprId, ExprKind, Flags, FnId, FnKind, Member, MemberId, MemberKey, MemberKind,
+    PropKey, StmtKind,
 };
 
 use smallvec::SmallVec;
@@ -100,9 +102,12 @@ impl FileLowering<'_, '_, '_, '_> {
                 positions.push(DeclaredType::untyped());
                 continue;
             };
-            let position = self.create_position(entry.types);
+            let mut position = self.create_position(entry.types);
             if !self.is_checked() {
                 self.note_declared_records(function, index as u32, entry.types);
+                if position.is_expected() && self.queries.is_handed_instance(parameters.at(index)) {
+                    position = position.inferred();
+                }
             }
             positions.push(match entry.is_optional {
                 true => self.add_undefined(position),
@@ -130,6 +135,70 @@ impl FileLowering<'_, '_, '_, '_> {
             FnOwner::Member(member) => Some((self.bound.member_class(member)?, member)),
             FnOwner::None | FnOwner::Expr(_) | FnOwner::Stmt(_) | FnOwner::Type(_) => None,
         }
+    }
+
+    pub(in crate::lower) fn find_layout_of_plain_receiver(
+        &mut self,
+        function: FnId,
+    ) -> Option<LayoutId> {
+        let file = self.file;
+        if let Some((class, _)) = self.find_class_member(function) {
+            let class = ClassDeclaration::Class(ClassRef { file, class });
+            return match self.makes_plain_objects(class) {
+                true => find_layout_of_receiver(self, function),
+                false => None,
+            };
+        }
+        let source = FunctionRef { file, function };
+        let constructor = find_constructor_whose_prototype_holds(self, function)
+            .or_else(|| self.queries.find_constructor_of_prototype_function(source))?;
+        let function = match self.bound.binding_initializer(self.hir, constructor) {
+            BindingInitializer::Function(function) => function,
+            BindingInitializer::Expression(value) => match self.hir[value].kind {
+                ExprKind::Fn(function) => function,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let constructor = FunctionRef { file, function };
+        match self.makes_plain_objects(ClassDeclaration::Function(constructor)) {
+            true => self.constructor_function_layout(constructor),
+            false => None,
+        }
+    }
+
+    /// Whether its objects have no more than properties: no private names, and no built-in class above.
+    pub(in crate::lower) fn makes_plain_objects(&mut self, mut class: ClassDeclaration) -> bool {
+        for _ in 0..16 {
+            let above = match class {
+                ClassDeclaration::Function(function) => {
+                    match self.queries.constructor_function_parent(function) {
+                        Some(ClassParent::Declared(above)) => above,
+                        Some(ClassParent::Library(_)) => return false,
+                        None => return true,
+                    }
+                }
+                ClassDeclaration::Class(class) => {
+                    let hir = self.queries.files().hir(class.file);
+                    let mut members = hir[class.class].members.iter();
+                    if members.any(|it| matches!(hir.runtime_member_key(it), PropKey::Private(_))) {
+                        return false;
+                    }
+                    if hir[class.class].extends.is_none() {
+                        return true;
+                    }
+                    if class.file != self.file {
+                        return false;
+                    }
+                    match self.find_base_class(class) {
+                        Some(above) => ClassDeclaration::Class(above),
+                        None => return false,
+                    }
+                }
+            };
+            class = above;
+        }
+        false
     }
 
     fn is_receiver_tested(&self, function: FnId) -> bool {
@@ -205,7 +274,7 @@ fn compute_this_position(
         return expect_type(file.fragment.types.intern_layout(layout));
     }
     if let Some(constructor) = file.queries.find_constructor_of_prototype_function(source)
-        && let Some(layout) = find_layout_made_by(file, constructor)
+        && let Some(layout) = find_allocated_layout(file, constructor)
     {
         return expect_type(file.fragment.types.intern_layout(layout));
     }
@@ -218,13 +287,87 @@ fn compute_this_position(
         let is_tested = file.is_receiver_tested(source.function);
         return file.create_receiver_position(instance, is_tested);
     }
-    DeclaredType::untyped()
+    match find_layout_of_passed_receiver(file, source) {
+        Some(layout) => expect_type(file.fragment.types.intern_layout(layout)),
+        None => DeclaredType::untyped(),
+    }
+}
+
+fn find_layout_of_passed_receiver(
+    file: &mut FileLowering<'_, '_, '_, '_>,
+    source: FunctionRef,
+) -> Option<LayoutId> {
+    let hir = file.hir;
+    let owner = file.bound.fns[source.function.idx()].owner;
+    let name = match (hir[source.function].kind, owner) {
+        (FnKind::Expr, FnOwner::Expr(written)) => find_name_stored_under(file, written),
+        (FnKind::Decl | FnKind::Expr, _) => None,
+        _ => return None,
+    };
+    let mut found = None;
+    for caller in file.queries.functions_passing_receiver(source, name) {
+        let layout = find_layout_of_receiver(file, caller)?;
+        if found.is_some_and(|found| found != layout) {
+            return None;
+        }
+        found = Some(layout);
+    }
+    found
+}
+
+/// `name` of `object.name = function`.
+fn find_name_stored_under(file: &FileLowering<'_, '_, '_, '_>, function: ExprId) -> Option<Atom> {
+    let Parent::Expr(assignment) = file.bound.parent_of_expr(function) else {
+        return None;
+    };
+    let ExprKind::Assign {
+        op: None,
+        target,
+        value,
+    } = file.hir[assignment].kind
+    else {
+        return None;
+    };
+    match file.hir.member_key(target) {
+        Some((_, MemberKey::Name(name))) if value == function => Some(name),
+        Some(_) | None => None,
+    }
+}
+
+fn find_layout_of_receiver(
+    file: &mut FileLowering<'_, '_, '_, '_>,
+    function: FnId,
+) -> Option<LayoutId> {
+    if let Some((class, member)) = file.find_class_member(function) {
+        return match is_static_member(&file.hir[member]) {
+            true => None,
+            false => Some(file.own_class_layout(class)),
+        };
+    }
+    find_layout_whose_prototype_holds(file, function).or_else(|| {
+        let source = FunctionRef {
+            file: file.file,
+            function,
+        };
+        let constructor = file
+            .queries
+            .find_constructor_of_prototype_function(source)?;
+        find_allocated_layout(file, constructor)
+    })
 }
 
 fn find_layout_whose_prototype_holds(
     file: &mut FileLowering<'_, '_, '_, '_>,
     function: FnId,
 ) -> Option<LayoutId> {
+    let constructor = find_constructor_whose_prototype_holds(file, function)?;
+    find_allocated_layout(file, constructor)
+}
+
+fn find_constructor_whose_prototype_holds(
+    file: &FileLowering<'_, '_, '_, '_>,
+    function: FnId,
+) -> Option<SymbolId> {
     let (hir, bound) = (file.hir, file.bound);
     if hir[function].kind != FnKind::Expr {
         return None;
@@ -271,10 +414,10 @@ fn find_layout_whose_prototype_holds(
     let Binding::Symbol(symbol) = bound.binding(obj) else {
         return None;
     };
-    find_layout_made_by(file, symbol)
+    Some(symbol)
 }
 
-fn find_layout_made_by(
+fn find_allocated_layout(
     file: &mut FileLowering<'_, '_, '_, '_>,
     constructor: SymbolId,
 ) -> Option<LayoutId> {
@@ -284,6 +427,10 @@ fn find_layout_made_by(
         BindingInitializer::Function(constructor) => constructor,
         BindingInitializer::Expression(initializer) => match hir[initializer].kind {
             ExprKind::Fn(constructor) => constructor,
+            ExprKind::Ident(_) => {
+                let class = file.queries.only_class_stored_in_variable(initializer)?;
+                return Some(file.class_layout(class));
+            }
             _ => return None,
         },
         _ => return None,

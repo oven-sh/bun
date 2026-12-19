@@ -32,9 +32,13 @@ pub use bun_collections::SmallList;
 /// value type that carries an `Image` and can produce color/prefix fallbacks
 /// of itself. Implemented by `values::image::Image` and
 /// `properties::background::Background`.
-pub trait ImageFallback: Sized {
-    fn get_image(&self) -> &crate::values::image::Image;
-    fn with_image(&self, arena: &bun_alloc::Arena, image: crate::values::image::Image) -> Self;
+pub trait ImageFallback<'bump>: Sized {
+    fn get_image(&self) -> &crate::values::image::Image<'bump>;
+    fn with_image(
+        &self,
+        arena: &bun_alloc::Arena,
+        image: crate::values::image::Image<'bump>,
+    ) -> Self;
     fn get_fallback(
         &self,
         arena: &bun_alloc::Arena,
@@ -56,7 +60,7 @@ pub trait ImageFallback: Sized {
 /// crate now that `SmallList` is foreign. The lone caller threads `self`
 /// explicitly.
 #[inline]
-pub(crate) fn get_fallbacks<T: ImageFallback>(
+pub(crate) fn get_fallbacks<'bump, T: ImageFallback<'bump>>(
     this: &mut SmallList<T, 1>,
     arena: &bun_alloc::Arena,
     targets: &crate::targets::Targets,
@@ -71,13 +75,13 @@ pub(crate) mod fallbacks_gated {
     use crate::css_parser as css;
     use crate::properties::text::TextShadow;
 
-    pub(crate) fn get_fallbacks_image<T>(
+    pub(crate) fn get_fallbacks_image<'bump, T>(
         this: &mut SmallList<T, 1>,
         arena: &bun_alloc::Arena,
         targets: &css::targets::Targets,
     ) -> Vec<SmallList<T, 1>>
     where
-        T: super::ImageFallback,
+        T: super::ImageFallback<'bump>,
     {
         use css::css_values::color::ColorFallbackKind;
         // Determine what vendor prefixes and color fallbacks are needed.
@@ -107,8 +111,8 @@ pub(crate) mod fallbacks_gated {
 
         // Legacy -webkit-gradient()
         if prefixes.contains(css::VendorPrefix::WEBKIT)
-            && targets.browsers.is_some()
-            && css::prefixes::Feature::is_webkit_gradient(&targets.browsers.unwrap())
+            && let Some(browsers) = &targets.browsers
+            && css::prefixes::Feature::is_webkit_gradient(browsers)
         {
             let images = 'images: {
                 let mut images = SmallList::<T, 1>::default();
@@ -124,30 +128,20 @@ pub(crate) mod fallbacks_gated {
             }
         }
 
-        #[inline]
-        fn prefix_helper<T: ImageFallback>(
-            prefix: &'static str,
-            pfs: css::VendorPrefix,
-            pfi: &SmallList<T, 1>,
-            r: &mut Vec<SmallList<T, 1>>,
-            alloc: &bun_alloc::Arena,
-        ) {
-            if pfs.contains(css::VendorPrefix::from_name_str(prefix)) {
-                let mut images = SmallList::<T, 1>::init_capacity(pfi.len());
-                for i in 0..pfi.len() {
-                    let in_ = pfi.at(i);
-                    let image = in_
-                        .get_image()
-                        .get_prefixed(alloc, css::VendorPrefix::from_name_str(prefix));
-                    images.append(in_.with_image(alloc, image));
+        for prefix in [
+            css::VendorPrefix::WEBKIT,
+            css::VendorPrefix::MOZ,
+            css::VendorPrefix::O,
+        ] {
+            if prefixes.contains(prefix) {
+                let mut images = SmallList::<T, 1>::init_capacity(prefix_images.len());
+                for item in prefix_images.slice() {
+                    let image = item.get_image().get_prefixed(arena, prefix);
+                    images.append(item.with_image(arena, image));
                 }
-                r.push(images);
+                res.push(images);
             }
         }
-
-        prefix_helper("webkit", prefixes, prefix_images, &mut res, arena);
-        prefix_helper("moz", prefixes, prefix_images, &mut res, arena);
-        prefix_helper("o", prefixes, prefix_images, &mut res, arena);
 
         if prefixes.contains(css::VendorPrefix::NONE) {
             if let Some(r) = rgb {

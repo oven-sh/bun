@@ -12,6 +12,7 @@
 // # CHECK: 103 of 103 of 103
 // # CHECK-NEXT: exited with 0
 declare function report(value: unknown): void;
+(globalThis as any).handedOut = [found, foundLast, began];
 let calls = 0;
 function found(text: any, part: any, from: any) { const place = text.indexOf(part, from); calls++; return place; }
 function foundLast(text: any, part: any, from: any) { const place = text.lastIndexOf(part, from); calls++; return place; }

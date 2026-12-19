@@ -34,46 +34,18 @@
 //! that gets embedded directly into the JavaScript output.
 
 use crate::mal_prelude::*;
-use core::fmt;
 
 use bun_ast::Source;
 use bun_collections::AutoBitSet;
-use bun_collections::VecExt;
-use bun_core::strings;
-use bun_io::{FmtAdapter, Write};
+use bun_io::Write;
 use bun_js_printer::Encoding;
-use bun_paths::resolve_path::{platform, platform_to_posix_in_place, relative_normalized};
+use bun_paths::Path;
 use bun_resolver::fs::FileSystem;
 
-use crate::Graph::Graph;
 use crate::chunk::Content;
 use crate::options::{Loader, OutputFile, OutputKind};
 use crate::options_impl::LoaderExt as _;
 use crate::{BundleV2, Chunk, LinkerGraph};
-
-#[derive(Clone, Copy)]
-pub struct HTMLImportManifest<'a> {
-    pub(crate) index: u32,
-    pub(crate) graph: &'a Graph<'a>,
-    pub(crate) chunks: &'a [Chunk<'a>],
-    pub(crate) linker_graph: &'a LinkerGraph<'a>,
-}
-
-impl<'a> fmt::Display for HTMLImportManifest<'a> {
-    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut adapter = FmtAdapter::new(writer);
-        match write(
-            self.index,
-            self.graph,
-            self.linker_graph,
-            self.chunks,
-            &mut adapter,
-        ) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(fmt::Error),
-        }
-    }
-}
 
 fn write_entry_item<W: Write + ?Sized>(
     writer: &mut W,
@@ -129,77 +101,48 @@ fn write_entry_item<W: Write + ?Sized>(
 // Extremely unfortunate, but necessary due to E.String not accepting pre-escaped input and this happening at the very end.
 pub(crate) fn write_escaped_json<W: Write + ?Sized>(
     index: u32,
-    graph: &Graph,
+    bundle: &BundleV2<'_>,
     linker_graph: &LinkerGraph<'_>,
     chunks: &[Chunk],
     writer: &mut W,
 ) -> Result<(), crate::Error> {
     let mut bytes: Vec<u8> = Vec::new();
-    write(index, graph, linker_graph, chunks, &mut bytes)?;
+    write(index, bundle, linker_graph, chunks, &mut bytes)?;
     bun_js_printer::write_pre_quoted_string::<_, b'"', false, true, { Encoding::Utf8 }>(
         &bytes, writer,
     )?;
     Ok(())
 }
 
-/// Newtype wrapper produced by [`HTMLImportManifest::format_escaped_json`].
-pub struct EscapedJson<'a>(pub HTMLImportManifest<'a>);
-
-impl<'a> fmt::Display for EscapedJson<'a> {
-    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut adapter = FmtAdapter::new(writer);
-        match write_escaped_json(
-            self.0.index,
-            self.0.graph,
-            self.0.linker_graph,
-            self.0.chunks,
-            &mut adapter,
-        ) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(fmt::Error),
-        }
-    }
-}
-
-impl<'a> HTMLImportManifest<'a> {
-    pub(crate) fn format_escaped_json(self) -> EscapedJson<'a> {
-        EscapedJson(self)
-    }
-}
-
 pub(crate) fn write<W: Write + ?Sized>(
     index: u32,
-    graph: &Graph,
+    bundle: &BundleV2<'_>,
     linker_graph: &LinkerGraph<'_>,
     chunks: &[Chunk],
     writer: &mut W,
 ) -> Result<(), crate::Error> {
     write_with_assets(
         index,
-        graph,
+        bundle,
         linker_graph,
         chunks,
-        &graph.additional_output_files,
+        &linker_graph.additional_output_files,
         writer,
     )
 }
 
 pub(crate) fn write_with_assets<W: Write + ?Sized>(
     index: u32,
-    graph: &Graph,
+    bundle: &BundleV2<'_>,
     linker_graph: &LinkerGraph<'_>,
     chunks: &[Chunk],
     assets: &[OutputFile],
     writer: &mut W,
 ) -> Result<(), crate::Error> {
-    let browser_source_index = graph.html_imports.html_source_indices.slice()[index as usize];
-    let server_source_index = graph.html_imports.server_source_indices.slice()[index as usize];
-    let sources: &[Source] = graph.input_files.items_source();
-    // SAFETY: graph points to BundleV2.graph.
-    let bv2: &BundleV2<'_> = unsafe {
-        &*bun_core::from_field_ptr!(BundleV2<'static>, graph, std::ptr::from_ref::<Graph>(graph))
-    };
-    let options = &bv2.transpiler().options;
+    let browser_source_index = linker_graph.html_source_indices[index as usize];
+    let server_source_index = bundle.graph.html_imports[index as usize];
+    let sources: &[Source] = bundle.graph.input_files.items_source();
+    let options = &bundle.transpiler().options;
     // Same size as the files' entry bits: the linker's list also holds the dynamic imports.
     let mut entry_point_bits = AutoBitSet::init_empty(linker_graph.entry_points.len())?;
     let mut chunks_to_write = AutoBitSet::init_empty(chunks.len())?;
@@ -230,8 +173,9 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
                 if inject_compiler_filesystem_prefix {
                     temp_buffer.clear();
                     temp_buffer.extend_from_slice(public_path);
-                    temp_buffer
-                        .extend_from_slice(strings::remove_leading_dot_slash(&ch.final_rel_path));
+                    temp_buffer.extend_from_slice(bun_paths::without_leading_dot_slash(
+                        &ch.final_rel_path,
+                    ));
                     bun_js_printer::write_json_string::<_, { Encoding::Utf8 }>(
                         &temp_buffer,
                         writer,
@@ -276,7 +220,6 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
 
     let additional_output_files = assets;
     let file_entry_bits: &[AutoBitSet] = linker_graph.files.items_entry_bits();
-    let mut already_visited_output_file = AutoBitSet::init_empty(additional_output_files.len())?;
 
     for (chunk_index, ch) in chunks.iter().enumerate() {
         if chunks_to_write.is_set(chunk_index) {
@@ -299,7 +242,7 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
                 temp_buffer.clear();
                 temp_buffer.extend_from_slice(public_path);
                 temp_buffer
-                    .extend_from_slice(strings::remove_leading_dot_slash(&ch.final_rel_path));
+                    .extend_from_slice(bun_paths::without_leading_dot_slash(&ch.final_rel_path));
                 &temp_buffer[..]
             } else {
                 &ch.final_rel_path
@@ -313,10 +256,7 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
                 // chunks, so its etag must change when those do. `isolated_hash`
                 // by design excludes those substitutions; the placeholder hash
                 // folds them in via `appendIsolatedHashesForImportedChunks`.
-                ch.template
-                    .placeholder
-                    .hash
-                    .map_or(ch.isolated_hash, |h| h.value),
+                ch.id().value,
                 ch.content.loader(),
                 if ch.entry_point.is_entry_point() {
                     OutputKind::EntryPoint
@@ -327,20 +267,33 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
         }
     }
 
-    for (i, output_file) in additional_output_files.iter().enumerate() {
-        // Only print the file once.
-        if already_visited_output_file.is_set(i) {
-            continue;
+    // Several modules can have one output: "a.svg#b" and "a.svg#c", or those of the server and of the page.
+    let additional_files = bundle.graph.input_files.items_additional_files();
+    let asset_of = |file: usize| match additional_files[file].last() {
+        Some(&crate::AdditionalFile::OutputFile(asset)) => Some(asset),
+        _ => None,
+    };
+    let mut used_assets = bun_hash::FxHashSet::default();
+    let mut mark_used = |file: usize, by: usize| {
+        if let Some(asset) = asset_of(file)
+            && file_entry_bits[by].has_intersection(&entry_point_bits)
+        {
+            used_assets.insert(asset);
         }
+    };
+    (0..additional_files.len()).for_each(|file| mark_used(file, file));
+    // An import of a copied file is external, so it gives the file no entry bits.
+    for import in &bundle.imports_of_copies {
+        mark_used(import.copied, import.importer);
+    }
 
+    for output_file in additional_output_files {
         if let Some(source_index) = output_file.source_index.unwrap() {
             if source_index.get() == server_source_index {
                 continue;
             }
-            let bits: &AutoBitSet = &file_entry_bits[source_index.get() as usize];
 
-            if bits.has_intersection(&entry_point_bits) {
-                already_visited_output_file.set(i);
+            if asset_of(source_index.get() as usize).is_some_and(|it| used_assets.contains(&it)) {
                 if !first {
                     writer.write_all(b",")?;
                 }
@@ -355,7 +308,7 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
                 let path: &[u8] = if inject_compiler_filesystem_prefix {
                     temp_buffer.clear();
                     temp_buffer.extend_from_slice(public_path);
-                    temp_buffer.extend_from_slice(strings::remove_leading_dot_slash(
+                    temp_buffer.extend_from_slice(bun_paths::without_leading_dot_slash(
                         &output_file.dest_path,
                     ));
                     &temp_buffer[..]
@@ -379,45 +332,6 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
     Ok(())
 }
 
-pub mod html_import_manifest {
-    use crate::Graph::Graph;
-    use crate::{LinkerGraph, chunk::Chunk};
-
-    pub use super::{EscapedJson, HTMLImportManifest};
-
-    #[inline]
-    pub(crate) fn format_escaped_json<'a>(
-        index: u32,
-        graph: &'a Graph,
-        chunks: &'a [Chunk],
-        linker_graph: &'a LinkerGraph,
-    ) -> EscapedJson<'a> {
-        super::HTMLImportManifest {
-            index,
-            graph,
-            chunks,
-            linker_graph,
-        }
-        .format_escaped_json()
-    }
-
-    pub(crate) fn write_escaped_json(
-        index: u32,
-        graph: &Graph,
-        linker_graph: &LinkerGraph<'_>,
-        chunks: &[Chunk],
-        w: &mut &mut [u8],
-    ) -> Result<(), core::fmt::Error> {
-        let taken = core::mem::take(w);
-        let mut fbs = bun_io::FixedBufferStream::new_mut(taken);
-        super::write_escaped_json(index, graph, linker_graph, chunks, &mut fbs)
-            .map_err(|_| core::fmt::Error)?;
-        let bun_io::FixedBufferStream { buffer, pos } = fbs;
-        *w = &mut buffer[pos..];
-        Ok(())
-    }
-}
-
 /// The manifest's `input` / asset-key form of a source path: root-relative, `/`-separated.
 fn source_path_relative_to_root<'b>(
     buf: &'b mut Vec<u8>,
@@ -425,10 +339,6 @@ fn source_path_relative_to_root<'b>(
     path: &[u8],
 ) -> &'b [u8] {
     buf.clear();
-    buf.extend_from_slice(strings::remove_leading_dot_slash(relative_normalized::<
-        platform::Auto,
-        false,
-    >(root_dir, path)));
-    platform_to_posix_in_place(&mut buf[..]);
+    buf.extend_from_slice(&Path::relative(root_dir, path).into_portable());
     buf
 }

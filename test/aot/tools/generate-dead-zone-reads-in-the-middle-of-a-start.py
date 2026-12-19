@@ -20,7 +20,7 @@ awaited('rejection-handler-runs-under-a-top-level-await', 'Promise.reject(new Er
 awaited('finally-handler-runs-under-a-top-level-await', 'Promise.resolve().finally(() => { seen = read(); });\n', 'await null;\nawait null;\n')
 awaited('message-channel-delivers-under-a-top-level-await', 'const channel = new MessageChannel();\nchannel.port1.onmessage = () => { seen = read(); channel.port1.close(); };\nchannel.port2.postMessage(1);\n')
 awaited('event-target-dispatches-in-a-timer-under-a-top-level-await', 'const target = new EventTarget();\ntarget.addEventListener("go", () => { seen = read(); });\nsetTimeout(() => target.dispatchEvent(new Event("go")), 0);\n')
-awaited('file-read-calls-back-under-a-top-level-await', 'import { readFile } from "node:fs";\nreadFile(import.meta.filename ?? process.argv[1], () => { seen = read(); });\n', 'await new Promise(resolve => setTimeout(resolve, 60));\n')
+one['file-read-calls-back-under-a-top-level-await.mjs'] = read + 'let seen = "not run", calledBack;\nimport { readFile } from "node:fs";\nreadFile(import.meta.filename ?? process.argv[1], () => { seen = read(); calledBack(); });\nawait new Promise(resolve => (calledBack = resolve));\n' + store + 'console.log(seen, read());\n'
 awaited('finalizer-runs-under-a-top-level-await', 'const registry = new FinalizationRegistry(() => { seen = read(); });\n(() => { registry.register({}, 1); })();\nBun.gc(true);\n', 'await new Promise(resolve => setTimeout(resolve, 30));\nBun.gc(true);\nawait new Promise(resolve => setTimeout(resolve, 30));\nif (seen === "not run") seen = "ReferenceError";\n')
 def sync(name, deed, extension='.js'):
     one[name + extension] = read + 'let seen = "not run";\n' + deed + store + 'console.log(seen, read());\n'

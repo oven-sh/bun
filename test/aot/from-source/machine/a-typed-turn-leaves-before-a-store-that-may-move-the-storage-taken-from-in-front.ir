@@ -4,14 +4,14 @@
 # The store itself is still built, and it invalidates what it writes.
 # The callback of filter appends eight elements to the array that is being filtered, which moves that array's storage, and then stores to an element further ahead.
 # With only the fault injected, filter keeps reading the old storage and misses what was stored: a silently wrong result.
-# With --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime) and with proof-checks (testing=CheckProofsAtRunTime) the emitter checks the storage in every iteration.
+# With --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime) and with proof-checks (testing=CheckProofsAtRunTime) the emitter checks the storage in every iteration.
 # It compares the storage with a fresh read from the array, and the process crashes with a named error.
 # The second function stores to an element further ahead and moves nothing, so its result is right with the fault injected too.
 # RUN(RIGHT): run-in-shell mechanisms=all testing=CheckBoundsAtRunTime
 # RIGHT: 5:1,3,5,101,7, 16 5:1,3,5,101,7, 8
 # RIGHT-NEXT: exited with 0
 # RUN(UNHELD): run-in-shell mechanisms=all testing=IgnoreLoopArrayStores
-# UNHELD: 4:1,3,5,7, 16 5:1,3,5,101,7, 8
+# UNHELD: 5:1,3,5,101,7, 9 5:1,3,5,101,7, 8
 # UNHELD-NEXT: exited with 0
 # RUN(HELD): run-in-shell mechanisms=all testing=IgnoreLoopArrayStores,CheckBoundsAtRunTime
 # HELD: bun: internal AOT error:

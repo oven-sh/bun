@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
-import { readFileSync } from "node:fs";
+import { bunEnv, bunExe, isLinux, tempDir, untilEveryThreadIs } from "harness";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { raiseDefaultTimeout } from "./harness/default-timeout";
 import { run } from "./harness/run";
@@ -19,9 +19,18 @@ const fileThatTakes = (name: string, milliseconds: number, before = "") => `
     appendFileSync(process.env.TRAIL, "end ${name}\\n");
   });`;
 
+// With a sanitizer a light file takes longer to start than the heavy one sleeps.
+const waitFor = (name = "") =>
+  name &&
+  `const { readFileSync } = require("node:fs");
+    while (!readFileSync(process.env.TRAIL, "utf8").includes("start ${name}\\n")) await Bun.sleep(5);`;
+
+const sayWorker = (name: string) =>
+  `appendFileSync(process.env.TRAIL, "worker" + process.env.BUN_TEST_WORKER_ID + " ${name}\\n");`;
+
 const startOf = (code: string) => `Bun.spawnSync([process.execPath, "-e", ${JSON.stringify(code)}]);`;
 
-type Measured = { milliseconds: number; megabytes?: number };
+type Measured = { milliseconds: number; megabytes?: number; waitsFor?: string };
 
 async function trailOf(records: { [name: string]: Measured }, words: string, ...flags: string[]) {
   const names = Object.keys(records);
@@ -30,7 +39,16 @@ async function trailOf(records: { [name: string]: Measured }, words: string, ...
       names.flatMap(name => (of(records[name]) === undefined ? [] : [[`${name}.test.js`, of(records[name])]])),
     );
   using dir = tempDir("heavy-test-files-run-apart", {
-    ...Object.fromEntries(names.map(name => [`${name}.test.js`, fileThatTakes(name, records[name].milliseconds)])),
+    ...Object.fromEntries(
+      names.map(name => [
+        `${name}.test.js`,
+        fileThatTakes(
+          name,
+          records[name].waitsFor ? 0 : records[name].milliseconds,
+          sayWorker(name) + waitFor(records[name].waitsFor),
+        ),
+      ]),
+    ),
     "timings.json": JSON.stringify({
       version: 1,
       files: table(it => it.milliseconds),
@@ -47,7 +65,12 @@ async function trailOf(records: { [name: string]: Measured }, words: string, ...
     exitCode: 0,
     passed: String(names.length),
   });
-  return readFileSync(trail, "utf8").trim().split("\n");
+  const lines = readFileSync(trail, "utf8").trim().split("\n");
+  return {
+    trail: lines.filter(line => !line.startsWith("worker")),
+    filesOf: (worker: number) =>
+      lines.filter(line => line.startsWith(`worker${worker} `)).map(line => line.split(" ")[1]),
+  };
 }
 
 function mostAtOnce(trail: string[], isCounted: (name: string) => boolean) {
@@ -67,7 +90,7 @@ test.each([["one program", "TestRunLayers:0"]])(
     // Files without a record, and files that took a gigabyte or less, run at once as before.
     for (let k = 0; k < 4; k++) records[`slow${k}`] = { milliseconds: 600, megabytes: k < 2 ? 1024 : undefined };
     for (let k = 0; k < 10; k++) records[`light${k}`] = { milliseconds: 40, megabytes: 20 + k };
-    const trail = await trailOf(records, words, "--parallel=6");
+    const { trail } = await trailOf(records, words, "--parallel=6");
     let [now, most] = [0, 0];
     for (const line of trail) {
       const [event, name] = line.split(" ");
@@ -82,10 +105,10 @@ test.each([["one program", "TestRunLayers:0"]])(
 
 test("as long as a heavy file is left, the others get what fits beside it", async () => {
   // By time alone the order is a, heavy, b, c, d, e. Two workers: beside the heavy file there is room for one average file, 861 MB.
-  const trail = await trailOf(
+  const { filesOf } = await trailOf(
     {
       a: { milliseconds: 1600, megabytes: 900 },
-      heavy: { milliseconds: 1500, megabytes: 3000 },
+      heavy: { milliseconds: 1500, megabytes: 3000, waitsFor: "a" },
       b: { milliseconds: 90, megabytes: 862 },
       c: { milliseconds: 80, megabytes: 400 },
       d: { milliseconds: 70 },
@@ -95,15 +118,82 @@ test("as long as a heavy file is left, the others get what fits beside it", asyn
     "--parallel=2",
   );
   // The heavy file begins first, so that nothing large is begun ahead of it. A file without a record counts as light. What fits goes
-  // by time, and of what does not fit the lightest goes first.
-  expect(trail.filter(line => line.startsWith("start"))).toEqual([
-    "start heavy",
-    "start c",
-    "start d",
-    "start e",
-    "start b",
-    "start a",
-  ]);
+  // by time, and of what does not fit the lightest goes first. The second worker is started when the first has a file.
+  expect([filesOf(1), filesOf(2)]).toEqual([["heavy"], ["c", "d", "e", "b", "a"]]);
+});
+
+// `untilEveryThreadIs` reads /proc.
+test.skipIf(!isLinux)("the process that replaces a worker that waited for room gets one file at a time", async () => {
+  // The first to start keeps its worker until all three have started, so the other two are the new process's.
+  const half = (name: string) => `
+    import { test } from "bun:test";
+    import { appendFileSync, readFileSync } from "node:fs";
+    test("${name}", async () => {
+      appendFileSync("started", "${name}");
+      if (readFileSync("started", "utf8").startsWith("${name}")) while (readFileSync("started").length < 3) await Bun.sleep(1);
+    }, 100_000);`;
+  using dir = tempDir("waiting-worker-is-replaced", {
+    "largest.test.js": `
+      import { test } from "bun:test";
+      import { existsSync, writeFileSync } from "node:fs";
+      test("largest", () => {
+        writeFileSync("begun", "");
+        while (!existsSync("go")) Bun.sleepSync(1);
+        setTimeout(() => writeFileSync("reported", ""));
+      }, 100_000);`,
+    "a.test.js": half("a"),
+    "b.test.js": half("b"),
+    "c.test.js": half("c"),
+    "light.test.js": `import { test } from "bun:test"; test("pids " + process.ppid + " " + process.pid, () => {});`,
+    "timings.json": JSON.stringify({
+      version: 1,
+      files: { "largest.test.js": 5, "a.test.js": 4, "b.test.js": 3, "c.test.js": 2, "light.test.js": 1 },
+      memory: { "largest.test.js": 4500, "a.test.js": 1500, "b.test.js": 1500, "c.test.js": 1500 },
+    }),
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--aot", "--no-isolate", "--parallel=2", "--timings=timings.json"],
+    env: { ...bunEnv, GITHUB_ACTIONS: "true" },
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const letLargestEnd = () => writeFileSync(join(String(dir), "go"), "");
+  const untilThereIs = async (file: string) => {
+    const deadline = performance.now() + 30_000;
+    while (!existsSync(join(String(dir), file))) {
+      if (performance.now() > deadline) throw new Error(`the largest file has not ${file}`);
+      await Bun.sleep(1);
+    }
+  };
+  let stderr = "";
+  let replaced: Promise<void> | undefined;
+  for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+    stderr += chunk;
+    // The group ends when the coordinator learns that the file is done. From then on its worker waits.
+    const pids = /\(pass\) pids (\d+) (\d+)[^]*::endgroup::/.exec(stderr);
+    if (!pids) continue;
+    replaced ??= (async ([coordinator, worker]) => {
+      try {
+        // Stopped on its way to read that the largest file has begun, it would read the end with it, ahead of the news of the kill.
+        await untilThereIs("begun");
+        await untilEveryThreadIs("S", coordinator);
+        process.kill(coordinator, "SIGSTOP");
+        await untilEveryThreadIs("T", coordinator);
+        process.kill(worker, "SIGKILL");
+        await untilEveryThreadIs("Z", worker);
+        letLargestEnd();
+        await untilThereIs("reported");
+      } finally {
+        letLargestEnd();
+        process.kill(coordinator, "SIGCONT");
+      }
+    })(pids.slice(1).map(Number));
+  }
+  expect(replaced).toBeDefined();
+  await replaced;
+  expect(stderr).toContain(" 5 pass\n 0 fail\n");
+  expect(await proc.exited).toBe(0);
 });
 
 test.skipIf(!isLinux)("a compiled run writes by how much each file's worker grew", async () => {

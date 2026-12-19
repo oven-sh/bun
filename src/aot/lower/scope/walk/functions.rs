@@ -1,9 +1,11 @@
-use bun_sema::bind::{CodeUnit, Decl, EvalScope, FnOwner, ScopeId, ScopeKind};
+use bun_sema::bind::{Binding, CodeUnit, Decl, EvalScope, FnOwner, ScopeId, ScopeKind};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, Flags, FnBody, FnId, FnKind, StmtId};
 use smallvec::SmallVec;
 
-use super::{Context, EvalUse, Initialization, PatternRole, Task, WalkedFunctionId, Walker};
+use super::{
+    Access, Context, EvalUse, Initialization, PatternRole, Runs, Task, WalkedFunctionId, Walker,
+};
 use crate::ir::{ClassSlot, FunctionKey};
 use crate::lower::parameters::parameter_symbols;
 use crate::lower::scope::lexical_owners::ScopeObjectSearch;
@@ -38,11 +40,23 @@ impl Walker<'_, '_> {
         Some(id)
     }
 
+    /// The table of closures keeps a function that captures nothing, with its prototype. A constructor of a test file that
+    /// may run again captures the instance, so it goes when the run goes.
+    pub(super) fn hold_run_of_test_file(&mut self, constructor: WalkedFunctionId) {
+        let (modules, file) = (self.input.modules, self.input.file);
+        if modules.is_test_file(file) && modules.has_instances(file) {
+            self.record_slot_use(constructor, self.file_scope, ScopeSlot::ModuleInstance);
+        }
+    }
+
     fn push_function(&mut self, function: FnId, id: WalkedFunctionId) {
         let context = self.enter_unit(id, self.bound.fns[function.idx()].scope);
         self.push_task(Task::MarkCreated(id), context);
         let flags = self.hir[function].flags;
         let can_be_suspended = flags.intersects(Flags::ASYNC | Flags::GENERATOR);
+        if !can_be_suspended && matches!(self.hir[function].kind, FnKind::Decl | FnKind::Expr) {
+            self.hold_run_of_test_file(id);
+        }
         let is_strict = self.bound.is_strict_scope(context.lexical_scope);
         let is_arrow = self.hir.runtime_function_kind(function) == FnKind::Arrow;
         if can_be_suspended && is_strict && !is_arrow {
@@ -62,10 +76,24 @@ impl Walker<'_, '_> {
             self.push_expressions([hir[parameter].default], context);
             self.visit_pattern(hir[parameter].pat, PatternRole::Parameter, context);
         }
+        self.record_copy_of_arguments(function, context);
         match hir[function].body {
             FnBody::Block(statements) => self.push_statements(hir.ids(statements), context),
             FnBody::Expr(expression) => self.push_expressions([expression], context),
             FnBody::None => {}
+        }
+    }
+
+    fn record_copy_of_arguments(&mut self, function: FnId, context: Context) {
+        let copies = self.bound.runtime.parameter_var_copies();
+        let start = copies.partition_point(|copy| copy.function < function);
+        let own = copies[start..].iter();
+        for copy in own.take_while(|copy| copy.function == function) {
+            if copy.parameter.is_none() {
+                let arguments = Binding::Arguments(CodeUnit::Function(function));
+                self.record_binding_use(context, arguments, Access::Read);
+                self.record_store(context, BindingRef::Symbol(copy.variable));
+            }
         }
     }
 
@@ -92,10 +120,14 @@ impl Walker<'_, '_> {
         let found = annex_b_functions.binary_search_by_key(&function, |entry| entry.function);
         if let Ok(index) = found {
             let entry = annex_b_functions[index];
-            self.record_store(context, BindingRef::Symbol(entry.var_symbol));
             self.record_symbol_use(context, entry.block_symbol);
-            self.record_symbol_use(context, entry.var_symbol);
-            self.push_initialization(entry.var_symbol, context);
+            if let Some(owner) = entry.arguments_of {
+                self.use_arguments_binding(owner, Access::Store, context);
+            } else {
+                self.record_store(context, BindingRef::Symbol(entry.var_symbol));
+                self.record_symbol_use(context, entry.var_symbol);
+                self.push_initialization(entry.var_symbol, context);
+            }
         }
         self.push_function(function, id);
     }
@@ -187,11 +219,11 @@ impl Walker<'_, '_> {
     pub(super) fn use_arguments_binding(
         &mut self,
         owner: CodeUnit,
-        is_store: bool,
+        access: Access,
         context: Context,
     ) {
         let creator = match owner {
-            CodeUnit::File if self.walk.has_wrapper_parameters => {
+            CodeUnit::File if self.walk.wrapper.has_parameters() => {
                 Some(WalkedFunctionId::MODULE_BODY)
             }
             CodeUnit::File | CodeUnit::FieldInitializer(_) => return,
@@ -205,7 +237,7 @@ impl Walker<'_, '_> {
         if let Some(creator) = creator {
             self.record_slot_use(creator, scope, ScopeSlot::Arguments);
         }
-        if is_store {
+        if access == Access::Store {
             self.record_slot_store(context, scope, ScopeSlot::ArgumentsBinding);
         }
     }
@@ -231,9 +263,9 @@ impl Walker<'_, '_> {
             .evals_under_names_of_file
             .push(under_names_of_file);
         let is_repeated_or_guarded =
-            context.enclosing_try.is_some() || context.enclosing_loop.is_some();
+            context.enclosing_try.is_some() || matches!(context.runs, Runs::InLoop(_));
         if is_repeated_or_guarded && context.function == WalkedFunctionId::MODULE_BODY {
-            for symbol in bound.ids(eval.file_symbols) {
+            for symbol in bound.ids(eval.names_of_file()) {
                 self.record_store(context, BindingRef::Symbol(symbol));
             }
         }
@@ -251,7 +283,7 @@ impl Walker<'_, '_> {
             });
         }
         self.record_eval_function_slots(eval, context, time);
-        if self.walk.has_wrapper_parameters {
+        if self.walk.wrapper.has_parameters() {
             for variable in commonjs::undeclared_wrapper_parameters(bound) {
                 let slot = ScopeSlot::CommonJs(variable);
                 self.record_eval_use(context, BindingRef::Slot(self.file_scope, slot), time);
@@ -331,7 +363,7 @@ impl Walker<'_, '_> {
         let scope = context.lexical_scope;
         let function = match self.bound.code_unit(scope) {
             CodeUnit::Function(function) => function,
-            CodeUnit::File if self.walk.has_wrapper_parameters => {
+            CodeUnit::File if self.walk.wrapper.has_parameters() => {
                 return self.record_eval_arguments_slots(eval, context, time);
             }
             CodeUnit::FieldInitializer(member) => {

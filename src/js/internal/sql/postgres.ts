@@ -20,6 +20,7 @@ const {
 } = require("internal/sql/query");
 
 const { PostgresError } = require("internal/sql/errors");
+const { reportUncaughtException } = require("internal/shared");
 
 const {
   createConnection: createPostgresConnection,
@@ -376,7 +377,7 @@ function invoke<T>(callback: (arg?: T) => void, arg?: T) {
   try {
     callback(arg);
   } catch (err) {
-    reportError(err);
+    reportUncaughtException(err);
   }
 }
 
@@ -580,7 +581,7 @@ class ListenConnection {
       .runAsOwner(
         () =>
           createPooledConnectionHandle(
-            createPostgresConnection,
+            adapter,
             { ...adapter.connectionInfo, idleTimeout: 0, maxLifetime: 0 },
             adapter.ownerCallback((err, conn) => {
               this.#handshake = null;
@@ -599,7 +600,7 @@ class ListenConnection {
               adapter.runUserCallback($getByIdDirect(adapter.connectionInfo, "onconnect"), null);
             }),
             adapter.ownerCallback(err => {
-              err ??= adapter.connectionClosedError();
+              err = adapter.withAddress(err) ?? adapter.connectionClosedError();
               if (live === null) {
                 const handshake = this.#handshake;
                 this.#handshake = null;

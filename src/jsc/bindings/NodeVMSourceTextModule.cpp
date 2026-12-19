@@ -211,8 +211,8 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
     const Identifier& attributesIdentifier = builtinNames.attributesPublicName();
     const Identifier& hostDefinedImportTypeIdentifier = builtinNames.hostDefinedImportTypePublicName();
 
-    // JSC dedupes requests by specifier and type and keeps the first declaration's, so a declaration's position isn't its request's index.
-    ModuleMap<ImportAttributesListNode*> attributesLists;
+    // JSC dedupes the requests of each phase by specifier and type and keeps the first declaration's, so a declaration's position isn't its request's index.
+    std::array<ModuleMap<ImportAttributesListNode*>, static_cast<unsigned>(JSC::ModulePhase::Source) + 1> attributesLists;
     for (StatementNode* statement = node->statements()->firstStatement(); statement; statement = statement->next()) {
         if (!statement->isModuleDeclarationNode() || !static_cast<ModuleDeclarationNode*>(statement)->isImportDeclarationNode())
             continue;
@@ -221,11 +221,17 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
         auto type = ScriptFetchParameters::Type::JavaScript;
         if (attributesList) {
             for (auto [key, value] : attributesList->attributes()) {
-                if (*key == vm.propertyNames->type)
-                    type = ScriptFetchParameters::parseType(value->impl()).value_or(type);
+                if (key == vm.propertyNames->type.impl())
+                    type = ScriptFetchParameters::parseType(value).value_or(type);
             }
         }
-        attributesLists.add(ModuleMapKey { importDeclaration->moduleName()->moduleName().impl(), type }, attributesList);
+        // The node keeps its phase to itself. Each binding of a declaration has that phase, and a declaration without bindings is an evaluation phase import.
+        auto phase = JSC::ModulePhase::Evaluation;
+        if (const auto& specifiers = importDeclaration->specifierList()->specifiers(); !specifiers.isEmpty()) {
+            if (auto importEntry = moduleRecord->tryGetImportEntry(specifiers.first()->localName()))
+                phase = importEntry->phase;
+        }
+        attributesLists[static_cast<unsigned>(phase)].add(ModuleMapKey { importDeclaration->moduleName()->moduleName(), type }, attributesList);
     }
 
     for (unsigned i = 0; i < requests.size(); ++i) {
@@ -233,7 +239,7 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
 
         JSString* specifierValue = JSC::jsString(vm, request.m_specifier.string());
 
-        JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
+        JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
         requestObject->putDirect(vm, specifierIdentifier, specifierValue);
 
         WTF::String attributesTypeString = "unknown"_str;
@@ -276,16 +282,17 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
             }
         }
 
-        if (ImportAttributesListNode* attributesList = attributesLists.get(ModuleMapKey { request.m_specifier.impl(), request.m_attributes ? request.m_attributes->type() : ScriptFetchParameters::Type::JavaScript })) {
+        if (ImportAttributesListNode* attributesList = attributesLists[static_cast<unsigned>(request.m_phase)].get(ModuleMapKey { request.m_specifier.impl(), request.m_attributes ? request.m_attributes->type() : ScriptFetchParameters::Type::JavaScript })) {
             for (auto [key, value] : attributesList->attributes()) {
-                attributeMap.set(key->string(), value->string());
-                attributesObject->putDirectMayBeIndex(globalObject, *key, JSC::jsString(vm, value->string()));
+                attributeMap.set(String(key), String(value));
+                attributesObject->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, key), JSC::jsString(vm, String(value)));
                 RETURN_IF_EXCEPTION(scope, {});
             }
         }
 
         requestObject->putDirect(vm, attributesIdentifier, attributesObject);
-        addModuleRequest({ request.m_specifier.string(), WTF::move(attributeMap) });
+        Bun::putDirectNamed(vm, requestObject, "phase"_s, JSC::jsNontrivialString(vm, importPhaseName(request.m_phase)));
+        addModuleRequest({ request.m_specifier.string(), WTF::move(attributeMap), request.m_phase });
         requestsArray->putDirectIndex(globalObject, i, requestObject);
         RETURN_IF_EXCEPTION(scope, {});
     }
@@ -305,6 +312,26 @@ AbstractModuleRecord* NodeVMSourceTextModule::moduleRecord(JSGlobalObject* globa
 {
     ensureModuleRecord(globalObject);
     return m_moduleRecord.get();
+}
+
+// How Node names what a request asks for: the specifier, and the attributes that select the module.
+static void appendModuleCacheKey(MessageBuilder& message, const AbstractModuleRecord::ModuleRequest& request)
+{
+    message.append("ModuleCacheKey(\""_s, request.m_specifier.string(), "\""_s);
+    switch (request.type()) {
+    case ScriptFetchParameters::Type::JSON:
+        message.append(", {type: json}"_s);
+        break;
+    case ScriptFetchParameters::Type::WebAssembly:
+        message.append(", {type: webassembly}"_s);
+        break;
+    case ScriptFetchParameters::Type::HostDefined:
+        message.append(", {type: "_s, request.m_attributes->hostDefinedImportType(), "}"_s);
+        break;
+    default:
+        break;
+    }
+    message.append(")"_s);
 }
 
 JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* specifiers, JSArray* moduleNatives, JSValue scriptFetcher)
@@ -334,6 +361,38 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
 
     if (length != 0) {
         const auto& requested = record->requestedModules();
+
+        // As in Node, a source phase request and the other requests of its specifier and type are given the same module; without one they are not compared, and the module that is given last is linked.
+        constexpr unsigned noRequest = std::numeric_limits<unsigned>::max();
+        JSC::ModuleMap<unsigned> firstRequestOf;
+        for (unsigned i = 0; i < length && i < requested.size(); i++) {
+            if (requested[i].m_phase == JSC::ModulePhase::Source)
+                firstRequestOf.add(JSC::ModuleMapKey { requested[i].m_specifier.impl(), requested[i].type() }, noRequest);
+        }
+        for (unsigned i = 0; !firstRequestOf.isEmpty() && i < length && i < requested.size(); i++) {
+            auto entry = firstRequestOf.find(JSC::ModuleMapKey { requested[i].m_specifier.impl(), requested[i].type() });
+            if (entry == firstRequestOf.end())
+                continue;
+            unsigned first = entry->value;
+            if (first == noRequest) {
+                entry->value = i;
+                continue;
+            }
+            JSValue moduleNativeValue = moduleNatives->getDirectIndex(globalObject, i);
+            RETURN_IF_EXCEPTION(scope, {});
+            JSValue firstModuleNativeValue = moduleNatives->getDirectIndex(globalObject, first);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (moduleNativeValue != firstModuleNativeValue) {
+                // The specifier comes from the module's source, so from JS.
+                MessageBuilder message;
+                message.append("Module request '"_s);
+                appendModuleCacheKey(message, requested[i]);
+                message.append("' at index "_s, i, " must be linked to the same module requested at index "_s, first);
+                throwError(globalObject, scope, ErrorCode::ERR_MODULE_LINK_MISMATCH, message);
+                return {};
+            }
+        }
+
         for (unsigned i = 0; i < length; i++) {
             JSValue specifierValue = specifiers->getDirectIndex(globalObject, i);
             RETURN_IF_EXCEPTION(scope, {});
@@ -362,7 +421,8 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
             // loader's continueModuleLoading (which is what flips New ->
             // Unlinked for the whole graph), so do it for each dependency as
             // we wire it in.
-            if (auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(resolvedRecord); cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::New)
+            bool isSourcePhase = i < requested.size() && requested[i].m_phase == JSC::ModulePhase::Source;
+            if (auto* cyclic = isSourcePhase ? nullptr : dynamicDowncast<JSC::CyclicModuleRecord>(resolvedRecord); cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::New)
                 cyclic->setStatus(JSC::CyclicModuleRecord::Status::Unlinked);
 
             // specifiers/moduleNatives were built from requestedModules() in
@@ -373,7 +433,7 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
             if (i < requested.size()) [[likely]]
                 record->setImportedModule(globalObject, requested[i], resolvedRecord);
             else
-                record->setImportedModule(globalObject, JSC::AbstractModuleRecord::ModuleRequest { Identifier::fromString(vm, specifier), nullptr }, resolvedRecord);
+                record->setImportedModule(globalObject, JSC::AbstractModuleRecord::ModuleRequest { Identifier::fromString(vm, specifier), nullptr, JSC::ModulePhase::Evaluation }, resolvedRecord);
             RETURN_IF_EXCEPTION(scope, {});
             {
                 // NodeVMModule::visitChildrenImpl iterates m_resolveCache.values()
@@ -432,8 +492,11 @@ static bool isModuleGraphLinked(AbstractModuleRecord* root, String& missingSpeci
 
         const auto& loaded = record->loadedModules();
         for (const auto& request : record->requestedModules()) {
+            // Link() reads the record of a source phase import for its module source, and does not walk into it.
+            bool isWalked = request.m_phase != JSC::ModulePhase::Source;
             if (AbstractModuleRecord* dependency = record->prelinkedRequestedModule(request)) {
-                worklist.append(dependency);
+                if (isWalked)
+                    worklist.append(dependency);
                 continue;
             }
             auto iter = loaded.find(JSC::ModuleMapKey { request.m_specifier.impl(), request.type() });
@@ -441,7 +504,7 @@ static bool isModuleGraphLinked(AbstractModuleRecord* root, String& missingSpeci
                 missingSpecifier = request.m_specifier.string();
                 return false;
             }
-            if (AbstractModuleRecord* dependency = iter->value.m_module.get())
+            if (AbstractModuleRecord* dependency = iter->value.m_module.get(); dependency && isWalked)
                 worklist.append(dependency);
         }
     }
@@ -465,8 +528,12 @@ void NodeVMSourceTextModule::replaceUnlinkedRecords(JSGlobalObject* globalObject
         JSModuleRecord* record = module->m_moduleRecord.get();
         if (!record || record->status() != JSC::CyclicModuleRecord::Status::Unlinked || !modules.add(record, module).isNewEntry)
             continue;
-        for (const auto& dependency : module->m_resolveCache.values()) {
-            if (auto* dependencyModule = dynamicDowncast<NodeVMSourceTextModule>(dependency.get()))
+        // Link() does not walk into the module of a source phase import, so it left nothing on that record.
+        for (const auto& request : record->requestedModulesToLink()) {
+            auto dependency = module->m_resolveCache.find(request.m_specifier.string());
+            if (dependency == module->m_resolveCache.end())
+                continue;
+            if (auto* dependencyModule = dynamicDowncast<NodeVMSourceTextModule>(dependency->value.get()))
                 worklist.append(dependencyModule);
         }
     }

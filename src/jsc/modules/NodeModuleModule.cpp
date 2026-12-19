@@ -15,9 +15,16 @@
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSModuleEnvironment.h>
+#include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSModuleNamespaceObject.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/SyntheticModuleRecord.h>
 #include <JavaScriptCore/IteratorOperations.h>
 #include "JavaScriptCore/Completion.h"
 #include "JavaScriptCore/JSNativeStdFunction.h"
+#include <wtf/ScopedLambda.h>
 #include "JSCommonJSExtensions.h"
 
 #include "PathInlines.h"
@@ -361,7 +368,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveFileName,
                 return {};
             }
 
-            WTF::Vector<BunString> paths;
+            WTF::Vector<Bun::OwnedString> paths;
 
             // Iterate through the array using forEachInIterable
             forEachInIterable(globalObject, pathsValue, [&](JSC::VM&, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue item) {
@@ -372,28 +379,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveFileName,
                 if (scope.exception())
                     return;
 
-                BunString pathRef = Bun::toStringRef(pathStr);
-                if (!Bun::tryAppendWithinLimit(paths, pathRef)) [[unlikely]] {
-                    pathRef.deref();
+                if (!Bun::tryAppendWithinLimit(paths, Bun::toStringRef(WTF::move(pathStr)))) [[unlikely]]
                     throwOutOfMemoryError(lexicalGlobalObject, scope);
-                }
             });
-
-            if (scope.exception()) {
-                // Clean up on exception
-                for (auto& path : paths) {
-                    path.deref();
-                }
-                return {};
-            }
+            RETURN_IF_EXCEPTION(scope, {});
 
             result = Bun__resolveSyncWithPaths(globalObject, JSC::JSValue::encode(moduleName), JSValue::encode(fromValue), false, true, paths.begin(), paths.size());
-
-            // Clean up BunStrings to avoid leaking
-            for (auto& path : paths) {
-                path.deref();
-            }
-
             RETURN_IF_EXCEPTION(scope, {});
 
             if (!JSC::JSValue::decode(result).isString()) {
@@ -896,10 +887,107 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPreloadModules,
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
+// Empty if the export stays as it is.
+static JSValue changedBuiltinExport(JSGlobalObject* globalObject, JSObject* exports, const Identifier& name, JSValue current)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+
+    PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
+    bool isOwn = exports->methodTable()->getOwnPropertySlot(exports, globalObject, name, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (isOwn) {
+        JSValue value = slot.getValue(globalObject, name);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (value == current)
+            return {};
+        if (!value.isObject()) {
+            // process.title is another string each time it is read.
+            bool isSameValue = sameValue(globalObject, value, current);
+            RETURN_IF_EXCEPTION(scope, {});
+            return isSameValue ? JSValue() : value;
+        }
+        // Module.wrapper is another object each time it is read.
+        if (slot.isCustom()) {
+            JSValue again = slot.getValue(globalObject, name);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (again != value)
+                return {};
+        }
+        return value;
+    }
+
+    JSValue inherited = exports->get(globalObject, name);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (inherited == current)
+        return {};
+    // exportObjectProperties() binds the methods that an object inherits. Other exports were the object's own.
+    auto* bound = dynamicDowncast<JSBoundFunction>(current);
+    if (!bound || bound->boundThis() != exports)
+        return jsUndefined();
+    if (inherited == bound->targetFunction())
+        return {};
+    if (!inherited.isCallable())
+        return inherited;
+    RELEASE_AND_RETURN(scope, bindInheritedMethod(globalObject, exports, name, asObject(inherited)));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
 {
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // The getters of a module can load other modules.
+    MarkedArgumentBuffer records;
+    auto* mocks = defaultGlobalObject(globalObject)->onLoadPlugins.virtualModules.get();
+    for (auto& entry : testFileModuleLoader(defaultGlobalObject(globalObject))->moduleMap().values()) {
+        auto* record = entry->record() ? dynamicDowncast<SyntheticModuleRecord>(entry->record()) : nullptr;
+        if (!record || !record->moduleEnvironmentMayBeNull())
+            continue;
+        String key = record->moduleKey().string();
+        if (!key.startsWith("node:"_s) || (mocks && (mocks->contains(key) || mocks->contains(key.substring("node:"_s.length())))))
+            continue;
+        records.append(record);
+    }
+
+    for (size_t i = 0; i < records.size(); i++) {
+        auto* record = uncheckedDowncast<SyntheticModuleRecord>(records.at(i).asCell());
+        auto* moduleNamespace = record->getModuleNamespace(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSValue defaultExport = moduleNamespace->get(globalObject, vm.propertyNames->defaultKeyword);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto* exports = defaultExport.getObject();
+        if (!exports)
+            continue;
+
+        auto* environment = record->moduleEnvironment();
+        for (auto& exportEntry : record->exportEntries().values()) {
+            const auto& name = exportEntry.exportName;
+            if (name == vm.propertyNames->defaultKeyword)
+                continue;
+            SymbolTableEntry::Fast variable = environment->symbolTable()->get(name.impl());
+            // An export that nothing has read yet is read off the object later.
+            JSValue current = variable.isNull() ? JSValue() : environment->variableAt(variable.scopeOffset()).get();
+            if (!current)
+                continue;
+
+            JSValue value = changedBuiltinExport(globalObject, exports, name, current);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!value)
+                continue;
+            moduleNamespace->overrideExportValue(globalObject, name, value);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        JSC::AOT::syncBuiltinExports(globalObject, [&](JSObject* exports, const Identifier& name, JSValue current) {
+            return changedBuiltinExport(globalObject, exports, name, current);
+        });
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+#endif
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
@@ -908,7 +996,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRegister, (JSGlobalObject * globalObject, JSC
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
-extern "C" int32_t Bun__NodeCompileCache__enable(const BunString* dir, int32_t portable, BunString* outDirectory, BunString* outMessage);
+extern "C" int32_t Bun__NodeCompileCache__enable(const BunString* dir, int32_t portable, Bun::OwnedString* outDirectory, Bun::OwnedString* outMessage);
 extern "C" BunString Bun__NodeCompileCache__getDir();
 extern "C" void Bun__NodeCompileCache__flush();
 
@@ -945,8 +1033,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEnableCompileCache,
     }
 
     BunString directoryStr = Bun::toString(directory);
-    BunString outDirectory = { BunStringTag::Empty, {} };
-    BunString outMessage = { BunStringTag::Empty, {} };
+    Bun::OwnedString outDirectory;
+    Bun::OwnedString outMessage;
     int32_t status = Bun__NodeCompileCache__enable(
         directory.isNull() ? nullptr : &directoryStr, portable, &outDirectory, &outMessage);
 
@@ -954,10 +1042,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEnableCompileCache,
     Bun::putDirectNamed(vm, result, "status"_s, JSC::jsNumber(status));
     if (!outMessage.isEmpty()) {
         JSValue message = outMessage.transferToJS(globalObject);
-        if (scope.exception()) [[unlikely]] {
-            outDirectory.deref();
-            return {};
-        }
+        RETURN_IF_EXCEPTION(scope, {});
         Bun::putDirectNamed(vm, result, "message"_s, message);
     }
     if (!outDirectory.isEmpty()) {
@@ -972,7 +1057,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetCompileCacheDir,
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
 {
-    BunString dir = Bun__NodeCompileCache__getDir();
+    auto dir = Bun::OwnedString::adopt(Bun__NodeCompileCache__getDir());
     if (dir.isEmpty()) {
         return JSC::JSValue::encode(JSC::jsUndefined());
     }

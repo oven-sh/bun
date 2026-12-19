@@ -1,10 +1,11 @@
-// Bun's own tests of its transpiler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
-import { afterAll, expect } from "bun:test";
+// Bun's own tests of its transpiler and its bundler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
+import { expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { basename, join } from "path";
 import { slot } from "./harness/commands";
 import { run as runCommand } from "./harness/run";
+import { afterAll } from "./harness/default-timeout";
 import { beforeAll, describe, test } from "./supported";
 
 type CompileMode = "test file" | "child processes" | "bundles";
@@ -26,6 +27,7 @@ const files: { path: string; mode: CompileMode }[] = [
   { path: "test/js/bun/resolve/require-esm-transitive-tla.test.ts", mode: "child processes" },
   { path: "test/bundler/bundler_jsx.test.ts", mode: "bundles" },
   { path: "test/bundler/esbuild/ts.test.ts", mode: "bundles" },
+  { path: "test/bundler/bundler_dynamic_import_dce.test.ts", mode: "bundles" },
 ];
 
 const skipped: Record<string, string> = {
@@ -40,23 +42,42 @@ const skipped: Record<string, string> = {
 };
 
 const untypedJsxRuntime = "TS7016: react/jsx-runtime, which an element stands for, has no type declarations";
-const undeclaredIntrinsicElements = "TS7026: nothing declares JSX.IntrinsicElements";
 const fastRefresh = "bundler > a hook call in a method, with React Fast Refresh";
+const preservedJsx = "an executable cannot preserve JSX";
 const classFields = "tsconfig compilerOptions.useDefineForClassFields";
 const fieldOverridesAccessor = "TS2610: a field overrides an accessor of the base class";
 const decorators = "ES Decorators";
 const decoratorExpressions = "ES Decorators > decorator expressions";
 const checkerSpeaksFirst = "the program is refused, in the words of the type checker and not of the parser";
 const untypedParameters = "TS7006: the parameters of the decorator have no types";
+const dynamicImport = "bundler > dynamic_import_dce/";
+const callsThen = "as under `bun run`, `await import()` calls the export `then`, and in a bundle it doesn't";
+const deadZone = "as under `bun run`, a read of an export in its dead zone throws, and in a bundle it doesn't";
+const externalBesideBundle = "its external package lies beside the bundle, where an executable doesn't look";
+const missingReExport = "as under `bun run`, a re-export of a name that a JavaScript file lacks is an error";
+const requiredAgain =
+  "an ES module is required while a require() runs it: a read in the dead zone throws, where `bun run` gives an empty object";
 
 // path -> test name as `bun test` prints it -> why it fails.
 // A type error stops the build.
 // In mode `bundles` a test with several entry points is one test per entry point, `<id>/<file name of the entry point>`.
 const expectedFailures: Record<string, Record<string, string>> = {
+  "test/bundler/transpiler/preserve-use-strict-cjs.test.ts": {
+    '"use strict"; after another directive preserves strict mode with the inspector enabled':
+      "--aot does not support the debugger (BUN_INSPECT) for a program that is compiled",
+  },
   "test/bundler/transpiler/ts-use-define-for-class-fields.test.ts": {
     [`${classFields} > false: computed literal keys use [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: computed non-literal key keeps the class native`]:
       "TS1166: the computed name of a field is no literal",
+    [`${classFields} > a constructor keeps its \`arguments\` if the key of a decorated field uses that name`]:
+      "TS1166: the computed name of a field is no literal",
+    [`${classFields} > experimentalDecorators: a field does not read the constructor's variables`]:
+      "TS1166: the computed name of a field is no literal",
+    [`${classFields} > useDefineForClassFields: false: a field does not read the constructor's variables`]:
+      "TS2301: the initializer of a field uses the name of a variable of the constructor",
+    [`${classFields} > useDefineForClassFields: false: super() can return the same object again`]:
+      "TS2301: the initializer of a field uses the name of a variable of the constructor",
     [`${classFields} > false: matches tsc/esbuild ordering and [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: static method named 'constructor' is not treated as the constructor`]:
       "TS1089: a constructor cannot be static",
@@ -80,13 +101,20 @@ const expectedFailures: Record<string, Record<string, string>> = {
   "test/bundler/bundler_jsx.test.ts": {
     "bundler > jsx/AutomaticFragmentNamedImportDev": untypedJsxRuntime,
     "bundler > jsx/AutomaticLocalShadowDev": untypedJsxRuntime,
-    "bundler > autoImportTreeShaking > jsx/AutoImportDroppedWhenJsxUnusedBundledCjs": undeclaredIntrinsicElements,
-    "bundler > autoImportTreeShaking > jsx/AutoImportKeptWhenJsxUsedBundledCjs": undeclaredIntrinsicElements,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-api/index.tsx": preservedJsx,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-api-splitting/index.tsx": preservedJsx,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-cli/index.tsx": preservedJsx,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-cli-splitting/index.tsx": preservedJsx,
     [`${fastRefresh} > jsx/FastRefreshClassStatementMethods.tsx`]: "TS2339: the class C declares neither c nor v",
+    [`${fastRefresh} > jsx/FastRefreshSiblingSignaturesAreDistinct`]:
+      "TS2488: `make` does not return a list on every path",
   },
   "test/bundler/esbuild/ts.test.ts": {
     "bundler > ts/DeclareClassFields": "TS2304: nothing declares c, d, C and D",
     "bundler > ts/ImportEmptyNamespace": "TS2694: the namespace REMOVE does not export `type`",
+    "bundler > ts/ExportMissingES6": missingReExport,
+    "bundler > ts/ExportMissingES6Metadata": missingReExport,
+    "bundler > ts/ExportMissingES6ReExport": missingReExport,
     "bundler > ts/ImportTypeOnlyFile": "TS2307: neither imported file exists",
     "bundler > ts/ImportVsLocalCollisionAllTypes": "TS2305: other.ts exports none of the imported names",
     "bundler > ts/ImportVsLocalCollisionMixed": "TS2305: other.ts exports only `real`",
@@ -95,12 +123,36 @@ const expectedFailures: Record<string, Record<string, string>> = {
     "bundler > ts/EnumTreeShaking/sibling-enum-before.ts": "TS2450: the enum x is used before its declaration",
     "bundler > ts/EnumTreeShaking/namespace-before.ts": "TS2304: nothing declares y",
     "bundler > ts/EnumTreeShaking/namespace-after.ts": "TS2304: nothing declares y",
+    "bundler > ts/EnumJSX/element.tsx": externalBesideBundle,
+    "bundler > ts/EnumJSX/fragment.tsx": externalBesideBundle,
+    "bundler > ts/EnumJSX/nested-element.tsx": externalBesideBundle,
+    "bundler > ts/EnumJSX/nested-fragment.tsx": externalBesideBundle,
+    "bundler > ts/EnumDefine": "TS2304: nothing declares d",
     "bundler > ts/EnumRulesFrom_TypeScript_5_0/not-supported.ts": "TS2304: nothing declares capture",
+  },
+  "test/bundler/bundler_dynamic_import_dce.test.ts": {
+    [`${dynamicImport}GatedRequireBuildTimeTrue`]: "TS2304: nothing declares FEATURE_ON",
+    [`${dynamicImport}MethodCallThisIsNarrowedNamespace`]:
+      "as under `bun run`, `this` has every export, and in a bundle it doesn't",
+    [`${dynamicImport}NoSplitThenableImportee`]: callsThen,
+    [`${dynamicImport}ElideThenExport_esm`]: callsThen,
+    [`${dynamicImport}ElideThenExport_esmMinify`]: callsThen,
+    [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esm`]: deadZone,
+    [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esmMinify`]: deadZone,
+    [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esm`]: requiredAgain,
+    [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esmMinify`]: requiredAgain,
+    [`${dynamicImport}RspackContextDynamicImportThis`]:
+      "it writes a module into the output folder after the build, and an executable has none",
+    [`${dynamicImport}ExternalReExportDestructureIsSnapshot_esm`]: externalBesideBundle,
   },
 };
 
 // path -> how the names of a group of tests begin that all read the output of one program -> the difference.
 const expectedFailuresOfGroups: Record<string, Record<string, string>> = {
+  "test/bundler/transpiler/jsx-tsconfig-react-jsx.test.ts": {
+    "an option that bunfig.toml or a --jsx-* flag states is not taken from tsconfig.json > an HTML route ":
+      "TS100050: --aot does not support an import of an HTML page in a program that runs in place",
+  },
   "test/bundler/transpiler/es-decorators.test.ts": {
     "ES decorators lowering matrix > .ts > ":
       "TS7005 and others: the generated program has variables and parameters without types",
@@ -108,7 +160,11 @@ const expectedFailuresOfGroups: Record<string, Record<string, string>> = {
 };
 
 // These compare two durations, and here every file runs beside the others. Whether they pass is not judged.
-const judgedByAClock = new Set(["lowering many decorated instance fields into a large constructor body stays linear"]);
+const judgedByAClock = new Set([
+  "lowering many decorated instance fields into a large constructor body stays linear",
+  "lowering many decorated fields next to many variables of the constructor stays linear",
+  "lowering many decorated fields next to many private names stays linear",
+]);
 
 const wrapperSource = String.raw`import { appendFileSync } from "fs";
 const isSource = (arg: string | undefined) => arg !== undefined && /\.[cm]?[jt]sx?$/.test(arg);
@@ -168,11 +224,13 @@ function commandFor(
   }
 }
 
-async function run(paths: string[], mode: CompileMode) {
+async function run(paths: string[], mode: CompileMode, part?: RegExp) {
   const log = join(String(directory), basename(paths[0]) + ".log");
   writeFileSync(log, "");
+  const { cmd, env } = commandFor(paths, mode, log);
   await using proc = Bun.spawn({
-    ...commandFor(paths, mode, log),
+    cmd: part ? [...cmd, `--test-name-pattern=${part.source}`] : cmd,
+    env,
     cwd: repoRoot,
     stdin: "ignore",
     stdout: "pipe",
@@ -209,7 +267,7 @@ async function run(paths: string[], mode: CompileMode) {
   };
 }
 
-async function check(path: string, mode: CompileMode, running: ReturnType<typeof run>) {
+async function check(path: string, mode: CompileMode, running: ReturnType<typeof run>, part?: RegExp) {
   const { signal, files, compiledRuns, ...ran } = await running;
   const { lines, passed, ...file } = files.get(path)!;
   const failed = file.failed.filter(name => !judgedByAClock.has(name));
@@ -220,7 +278,9 @@ async function check(path: string, mode: CompileMode, running: ReturnType<typeof
       ? 0
       : ran.exitCode;
   const tail = lines.slice(-60).join("\n");
-  const expected = Object.keys(expectedFailures[path] ?? {}).sort();
+  const expected = Object.keys(expectedFailures[path] ?? {})
+    .filter(name => part?.test(name) ?? true)
+    .sort();
   const groups = Object.keys(expectedFailuresOfGroups[path] ?? {});
   expect(
     {
@@ -252,8 +312,8 @@ async function check(path: string, mode: CompileMode, running: ReturnType<typeof
     ).toBe(true);
 }
 
-/** Asks the files named, each of which stands in `files`. */
-export function parity(paths: string[]) {
+/** Asks the files named, each of which stands in `files`. With `part`, only their tests whose names match it. */
+export function parity(paths: string[], part?: RegExp) {
   describe.concurrent("compile/aot/transpiler-parity", () => {
     beforeAll(async () => {
       directory = tempDir("transpiler-parity", { "wrapper.ts": wrapperSource, "use-wrapper.ts": preloadSource });
@@ -274,8 +334,10 @@ export function parity(paths: string[]) {
     let oneRun: ReturnType<typeof run> | undefined;
     for (const { path, mode } of asked) {
       const running = () =>
-        mode === "test file" ? (oneRun ??= slot(() => run(compiledThemselves, mode))) : slot(() => run([path], mode));
-      test(path, () => check(path, mode, running()), queueTimeout);
+        mode === "test file"
+          ? (oneRun ??= slot(() => run(compiledThemselves, mode, part)))
+          : slot(() => run([path], mode, part));
+      test(path, () => check(path, mode, running(), part), queueTimeout);
     }
   });
 }

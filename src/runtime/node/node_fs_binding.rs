@@ -1,9 +1,7 @@
-use core::ptr::NonNull;
-
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsError, JsResult, SysErrorJsc as _};
 use bun_sys::Maybe;
 use bun_sys_jsc::SystemErrorJsc as _;
 
@@ -11,13 +9,18 @@ use crate::generated_bindgen::node_fs_binding::RmOptions;
 use crate::node::ThreadIsolated;
 use crate::node::fs::{
     self, AsyncCpTask, AsyncReaddirRecursiveTask, Flavor, FsArgument, FsReturn, NodeFS,
-    NodeFSDispatch, NodeFSFunctionEnum, Op, args, async_, ret,
+    NodeFSDispatch, NodeFSFunctionEnum, Op, args, async_, move_waiting_descriptors, ret,
 };
 
 // The (`args::*`, `ret::*`, `NodeFS::<method>`, `async_::*`) quadruples are
 // spelled out once in `node_fs.rs` (the `NodeFS::dispatch` table +
 // `async_::*` aliases) and reused here via the `node_fs_bindings!` macro at
 // the bottom of this file.
+
+unsafe extern "C" {
+    /// Only ever true in a compiled program.
+    safe fn Bun__AOT__tryThrowWithoutError(global: &JSGlobalObject) -> bool;
+}
 
 /// Returns bindings to call jsc.Node.fs.NodeFS.<function>.
 /// Async calls use a thread pool.
@@ -31,7 +34,9 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
     let args = <A as FsArgument>::from_js(global, &mut slice)?;
+    move_waiting_descriptors();
     match dispatch(&args) {
+        Err(_) if Bun__AOT__tryThrowWithoutError(global) => Err(JsError::Thrown),
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => res.fs_to_js(global),
     }
@@ -63,12 +68,12 @@ fn run_sync_function<R: FsReturn, A: FsArgument, const F: NodeFSFunctionEnum>(
 where
     Op<{ F }>: NodeFSDispatch<R, A>,
 {
-    let vm = cx.global().bun_vm_ptr();
+    let vm = cx.global().bun_vm();
     run_sync_with::<R, A>(cx, args, |args| {
-        // SAFETY: the live VM owns its `NodeFS`, and `dispatch` never re-enters JS, so nothing else holds it.
-        let node_fs = unsafe { &mut *(*vm).node_fs().cast::<NodeFS>() };
-        node_fs.vm = NonNull::new(vm);
-        NodeFS::dispatch::<R, A, F>(node_fs, args, Flavor::Sync)
+        crate::jsc_hooks::with_node_fs(vm, |node_fs| {
+            node_fs.vm = Some(vm);
+            NodeFS::dispatch::<R, A, F>(node_fs, args, Flavor::Sync)
+        })
     })
 }
 
@@ -83,11 +88,15 @@ macro_rules! sync_functions {
 }
 
 sync_functions! {
-    exists_sync    => Exists,   args::Exists<'static>,   ret::Exists;
-    lstat_sync     => Lstat,    args::Lstat<'static>,    ret::Lstat;
-    readdir_sync   => Readdir,  args::Readdir<'static>,  ret::Readdir;
-    read_file_sync => ReadFile, args::ReadFile<'static>, ret::ReadFile;
-    stat_sync      => Stat,     args::Stat<'static>,     ret::Stat;
+    append_file_sync => AppendFile, args::AppendFile<'static>, ret::AppendFile;
+    chmod_sync       => Chmod,      args::Chmod<'static>,      ret::Chmod;
+    close_sync       => Close,      args::Close,               ret::Close;
+    exists_sync      => Exists,     args::Exists<'static>,     ret::Exists;
+    fstat_sync       => Fstat,      args::Fstat,               ret::Fstat;
+    lstat_sync       => Lstat,      args::Lstat<'static>,      ret::Lstat;
+    readdir_sync     => Readdir,    args::Readdir<'static>,    ret::Readdir;
+    read_file_sync   => ReadFile,   args::ReadFile<'static>,   ret::ReadFileSync;
+    stat_sync        => Stat,       args::Stat<'static>,       ret::Stat;
 }
 
 /// Which arm of an async binding was called.
@@ -99,7 +108,10 @@ enum AsyncArm {
     Callback,
 }
 
+// `run_async` is compiled once for each operation, so what doesn't depend on the operation is not inlined into it.
+
 /// The arguments of the operation, and the callback for [`AsyncArm::Callback`].
+#[inline(never)]
 fn split_callback<'a>(
     global: &JSGlobalObject,
     args: &'a [JsLocal<'_>],
@@ -117,21 +129,14 @@ fn split_callback<'a>(
 
 /// `Bindings(FunctionEnum).runAsync` for every operation except `.cp` /
 /// `.readdir` (those have bespoke entry points below).
-///
-/// `create_task` is `async_::<FunctionName>::create` — passed in because the
-/// Windows path picks `UVFSRequest` for a handful of fds-only ops while
-/// everything else uses `AsyncFSTask`, and that choice is encoded in the
-/// `async_::*` type aliases rather than derivable from `F` alone.
 fn run_async<A: FsArgument>(
-    this: &Binding,
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
     arm: AsyncArm,
-    create_task: fn(
+    schedule: fn(
         &bun_jsc::JsThread<'_>,
-        &Binding,
         ThreadIsolated<A>,
-        &mut VirtualMachine,
+        &VirtualMachine,
         Option<JSValue>,
     ) -> JSValue,
 ) -> JsResult<JSValue> {
@@ -142,8 +147,14 @@ fn run_async<A: FsArgument>(
         ParsedAsyncArgs::Args(args) => args,
         ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, callback, error),
     };
-    let vm: &mut VirtualMachine = global.bun_vm().as_mut();
-    Ok(create_task(&cx, this, args, vm, callback))
+    let vm: &VirtualMachine = global.bun_vm();
+    move_waiting_descriptors_of_process();
+    Ok(schedule(&cx, args, vm, callback))
+}
+
+#[inline(never)]
+fn move_waiting_descriptors_of_process() {
+    move_waiting_descriptors();
 }
 
 enum ParsedAsyncArgs<A> {
@@ -159,7 +170,14 @@ fn parse_async_args<A: FsArgument>(
 ) -> JsResult<ParsedAsyncArgs<A>> {
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, arguments);
-    let args = A::from_js_async(global, &mut slice)?;
+    let args = match A::from_js_async(global, &mut slice) {
+        Ok(args) => args,
+        Err(error) => {
+            drop_arguments(slice);
+            return Err(error);
+        }
+    };
+    let error = take_deferred_error(global, slice);
 
     if A::HAVE_ABORT_SIGNAL {
         if let Some(abort_error) = args
@@ -169,13 +187,29 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let Some(err) = slice.deferred_error.take() {
-        return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
+    if let Some(error) = error {
+        return Ok(ParsedAsyncArgs::Rejected(error));
     }
     Ok(ParsedAsyncArgs::Args(args))
 }
 
-/// An error found before scheduling. The callback goes to nextTick bare: it asserts against an `AsyncContextFrame`.
+#[inline(never)]
+fn take_deferred_error(global: &JSGlobalObject, slice: ArgumentsSlice<'_>) -> Option<JSValue> {
+    match slice.call {
+        bun_jsc::CallKind::Async {
+            deferred_error: Some(err),
+        } => Some((*err).to_error_instance(global)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn drop_arguments(slice: ArgumentsSlice<'_>) {
+    drop(slice);
+}
+
+/// An error found before scheduling.
+#[inline(never)]
 fn reject_before_schedule(
     global: &JSGlobalObject,
     callback: Option<JSValue>,
@@ -198,6 +232,13 @@ pub(crate) struct Binding {
     pub(crate) node_fs: JsCell<NodeFS>,
 }
 
+impl Drop for Binding {
+    fn drop(&mut self) {
+        let path = &self.node_fs.get().sync_error_buf;
+        bun_core::asan::unregister_root_region((&raw const *path).cast(), size_of_val(path));
+    }
+}
+
 impl Binding {
     pub(crate) fn get_dirent(&self, cx: &mut JsScope<'_>) -> JSValue {
         crate::node::Dirent::get_constructor(cx.global())
@@ -218,8 +259,8 @@ impl Binding {
             ParsedAsyncArgs::Args(args) => args,
             ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, None, error),
         };
-        let vm: &mut VirtualMachine = global.bun_vm().as_mut();
-        Ok(AsyncCpTask::create(&cx, self, cp_args, vm))
+        let vm: &VirtualMachine = global.bun_vm();
+        Ok(AsyncCpTask::create(&cx, cp_args, vm))
     }
 
     /// `callSync(.cp)`.
@@ -267,16 +308,16 @@ impl Binding {
                 return reject_before_schedule(global, callback, error);
             }
         };
-        let vm: &mut VirtualMachine = global.bun_vm().as_mut();
+        let vm: &VirtualMachine = global.bun_vm();
         // /$bunfs/ is in-memory; readdir_inner handles it (recursive included).
         let is_bunfs = bun_standalone_graph::Graph::get_ref()
             .is_some_and(|graph| graph.owns_directory(rd_args.path.slice()));
         if rd_args.recursive && !is_bunfs {
             return Ok(AsyncReaddirRecursiveTask::create(
-                &cx, rd_args, vm, callback,
+                &cx, &rd_args, vm, callback,
             ));
         }
-        Ok(async_::Readdir::create(&cx, self, rd_args, vm, callback))
+        Ok(async_::Readdir::schedule(&cx, rd_args, vm, callback))
     }
 
     /// `callSync(.watch)` — `args::Watch` borrows `globalThis` so it can't go
@@ -292,7 +333,7 @@ impl Binding {
         // scoped via `with_mut` so the borrow cannot outlive the call.
         match self
             .node_fs
-            .with_mut(|nfs| nfs.watch(&watch_args, Flavor::Sync))
+            .with_mut(|nfs| nfs.watch(watch_args, Flavor::Sync))
         {
             Err(ref err) => Err(global.throw_value(err.to_js(global))),
             Ok(res) => Ok(res),
@@ -306,18 +347,9 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let global = cx.global();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
-        let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch_file(wf_args, Flavor::Sync))
-        {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(res) => Ok(res),
-        }
+        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher())
     }
 }
 
@@ -339,14 +371,14 @@ macro_rules! node_fs_bindings {
                     cx: &mut JsScope<'_>,
                     args: &[JsLocal<'_>],
                 ) -> JsResult<JSValue> {
-                    run_async::<$Args>(self, cx, args, AsyncArm::Promise, async_::$F::create)
+                    run_async::<$Args>(cx, args, AsyncArm::Promise, async_::$F::schedule)
                 }
                 pub(crate) fn $callback(
                     &self,
                     cx: &mut JsScope<'_>,
                     args: &[JsLocal<'_>],
                 ) -> JsResult<JSValue> {
-                    run_async::<$Args>(self, cx, args, AsyncArm::Callback, async_::$F::create)
+                    run_async::<$Args>(cx, args, AsyncArm::Callback, async_::$F::schedule)
                 }
             )*
         }
@@ -377,7 +409,7 @@ node_fs_bindings! {
     open_sync            / open            / open_cb            => Open,              args::Open<'static>,       ret::Open;
     read_sync            / read            / read_cb            => Read,              args::Read,                ret::Read;
     write_sync           / write           / write_cb           => Write,             args::Write<'static>,      ret::Write;
-    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFile;
+    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFileSync;
     write_file_sync      / write_file      / write_file_cb      => WriteFile,         args::WriteFile<'static>,  ret::WriteFile;
     readlink_sync        / readlink        / readlink_cb        => Readlink,          args::Readlink<'static>,   ret::Readlink;
     rm_sync              / rm              / rm_cb              => Rm,                args::Rm<'static>,         ret::Rm;
@@ -414,13 +446,18 @@ impl Binding {
 }
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
-    Binding {
+    let wrapper = Binding {
         node_fs: JsCell::new(NodeFS {
-            vm: NonNull::new(cx.global().bun_vm_ptr()),
+            vm: Some(cx.global().bun_vm()),
             ..Default::default()
         }),
     }
-    .into_js(&cx.heap)
+    .into_js(&cx.heap);
+    let binding = wrapper.payload_guard();
+    let path = &binding.node_fs.get().sync_error_buf;
+    // LSAN does not scan the JS heap, and the VM that runs macros is never torn down.
+    bun_core::asan::register_root_region((&raw const *path).cast(), size_of_val(path));
+    wrapper
 }
 
 /// Test-only (`bun:internal-for-testing`): run `(path, options)` through the
@@ -470,9 +507,9 @@ pub(crate) fn windows_handle_to_fd(cx: &mut JsScope<'_>, handle: JsLocal<'_>) ->
                 .throw());
         }
         let handle =
-            bun_jsc::JSBigInt::from_js(value).expect("windowsHandle is validated as a bigint");
+            bun_jsc::JSBigInt::from_js(&value).expect("windowsHandle is validated as a bigint");
         let fd =
-            bun_core::fd::uv_open_osfhandle(handle.to_int64() as isize as *mut core::ffi::c_void);
+            bun_sys::windows::open_osfhandle(handle.to_int64() as isize as *mut core::ffi::c_void);
         if fd == -1 {
             let err =
                 bun_sys::Error::from_code_int(bun_sys::last_errno(), bun_sys::Tag::_open_osfhandle);
@@ -495,7 +532,7 @@ pub(crate) fn string_to_flags_for_testing(
     // MSVCRT `_O_*` values at the open boundary; node's stringToFlags and
     // fs.constants both speak MSVCRT, so translate here too.
     #[cfg(windows)]
-    let bits = bun_sys::windows::libuv::O::from_bun_o(flags.as_int());
+    let bits = bun_sys::windows_format::open_flags::to_uv(flags.as_int());
     #[cfg(not(windows))]
     let bits = flags.as_int();
     Ok(bits)
@@ -520,7 +557,7 @@ pub(crate) fn create_memfd_for_testing(
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        match bun_sys::memfd_create(c"my_memfd", bun_sys::MemfdFlags::NonExecutable) {
+        match bun_sys::memfd_create(c"my_memfd".into(), bun_sys::MemfdFlags::NonExecutable) {
             Ok(fd) => {
                 let _ = bun_sys::ftruncate(fd, size as i64);
                 Ok(Some(fd.native() as i32))

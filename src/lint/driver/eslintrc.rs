@@ -4,7 +4,7 @@
 use crate::run::{Environment, Fatal};
 use crate::{evaluate, fs, paths};
 use bun_core::strings;
-use bun_lint::json::{self, Notation};
+use bun_lint::json::{self, Notation, object};
 use bun_lint::linter::{LegacyFailure, LegacyFile, LegacyKind, json_parse, write_json};
 use bun_lint::options::Json;
 
@@ -19,12 +19,23 @@ pub(crate) const NAMES: [&[u8]; 7] = [
     b"package.json",
 ];
 
-/// `ESLINT_USE_FLAT_CONFIG`: `Some(false)` means only these files are read, `Some(true)` means none of them are.
-pub(crate) fn uses_flat_config() -> Option<bool> {
-    match bun_core::getenv_z(&bun_core::ZBox::from_bytes(b"ESLINT_USE_FLAT_CONFIG"))? {
-        b"true" => Some(true),
-        b"false" => Some(false),
-        _ => None,
+/// Which of ESLint's config files a run reads.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigFiles {
+    Flat,
+    /// [`NAMES`]
+    Eslintrc,
+    Both,
+}
+
+impl ConfigFiles {
+    /// `ESLINT_USE_FLAT_CONFIG`
+    pub(crate) fn from_env() -> ConfigFiles {
+        match bun_core::getenv_z(&bun_core::ZBox::from_bytes(b"ESLINT_USE_FLAT_CONFIG")) {
+            Some(b"true") => ConfigFiles::Flat,
+            Some(b"false") => ConfigFiles::Eslintrc,
+            _ => ConfigFiles::Both,
+        }
     }
 }
 
@@ -53,11 +64,6 @@ fn failed(message: Vec<u8>) -> LegacyFailure {
 
 fn is_program(path: &[u8]) -> bool {
     path.ends_with(b".js") || path.ends_with(b".cjs")
-}
-
-fn answer(entries: Vec<(&[u8], Json)>) -> Json {
-    let entries = entries.into_iter();
-    Json::Object(entries.map(|(key, value)| (key.to_vec(), value)).collect())
 }
 
 /// Loads the things that take running JavaScript: config files that are programs, and packages. `evaluate-eslintrc.js`
@@ -104,7 +110,7 @@ impl Modules<'_> {
             argument.push((b"loadsTypescriptEslint", Json::Bool(true)));
         }
         let mut text = Vec::new();
-        write_json(&mut text, &answer(argument));
+        write_json(&mut text, &object(argument));
         let printed = evaluate::evaluate_with(self.environment, evaluate::ESLINTRC, path, &text);
         let printed = printed.map_err(|Fatal(why)| why)?;
         self.printed.push((path.to_vec(), printed));
@@ -407,7 +413,7 @@ pub(crate) fn ignore_file(
 
 /// The answer for something that's built in and doesn't need loading.
 fn built_in(request: &[u8]) -> Json {
-    answer(vec![(b"name", Json::String(request.to_vec()))])
+    object(vec![(b"name", Json::String(request.to_vec()))])
 }
 
 /// [`bun_lint::linter::LoadLegacy`]. `short` is the plugin's name as used in rule ids.
@@ -428,7 +434,7 @@ pub(crate) fn load(
                 let Some(config) = read(&file, modules).map_err(failed)? else {
                     return Err(failed(lacks_field(&file)));
                 };
-                return Ok(answer(vec![
+                return Ok(object(vec![
                     (b"path", Json::String(file)),
                     (b"config", config),
                 ]));

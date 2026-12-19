@@ -49,7 +49,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.destructured_position = outer;
     }
 
-    fn report_destructuring_behind(&mut self, expression: ExprId) {
+    fn report_destructuring_after(&mut self, expression: ExprId) {
         let position = self.file.destructured_position(expression);
         self.destructured_position = position.or(self.destructured_position);
     }
@@ -74,6 +74,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             NodeShape::Object => {
                 let module = source.and_then(|source| self.file.find_destructured_module(source));
+                let module = module.or_else(|| match node {
+                    PatternNode::Binding(pattern) => {
+                        let file = &*self.file;
+                        file.inputs.modules.module_of_pattern(file.file, pattern)
+                    }
+                    PatternNode::Assignment(_) => None,
+                });
                 if let Some(module) = module {
                     if self.enter_pattern(node) {
                         self.destructure_exports(node, module);
@@ -182,7 +189,7 @@ pub(super) fn apply_default_with(
         }
         None => lowering.lower_expression(default),
     };
-    lowering.report_destructuring_behind(default);
+    lowering.report_destructuring_after(default);
     let default_value = convert(lowering, default_value);
     lowering.builder.write_variable(result, default_value);
     lowering.jump(join);
@@ -207,9 +214,12 @@ mod tests {
             reparses_function_sources: false,
             removable: Default::default(),
             minifies_identifiers: false,
+            minifies_whitespace: false,
             obfuscates: false,
+            lists_names_in_map: false,
             counts_executions: false,
             runs_tests: false,
+            divides_small_files: false,
         };
         let mut lowered = lower_program(&[("main.ts", source)], options);
         assert_eq!(lowered.len(), 1);

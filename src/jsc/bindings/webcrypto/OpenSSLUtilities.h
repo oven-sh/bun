@@ -51,8 +51,7 @@ const EVP_MD* digestAlgorithm(CryptoAlgorithmIdentifier hashFunction);
 
 std::optional<Vector<uint8_t>> calculateDigest(const EVP_MD* algorithm, const Vector<uint8_t>& message);
 
-// DER-marshals a key (SPKI for public, PKCS#8 for private). Uses the CBB C
-// API because bssl::ScopedCBB is unavailable under BORINGSSL_NO_CXX (Windows).
+// DER-marshals a key (SPKI for public, PKCS#8 for private).
 std::optional<Vector<uint8_t>> marshalEVPKey(EVP_PKEY*, bool isPublic);
 
 Vector<uint8_t> convertToBytes(const BIGNUM*);
@@ -70,7 +69,7 @@ public:
 
     bool setKey(const Vector<uint8_t>& key, int enc /* AES_ENCRYPT or AES_DECRYPT */);
 
-    AES_KEY* key() { return &m_key; }
+    AES_KEY* key() LIFETIME_BOUND { return &m_key; }
 
 private:
     AES_KEY m_key;

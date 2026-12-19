@@ -1,18 +1,18 @@
 use super::{
-    CodeFailure, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind, Host,
-    ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
+    CodeFailure, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution, ComputedCodeRequest,
+    ExternalKind, Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
 };
 use crate::atom::Interner;
 use crate::bind::Bound;
 use crate::file_analysis::FileAnalysis;
-use crate::hir::{ExprId, File};
+use crate::fold::Decisions;
+use crate::hir::{CallId, ExprId, File, ImportPhase};
 use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
 use crate::program::{HostLoader, HostModuleId};
+use crate::resolve::{JsDocComments, join_unrooted, normalize_slashes, parent_directory};
 use crate::session::Arena;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::{dirname, join_spill};
 use std::any::Any;
 use std::borrow::Cow;
 
@@ -31,6 +31,17 @@ pub trait CodeHost: Host {
         HostResolution::Unclaimed
     }
 
+    /// An import that has attributes led to `path`.
+    fn note_import_attributes(&self, _path: &[u8], _attributes: Vec<(Vec<u8>, Vec<u8>)>) {}
+
+    /// `resolve_code()` is about to be asked each of `imports`, which the file `importer` has.
+    fn prepare_to_resolve<'n>(
+        &self,
+        _importer: &'n [u8],
+        _imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+    ) {
+    }
+
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
         find_file_plainly(self, search)
     }
@@ -47,8 +58,14 @@ pub trait CodeHost: Host {
         false
     }
 
+    /// As `leaves_to_run_time()`, for a file that an `import()` names with this `type`.
+    fn leaves_type_to_run_time(&self, _type_attribute: &[u8]) -> bool {
+        false
+    }
+
+    /// True if `entry`, from the "sideEffects" list of the manifest in `directory`, names `path`.
     fn names_file_with_side_effects(&self, directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
-        join_spill::<Posix>(&mut Vec::new(), &[directory, entry]) == path
+        join_unrooted(directory, &normalize_slashes(entry)) == path
     }
 
     fn leaves_packages_outside(&self) -> bool {
@@ -57,6 +74,26 @@ pub trait CodeHost: Host {
 
     fn note_guesses_left_out(&self, _file_whose_loader_decides_its_kind: Option<&[u8]>) {}
 
+    /// Whether `note_unreached_file()` does anything.
+    fn notes_unreached_files(&self) -> bool {
+        false
+    }
+
+    /// The load has read the file, but nothing in the program loads it in the end: a constant of another file rules its import out.
+    /// `asked_for_by` are the files that had the import.
+    fn note_unreached_file(
+        &self,
+        _path: &[u8],
+        _payload: Option<&HostPayload>,
+        _loads: &mut dyn Iterator<Item = &[u8]>,
+        _asked_for_by: &mut dyn Iterator<Item = &[u8]>,
+    ) {
+    }
+
+    /// If it `notes_unreached_files()`: `user` was analyzed with a value that `source` exports, or exports again.
+    fn note_value_source(&self, _user: &[u8], _source: &[u8]) {}
+
+    /// True if the file, which has no known extension, parses as code.
     fn is_code(&self, _path: &[u8]) -> bool {
         true
     }
@@ -78,6 +115,9 @@ pub trait CodeHost: Host {
     ) {
     }
 
+    /// A file, of data or of code, is brought by the type that the load writes, and its path names no folder.
+    fn note_typed_file(&self, _request: &ComputedCodeRequest<'_>, _path: &[u8]) {}
+
     fn stands_for_text_that_cannot_be_read(&self, _payload: &HostPayload) -> bool {
         false
     }
@@ -87,6 +127,11 @@ pub trait CodeHost: Host {
     }
 
     fn create_module_from_data_url(&self, _url: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// The module that a plain import loads in the place of an import with a phase.
+    fn create_module_of_phase(&self, _request: &PhaseRequest<'_>) -> Option<Vec<u8>> {
         None
     }
 
@@ -120,7 +165,12 @@ pub trait CodeHost: Host {
     }
 
     fn directory_of<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {
-        Cow::Borrowed(dirname::<Posix>(path))
+        Cow::Borrowed(parent_directory(path))
+    }
+
+    /// Where the imports of the module resolve from, if a plugin names a directory. `import.meta` stays at `directory_of`.
+    fn resolve_dir_of(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        None
     }
 
     fn is_given_in_memory(&self, _path: &[u8]) -> bool {
@@ -163,6 +213,15 @@ pub trait CodeHost: Host {
         true
     }
 
+    /// `add_re_export_import_record` of the parser.
+    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _specifier: &[u8]) -> bool {
+        false
+    }
+
+    fn is_implied_by_extension(&self, _path: &[u8], _loader: HostLoader) -> bool {
+        false
+    }
+
     fn read_code(&self, path: &[u8]) -> CodeRead {
         CodeRead::Text(self.read_source(path))
     }
@@ -194,6 +253,16 @@ pub trait CodeHost: Host {
     }
 
     fn loader_of_code_in_place_of_typed_file(&self, _path: &[u8]) -> Option<HostLoader> {
+        None
+    }
+
+    /// A file that has run may be read from disk and run again. The host knows once every file is finished.
+    fn may_load_files_again(&self) -> bool {
+        false
+    }
+
+    /// The loader under which the file is an ES module beside the CommonJS file at its path.
+    fn loader_of_module_form(&self, _path: &[u8]) -> Option<HostLoader> {
         None
     }
 
@@ -232,8 +301,12 @@ pub trait CodeHost: Host {
         text: &[u8],
         atoms: &Interner<'s>,
     ) -> ParsedCode<'s> {
+        let options = ParseOptions {
+            keeps_comments: true,
+            ..request.options
+        };
         ParsedCode {
-            hir: self.parse(arena, request.path, text, atoms, request.options),
+            hir: self.parse(arena, request.path, text, atoms, options),
             host_values: &[],
             payload: None,
         }
@@ -264,6 +337,49 @@ pub trait CodeHost: Host {
         _arena: &'s Arena,
         _atoms: &Interner<'s>,
         _request: &mut TransformRequest<'_, 's>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
+    fn find_settled_evals<'s>(
+        &self,
+        _hir: &File<'s>,
+        _bound: &Bound<'s>,
+        _atoms: &Interner<'s>,
+    ) -> Vec<CallId> {
+        Vec::new()
+    }
+
+    /// Writes the values of `--define` that do not start at a global into a tree. Asked until nothing changes.
+    fn write_defined_paths<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _request: &mut TransformRequest<'_, 's>,
+        _defined_this: &[ExprId],
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
+    /// Makes constants of the variables of the top of a file that are assigned where they are declared alone.
+    fn declare_constants<'s>(
+        &self,
+        _hir: &mut File<'s>,
+        _bound: &Bound<'s>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
+    /// Writes the copies of factories into a tree. See `hir::CopiedFactory`.
+    fn copy_factories<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _hir: &mut File<'s>,
+        _bound: &Bound<'s>,
+        _decisions: &Decisions<'s>,
         _payload: &mut Option<HostPayload>,
     ) -> TreeChange {
         TreeChange::Unchanged
@@ -377,7 +493,7 @@ pub struct CodeParseRequest<'a> {
     pub path: &'a [u8],
     pub loader: HostLoader,
     pub options: ParseOptions,
-    pub reads_jsdoc: bool,
+    pub jsdoc: JsDocComments,
     pub settings: &'a TranspileSettings,
     pub declared_module_type: DeclaredModuleType,
 }
@@ -429,6 +545,15 @@ pub struct FinishedFile<'a, 's> {
     pub analysis: &'a FileAnalysis<'s>,
     pub atoms: &'a Interner<'s>,
     pub resolutions: &'a [SiteResolution<'a>],
+}
+
+pub struct PhaseRequest<'a> {
+    pub phase: ImportPhase,
+    pub importer: &'a [u8],
+    pub specifier: &'a [u8],
+    pub target: CodeResolution<'a>,
+    pub type_attribute: Option<&'a [u8]>,
+    pub embed_attribute: Option<&'a [u8]>,
 }
 
 pub struct ParsedFile<'a, 's> {

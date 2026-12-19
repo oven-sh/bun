@@ -1,29 +1,18 @@
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use bun_collections::VecExt;
-use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use bun_sys::FdExt as _;
-#[cfg(windows)]
-use bun_sys::windows::libuv as uv;
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, SysErrorJsc as _};
 use bun_sys::{self as sys, Fd};
+
+use crate::node::types::Flavor;
 
 // `bun.jsc.WebCore` lives in this crate (not `bun_jsc`); alias so the body can
 // say `webcore::ReadableStream` / `webcore::body::Value`.
 use crate::webcore;
+use crate::webcore::blob::PartForChild;
 use crate::webcore::blob::store::Data as StoreData;
 use crate::webcore::node_types::{PathLike, PathOrFileDescriptor};
 
 // `bun.jsc.Subprocess.StdioKind` is owned by `process.rs` (defined there to
 // keep `process` leaf; `subprocess` re-exports it).
-use crate::api::bun_process::{self as process, Dup2 as ProcessDup2, StdioKind};
-
-// `SpawnOptions.Stdio` is platform-dependent: process.rs exposes `PosixStdio` /
-// `WindowsStdio`; alias the active one as `SpawnOptionsStdio` so the body stays
-// platform-neutral.
-#[cfg(not(windows))]
-pub(crate) type SpawnOptionsStdio = process::PosixStdio;
-#[cfg(windows)]
-pub(crate) type SpawnOptionsStdio = process::WindowsStdio;
+use crate::api::bun_process::{Dup2 as ProcessDup2, Stdio as SpawnOptionsStdio, StdioKind};
 
 // `bun.FD.Stdio` (the StdIn/StdOut/StdErr tag enum) is `bun_core::Stdio`,
 // re-exported through `bun_sys`.
@@ -31,16 +20,6 @@ use sys::Stdio as FdStdio;
 
 // `const log = bun.sys.syslog;`
 bun_output::define_scoped_log!(log, SYS, visible);
-
-/// Payload of `Stdio::Capture`.
-#[derive(Clone, Copy)]
-pub(crate) struct Capture {
-    // BACKREF: raw pointer to a capture buffer owned by the shell interpreter.
-    // The shell keeps the buffer alive for the lifetime
-    // of the spawned process; this struct never frees it.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) buf: *mut Vec<u8>,
-}
 
 /// Payload of `Stdio::Dup2`.
 #[derive(Clone, Copy)]
@@ -54,14 +33,14 @@ pub(crate) struct Dup2 {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Stdio {
     Inherit,
-    Capture(Capture),
+    Capture,
     Ignore,
     Fd(Fd),
     Dup2(Dup2),
     Path(PathLike<'static>),
     Blob(webcore::blob::Any),
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    Memfd(Fd),
+    Memfd(sys::File),
     Pipe,
     /// Like `Pipe` at indices >= 3, but the parent end of the socketpair is
     /// stored as `ExtraPipe::UnownedFd` so `Subprocess::finalize_streams`
@@ -72,6 +51,10 @@ pub(crate) enum Stdio {
     SocketFd,
     Ipc,
     ReadableStream(webcore::ReadableStream),
+    /// Opened for the child, as its stdin.
+    OwnedFd(sys::File),
+    /// A slice of a file that Bun streams to the child itself. `subprocess.stdin` is `undefined`, as for a whole file.
+    FileSlice(webcore::ReadableStream),
 }
 
 // These live at module scope and callers reference them as `stdio::Result` etc.
@@ -107,10 +90,6 @@ impl Stdio {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn byte_slice(&self) -> &[u8] {
         match self {
-            // SAFETY: `buf` is a live backref owned by the caller (shell); the
-            // returned slice borrows `self` and the caller guarantees the
-            // Vec<u8> outlives this Stdio.
-            Self::Capture(c) => unsafe { (*c.buf).slice() },
             Self::Blob(blob) => blob.slice(),
             _ => &[],
         }
@@ -140,10 +119,11 @@ impl Stdio {
             _ => c"spawn_stdio_memory_file",
         };
 
-        let fd = match spawn_sys::memfd_create(label, spawn_sys::MemfdFlag::CrossProcess) {
-            Ok(fd) => fd,
-            Err(_) => return false,
+        let Ok(fd) = spawn_sys::memfd_create(label.into(), spawn_sys::MemfdFlag::CrossProcess)
+        else {
+            return false;
         };
+        let memfd = sys::File::from_fd(fd);
 
         let mut remain = self.byte_slice();
 
@@ -165,13 +145,11 @@ impl Stdio {
                         "Failed to write to memfd: {}",
                         bstr::BStr::new(err.name()),
                     );
-                    fd.close();
                     return false;
                 }
                 Ok(result) => {
                     if result == 0 {
                         bun_core::debug_warn!("Failed to write to memfd: EOF");
-                        fd.close();
                         return false;
                     }
                     written += i64::try_from(result).expect("int cast");
@@ -180,9 +158,7 @@ impl Stdio {
             }
         }
 
-        // Assigning to `*self` drops the previous variant via `Drop`
-        // (and closes a prior `.memfd`).
-        *self = Stdio::Memfd(fd);
+        *self = Stdio::Memfd(memfd);
         true
     }
 
@@ -193,30 +169,7 @@ impl Stdio {
         }
     }
 
-    /// On windows this function allocates a `*mut uv::Pipe` (via `heap::alloc`);
-    /// the caller must transfer ownership (e.g. into `WindowsStdioResult::Buffer`
-    /// via `heap::take`) or free it with `close_and_destroy`.
     pub(crate) fn as_spawn_option(&mut self, i: i32) -> Result {
-        // `SpawnOptionsStdio` is already a cfg-gated alias to PosixStdio /
-        // WindowsStdio; only three variant *constructors* differ in arity
-        // between targets, so spell those per-cfg and share the rest.
-        #[cfg(not(windows))]
-        fn buffer() -> SpawnOptionsStdio {
-            SpawnOptionsStdio::Buffer
-        }
-        #[cfg(windows)]
-        fn buffer() -> SpawnOptionsStdio {
-            SpawnOptionsStdio::Buffer(create_zeroed_pipe())
-        }
-        #[cfg(not(windows))]
-        fn ipc() -> SpawnOptionsStdio {
-            SpawnOptionsStdio::Ipc
-        }
-        #[cfg(windows)]
-        fn ipc() -> SpawnOptionsStdio {
-            SpawnOptionsStdio::Ipc(create_zeroed_pipe())
-        }
-
         let result = match self {
             Self::Blob(blob) => 'brk: {
                 let fd = FdStdio::from_int(i).map(FdStdio::fd);
@@ -264,23 +217,21 @@ impl Stdio {
                     return ResultT::Err(ToSpawnOptsError::BlobUsedAsOut);
                 }
 
-                buffer()
+                SpawnOptionsStdio::Buffer
             }
             Self::Dup2(d) => SpawnOptionsStdio::Dup2(ProcessDup2 {
                 out: d.out,
                 to: d.to,
             }),
-            Self::Capture(_) | Self::Pipe | Self::ReadableStream(_) => buffer(),
-            #[cfg(not(windows))]
+            Self::Capture | Self::Pipe | Self::ReadableStream(_) | Self::FileSlice(_) => {
+                SpawnOptionsStdio::Buffer
+            }
             Self::SocketFd => SpawnOptionsStdio::SocketFd,
-            // Windows extra-stdio is a libuv pipe handle (no raw-fd ownership
-            // to transfer), so `socket-fd` behaves identically to `pipe` there.
-            #[cfg(windows)]
-            Self::SocketFd => buffer(),
-            Self::Ipc => ipc(),
+            Self::Ipc => SpawnOptionsStdio::Ipc,
             Self::Fd(fd) => SpawnOptionsStdio::Pipe(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Self::Memfd(fd) => SpawnOptionsStdio::Pipe(*fd),
+            Self::Memfd(memfd) => SpawnOptionsStdio::Pipe(memfd.handle()),
+            Self::OwnedFd(file) => SpawnOptionsStdio::Pipe(file.handle()),
             Self::Path(pathlike) => {
                 SpawnOptionsStdio::Path(pathlike.slice().to_vec().into_boxed_slice())
             }
@@ -292,15 +243,14 @@ impl Stdio {
 
     pub(crate) fn is_piped(&self) -> bool {
         match self {
-            Self::Capture(_) | Self::Blob(_) | Self::Pipe | Self::ReadableStream(_) => true,
+            Self::Capture
+            | Self::Blob(_)
+            | Self::Pipe
+            | Self::ReadableStream(_)
+            | Self::FileSlice(_) => true,
             Self::Ipc => cfg!(windows),
             _ => false,
         }
-    }
-
-    #[cfg(not(windows))]
-    pub(crate) fn borrows_caller_fd(&self) -> bool {
-        matches!(self, Self::Fd(_))
     }
 
     fn extract_body_value(
@@ -308,85 +258,45 @@ impl Stdio {
         cx: &bun_jsc::JsThread<'_>,
         i: i32,
         body: &mut webcore::body::Value,
-        is_sync: bool,
+        flavor: Flavor,
     ) -> JsResult<()> {
         body.to_blob_if_possible();
 
         if let Some(blob) = body.try_use_as_any_blob() {
-            return out_stdio.extract_blob(cx.global(), blob, i);
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
         }
 
-        match body {
-            webcore::body::Value::Null | webcore::body::Value::Empty => {
-                *out_stdio = Stdio::Ignore;
-                return Ok(());
-            }
-            webcore::body::Value::Used => {
-                return Err(cx
-                    .global()
-                    .err(
-                        jsc::ErrorCode::BODY_ALREADY_USED,
-                        format_args!("Body already used"),
-                    )
-                    .throw());
-            }
-            webcore::body::Value::Error(err) => {
-                return Err(cx.global().throw_value(err.to_js(cx.global())));
+        if matches!(body, webcore::body::Value::Locked(_)) {
+            if flavor == Flavor::Sync {
+                return Err(cx.global().throw_invalid_arguments(format_args!(
+                    "ReadableStream cannot be used in sync mode"
+                )));
             }
 
-            // handled above.
-            webcore::body::Value::Blob(_)
-            | webcore::body::Value::WTFStringImpl(_)
-            | webcore::body::Value::InternalBlob(_) => unreachable!(),
-            webcore::body::Value::Locked(_) => {
-                if is_sync {
+            match i {
+                0 => {}
+                1 => {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
-                        "ReadableStream cannot be used in sync mode"
+                        "ReadableStream cannot be used for stdout yet. Use \"pipe\" and read subprocess.stdout instead"
                     )));
                 }
-
-                match i {
-                    0 => {}
-                    1 => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stdout yet. For now, do .stdout"
-                        )));
-                    }
-                    2 => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stderr yet. For now, do .stderr"
-                        )));
-                    }
-                    _ => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stdio[{i}] yet"
-                        )));
-                    }
+                2 => {
+                    return Err(cx.global().throw_invalid_arguments(format_args!(
+                        "ReadableStream cannot be used for stderr yet. Use \"pipe\" and read subprocess.stderr instead"
+                    )));
                 }
-
-                let stream_value = body.to_readable_stream(cx)?;
-
-                let Some(stream) = webcore::ReadableStream::from_js(stream_value, cx.global())?
-                else {
-                    return Err(cx
-                        .global()
-                        .throw_invalid_arguments(format_args!("Failed to create ReadableStream")));
-                };
-
-                if stream.is_disturbed(cx.global()) {
-                    return Err(cx
-                        .global()
-                        .err(
-                            jsc::ErrorCode::BODY_ALREADY_USED,
-                            format_args!("ReadableStream has already been used"),
-                        )
-                        .throw());
+                _ => {
+                    return Err(cx.global().throw_invalid_arguments(format_args!(
+                        "ReadableStream cannot be used for stdio[{i}] yet"
+                    )));
                 }
-
-                *out_stdio = Stdio::ReadableStream(stream);
             }
         }
 
+        *out_stdio = match body.stream_unless_at_hand(cx)? {
+            Some(stream) => Stdio::ReadableStream(stream),
+            None => Stdio::Ignore,
+        };
         Ok(())
     }
 
@@ -395,7 +305,7 @@ impl Stdio {
         cx: &bun_jsc::JsThread<'_>,
         i: i32,
         value: JSValue,
-        is_sync: bool,
+        flavor: Flavor,
     ) -> JsResult<()> {
         if value.is_empty() {
             return Ok(());
@@ -422,7 +332,7 @@ impl Stdio {
                         "stdio: 'socket-fd' is only supported at indices >= 3"
                     )));
                 }
-                if is_sync {
+                if flavor == Flavor::Sync {
                     // Bun.spawnSync's result has no .stdio, so the caller
                     // could never receive the fd it's supposed to own.
                     return Err(cx.global().throw_invalid_arguments(format_args!(
@@ -439,10 +349,8 @@ impl Stdio {
             }
             return Ok(());
         } else if value.is_number() {
-            // `bun.FD.fromUV(this.toInt32())` inlined here since the
-            // upstream `bun_jsc::JSValue` doesn't expose a wrapper.
-            let fd = Fd::from_uv(value.to_int32());
-            let file_fd = fd.uv();
+            let fd = Fd::from_crt(value.to_int32());
+            let file_fd = fd.crt();
             if file_fd < 0 {
                 return Err(cx.global().throw_invalid_arguments(format_args!(
                     "file descriptor must be a positive integer"
@@ -488,20 +396,18 @@ impl Stdio {
             *out_stdio = Stdio::Fd(fd);
             return Ok(());
         } else if let Some(blob) = value.as_class_ref::<webcore::Blob>() {
-            // `as_class_ref` is the safe shared-borrow downcast (centralised
-            // deref proof in `JSValue`); the JS wrapper roots the payload while
-            // `value` is on the stack. `dupe()` only bumps the store refcount.
-            return out_stdio.extract_blob(cx.global(), webcore::blob::Any::Blob(blob.dupe()), i);
+            let blob = webcore::blob::Any::Blob(blob.dupe());
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
         } else if let Some(req) = value.as_class_ref::<webcore::Request>() {
-            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), is_sync);
+            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor);
         } else if let Some(res) = value.as_class_ref::<webcore::Response>() {
-            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), is_sync);
+            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor);
         }
 
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
             let mut stream = stream_;
             if let Some(blob) = stream.to_any_blob(cx.global()) {
-                return out_stdio.extract_blob(cx.global(), blob, i);
+                return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
             }
 
             let name: &'static [u8] = match i {
@@ -515,14 +421,14 @@ impl Stdio {
                 }
             };
 
-            if is_sync {
+            if flavor == Flavor::Sync {
                 return Err(cx.global().throw_invalid_arguments(format_args!(
                     "'{}' ReadableStream cannot be used in sync mode",
                     bstr::BStr::new(name),
                 )));
             }
 
-            if stream.is_disturbed(cx.global()) {
+            if stream.is_disturbed(cx.global()) || stream.is_locked(cx.global()) {
                 return Err(cx
                     .global()
                     .err(
@@ -560,6 +466,40 @@ impl Stdio {
         Err(cx.global().throw_invalid_arguments(format_args!(
             "stdio must be an array of 'inherit', 'ignore', or null"
         )))
+    }
+
+    fn extract_blob_or_slice(
+        &mut self,
+        cx: &bun_jsc::JsThread<'_>,
+        blob: webcore::blob::Any,
+        i: i32,
+        flavor: Flavor,
+    ) -> JsResult<()> {
+        let global = cx.global();
+        let webcore::blob::Any::Blob(slice) = &blob else {
+            return self.extract_blob(global, blob, i);
+        };
+        let Some(part) = (i == 0)
+            .then(|| webcore::blob::part_for_child(slice, flavor))
+            .flatten()
+        else {
+            return self.extract_blob(global, blob, i);
+        };
+        match part.map_err(|err| global.throw_value(err.to_js(global)))? {
+            PartForChild::Bytes(bytes) => {
+                return self.extract_blob(global, webcore::blob::Any::from_owned_slice(bytes), i);
+            }
+            PartForChild::Pipe(pipe) => *self = Stdio::OwnedFd(pipe),
+            PartForChild::Stream => {
+                webcore::blob::read_to_its_end(slice);
+                let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
+                *self = match webcore::ReadableStream::from_js(stream, global)? {
+                    Some(stream) => Stdio::FileSlice(stream),
+                    None => Stdio::Ignore,
+                };
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn extract_blob(
@@ -639,45 +579,4 @@ impl Stdio {
         *self = Stdio::Blob(blob);
         Ok(())
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-impl Stdio {
-    /// Move the memfd out (ownership passes to the caller); `self` becomes `Ignore`.
-    pub(crate) fn take_memfd(&mut self) -> Option<Fd> {
-        let Stdio::Memfd(fd) = *self else { return None };
-        // Don't run Drop on the old value: it would close `fd`.
-        let _ = core::mem::ManuallyDrop::new(core::mem::replace(self, Stdio::Ignore));
-        Some(fd)
-    }
-}
-
-impl Drop for Stdio {
-    fn drop(&mut self) {
-        match self {
-            Self::Blob(blob) => {
-                blob.detach();
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Self::Memfd(fd) => {
-                fd.close();
-            }
-            Self::ReadableStream(_) => {
-                // ReadableStream cleanup is handled by the subprocess
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Allocate a zero-initialized uv.Pipe. Zero-init ensures `pipe.loop` is null
-/// for pipes that never reach `uv_pipe_init`, so `closeAndDestroy` can tell
-/// whether `uv_close` is needed.
-#[cfg(windows)]
-fn create_zeroed_pipe() -> *mut uv::Pipe {
-    // `bun.new` → heap::alloc(Box::new(..)). WindowsSpawnOptions.Stdio.{buffer,ipc}
-    // store the pipe as a raw FFI-owned `*mut uv::Pipe` so `spawn_process_windows`
-    // can transfer sole ownership into `WindowsStdioResult::Buffer` via
-    // `heap::take` without aliasing a live `Box` (which would double-free).
-    bun_core::heap::into_raw(Box::new(bun_core::ffi::zeroed::<uv::Pipe>()))
 }

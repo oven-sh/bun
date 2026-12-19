@@ -28,36 +28,26 @@ impl Default for ObjectURLRegistry {
     }
 }
 
-/// Holds no VM-affine state: `blob.global_this` is null and `blob.name` is a
-/// shared impl (pre-hashed, never atomized in place), so dupes may clone it
-/// into any VM.
+/// `blob.name` is a shared impl (pre-hashed, never atomized in place), so dupes may clone it into any VM.
 pub(crate) struct Entry {
     blob: Blob,
 }
 
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<Entry>();
-};
-
 impl Entry {
     pub(crate) fn init(blob: &Blob) -> Box<Entry> {
-        let blob = blob.dupe_with_content_type(true);
-        blob.global_this.set(core::ptr::null());
-        blob.name.with_mut(|name| name.make_thread_shareable());
+        let blob = blob.dupe();
+        blob.name.with_mut(|name| {
+            if name.borrows_characters() {
+                *name = name.thread_isolated_copy();
+            }
+            name.make_thread_shareable();
+        });
         Box::new(Entry { blob })
     }
 }
 
-impl Drop for Entry {
-    fn drop(&mut self) {
-        self.blob.deinit();
-        // The allocation itself is freed by the `Box<Entry>` drop.
-    }
-}
-
 impl ObjectURLRegistry {
-    pub(crate) fn register(&self, vm: &mut VirtualMachine, blob: &Blob) -> UUID {
+    pub(crate) fn register(&self, vm: &VirtualMachine, blob: &Blob) -> UUID {
         let uuid = vm.rare_data().next_uuid();
         let entry = Entry::init(blob);
 
@@ -70,17 +60,10 @@ impl ObjectURLRegistry {
         REGISTRY.get_or_init(ObjectURLRegistry::default)
     }
 
-    pub(crate) fn resolve_and_dupe(
-        &self,
-        pathname: &[u8],
-        global_object: &JSGlobalObject,
-    ) -> Option<Blob> {
+    pub(crate) fn resolve_and_dupe(&self, pathname: &[u8]) -> Option<Blob> {
         let uuid = uuid_from_pathname(pathname)?;
         let map = self.map.lock();
-        let entry = map.get(&uuid.bytes)?;
-        let blob = entry.blob.dupe_with_content_type(true);
-        blob.global_this.set(global_object);
-        Some(blob)
+        Some(map.get(&uuid.bytes)?.blob.dupe())
     }
 
     pub(crate) fn resolve_and_dupe_to_js(
@@ -88,10 +71,7 @@ impl ObjectURLRegistry {
         pathname: &[u8],
         global_object: &JSGlobalObject,
     ) -> Option<JSValue> {
-        Some(
-            self.resolve_and_dupe(pathname, global_object)?
-                .into_js(global_object),
-        )
+        Some(self.resolve_and_dupe(pathname)?.into_js(global_object))
     }
 
     pub(crate) fn revoke(&self, pathname: &[u8]) {
@@ -116,7 +96,7 @@ fn uuid_from_pathname(pathname: &[u8]) -> Option<UUID> {
 
 pub(crate) fn create_object_url(object: BlobOrBuildArtifact<'_>) -> bun_core::String {
     let registry = ObjectURLRegistry::singleton();
-    let uuid = registry.register(VirtualMachine::get().as_mut(), object.blob());
+    let uuid = registry.register(VirtualMachine::get(), object.blob());
     bun_core::String::create_format(format_args!("blob:{}", uuid))
 }
 

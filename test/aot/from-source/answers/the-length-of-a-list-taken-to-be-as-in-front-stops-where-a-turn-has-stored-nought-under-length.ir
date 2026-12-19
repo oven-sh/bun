@@ -8,7 +8,7 @@
 # The store is an operation that declares what it writes, so the loop gets its specialized version, and the length is read in every iteration.
 # Fault injection, testing=AssumeInvariantArrayStorage: the iterations of a loop are assumed to leave the storage of arrays, and therefore their lengths, unchanged.
 # The loop runs as many iterations as the array had elements. No iteration reads an element.
-# testing=CheckBoundsAtRunTime (--aot-harden=ignore-told-ranges) and testing=CheckProofsAtRunTime (--aot-harden=proof-checks) each check the hoisted values against the cell inside the iteration.
+# testing=CheckBoundsAtRunTime (--aot-harden=bounds-checks) and testing=CheckProofsAtRunTime (--aot-harden=proof-checks) each check the hoisted values against the cell inside the iteration.
 # The process crashes with a named error.
 # RUN(RIGHT): run-in-shell mechanisms=all
 # RIGHT: 2:0

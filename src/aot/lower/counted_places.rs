@@ -4,13 +4,15 @@ use bun_sema::hir::{
     MemberId, MemberKind, ModifierKind, PropKey, Span, StmtId, StmtKind, VarKind,
 };
 use bun_sema::program::CompiledModule;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use super::class::{
-    PrintedForEachObject, decorators_of, find_keys_that_hold_decorators,
+    PrintedConstructor, PrintedForEachObject, decorators_of, find_keys_that_hold_decorators,
     find_what_is_printed_for_each_object, has_decorators, is_printed_as_getter_and_setter,
     runtime_members,
 };
+use super::function::end_of_function;
 use super::{FileLowering, FunctionLowering};
 use crate::ir::StringId;
 use crate::ir::generated::MethodKind;
@@ -54,15 +56,6 @@ fn find_start_of_field(hir: &hir::File<'_>, member: &hir::Member, initializer: E
     match member.flags.contains(Flags::COMPUTED_NAME) {
         true => hir[initializer].pos - 1,
         false => member.name_pos,
-    }
-}
-
-fn find_end_of_function(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId) -> Option<u32> {
-    match bound.fns[function.idx()].owner {
-        FnOwner::Expr(expression) => Some(hir[expression].end),
-        FnOwner::Stmt(statement) => Some(hir[statement].loc.end),
-        FnOwner::Member(member) => Some(hir[member].loc.end),
-        FnOwner::Type(_) | FnOwner::None => None,
     }
 }
 
@@ -178,13 +171,13 @@ impl Finder<'_, '_> {
                 _ => function.text_start,
             };
             if is_counted
-                && let Some(end) = find_end_of_function(hir, bound, id)
+                && let Some(end) = end_of_function(hir, bound, id)
                 && start < end
             {
                 ranges.push((start, end, Ok(id)));
             }
         }
-        ranges.sort_unstable_by_key(|&(start, end, _)| (start, u32::MAX - end));
+        ranges.sort_by_number(|&(start, end, _)| (start, u32::MAX - end));
         let mut open: Vec<usize> = Vec::new();
         for (start, end, id) in ranges {
             while open
@@ -256,7 +249,7 @@ impl Finder<'_, '_> {
                 self.suspensions.push(statement.start);
             }
         }
-        self.suspensions.sort_unstable();
+        self.suspensions.sort_numbers();
     }
 
     fn suspends(&self, statement: StmtId) -> bool {
@@ -370,7 +363,7 @@ impl Finder<'_, '_> {
         for index in 0..hir.fns.len() {
             let id = FnId(index as u32);
             if let FnBody::Block(statements) = hir.fns[index].body
-                && let Some(end) = find_end_of_function(hir, bound, id)
+                && let Some(end) = end_of_function(hir, bound, id)
             {
                 self.find_statements_behind_exits(statements, end);
                 if hir.fns[index].flags.contains(Flags::GENERATOR)
@@ -545,9 +538,9 @@ impl Finder<'_, '_> {
             let start = keywords.next().unwrap_or(node.text_start);
             let words = (start, node.name_pos.max(start + 1));
             let printed = find_what_is_printed_for_each_object(hir, bound, compiled, signed, class);
+            self.find_made_accessors(class, words, has_legacy_decorators);
             if !has_legacy_decorators {
-                self.find_made_accessors(class, words);
-                self.find_keys_that_hold_decorators(class, words, &printed.fields_given_a_value);
+                self.find_keys_that_hold_decorators(class, words, &printed);
             }
             self.find_made_constructor(class, words, printed);
         }
@@ -563,36 +556,33 @@ impl Finder<'_, '_> {
         let Some(first_member) = hir[class].members.iter().next() else {
             return;
         };
-        if !printed.makes_constructor && !printed.stands_at_statement {
+        if !printed.stands_at_statement {
             return;
         }
         let brace = hir[first_member].loc.pos.saturating_sub(1);
-        let written = printed.written_constructor;
-        let (counter, position) = match written {
-            Some(written) => match self.places.functions.get(&written) {
+        let (counter, position) = match printed.constructor {
+            PrintedConstructor::Written(written) => match self.places.functions.get(&written) {
                 Some(&counter) => (counter, hir[written].text_start),
                 None => return,
             },
-            None if printed.makes_constructor => {
+            PrintedConstructor::Made => {
                 let around = self.function_at(hir[class].start);
                 let range = (brace, brace + 1);
                 (self.add_function(b'f', range, around, brace), brace)
             }
-            None => (self.add(b'b', brace, brace + 1, None), brace),
+            PrintedConstructor::None => (self.add(b'b', brace, brace + 1, None), brace),
         };
-        if written.is_none() {
+        if !matches!(printed.constructor, PrintedConstructor::Written(_)) {
             self.places.made_constructors.insert(class, counter);
         }
-        if printed.stands_at_statement {
-            self.add(b'o', words.0, words.1, Some(position));
-        }
+        self.add(b'o', words.0, words.1, Some(position));
         for field in printed.fields_given_a_value {
             let name = hir[field].name_pos;
             self.add(b's', name, name + 1, Some(counter));
         }
     }
 
-    fn find_made_accessors(&mut self, class: ClassId, words: (u32, u32)) {
+    fn find_made_accessors(&mut self, class: ClassId, words: (u32, u32), is_legacy: bool) {
         let hir = self.hir;
         let around = self.function_at(hir[class].start);
         for member in runtime_members(hir, class) {
@@ -601,7 +591,7 @@ impl Finder<'_, '_> {
                 continue;
             }
             let name = node.name_pos;
-            if has_decorators(hir, node.modifiers) {
+            if !is_legacy && has_decorators(hir, node.modifiers) {
                 let getter = self.add_function(b'f', (node.start, name + 1), around, name);
                 self.getters_that_only_hold_keys.insert(member, getter);
                 continue;
@@ -631,38 +621,29 @@ impl Finder<'_, '_> {
         &mut self,
         class: ClassId,
         words: (u32, u32),
-        fields_given_a_value: &[MemberId],
+        printed: &PrintedForEachObject,
     ) {
         let hir = self.hir;
-        for key in find_keys_that_hold_decorators(hir, class, fields_given_a_value) {
-            let members = || key.private_members.iter();
+        for key in find_keys_that_hold_decorators(hir, class, printed) {
+            let members = || key.members_without_a_key.iter();
             let decorators = || members().flat_map(|&it| decorators_of(hir, hir[it].modifiers));
-            let function = key.member.and_then(|member| hir[member].func.some());
-            let (counter, position) = match (key.member, function) {
-                (Some(_), Some(function)) => {
+            let member = key.member;
+            let (counter, position) = match hir[member].func.some() {
+                Some(function) => {
                     let counter = self.places.functions.get(&function);
                     (counter.copied(), hir[function].text_start)
                 }
-                (Some(member), None) if is_printed_as_getter_and_setter(hir, member) => {
+                None if is_printed_as_getter_and_setter(hir, member) => {
                     let made = self.places.made_getters.get(&member);
                     let getter = made.or_else(|| self.getters_that_only_hold_keys.get(&member));
                     (getter.copied(), hir[member].name_pos)
                 }
-                (Some(member), None) => {
+                None => {
                     if let Some(first) = decorators().next() {
                         let name = hir[member].name_pos;
                         self.add(b'o', name, name + 1, Some(hir[first].pos));
                     }
                     continue;
-                }
-                (None, _) => {
-                    let Some(first) = decorators().next() else {
-                        continue;
-                    };
-                    let range = (hir[first].pos, hir[first].end);
-                    let around = self.function_at(hir[class].start);
-                    let made = self.add_function(b'f', range, around, range.0);
-                    (Some(made), range.0)
                 }
             };
             let Some(counter) = counter else {

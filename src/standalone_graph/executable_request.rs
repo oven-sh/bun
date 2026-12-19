@@ -97,9 +97,15 @@ impl<'a> ExecutableAdditions<'a, '_> {
 impl InjectionAdditions<'_> {
     /// `payload` is what the executable gets, with the image as the compiler made it.
     pub(crate) fn name_executable(&mut self, payload: &PayloadParts<'_>) {
-        self.build_id = self
-            .has_code
-            .then(|| bun_exe_format::build_id::compute_of_parts(&payload.slices()));
+        self.build_id = self.has_code.then(|| {
+            let removed = (self.trim).map_or(bun_trim::FeatureSet::EMPTY, |plan| plan.removed());
+            let removed: Vec<u8> = (removed.iter())
+                .flat_map(|feature| feature.index().to_le_bytes())
+                .collect();
+            let mut parts = payload.slices();
+            parts.push(&removed);
+            bun_exe_format::build_id::compute_of_parts(&parts)
+        });
     }
 
     /// A line of the stage log, which a build without compiled code does not have.
@@ -124,7 +130,7 @@ impl InjectionAdditions<'_> {
         let Some(plan) = self.trim else {
             return true;
         };
-        match bun_trim::apply(template, plan) {
+        match bun_trim::apply_to_template(template, plan, self.has_code) {
             Ok(summary) => {
                 self.trim_summary = Some(summary);
                 true
@@ -234,12 +240,9 @@ pub fn to_graph_bytes(request: &GraphRequest<'_>) -> crate::Result<Vec<u8>> {
     with_graph_slices(request, |slices| {
         let mut bytes: Vec<u8> = Vec::with_capacity(slices.iter().map(|slice| slice.len()).sum());
         for slice in slices {
-            // SAFETY: the list has room for every slice, and no slice lies in it.
-            unsafe {
-                let end = bytes.as_mut_ptr().add(bytes.len());
-                bun_core::copy_in_parallel(end, slice.as_ptr(), slice.len());
-                bytes.set_len(bytes.len() + slice.len());
-            }
+            bun_core::vec::append_with(&mut bytes, usize::MAX, |spare| {
+                bun_core::append_in_parallel(spare, slice);
+            });
         }
         bytes
     })

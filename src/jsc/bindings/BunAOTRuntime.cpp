@@ -7,6 +7,7 @@
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AOTImageLoading.h>
 #include <JavaScriptCore/AOTModuleHost.h>
+#include <JavaScriptCore/AOTOrderRecorder.h>
 #include <JavaScriptCore/AOTRealmStartup.h>
 #include <JavaScriptCore/AOTRuntimeDescription.h>
 #include <JavaScriptCore/JSGlobalObject.h>
@@ -28,9 +29,14 @@
 #include <wtf/text/StringView.h>
 #include <wtf/text/WTFString.h>
 
+#include "bun_malloc.h"
+
 #if ENABLE(AOT) && OS(LINUX)
-#include <mimalloc.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
+#if OS(DARWIN)
+#include <mach/mach.h>
 #endif
 
 #if ENABLE(AOT)
@@ -95,14 +101,53 @@ void initializeCellCage()
         exitForCageError(result.error());
 }
 
-void requireCellCage()
+static constinit thread_local bool threadCreatesVMs = false;
+static constinit thread_local JSC::Heap* heapInCage = nullptr;
+
+#if ENABLE(AOT)
+// Asks for a collection at the next allocation that may run one. Failing this one instead would end the process where none may.
+static bool collectSoon()
 {
+    if (heapInCage)
+        heapInCage->cage().didFindNoRoomWithoutCollecting();
+    // JSCWarmUpCage stands down when it is refused, and then its VM's thread gets here.
+    return threadCreatesVMs;
+}
+#endif
+
+void willCreateVM()
+{
+    threadCreatesVMs = true;
+}
+
+void leaveCellCage()
+{
+    heapInCage = nullptr;
+}
+
+#if OS(DARWIN)
+// All of the range at once: macOS also ignores MADV_FREE_REUSABLE in a mapping that was split.
+void setCellCageIsInherited(bool isInherited)
+{
+    if (!heapInCage || !JSC::MarkedBlockCage::isRequired())
+        return;
+    auto& cage = heapInCage->cage();
+    vm_inherit(mach_task_self(), cage.start(), cage.size(), isInherited ? VM_INHERIT_COPY : VM_INHERIT_NONE);
+}
+#endif
+
+void requireCellCage(JSC::VM& vm)
+{
+    // Also for a Worker that runs without the image.
+    heapInCage = &vm.heap;
 #if ENABLE(AOT)
     const JSC::AOT::Image* image = JSC::AOT::Image::current();
     if (!image || image->header().options.useWideReferences())
         return;
     if (auto result = JSC::MarkedBlockCage::require(); !result)
         exitForCageError(result.error());
+    static constexpr auto onLowMemory = &collectSoon;
+    mi_let_exclusive_arenas_fail(&onLowMemory);
 #endif
 }
 
@@ -122,23 +167,27 @@ void discardBackEndOptionsOfEnvironment()
 
 } // namespace Bun
 
-#if ENABLE(AOT)
-
 #if OS(LINUX)
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
 extern "C" size_t Bun__sizeOfPayloadWithCompiledProgram();
+extern "C" size_t Bun__sizeOfProgramFile(int argc, char** argv);
 
 // Called before the first allocation of the process, which is where the allocator reserves its first arena.
-extern "C" void Bun__askForAddressSpaceToStart()
+extern "C" void Bun__askForAddressSpaceToStart(int argc, char** argv)
 {
-    if (!*Bun__getStandaloneModuleGraphELFVaddr())
-        return;
-    size_t sizeOfProgram = Bun__sizeOfPayloadWithCompiledProgram();
+    bool isInExecutable = *Bun__getStandaloneModuleGraphELFVaddr();
+    size_t sizeOfProgram = isInExecutable ? Bun__sizeOfPayloadWithCompiledProgram() : Bun__sizeOfProgramFile(argc, argv);
     if (!sizeOfProgram)
         return;
+    // The engine counts on a program that is mapped already.
+    void* roomForFile = isInExecutable ? nullptr : mmap(nullptr, sizeOfProgram, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     // An arena has the size of the option. If that is refused and the option is larger, it has the second size.
     static constexpr size_t sizesOfArena[] = { GB, 128 * MB };
     auto [needed, left, largestArena, isRefused] = JSC::AOT::askForAddressSpaceToStart(sizeOfProgram, sizesOfArena);
+    if (roomForFile == MAP_FAILED)
+        needed += sizeOfProgram;
+    else if (roomForFile)
+        munmap(roomForFile, sizeOfProgram);
     if (isRefused) {
         char message[256];
         int length = snprintf(message, sizeof(message), "error: this executable needs %zu MB of address space to start, and the limit on address space (ulimit -v) leaves %zu MB. Raise the limit.\n", (needed + MB - 1) / MB, left / MB);
@@ -161,9 +210,6 @@ extern "C" void Bun__AOT__takePagesForTablesOfFirstThread()
     JSC::AOT::adoptPagesForNewThread(result.pages);
 }
 
-extern "C" bool mi_on_thread_idle_start(void) noexcept;
-extern "C" void mi_on_thread_idle_end(void) noexcept;
-
 // mimalloc starts the thread that gives freed memory back when a second thread comes or a thread first parks. A compiled program may do neither for as long as it runs.
 extern "C" void Bun__didFinishFirstCollectionOfCompiledProgram()
 {
@@ -171,6 +217,7 @@ extern "C" void Bun__didFinishFirstCollectionOfCompiledProgram()
         mi_on_thread_idle_end();
 }
 
+#if ENABLE(WEBASSEMBLY)
 static_assert(sizeof(SHA_CTX) <= JSC::Wasm::SourceHasher::contextSize && alignof(SHA_CTX) <= 8);
 
 extern "C" void Bun__initializeSHA1(void* context)
@@ -187,11 +234,13 @@ extern "C" void Bun__finishSHA1(void* context, std::array<uint8_t, 20>& digest)
 {
     SHA1_Final(digest.data(), static_cast<SHA_CTX*>(context));
 }
+#endif
 
 extern "C" void Bun__ThreadPool__exitWithoutAnyThread();
 
 extern "C" JSC::AOT::Wire::ImageVerdict Bun__AOT__useImage(BunAOTBytes image, const BunAOTImageFile* fileOrNull, const uint8_t identity[16])
 {
+    Bun__AOT__setNamesOfHost();
     if (!JSC::AOT::BuiltinBindings::hasHost())
         Bun__AOT__registerHostBindings();
     JSC::AOT::setBufferStructureProvider([](JSC::JSGlobalObject* realm) {
@@ -255,34 +304,30 @@ extern "C" BunAOTBytes Bun__AOT__imageCode()
 }
 
 extern "C" void Bun__AOT__recordRefusedChange(const BunString* refusal, const BunString* sourceURL, unsigned line, unsigned column);
-extern "C" void Bun__CallFrame__getCallerSrcLoc(JSC::CallFrame*, JSC::JSGlobalObject*, BunString* outSourceURL, unsigned* outLine, unsigned* outColumn);
+extern "C" void Bun__CallFrame__getCallerSrcLoc(JSC::CallFrame*, JSC::JSGlobalObject*, Bun::OwnedString* outSourceURL, unsigned* outLine, unsigned* outColumn);
 
 static void recordRefusedChange(JSC::JSGlobalObject* globalObject, const String& refusal)
 {
     JSC::CallFrame* callFrame = globalObject->vm().topCallFrame;
     // The loader starts a module from no frame, and what is said of a file that runs names no place.
-    bool namesPlace = !refusal.startsWith("Ran from source "_s) && !refusal.startsWith("Kept the run of "_s);
+    bool namesPlace = !refusal.startsWith("Ran from source "_s) && !refusal.startsWith("Kept the run of "_s) && !refusal.startsWith("Ran more often "_s);
     if (!callFrame && namesPlace)
         return;
-    BunString sourceURL = Bun::BunStringEmpty;
+    Bun::OwnedString sourceURL;
     unsigned line = 0;
     unsigned column = 0;
     if (namesPlace)
         Bun__CallFrame__getCallerSrcLoc(callFrame, globalObject, &sourceURL, &line, &column);
-    BunString text = Bun::toStringRef(refusal);
-    Bun__AOT__recordRefusedChange(&text, &sourceURL, line, column);
-    text.deref();
-    sourceURL.deref();
+    BunString text = Bun::toString(refusal);
+    Bun__AOT__recordRefusedChange(&text, &sourceURL.get(), line, column);
 }
 
 extern "C" void Bun__AOT__recordMissingExport(const BunString* name, const BunString* exporter, const BunString* importer);
 
 static void recordMissingExport(const String& name, const String& exporter, const String& importer)
 {
-    BunString texts[] = { Bun::toStringRef(name), Bun::toStringRef(exporter), Bun::toStringRef(importer) };
+    BunString texts[] = { Bun::toString(name), Bun::toString(exporter), Bun::toString(importer) };
     Bun__AOT__recordMissingExport(&texts[0], &texts[1], &texts[2]);
-    for (BunString& text : texts)
-        text.deref();
 }
 
 static bool listsRefusedChanges;
@@ -313,6 +358,12 @@ void recordFileRunFromSource(JSC::JSGlobalObject* globalObject, const String& pa
         recordRefusedChange(globalObject, makeString("Ran from source '"_s, path, "': "_s, why));
 }
 
+void recordRepeatedFileRun(JSC::JSGlobalObject* globalObject, const String& path, ASCIILiteral why)
+{
+    if (listsRefusedChanges)
+        recordRefusedChange(globalObject, makeString("Ran more often '"_s, path, "': "_s, why));
+}
+
 bool recordAddonLoadedFromDisk(JSC::JSGlobalObject* globalObject, const String& path)
 {
     if (listsRefusedChanges)
@@ -322,9 +373,36 @@ bool recordAddonLoadedFromDisk(JSC::JSGlobalObject* globalObject, const String& 
 
 }
 
+extern "C" void Bun__AOT__recordWorkerRunFromSource(JSC::JSGlobalObject* globalObject, const BunString* path)
+{
+    Bun::recordFileRunFromSource(globalObject, path->toWTFString(), "a Worker started from it, and the build didn't find it"_s);
+}
+
 extern "C" void Bun__AOT__setVerbose(bool isVerbose)
 {
     JSC::AOT::setVerbose(isVerbose);
+}
+
+extern "C" bool Bun__AOT__recordsOrder()
+{
+    return JSC::AOT::recordsOrder();
+}
+
+extern "C" BunAOTBytes Bun__AOT__startOrderRecording(const char* path)
+{
+    WTF::ASCIILiteral failure = JSC::callRemovable<JSC::RemovableFeature::OrderRecorder, JSC::RemovedFeatureStub::Abort, JSC::AOT::startOrderRecording>(path);
+    return { failure.isNull() ? nullptr : reinterpret_cast<const uint8_t*>(failure.characters()), failure.isNull() ? 0 : failure.length() };
+}
+
+extern "C" void Bun__AOT__finishOrderRecording()
+{
+    if (JSC::AOT::isRecordingOrder())
+        JSC::callRemovable<JSC::RemovableFeature::OrderRecorder, JSC::RemovedFeatureStub::Abort, JSC::AOT::finishOrderRecording>();
+}
+
+extern "C" bool Bun__AOT__isRecordingOrder()
+{
+    return JSC::AOT::isRecordingOrder();
 }
 
 extern "C" int64_t Bun__AOT__offsetInCode(const void* address)
@@ -363,7 +441,7 @@ static void appendCompiledFrame(StringBuilder& text, const JSC::AOT::Image& imag
     if (JSC::AOT::builtinOfFunctionInFrames(frame.function))
         return;
     auto position = JSC::AOT::positionOf(frame);
-    String place = position && position->source ? makeString(JSC::AOT::displayPathOf(position->source), ':', position->lineColumn.line, ':', position->lineColumn.column) : String();
+    String place = position && position->source ? makeString(JSC::AOT::displayPathOf(*position), ':', position->lineColumn.line, ':', position->lineColumn.column) : String();
     if (JSC::AOT::FunctionDescription(frame.function).codeType() == JSC::ModuleCode) {
         text.append("    at "_s, place, '\n');
         return;
@@ -402,7 +480,7 @@ extern "C" size_t Bun__AOT__describeAddresses(const size_t* addresses, size_t co
             appendCompiledFrame(text, *image, frame);
         });
     }
-    CString utf8 = text.toString().utf8();
+    CString utf8 = makeUTF8CString(text.toString());
     std::u8string_view bytes { utf8.data(), utf8.length() };
     size_t length = bytes.size();
     if (length > capacity) {
@@ -413,26 +491,3 @@ extern "C" size_t Bun__AOT__describeAddresses(const size_t* addresses, size_t co
         memcpy(buffer, bytes.data(), length);
     return length;
 }
-
-#else // ENABLE(AOT)
-
-// ImageVerdict::Unsupported.
-extern "C" uint32_t Bun__AOT__useImage(BunAOTBytes, const BunAOTImageFile*, const uint8_t*) { return 0; }
-extern "C" bool Bun__AOT__useNoImageOnThisThread(BunAOTBytes) { return false; }
-extern "C" bool Bun__AOT__admittedCode(BunAOTBytes, uint32_t*) { return false; }
-extern "C" bool Bun__AOT__admitsUnknownJavaScript(BunAOTBytes) { return true; }
-extern "C" bool Bun__AOT__loadsCodeOutsideImage(BunAOTBytes) { return true; }
-extern "C" BunAOTBytes Bun__AOT__imageCode() { return { nullptr, 0 }; }
-extern "C" void Bun__AOT__takePagesForTablesOfFirstThread() {}
-#if OS(LINUX)
-extern "C" void Bun__askForAddressSpaceToStart() {}
-#endif
-extern "C" void Bun__AOT__listRefusedChanges() {}
-extern "C" void Bun__AOT__openNameWithoutImage(uint32_t, const uint8_t*, size_t) {}
-extern "C" void Bun__AOT__setVerbose(bool) {}
-extern "C" int64_t Bun__AOT__offsetInCode(const void*) { return -1; }
-extern "C" int64_t Bun__AOT__frameAtReturnAddress(const void*) { return -1; }
-extern "C" size_t Bun__AOT__addressOfOffsetInCode(size_t offset) { return offset; }
-extern "C" size_t Bun__AOT__describeAddresses(const size_t*, size_t, uint8_t*, size_t) { return 0; }
-
-#endif // ENABLE(AOT)

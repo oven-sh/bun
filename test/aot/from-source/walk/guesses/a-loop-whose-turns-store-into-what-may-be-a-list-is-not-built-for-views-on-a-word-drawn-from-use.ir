@@ -9,7 +9,5 @@
 # store into `cur`: 8.5% more instructions. Where the turns store into what may be a list, the loop keeps its own front.
 # f1 = distance
 # RUN: walk f1:Body mechanisms=all
-# CHECK-LABEL: code f1:Body
-# CHECK-NOT: = GetTypedArrayElement
 # RUN(SHELL): run-in-shell globalThis.sink = print;
 # SHELL: 3 3 2

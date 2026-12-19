@@ -4,7 +4,6 @@
 //! in `bun_runtime` consumes these via `bun_shell_parser::*`.
 
 use core::fmt;
-use std::io::Write as _;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
@@ -48,10 +47,6 @@ impl From<ParseError> for crate::Error {
 
 pub mod ast {
     use super::*;
-
-    // AST nodes hold `&'arena [T]` slices so the whole tree is
-    // `Clone`/`Copy`-able — required by `Atom::merge` and
-    // `SmolList::init_with_slice`.
 
     #[derive(Copy, Clone)]
     pub struct Script<'arena> {
@@ -111,18 +106,27 @@ pub mod ast {
     /// https://www.gnu.org/software/bash/manual/bash.html#Bash-Conditional-Expressions
     pub struct CondExpr<'arena> {
         pub op: CondExprOp,
-        pub args: CondExprArgList<'arena>,
+        pub args: CondExprArgs<'arena>,
     }
 
-    pub(crate) type CondExprArgList<'arena> = SmolList<'arena, Atom<'arena>, 2>;
+    pub enum CondExprArgs<'arena> {
+        Unary(Atom<'arena>),
+        Binary([Atom<'arena>; 2]),
+    }
+
+    impl<'arena> CondExprArgs<'arena> {
+        pub fn slice(&self) -> &[Atom<'arena>] {
+            match self {
+                CondExprArgs::Unary(arg) => core::slice::from_ref(arg),
+                CondExprArgs::Binary(args) => args,
+            }
+        }
+    }
 
     impl<'arena> CondExpr<'arena> {
-        pub(crate) fn to_expr(
-            self,
-            bump: &'arena Bump,
-        ) -> Result<Expr<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn to_expr(self, bump: &'arena Bump) -> Expr<'arena> {
             let condexpr = bump.alloc(self);
-            Ok(Expr::CondExpr(condexpr))
+            Expr::CondExpr(condexpr)
         }
     }
 
@@ -318,8 +322,8 @@ pub mod ast {
 
     /// TODO: If we know cond/then/elif/else is just a single command we don't need to store the stmt
     pub struct If<'arena> {
-        pub cond: SmolList<'arena, Stmt<'arena>, 1>,
-        pub then: SmolList<'arena, Stmt<'arena>, 1>,
+        pub cond: SmolList<'arena, Stmt<'arena>>,
+        pub then: SmolList<'arena, Stmt<'arena>>,
         /// From the spec:
         ///
         /// else_part        : Elif compound_list Then else_part
@@ -330,16 +334,13 @@ pub mod ast {
         /// - 1                                   => just else
         /// - 2n (n is # of elif/then branches)   => n elif/then branches
         /// - 2n + 1                              => n elif/then branches and an else branch
-        pub else_parts: SmolList<'arena, SmolList<'arena, Stmt<'arena>, 1>, 1>,
+        pub else_parts: SmolList<'arena, SmolList<'arena, Stmt<'arena>>>,
     }
 
     impl<'arena> If<'arena> {
-        pub(crate) fn to_expr(
-            self,
-            bump: &'arena Bump,
-        ) -> Result<Expr<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn to_expr(self, bump: &'arena Bump) -> Expr<'arena> {
             let i = bump.alloc(self);
-            Ok(Expr::If(i))
+            Expr::If(i)
         }
     }
 
@@ -374,16 +375,13 @@ pub mod ast {
     }
 
     impl<'arena> CmdOrAssigns<'arena> {
-        pub(crate) fn to_expr(
-            self,
-            bump: &'arena Bump,
-        ) -> Result<Expr<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn to_expr(self, bump: &'arena Bump) -> Expr<'arena> {
             match self {
                 CmdOrAssigns::Cmd(cmd) => {
                     let cmd_ptr = bump.alloc(cmd);
-                    Ok(Expr::Cmd(cmd_ptr))
+                    Expr::Cmd(cmd_ptr)
                 }
-                CmdOrAssigns::Assigns(assigns) => Ok(Expr::Assign(assigns)),
+                CmdOrAssigns::Assigns(assigns) => Expr::Assign(assigns),
             }
         }
     }
@@ -492,11 +490,7 @@ pub mod ast {
             // `bun_shell_parser` is sys-tier-free so it cannot depend on
             // `bun_sys::O`; mirror those constants here. On POSIX `bun.O.*` is
             // `libc::O_*`. On Windows `bun.O.*` is the *Linux-shaped octal*
-            // values — NOT MSVCRT `_O_*` — because
-            // `bun_sys::open` → `sys_uv::open` → `uv::O::from_bun_o` bit-tests
-            // against those exact values. Using `libc::O_CREAT` (0x100) /
-            // `libc::O_APPEND` (0x8) on Windows silently dropped CREAT/APPEND
-            // through `from_bun_o`, so `> file` failed to create the target.
+            // values — NOT MSVCRT `_O_*`.
             #[cfg(not(windows))]
             const O_RDONLY: i32 = libc::O_RDONLY;
             #[cfg(not(windows))]
@@ -556,18 +550,13 @@ pub mod ast {
         JsBuf(JSBuf),
     }
 
-    #[derive(Clone)]
     pub enum Atom<'arena> {
         Simple(SimpleAtom<'arena>),
         Compound(CompoundAtom<'arena>),
     }
 
     impl<'arena> Atom<'arena> {
-        pub(crate) fn merge(
-            self,
-            right: &Atom<'arena>,
-            bump: &'arena Bump,
-        ) -> Result<Atom<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn merge(self, right: &Atom<'arena>, bump: &'arena Bump) -> Atom<'arena> {
             use SimpleAtom as SA;
             match (&self, right) {
                 (Atom::Simple(l), Atom::Simple(r)) => {
@@ -580,58 +569,48 @@ pub mod ast {
                         || matches!(r, SA::BraceBegin | SA::BraceEnd);
                     let glob = matches!(l, SA::Asterisk | SA::DoubleAsterisk)
                         || matches!(r, SA::Asterisk | SA::DoubleAsterisk);
-                    return Ok(Atom::Compound(CompoundAtom {
+                    Atom::Compound(CompoundAtom {
                         atoms,
                         brace_expansion_hint: brace,
                         glob_hint: glob,
-                    }));
+                    })
                 }
-                _ => {}
+                (Atom::Compound(l), Atom::Compound(r)) => {
+                    let total = l.atoms.len() + r.atoms.len();
+                    let atoms = bump.alloc_slice_fill_with(total, |_| SimpleAtom::QuotedEmpty);
+                    atoms[..l.atoms.len()].clone_from_slice(l.atoms);
+                    atoms[l.atoms.len()..].clone_from_slice(r.atoms);
+                    Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: l.brace_expansion_hint || r.brace_expansion_hint,
+                        glob_hint: l.glob_hint || r.glob_hint,
+                    })
+                }
+                (Atom::Simple(l), Atom::Compound(r)) => {
+                    let atoms =
+                        bump.alloc_slice_fill_with(1 + r.atoms.len(), |_| SimpleAtom::QuotedEmpty);
+                    atoms[0] = l.clone();
+                    atoms[1..].clone_from_slice(r.atoms);
+                    Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: matches!(l, SA::BraceBegin | SA::BraceEnd)
+                            || r.brace_expansion_hint,
+                        glob_hint: matches!(l, SA::Asterisk | SA::DoubleAsterisk) || r.glob_hint,
+                    })
+                }
+                (Atom::Compound(l), Atom::Simple(r)) => {
+                    let atoms =
+                        bump.alloc_slice_fill_with(1 + l.atoms.len(), |_| SimpleAtom::QuotedEmpty);
+                    atoms[..l.atoms.len()].clone_from_slice(l.atoms);
+                    atoms[l.atoms.len()] = r.clone();
+                    Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: matches!(r, SA::BraceBegin | SA::BraceEnd)
+                            || l.brace_expansion_hint,
+                        glob_hint: matches!(r, SA::Asterisk | SA::DoubleAsterisk) || l.glob_hint,
+                    })
+                }
             }
-
-            if let (Atom::Compound(l), Atom::Compound(r)) = (&self, right) {
-                let total = l.atoms.len() + r.atoms.len();
-                let atoms = bump.alloc_slice_fill_with(total, |_| SimpleAtom::QuotedEmpty);
-                atoms[..l.atoms.len()].clone_from_slice(l.atoms);
-                atoms[l.atoms.len()..].clone_from_slice(r.atoms);
-                return Ok(Atom::Compound(CompoundAtom {
-                    atoms,
-                    brace_expansion_hint: l.brace_expansion_hint || r.brace_expansion_hint,
-                    glob_hint: l.glob_hint || r.glob_hint,
-                }));
-            }
-
-            if let Atom::Simple(l) = &self {
-                let Atom::Compound(r) = right else {
-                    unreachable!()
-                };
-                let atoms =
-                    bump.alloc_slice_fill_with(1 + r.atoms.len(), |_| SimpleAtom::QuotedEmpty);
-                atoms[0] = l.clone();
-                atoms[1..].clone_from_slice(r.atoms);
-                return Ok(Atom::Compound(CompoundAtom {
-                    atoms,
-                    brace_expansion_hint: matches!(l, SA::BraceBegin | SA::BraceEnd)
-                        || r.brace_expansion_hint,
-                    glob_hint: matches!(l, SA::Asterisk | SA::DoubleAsterisk) || r.glob_hint,
-                }));
-            }
-
-            let Atom::Compound(l) = &self else {
-                unreachable!()
-            };
-            let Atom::Simple(r) = right else {
-                unreachable!()
-            };
-            let atoms = bump.alloc_slice_fill_with(1 + l.atoms.len(), |_| SimpleAtom::QuotedEmpty);
-            atoms[..l.atoms.len()].clone_from_slice(l.atoms);
-            atoms[l.atoms.len()] = r.clone();
-            Ok(Atom::Compound(CompoundAtom {
-                atoms,
-                brace_expansion_hint: matches!(r, SA::BraceBegin | SA::BraceEnd)
-                    || l.brace_expansion_hint,
-                glob_hint: matches!(r, SA::Asterisk | SA::DoubleAsterisk) || l.glob_hint,
-            }))
         }
 
         pub fn atoms_len(&self) -> u32 {
@@ -689,7 +668,6 @@ pub mod ast {
         }
     }
 
-    #[derive(Copy, Clone)]
     pub struct CompoundAtom<'arena> {
         pub atoms: &'arena [SimpleAtom<'arena>],
         pub(crate) brace_expansion_hint: bool,
@@ -797,15 +775,9 @@ impl<'bump> Parser<'bump> {
             });
         }
 
-        while if self.inside_subshell.is_none() {
-            !self.r#match(TokenTag::Eof)
-        } else {
-            !self.match_any(&[
-                TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+        while match self.inside_subshell {
+            None => !self.r#match(TokenTag::Eof),
+            Some(kind) => !self.match_any(&[TokenTag::Eof, kind.closing_tok()]),
         } {
             self.skip_newlines();
             stmts.push(self.parse_stmt()?);
@@ -823,29 +795,26 @@ impl<'bump> Parser<'bump> {
 
     pub(crate) fn parse_stmt(&mut self) -> ParseResult<ast::Stmt<'bump>> {
         if !self.stack_check.is_safe_to_recurse() {
-            self.add_error(format_args!("Nesting depth exceeded"))?;
+            self.add_error(format_args!("Nesting depth exceeded"));
             return Err(ParseError::NestingTooDeep.into());
         }
 
         let mut exprs = bun_alloc::ArenaVec::new_in(self.alloc);
 
-        while if self.inside_subshell.is_none() {
-            !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
-        } else {
-            !self.match_any(&[
+        while match self.inside_subshell {
+            None => !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof]),
+            Some(kind) => !self.match_any(&[
                 TokenTag::Semicolon,
                 TokenTag::Newline,
                 TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+                kind.closing_tok(),
+            ]),
         } {
             let expr = self.parse_expr()?;
             if self.r#match(TokenTag::Ampersand) {
                 self.add_error(format_args!(
                     "Background commands \"&\" are not supported yet."
-                ))?;
+                ));
                 return Err(ParseError::Unsupported.into());
             }
             exprs.push(expr);
@@ -862,23 +831,19 @@ impl<'bump> Parser<'bump> {
 
     fn parse_binary(&mut self) -> ParseResult<ast::Expr<'bump>> {
         let mut left = self.parse_pipeline()?;
-        while self.match_any(&[TokenTag::DoubleAmpersand, TokenTag::DoublePipe]) {
-            let op: ast::BinaryOp = {
-                let previous = self.prev().tag();
-                match previous {
-                    TokenTag::DoubleAmpersand => ast::BinaryOp::And,
-                    TokenTag::DoublePipe => ast::BinaryOp::Or,
-                    _ => unreachable!(),
-                }
+        loop {
+            let op = match self.peek().tag() {
+                TokenTag::DoubleAmpersand => ast::BinaryOp::And,
+                TokenTag::DoublePipe => ast::BinaryOp::Or,
+                _ => return Ok(left),
             };
+            let _ = self.advance();
 
             let right = self.parse_pipeline()?;
 
             let binary = self.allocate(ast::Binary { op, left, right });
             left = ast::Expr::Binary(binary);
         }
-
-        Ok(left)
     }
 
     fn parse_pipeline(&mut self) -> ParseResult<ast::Expr<'bump>> {
@@ -889,7 +854,7 @@ impl<'bump> Parser<'bump> {
             let item = match expr.as_pipeline_item() {
                 Some(i) => i,
                 None => {
-                    self.add_error_expected_pipeline_item(expr.tag())?;
+                    self.add_error_expected_pipeline_item(expr.tag());
                     return Err(ParseError::Expected.into());
                 }
             };
@@ -900,7 +865,7 @@ impl<'bump> Parser<'bump> {
                 let item = match expr.as_pipeline_item() {
                     Some(i) => i,
                     None => {
-                        self.add_error_expected_pipeline_item(expr.tag())?;
+                        self.add_error_expected_pipeline_item(expr.tag());
                         return Err(ParseError::Expected.into());
                     }
                 };
@@ -963,7 +928,7 @@ impl<'bump> Parser<'bump> {
             if !subshell.redirect_flags.is_empty() {
                 self.add_error(format_args!(
                     "Subshells with redirections are currently not supported. Please open a GitHub issue."
-                ))?;
+                ));
                 return Err(ParseError::Unsupported.into());
             }
 
@@ -971,25 +936,17 @@ impl<'bump> Parser<'bump> {
         }
 
         if self.is_if_clause_text_token(IfClauseTok::If) {
-            return self
-                .parse_if_clause()?
-                .to_expr(self.alloc)
-                .map_err(Into::into);
+            return Ok(self.parse_if_clause()?.to_expr(self.alloc));
         }
 
         match self.peek().tag() {
             TokenTag::DoubleBracketOpen => {
-                return self
-                    .parse_cond_expr()?
-                    .to_expr(self.alloc)
-                    .map_err(Into::into);
+                return Ok(self.parse_cond_expr()?.to_expr(self.alloc));
             }
             _ => {}
         }
 
-        self.parse_simple_cmd()?
-            .to_expr(self.alloc)
-            .map_err(Into::into)
+        Ok(self.parse_simple_cmd()?.to_expr(self.alloc))
     }
 
     fn parse_subshell(&mut self) -> ParseResult<ast::Subshell<'bump>> {
@@ -1031,13 +988,13 @@ impl<'bump> Parser<'bump> {
                             self.add_error(format_args!(
                                 "Conditional expression operation: {}, is not supported right now. Please open a GitHub issue if you would like it to be supported.",
                                 name
-                            ))?;
+                            ));
                             return Err(ParseError::Unsupported.into());
                         }
 
                         let _ = self.expect(TokenTag::Text);
                         if !self.r#match(TokenTag::Delimit) {
-                            self.add_error(format_args!("Expected a single, simple word"))?;
+                            self.add_error(format_args!("Expected a single, simple word"));
                             return Err(ParseError::Expected.into());
                         }
 
@@ -1047,7 +1004,7 @@ impl<'bump> Parser<'bump> {
                                 self.add_error(format_args!(
                                     "Expected a word, but got: {}",
                                     bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                                ))?;
+                                ));
                                 return Err(ParseError::Expected.into());
                             }
                         };
@@ -1056,13 +1013,13 @@ impl<'bump> Parser<'bump> {
                             self.add_error(format_args!(
                                 "Expected \"]]\" but got: {}",
                                 bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                            ))?;
+                            ));
                             return Err(ParseError::Expected.into());
                         }
 
                         return Ok(ast::CondExpr {
                             op,
-                            args: ast::CondExprArgList::init_with(arg),
+                            args: ast::CondExprArgs::Unary(arg),
                         });
                     }
                 }
@@ -1070,7 +1027,7 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Unknown conditional expression operation: {}",
                     bstr::BStr::new(txt)
-                ))?;
+                ));
                 return Err(ParseError::Unknown.into());
             }
         }
@@ -1085,28 +1042,25 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Expected a conditional expression operand, but got: {}",
                     bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                ))?;
+                ));
                 return Err(ParseError::Expected.into());
             }
         };
 
         // Operator must be a regular text token
-        if self.peek().tag() != TokenTag::Text {
+        let Token::Text(range) = self.peek() else {
             self.add_error(format_args!(
                 "Expected a conditional expression operator, but got: {}",
                 bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-            ))?;
+            ));
             return Err(ParseError::Expected.into());
-        }
-
-        let op_tok = self.expect(TokenTag::Text);
-        if !self.r#match(TokenTag::Delimit) {
-            self.add_error(format_args!("Expected a single, simple word"))?;
-            return Err(ParseError::Expected.into());
-        }
-        let Token::Text(range) = op_tok else {
-            unreachable!()
         };
+
+        let _ = self.advance();
+        if !self.r#match(TokenTag::Delimit) {
+            self.add_error(format_args!("Expected a single, simple word"));
+            return Err(ParseError::Expected.into());
+        }
         let txt = self.text(range);
 
         for &(name, op) in ast::CondExprOp::BINARY_OPS {
@@ -1116,7 +1070,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Conditional expression operation: {}, is not supported right now. Please open a GitHub issue if you would like it to be supported.",
                         name
-                    ))?;
+                    ));
                     return Err(ParseError::Unsupported.into());
                 }
 
@@ -1126,7 +1080,7 @@ impl<'bump> Parser<'bump> {
                         self.add_error(format_args!(
                             "Expected a word, but got: {}",
                             bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                        ))?;
+                        ));
                         return Err(ParseError::Expected.into());
                     }
                 };
@@ -1135,13 +1089,13 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Expected \"]]\" but got: {}",
                         bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                    ))?;
+                    ));
                     return Err(ParseError::Expected.into());
                 }
 
                 return Ok(ast::CondExpr {
                     op,
-                    args: ast::CondExprArgList::init_with_slice(&[arg1, arg2], self.alloc),
+                    args: ast::CondExprArgs::Binary([arg1, arg2]),
                 });
             }
         }
@@ -1149,25 +1103,24 @@ impl<'bump> Parser<'bump> {
         self.add_error(format_args!(
             "Unknown conditional expression operation: {}",
             bstr::BStr::new(txt)
-        ))?;
+        ));
         Err(ParseError::Unknown.into())
     }
 
     fn parse_if_body(
         &mut self,
         until: &[IfClauseTok],
-    ) -> ParseResult<SmolList<'bump, ast::Stmt<'bump>, 1>> {
-        let mut ret: SmolList<'bump, ast::Stmt<'bump>, 1> = SmolList::zeroes();
-        while if self.inside_subshell.is_none() {
-            !self.peek_any_comptime_ifclausetok(until) && !self.peek_any_comptime(&[TokenTag::Eof])
-        } else {
-            !self.peek_any_ifclausetok(until)
-                && !self.peek_any(&[
-                    self.inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok(),
-                    TokenTag::Eof,
-                ])
+    ) -> ParseResult<SmolList<'bump, ast::Stmt<'bump>>> {
+        let mut ret: SmolList<'bump, ast::Stmt<'bump>> = SmolList::EMPTY;
+        while match self.inside_subshell {
+            None => {
+                !self.peek_any_comptime_ifclausetok(until)
+                    && !self.peek_any_comptime(&[TokenTag::Eof])
+            }
+            Some(kind) => {
+                !self.peek_any_ifclausetok(until)
+                    && !self.peek_any(&[kind.closing_tok(), TokenTag::Eof])
+            }
         } {
             self.skip_newlines();
             let stmt = self.parse_stmt()?;
@@ -1187,14 +1140,13 @@ impl<'bump> Parser<'bump> {
             self.add_error(format_args!(
                 "Expected \"then\" but got: {}",
                 <&'static str>::from(self.peek().tag())
-            ))?;
+            ));
             return Err(ParseError::Expected.into());
         }
 
         let then = self.parse_if_body(&[IfClauseTok::Else, IfClauseTok::Elif, IfClauseTok::Fi])?;
 
-        let mut else_parts: SmolList<'bump, SmolList<'bump, ast::Stmt<'bump>, 1>, 1> =
-            SmolList::zeroes();
+        let mut else_parts: SmolList<'bump, SmolList<'bump, ast::Stmt<'bump>>> = SmolList::EMPTY;
 
         let if_clause_tok = match IfClauseTok::from_tok(self, self.peek()) {
             Some(t) => t,
@@ -1202,7 +1154,7 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Expected \"else\", \"elif\", or \"fi\" but got: {}",
                     <&'static str>::from(self.peek().tag())
-                ))?;
+                ));
                 return Err(ParseError::Expected.into());
             }
         };
@@ -1212,7 +1164,7 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Expected \"else\", \"elif\", or \"fi\" but got: {}",
                     <&'static str>::from(self.peek().tag())
-                ))?;
+                ));
                 Err(ParseError::Expected.into())
             }
             IfClauseTok::Else => {
@@ -1222,7 +1174,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Expected \"fi\" but got: {}",
                         <&'static str>::from(self.peek().tag())
-                    ))?;
+                    ));
                     return Err(ParseError::Expected.into());
                 }
                 else_parts.append(else_, self.alloc);
@@ -1240,7 +1192,7 @@ impl<'bump> Parser<'bump> {
                         self.add_error(format_args!(
                             "Expected \"then\" but got: {}",
                             <&'static str>::from(self.peek().tag())
-                        ))?;
+                        ));
                         return Err(ParseError::Expected.into());
                     }
                     let then_part = self.parse_if_body(&[
@@ -1267,7 +1219,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Expected \"fi\" but got: {}",
                         <&'static str>::from(self.peek().tag())
-                    ))?;
+                    ));
                     return Err(ParseError::Expected.into());
                 }
                 Ok(ast::If {
@@ -1281,7 +1233,7 @@ impl<'bump> Parser<'bump> {
                 Ok(ast::If {
                     cond,
                     then,
-                    else_parts: SmolList::zeroes(),
+                    else_parts: SmolList::EMPTY,
                 })
             }
         }
@@ -1289,23 +1241,23 @@ impl<'bump> Parser<'bump> {
 
     fn parse_simple_cmd(&mut self) -> ParseResult<ast::CmdOrAssigns<'bump>> {
         let mut assigns = bun_alloc::ArenaVec::new_in(self.alloc);
-        while if self.inside_subshell.is_none() {
-            !self.check_any_comptime(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
-        } else {
-            !self.check_any(&[
+        while match self.inside_subshell {
+            None => {
+                !self.check_any_comptime(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
+            }
+            Some(kind) => !self.check_any(&[
                 TokenTag::Semicolon,
                 TokenTag::Newline,
                 TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+                kind.closing_tok(),
+            ]),
         } {
-            if let Some(assign) = self.parse_assign()? {
-                assigns.push(assign);
-            } else {
+            let Some((label, txt_value)) = self.peek_assign() else {
                 break;
-            }
+            };
+            let _ = self.expect(TokenTag::Text);
+            let value = self.parse_assign_value(txt_value)?;
+            assigns.push(ast::Assign { label, value });
         }
 
         let at_end = if let Some(subshell) = self.inside_subshell {
@@ -1320,7 +1272,7 @@ impl<'bump> Parser<'bump> {
         };
         if at_end {
             if assigns.is_empty() {
-                self.add_error(format_args!("expected a command or assignment"))?;
+                self.add_error(format_args!("expected a command or assignment"));
                 return Err(ParseError::Expected.into());
             }
             return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
@@ -1331,9 +1283,9 @@ impl<'bump> Parser<'bump> {
             None => {
                 if assigns.is_empty() {
                     self.add_error(format_args!(
-                        "expected a command or assignment but got: \"{}\"",
-                        <&'static str>::from(self.peek().tag())
-                    ))?;
+                        "expected a command or assignment but got: {}",
+                        bstr::BStr::new(self.peek().as_human_readable(self.strpool))
+                    ));
                     return Err(ParseError::Expected.into());
                 }
                 return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
@@ -1356,37 +1308,25 @@ impl<'bump> Parser<'bump> {
     }
 
     fn parse_redirect(&mut self) -> ParseResult<ParsedRedirect<'bump>> {
-        let has_redirect = self.r#match(TokenTag::Redirect);
-        let redirect = if has_redirect {
-            let Token::Redirect(r) = self.prev() else {
-                unreachable!()
-            };
-            r
-        } else {
-            ast::RedirectFlags::default()
+        let Token::Redirect(redirect) = self.peek() else {
+            return Ok(ParsedRedirect {
+                flags: ast::RedirectFlags::default(),
+                redirect: None,
+            });
         };
-        let redirect_file: Option<ast::Redirect<'bump>> = 'redirect_file: {
-            if has_redirect {
-                if self.r#match(TokenTag::JSObjRef) {
-                    let Token::JSObjRef(obj_ref) = self.prev() else {
-                        unreachable!()
-                    };
-                    break 'redirect_file Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)));
+        let _ = self.advance();
+        let redirect_file = if let Token::JSObjRef(obj_ref) = self.peek() {
+            let _ = self.advance();
+            Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)))
+        } else {
+            match self.parse_atom()? {
+                Some(file) => Some(ast::Redirect::Atom(file)),
+                None if redirect.duplicate_out() => None,
+                None => {
+                    self.add_error(format_args!("Redirection with no file"));
+                    return Err(ParseError::Expected.into());
                 }
-
-                let file = match self.parse_atom()? {
-                    Some(f) => f,
-                    None => {
-                        if redirect.duplicate_out() {
-                            break 'redirect_file None;
-                        }
-                        self.add_error(format_args!("Redirection with no file"))?;
-                        return Err(ParseError::Expected.into());
-                    }
-                };
-                break 'redirect_file Some(ast::Redirect::Atom(file));
             }
-            None
         };
         // TODO check for multiple redirects and error
         Ok(ParsedRedirect {
@@ -1397,83 +1337,38 @@ impl<'bump> Parser<'bump> {
 
     /// Try to parse an assignment. If no assignment could be parsed then return
     /// None and backtrack the parser state
-    fn parse_assign(&mut self) -> ParseResult<Option<ast::Assign<'bump>>> {
-        match self.peek() {
-            Token::Text(txtrng) => {
-                let start_idx = self.current;
-                let _ = self.expect(TokenTag::Text);
-                let txt = self.text(txtrng);
-                let var_decl: Option<ast::Assign<'bump>> = 'var_decl: {
-                    if let Some(eq_idx) = has_eq_sign(txt) {
-                        // If it starts with = then it's not valid assignment (e.g. `=FOO`)
-                        if eq_idx == 0 {
-                            break 'var_decl None;
-                        }
-                        // An `=` that came from an interpolated JS value is data, not
-                        // shell syntax — it must not turn the word into an env
-                        // assignment (e.g. interpolating "LD_PRELOAD=/evil.so").
-                        if self.is_interpolated_position(txtrng.start + eq_idx) {
-                            break 'var_decl None;
-                        }
-                        let label = &txt[..eq_idx as usize];
-                        if !is_valid_var_name(label) {
-                            break 'var_decl None;
-                        }
-
-                        if eq_idx as usize == txt.len() - 1 {
-                            if self.delimits(self.peek()) {
-                                let _ = self.expect_delimit();
-                                break 'var_decl Some(ast::Assign {
-                                    label,
-                                    value: ast::Atom::Simple(ast::SimpleAtom::Text(b"")),
-                                });
-                            }
-                            let atom = match self.parse_atom()? {
-                                Some(a) => a,
-                                None => {
-                                    self.add_error(format_args!("Expected an atom"))?;
-                                    return Err(ParseError::Expected.into());
-                                }
-                            };
-                            break 'var_decl Some(ast::Assign { label, value: atom });
-                        }
-
-                        let txt_value = &txt[eq_idx as usize + 1..];
-                        if self.delimits(self.peek()) {
-                            let _ = self.expect_delimit();
-                            break 'var_decl Some(ast::Assign {
-                                label,
-                                value: ast::Atom::Simple(ast::SimpleAtom::Text(txt_value)),
-                            });
-                        }
-
-                        let right = match self.parse_atom()? {
-                            Some(a) => a,
-                            None => {
-                                self.add_error(format_args!("Expected an atom"))?;
-                                return Err(ParseError::Expected.into());
-                            }
-                        };
-                        let left = ast::Atom::Simple(ast::SimpleAtom::Text(txt_value));
-                        let merged = left.merge(&right, self.alloc)?;
-                        break 'var_decl Some(ast::Assign {
-                            label,
-                            value: merged,
-                        });
-                    }
-                    None
-                };
-
-                if let Some(vd) = var_decl {
-                    return Ok(Some(vd));
-                }
-
-                // Rollback
-                self.current = start_idx;
-                Ok(None)
-            }
-            _ => Ok(None),
+    /// The name and the text after the `=`, if the next token starts an assignment.
+    fn peek_assign(&self) -> Option<(&'bump [u8], &'bump [u8])> {
+        let Token::Text(txtrng) = self.peek() else {
+            return None;
+        };
+        let txt = self.text(txtrng);
+        let eq_idx = has_eq_sign(txt)?;
+        let (label, txt_value) = (&txt[..eq_idx as usize], &txt[eq_idx as usize + 1..]);
+        // An `=` that came from an interpolated JS value is data, not
+        // shell syntax — it must not turn the word into an env
+        // assignment (e.g. interpolating "LD_PRELOAD=/evil.so").
+        if self.is_interpolated_position(txtrng.start + eq_idx) || !is_valid_var_name(label) {
+            return None;
         }
+        Some((label, txt_value))
+    }
+
+    /// The rest of the word that starts with `txt_value`.
+    fn parse_assign_value(&mut self, txt_value: &'bump [u8]) -> ParseResult<ast::Atom<'bump>> {
+        let left = ast::Atom::Simple(ast::SimpleAtom::Text(txt_value));
+        if self.delimits(self.peek()) {
+            let _ = self.expect_delimit();
+            return Ok(left);
+        }
+        let Some(right) = self.parse_atom()? else {
+            self.add_error(format_args!("Expected an atom"));
+            return Err(ParseError::Expected.into());
+        };
+        Ok(match txt_value {
+            [] => right,
+            _ => left.merge(&right, self.alloc),
+        })
     }
 
     fn parse_atom(&mut self) -> ParseResult<Option<ast::Atom<'bump>>> {
@@ -1489,14 +1384,7 @@ impl<'bump> Parser<'bump> {
                     false
                 }
                 Token::Eof | Token::Semicolon | Token::Newline => false,
-                t => {
-                    !(self.inside_subshell.is_some()
-                        && self
-                            .inside_subshell
-                            .expect("infallible: checked is_some")
-                            .closing_tok()
-                            == t.tag())
-                }
+                t => !self.closes_subshell(t.tag()),
             } {
                 let next = self.peek_n(1);
                 let next_delimits = self.delimits(next);
@@ -1631,7 +1519,7 @@ impl<'bump> Parser<'bump> {
                             } else {
                                 ")"
                             }
-                        ))?;
+                        ));
                         return Err(ParseError::Unexpected.into());
                     }
                     Token::Pipe
@@ -1653,8 +1541,7 @@ impl<'bump> Parser<'bump> {
         }
 
         Ok(match atoms.len() {
-            0 => None,
-            1 => Some(ast::Atom::new_simple(atoms.into_iter().next().unwrap())),
+            0 | 1 => atoms.pop().map(ast::Atom::new_simple),
             _ => Some(ast::Atom::Compound(ast::CompoundAtom {
                 atoms: atoms.into_bump_slice(),
                 brace_expansion_hint: has_brace_open && has_brace_close && has_comma,
@@ -1694,13 +1581,12 @@ impl<'bump> Parser<'bump> {
     }
 
     fn is_at_end(&self) -> bool {
-        self.peek().tag() == TokenTag::Eof
-            || (self.inside_subshell.is_some()
-                && self
-                    .inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok()
-                    == self.peek().tag())
+        self.peek().tag() == TokenTag::Eof || self.closes_subshell(self.peek().tag())
+    }
+
+    fn closes_subshell(&self, tag: TokenTag) -> bool {
+        self.inside_subshell
+            .is_some_and(|kind| kind.closing_tok() == tag)
     }
 
     fn expect(&mut self, toktag: TokenTag) -> Token {
@@ -1727,12 +1613,7 @@ impl<'bump> Parser<'bump> {
             || tag == TokenTag::Semicolon
             || tag == TokenTag::Eof
             || tag == TokenTag::Newline
-            || (self.inside_subshell.is_some()
-                && tag
-                    == self
-                        .inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok())
+            || self.closes_subshell(tag)
     }
 
     fn expect_delimit(&mut self) -> Token {
@@ -1741,12 +1622,9 @@ impl<'bump> Parser<'bump> {
             || self.check(TokenTag::Semicolon)
             || self.check(TokenTag::Newline)
             || self.check(TokenTag::Eof)
-            || (self.inside_subshell.is_some()
-                && self.check(
-                    self.inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok(),
-                ))
+            || self
+                .inside_subshell
+                .is_some_and(|kind| self.check(kind.closing_tok()))
         {
             return self.advance();
         }
@@ -1851,17 +1729,16 @@ impl<'bump> Parser<'bump> {
         join_error_msgs(self.alloc, self.errors[..].iter().map(|e| e.msg))
     }
 
-    fn add_error(&mut self, args: fmt::Arguments<'_>) -> ParseResult<()> {
+    fn add_error(&mut self, args: fmt::Arguments<'_>) {
         // bumpalo::collections::Vec<u8> doesn't impl io::Write.
         // Format into a stack String, then bump-copy. TODO: collapse to
         // a bumpalo `String` writer once available.
         let s = bun_alloc::ArenaString::from_str_in(&std::fmt::format(args), self.alloc);
         let msg = s.into_bump_str().as_bytes();
         self.errors.push(ParserError { msg });
-        Ok(())
     }
 
-    fn add_error_expected_pipeline_item(&mut self, kind: ast::ExprTag) -> ParseResult<()> {
+    fn add_error_expected_pipeline_item(&mut self, kind: ast::ExprTag) {
         self.add_error(format_args!(
             "Expected a command, assignment, or subshell but got: {}",
             <&'static str>::from(kind)
@@ -2074,28 +1951,28 @@ impl Token {
             Token::Comma => b"`,`",
             Token::BraceEnd => b"`}`",
             Token::CmdSubstBegin => b"`$(`",
-            Token::CmdSubstQuoted => b"CmdSubstQuoted",
+            Token::CmdSubstQuoted => b"`\"$(`",
             Token::CmdSubstEnd => b"`)`",
             Token::OpenParen => b"`(`",
-            Token::CloseParen => b"`)",
+            Token::CloseParen => b"`)`",
             Token::Var(r) => &strpool[r.start as usize..r.end as usize],
             Token::VarArgv(n) => VARARGV_STRINGS[n as usize],
             Token::Text(r) => &strpool[r.start as usize..r.end as usize],
             Token::SingleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
             Token::DoubleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
-            Token::JSObjRef(_) => b"JSObjRef",
+            Token::JSObjRef(_) => b"a JavaScript object",
             Token::DoubleBracketOpen => b"[[",
             Token::DoubleBracketClose => b"]]",
-            Token::Delimit => b"Delimit",
-            Token::Eof => b"EOF",
+            Token::Delimit => b"whitespace",
+            Token::Eof => b"the end of the script",
         }
     }
 }
 
 // ───────────────────────────── Lexer ─────────────────────────────
 
-pub type LexerAscii<'bump> = Lexer<'bump, { StringEncoding::Ascii }>;
-pub type LexerUnicode<'bump> = Lexer<'bump, { StringEncoding::Wtf8 }>;
+pub type LexerAscii<'bump, 'src> = Lexer<'bump, 'src, { StringEncoding::Ascii }>;
+pub type LexerUnicode<'bump, 'src> = Lexer<'bump, 'src, { StringEncoding::Wtf8 }>;
 
 #[derive(Clone, Copy)]
 pub struct LexResult<'bump> {
@@ -2169,15 +2046,15 @@ enum AddDelimiter {
 }
 
 #[derive(Clone, Copy)]
-struct BacktrackSnapshot<'bump, const ENCODING: StringEncoding> {
-    chars: ShellCharIter<'bump, ENCODING>,
+struct BacktrackSnapshot<'src, const ENCODING: StringEncoding> {
+    chars: ShellCharIter<'src, ENCODING>,
     j: u32,
     word_start: u32,
     delimit_quote: bool,
 }
 
-pub struct Lexer<'bump, const ENCODING: StringEncoding> {
-    pub(crate) chars: ShellCharIter<'bump, ENCODING>,
+pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
+    pub(crate) chars: ShellCharIter<'src, ENCODING>,
 
     /// Tell us the beginning of a "word", indexes into the string pool (`buf`)
     /// Anytime a word is added, this needs to be updated
@@ -2202,17 +2079,17 @@ pub struct Lexer<'bump, const ENCODING: StringEncoding> {
 
     /// Contains a list of strings we need to escape
     /// Not owned by this struct
-    pub(crate) string_refs: &'bump [BunString],
+    pub(crate) string_refs: &'src [BunString],
 
     /// Number of JS object references expected (for bounds validation)
     pub(crate) jsobjs_len: u32,
 }
 
-impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
+impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     pub fn new(
         bump: &'bump Bump,
-        src: &'bump [u8],
-        strings_to_escape: &'bump [BunString],
+        src: &'src [u8],
+        strings_to_escape: &'src [BunString],
         jsobjs_len: u32,
     ) -> Self {
         Self {
@@ -2295,8 +2172,8 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         self.delimit_quote = sublexer.delimit_quote;
     }
 
-    fn make_snapshot(&self) -> BacktrackSnapshot<'bump, ENCODING> {
-        // explicit `'bump` so the snapshot borrows the arena, not
+    fn make_snapshot(&self) -> BacktrackSnapshot<'src, ENCODING> {
+        // explicit `'src` so the snapshot borrows the source, not
         // `&self` — otherwise holding a snapshot would freeze the lexer.
         BacktrackSnapshot {
             chars: self.chars,
@@ -2306,7 +2183,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         }
     }
 
-    fn backtrack(&mut self, snap: &BacktrackSnapshot<'bump, ENCODING>) {
+    fn backtrack(&mut self, snap: &BacktrackSnapshot<'src, ENCODING>) {
         self.chars = snap.chars;
         self.j = snap.j;
         self.word_start = snap.word_start;
@@ -2321,6 +2198,24 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
     }
 
     pub fn lex(&mut self) -> Result<(), LexerError> {
+        self.lex_tokens()?;
+        self.report_unclosed_quote();
+        Ok(())
+    }
+
+    fn report_unclosed_quote(&mut self) {
+        let msg: &[u8] = match self.chars.state {
+            CharState::Normal => return,
+            CharState::Single => b"Unclosed single quote",
+            CharState::Double => b"Unclosed double quote",
+        };
+        // A lexer error makes this state unreliable: `echo "$(cmd |& tr -d '"')"` ends in Single.
+        if self.errors.is_empty() {
+            self.add_error(msg);
+        }
+    }
+
+    fn lex_tokens(&mut self) -> Result<(), LexerError> {
         loop {
             // Fast path: bulk-consume runs of non-special bytes in Normal state.
             // The guard-arm chain below does not compile to a jump table in
@@ -2330,7 +2225,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             // would do for any byte NOT in SPECIAL_CHARS_TABLE: append to
             // strpool and advance, with no state change.
             if ENCODING == StringEncoding::Ascii && self.chars.state == CharState::Normal {
-                let scan: Option<(&'bump [u8], usize, usize)> = match &self.chars.src {
+                let scan: Option<(&'src [u8], usize, usize)> = match &self.chars.src {
                     Src::Ascii(a) => {
                         let bytes = a.bytes;
                         let start = a.i;
@@ -2376,7 +2271,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             let input = match self.eat() {
                 Some(i) => i,
                 None => {
-                    self.break_word(AddDelimiter::AfterText)?;
+                    self.break_word(AddDelimiter::AfterText);
                     break;
                 }
             };
@@ -2388,8 +2283,8 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             if char == u32::from(SPECIAL_JS_CHAR) {
                 if self.looks_like_js_string_ref() {
                     if let Some(bunstr) = self.eat_js_string_ref() {
-                        self.break_word(AddDelimiter::No)?;
-                        self.handle_js_string_ref(bunstr)?;
+                        self.break_word(AddDelimiter::No);
+                        self.handle_js_string_ref(bunstr);
                         continue;
                     }
                 } else if self.looks_like_js_obj_ref() {
@@ -2398,7 +2293,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             self.add_error(b"JS object reference not allowed in double quotes");
                             return Ok(());
                         }
-                        self.break_word(AddDelimiter::No)?;
+                        self.break_word(AddDelimiter::No);
                         self.tokens.push(tok);
                         continue;
                     }
@@ -2430,7 +2325,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                     let p2 = match self.peek() {
                                         Some(p2) => p2,
                                         None => {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketClose);
                                             fell_through = true;
                                             break 'escaped;
@@ -2445,7 +2340,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                             || c2 == u32::from(b'\n')
                                             || c2 == u32::from(b'\t') =>
                                         {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketOpen);
                                         }
                                         _ => break 'do_backtrack,
@@ -2474,7 +2369,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                     let p2 = match self.peek() {
                                         Some(p2) => p2,
                                         None => {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketClose);
                                             fell_through = true;
                                             break 'escaped;
@@ -2496,7 +2391,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                                 | b'>')
                                         ) =>
                                         {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketClose);
                                         }
                                         _ => break 'do_backtrack,
@@ -2523,7 +2418,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             if !whitespace_preceding {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             self.eat_comment();
                             fell_through = true;
                         }
@@ -2534,7 +2429,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             self.tokens.push(Token::Semicolon);
                             fell_through = true;
                         }
@@ -2545,7 +2440,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
                             self.tokens.push(Token::Newline);
                             fell_through = true;
                         }
@@ -2560,13 +2455,13 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             if let Some(next) = self.peek() {
                                 if !next.escaped && next.char == u32::from(b'*') {
                                     let _ = self.eat();
-                                    self.break_word(AddDelimiter::No)?;
+                                    self.break_word(AddDelimiter::No);
                                     self.tokens.push(Token::DoubleAsterisk);
                                     fell_through = true;
                                     break 'escaped;
                                 }
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::Asterisk);
                             fell_through = true;
                         }
@@ -2578,7 +2473,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::BraceBegin);
                             fell_through = true;
                         }
@@ -2589,7 +2484,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::Comma);
                             fell_through = true;
                         }
@@ -2600,7 +2495,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::BraceEnd);
                             fell_through = true;
                         }
@@ -2611,7 +2506,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                 break 'escaped;
                             }
                             if self.in_subshell == Some(SubShellKind::Backtick) {
-                                self.break_word(AddDelimiter::AfterWord)?;
+                                self.break_word(AddDelimiter::AfterWord);
                                 if let Some(toktag) = self.last_tok_tag() {
                                     if toktag != TokenTag::Delimit {
                                         self.tokens.push(Token::Delimit);
@@ -2636,20 +2531,20 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                 escaped: false,
                             });
                             if !peeked.escaped && peeked.char == u32::from(b'(') {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.eat_subshell(SubShellKind::Dollar)?;
                                 fell_through = true;
                                 break 'escaped;
                             }
 
                             // Handle variable
-                            self.break_word(AddDelimiter::No)?;
-                            let var_tok = self.eat_var()?;
+                            self.break_word(AddDelimiter::No);
+                            let var_tok = self.eat_var();
 
                             match var_tok.len() {
                                 0 => {
-                                    self.append_char_to_str_pool(u32::from(b'$'))?;
-                                    self.break_word(AddDelimiter::No)?;
+                                    self.append_char_to_str_pool(u32::from(b'$'));
+                                    self.break_word(AddDelimiter::No);
                                 }
                                 1 => 'blk: {
                                     let c = self.strpool[var_tok.start as usize];
@@ -2673,7 +2568,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             self.eat_subshell(SubShellKind::Normal)?;
                             fell_through = true;
                         }
@@ -2692,7 +2587,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                 break 'escaped;
                             }
 
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             // Command substitution can be put in a word so need to add delimiter
                             if self.in_subshell == Some(SubShellKind::Dollar) {
                                 if let Some(toktag) = self.last_tok_tag() {
@@ -2721,7 +2616,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             }
                             let snapshot = self.make_snapshot();
                             if let Some(redirect) = self.eat_redirect(input) {
-                                self.break_word(AddDelimiter::AfterText)?;
+                                self.break_word(AddDelimiter::AfterText);
                                 self.tokens.push(Token::Redirect(redirect));
                                 fell_through = true;
                                 break 'escaped;
@@ -2737,7 +2632,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
 
                             let next = match self.peek() {
                                 Some(n) => n,
@@ -2753,7 +2648,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             if next.escaped || next.char != u32::from(b'|') {
                                 self.tokens.push(Token::Pipe);
                             } else {
-                                self.eat().expect("unreachable");
+                                let _ = self.eat();
                                 self.tokens.push(Token::DoublePipe);
                             }
                             fell_through = true;
@@ -2765,7 +2660,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
                             let redirect = self.eat_simple_redirect(RedirectDirection::Out);
                             self.tokens.push(Token::Redirect(redirect));
                             fell_through = true;
@@ -2777,7 +2672,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
                             let redirect = self.eat_simple_redirect(RedirectDirection::In);
                             self.tokens.push(Token::Redirect(redirect));
                             fell_through = true;
@@ -2789,7 +2684,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
 
                             let next = match self.peek() {
                                 Some(n) => n,
@@ -2812,7 +2707,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             } else if next.escaped || next.char != u32::from(b'&') {
                                 self.tokens.push(Token::Ampersand);
                             } else {
-                                self.eat().expect("unreachable");
+                                let _ = self.eat();
                                 self.tokens.push(Token::DoubleAmpersand);
                             }
                             fell_through = true;
@@ -2821,13 +2716,13 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                         c if c == u32::from(b'\'') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'\'' as usize));
                             if self.chars.state == CharState::Single {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Normal;
                                 fell_through = true;
                                 break 'escaped;
                             }
                             if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Single;
                                 fell_through = true;
                                 break 'escaped;
@@ -2840,10 +2735,10 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                                 break 'escaped;
                             }
                             if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Double;
                             } else if self.chars.state == CharState::Double {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Normal;
                             }
                             fell_through = true;
@@ -2852,7 +2747,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                         c if c == u32::from(b' ') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b' ' as usize));
                             if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::AfterWord)?;
+                                self.break_word(AddDelimiter::AfterWord);
                                 fell_through = true;
                                 break 'escaped;
                             }
@@ -2871,12 +2766,12 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             else if char == u32::from(b'\n') {
                 debug_assert!(input.escaped);
                 if self.chars.state != CharState::Double {
-                    self.break_word(AddDelimiter::AfterWord)?;
+                    self.break_word(AddDelimiter::AfterWord);
                 }
                 continue;
             }
 
-            self.append_char_to_str_pool(char)?;
+            self.append_char_to_str_pool(char);
         }
 
         if let Some(subshell_kind) = self.in_subshell {
@@ -2893,31 +2788,28 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         Ok(())
     }
 
-    fn append_char_to_str_pool(&mut self, char: u32) -> Result<(), LexerError> {
+    fn append_char_to_str_pool(&mut self, char: u32) {
         if ENCODING == StringEncoding::Ascii {
             // ENCODING==Ascii guarantees char < 256
             self.strpool.push(u8::try_from(char).expect("int cast"));
             self.j += 1;
         } else {
-            if char <= 0x7F {
-                // guarded by char <= 0x7F
-                self.strpool.push(u8::try_from(char).expect("int cast"));
+            if let Ok(ascii @ ..=0x7F) = u8::try_from(char) {
+                self.strpool.push(ascii);
                 self.j += 1;
-                return Ok(());
+                return;
             } else {
-                self.append_unicode_char_to_str_pool(char)?;
+                self.append_unicode_char_to_str_pool(char);
             }
         }
-        Ok(())
     }
 
     #[cold]
-    fn append_unicode_char_to_str_pool(&mut self, char: u32) -> Result<(), LexerError> {
+    fn append_unicode_char_to_str_pool(&mut self, char: u32) {
         let mut bytes = [0u8; 4];
         let n = bun_core::encode_wtf8_rune(&mut bytes, char);
         self.j += n as u32;
         self.strpool.extend_from_slice(&bytes[..n]);
-        Ok(())
     }
 
     #[inline]
@@ -2942,7 +2834,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                     .is_some_and(|p| !p.escaped && p.char == u32::from(b'\'')))
     }
 
-    fn break_word(&mut self, add_delimiter: AddDelimiter) -> Result<(), LexerError> {
+    fn break_word(&mut self, add_delimiter: AddDelimiter) {
         let start: u32 = self.word_start;
         let end: u32 = self.j;
         if start != end || self.is_immediately_escaped_quote() {
@@ -2992,7 +2884,6 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             self.delimit_quote = false;
         }
         self.word_start = self.j;
-        Ok(())
     }
 
     fn eat_simple_redirect(&mut self, dir: RedirectDirection) -> ast::RedirectFlags {
@@ -3134,7 +3025,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         Ok(())
     }
 
-    fn append_string_to_str_pool(&mut self, bunstr: &BunString) -> Result<(), LexerError> {
+    fn append_string_to_str_pool(&mut self, bunstr: &BunString) {
         let start = self.strpool.len();
         if bunstr.is_utf16() {
             let utf16 = bunstr.utf16();
@@ -3172,10 +3063,9 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         }
         let end = self.strpool.len();
         self.j += u32::try_from(end - start).expect("int cast");
-        Ok(())
     }
 
-    fn handle_js_string_ref(&mut self, bunstr: &bun_core::String) -> Result<(), LexerError> {
+    fn handle_js_string_ref(&mut self, bunstr: &bun_core::String) {
         if bunstr.length() == 0 {
             // Empty JS string ref: emit a zero-length DoubleQuotedText token directly.
             // The parser converts this to a quoted_empty atom, preserving the empty arg.
@@ -3186,10 +3076,10 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                 start: pos,
                 end: pos,
             }));
-            return Ok(());
+            return;
         }
         let start = self.j;
-        self.append_string_to_str_pool(bunstr)?;
+        self.append_string_to_str_pool(bunstr);
         self.js_string_ranges.push(TextRange { start, end: self.j });
         // Interpolated values are data, not shell syntax. If the value would
         // begin its Text token with `~`, flush it as a quoted-text token so the
@@ -3203,7 +3093,6 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                 .push(Token::DoubleQuotedText(TextRange { start, end: self.j }));
             self.word_start = self.j;
         }
-        Ok(())
     }
 
     fn looks_like_js_obj_ref(&mut self) -> bool {
@@ -3284,16 +3173,13 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                 match bytes[i] {
                     b'0'..=b'9' => {
                         if digit_buf_count as usize >= digit_buf.len() {
-                            let mut error_buf = Vec::new();
-                            write!(
-                                &mut error_buf,
+                            let error_buf = format!(
                                 "Invalid {} (number too high):  {}{}",
                                 name,
                                 bstr::BStr::new(&digit_buf[..digit_buf_count as usize]),
                                 bytes[i] as char
-                            )
-                            .unwrap();
-                            self.add_error(&error_buf);
+                            );
+                            self.add_error(error_buf.as_bytes());
                             return None;
                         }
                         digit_buf[digit_buf_count as usize] = bytes[i];
@@ -3305,17 +3191,14 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             }
 
             if digit_buf_count == 0 {
-                let mut e = Vec::new();
-                write!(&mut e, "Invalid {} (no idx)", name).expect("infallible: in-memory write");
-                self.add_error(&e);
+                let e = format!("Invalid {} (no idx)", name);
+                self.add_error(e.as_bytes());
                 return None;
             }
 
             if i >= bytes.len() || bytes[i] != LEX_JS_REF_TERMINATOR {
-                let mut e = Vec::new();
-                write!(&mut e, "Invalid {} (unterminated)", name)
-                    .expect("infallible: in-memory write");
-                self.add_error(&e);
+                let e = format!("Invalid {} (unterminated)", name);
+                self.add_error(e.as_bytes());
                 return None;
             }
             i += 1;
@@ -3324,9 +3207,8 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             {
                 Ok(n) => n,
                 Err(_) => {
-                    let mut e = Vec::new();
-                    write!(&mut e, "Invalid {} ref ", name).expect("infallible: in-memory write");
-                    self.add_error(&e);
+                    let e = format!("Invalid {} ref ", name);
+                    self.add_error(e.as_bytes());
                     return None;
                 }
             };
@@ -3346,7 +3228,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         None
     }
 
-    fn eat_js_string_ref(&mut self) -> Option<&'bump BunString> {
+    fn eat_js_string_ref(&mut self) -> Option<&'src BunString> {
         if let Some(idx) = self.eat_js_substitution_idx(
             LEX_JS_STRING_PREFIX,
             "JS string ref",
@@ -3359,7 +3241,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
 
     fn validate_js_string_ref_idx(&mut self, idx: usize) -> bool {
         if idx >= self.string_refs.len() {
-            self.add_error(b"Invalid JS string ref (out of bounds");
+            self.add_error(b"Invalid JS string ref (out of bounds)");
             return false;
         }
         true
@@ -3384,7 +3266,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         true
     }
 
-    fn eat_var(&mut self) -> Result<TextRange, LexerError> {
+    fn eat_var(&mut self) -> TextRange {
         let start = self.j;
         let mut i: usize = 0;
         let mut is_int = false;
@@ -3396,24 +3278,24 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             if i == 0 {
                 match char {
                     c if c == u32::from(b'=') => {
-                        return Ok(TextRange { start, end: self.j });
+                        return TextRange { start, end: self.j };
                     }
                     c if (u32::from(b'0')..=u32::from(b'9')).contains(&c) => {
                         is_int = true;
-                        self.eat().unwrap();
-                        self.append_char_to_str_pool(char)?;
+                        let _ = self.eat();
+                        self.append_char_to_str_pool(char);
                         i += 1;
                         continue;
                     }
                     c if (u32::from(b'a')..=u32::from(b'z')).contains(&c)
                         || (u32::from(b'A')..=u32::from(b'Z')).contains(&c)
                         || c == u32::from(b'_') => {}
-                    _ => return Ok(TextRange { start, end: self.j }),
+                    _ => return TextRange { start, end: self.j },
                 }
             }
             i += 1;
             if is_int {
-                return Ok(TextRange { start, end: self.j });
+                return TextRange { start, end: self.j };
             }
 
             match char {
@@ -3422,7 +3304,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                     b'{' | b'}' | b';' | b'\'' | b'"' | b' ' | b'|' | b'&' | b'>' | b',' | b'$'
                 ) =>
                 {
-                    return Ok(TextRange { start, end: self.j });
+                    return TextRange { start, end: self.j };
                 }
                 _ => {
                     if !escaped
@@ -3433,7 +3315,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             || (self.in_subshell == Some(SubShellKind::Normal)
                                 && char == u32::from(b')')))
                     {
-                        return Ok(TextRange { start, end: self.j });
+                        return TextRange { start, end: self.j };
                     }
                     match char {
                         c if (u32::from(b'0')..=u32::from(b'9')).contains(&c)
@@ -3441,15 +3323,15 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                             || (u32::from(b'A')..=u32::from(b'Z')).contains(&c)
                             || c == u32::from(b'_') =>
                         {
-                            self.eat().expect("unreachable");
-                            self.append_char_to_str_pool(char)?;
+                            let _ = self.eat();
+                            self.append_char_to_str_pool(char);
                         }
-                        _ => return Ok(TextRange { start, end: self.j }),
+                        _ => return TextRange { start, end: self.j },
                     }
                 }
             }
         }
-        Ok(TextRange { start, end: self.j })
+        TextRange { start, end: self.j }
     }
 
     fn eat(&mut self) -> Option<InputChar> {
@@ -3719,7 +3601,7 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
             Src::Ascii(a) => a.index()?.char() as u32,
             Src::Unicode(u) => u.index()?.char,
         };
-        if char != u32::from(b'\\') || self.state == CharState::Single {
+        if char != u32::from(b'\\') {
             return Some(InputChar {
                 char,
                 escaped: false,
@@ -3759,8 +3641,12 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
                     }
                 }
             }
-            // We checked `self.state == .Single` above so this is impossible
-            CharState::Single => unreachable!(),
+            CharState::Single => {
+                return Some(InputChar {
+                    char,
+                    escaped: false,
+                });
+            }
         }
 
         Some(InputChar {
@@ -3817,10 +3703,10 @@ pub(crate) fn is_valid_var_name(var_name: &[u8]) -> bool {
 }
 
 fn is_valid_var_name_ascii(var_name: &[u8]) -> bool {
-    if var_name.is_empty() {
+    let Some(&first) = var_name.first() else {
         return false;
-    }
-    match var_name[0] {
+    };
+    match first {
         b'=' | b'0'..=b'9' => return false,
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
             if var_name.len() == 1 {
@@ -3930,31 +3816,26 @@ pub(crate) const SPECIAL_CHARS_TABLE: ByteTable = {
 /// Characters that need to be backslashed inside double quotes
 pub(crate) const BACKSLASHABLE_CHARS: [u8; 4] = *b"$`\"\\";
 
-pub fn escape_bun_str<const ADD_QUOTES: bool>(
-    bunstr: &BunString,
-    outbuf: &mut Vec<u8>,
-) -> Result<bool, bun_alloc::AllocError> {
+#[must_use]
+pub fn escape_bun_str<const ADD_QUOTES: bool>(bunstr: &BunString, outbuf: &mut Vec<u8>) -> bool {
     if bunstr.is_utf16() {
-        let res = escape_utf16::<ADD_QUOTES>(bunstr.utf16(), outbuf)?;
-        return Ok(!res.is_invalid);
+        let res = escape_utf16::<ADD_QUOTES>(bunstr.utf16(), outbuf);
+        return !res.is_invalid;
     }
     if bunstr.is_utf8() {
-        escape_8bit::<ADD_QUOTES, false>(bunstr.byte_slice(), outbuf)?;
-        return Ok(true);
+        escape_8bit::<ADD_QUOTES, false>(bunstr.byte_slice(), outbuf);
+        return true;
     }
     // Otherwise 8-bit (Latin-1/ASCII). `outbuf` is consumed as UTF-8, so
     // Latin-1 code units 0x80..=0xFF must be re-encoded, not copied verbatim.
-    escape_8bit::<ADD_QUOTES, true>(bunstr.byte_slice(), outbuf)?;
-    Ok(true)
+    escape_8bit::<ADD_QUOTES, true>(bunstr.byte_slice(), outbuf);
+    true
 }
 
 /// Escapes an 8-bit byte string into UTF-8 output. `LATIN1` selects how bytes
 /// >= 0x80 are interpreted: Latin-1 code units (re-encoded as 2-byte UTF-8) or
 /// bytes of an already-UTF-8 string (copied verbatim).
-pub fn escape_8bit<const ADD_QUOTES: bool, const LATIN1: bool>(
-    str: &[u8],
-    outbuf: &mut Vec<u8>,
-) -> Result<(), bun_alloc::AllocError> {
+pub fn escape_8bit<const ADD_QUOTES: bool, const LATIN1: bool>(str: &[u8], outbuf: &mut Vec<u8>) {
     outbuf.reserve(str.len());
 
     if ADD_QUOTES {
@@ -3982,17 +3863,17 @@ pub fn escape_8bit<const ADD_QUOTES: bool, const LATIN1: bool>(
     if ADD_QUOTES {
         outbuf.push(b'"');
     }
-    Ok(())
 }
 
 pub(crate) struct EscapeUtf16Result {
     pub(crate) is_invalid: bool,
 }
 
+#[must_use]
 pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
     str: &[u16],
     outbuf: &mut Vec<u8>,
-) -> Result<EscapeUtf16Result, bun_alloc::AllocError> {
+) -> EscapeUtf16Result {
     if ADD_QUOTES {
         outbuf.push(b'"');
     }
@@ -4008,7 +3889,7 @@ pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
                 i += 1;
                 break 'brk c as u32;
             }
-            // `utf16_codepoint` never sets `.fail`,
+            // `utf16_codepoint` never reports `failed()`,
             // so an `is_invalid` early-return would be dead; use the non-FFFD variant.
             let ret = strings::utf16_codepoint(&str[i..]);
             i += ret.len as usize;
@@ -4033,7 +3914,7 @@ pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
     if ADD_QUOTES {
         outbuf.push(b'"');
     }
-    Ok(EscapeUtf16Result { is_invalid: false })
+    EscapeUtf16Result { is_invalid: false }
 }
 
 pub fn needs_escape_bunstr(bunstr: &BunString) -> bool {
@@ -4082,158 +3963,38 @@ pub fn is_if_clause_keyword_bunstr(bunstr: &BunString) -> bool {
 
 // ───────────────────────────── SmolList ─────────────────────────────
 
-pub(crate) type SmolListHeap<'a, T> = Vec<T, &'a Bump>;
-
-/// A list that can store its items inlined, and promote itself to an
-/// arena-backed heap list.
-pub enum SmolList<'a, T, const INLINED_MAX: usize> {
-    Inlined(SmolListInlined<T, INLINED_MAX>),
-    Heap(SmolListHeap<'a, T>),
+/// A list that holds one item inline, and more than one in the arena.
+pub enum SmolList<'a, T> {
+    Inlined(Option<T>),
+    Heap(Vec<T, &'a Bump>),
 }
 
-pub struct SmolListInlined<T, const INLINED_MAX: usize> {
-    pub(crate) items: [core::mem::MaybeUninit<T>; INLINED_MAX],
-    pub(crate) len: u32,
-}
+impl<'a, T> SmolList<'a, T> {
+    const EMPTY: Self = SmolList::Inlined(None);
 
-impl<T, const INLINED_MAX: usize> Default for SmolListInlined<T, INLINED_MAX> {
-    fn default() -> Self {
-        Self {
-            // `MaybeUninit::uninit()` is `const fn`; an inline-const array
-            // repeat avoids the `assume_init`-on-array-of-MU trick.
-            items: [const { core::mem::MaybeUninit::uninit() }; INLINED_MAX],
-            len: 0,
-        }
-    }
-}
-
-impl<T, const INLINED_MAX: usize> SmolListInlined<T, INLINED_MAX> {
-    fn slice(&self) -> &[T] {
-        // SAFETY: first `len` elements are initialized
-        unsafe { core::slice::from_raw_parts(self.items.as_ptr().cast::<T>(), self.len as usize) }
-    }
-
-    fn slice_mut(&mut self) -> &mut [T] {
-        // SAFETY: first `self.len` elements are initialized; pointer is valid for `len` reads/writes.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.items.as_mut_ptr().cast::<T>(), self.len as usize)
-        }
-    }
-
-    fn promote<'a>(&mut self, n: usize, new: T, bump: &'a Bump) -> SmolListHeap<'a, T> {
-        let mut list = Vec::with_capacity_in(n + 1, bump);
-        for i in 0..INLINED_MAX {
-            // SAFETY: all INLINED_MAX slots are initialized when promote is called (len == INLINED_MAX)
-            let v = unsafe { self.items[i].assume_init_read() };
-            list.push(v);
-        }
-        self.len = 0;
-        list.push(new);
-        list
-    }
-}
-
-impl<'a, T, const INLINED_MAX: usize> SmolList<'a, T, INLINED_MAX> {
-    pub(crate) fn zeroes() -> Self {
-        SmolList::Inlined(SmolListInlined::default())
-    }
-
-    pub(crate) fn init_with(val: T) -> Self {
-        let mut inlined = SmolListInlined::<T, INLINED_MAX>::default();
-        inlined.items[0].write(val);
-        inlined.len = 1;
-        SmolList::Inlined(inlined)
-    }
-
-    pub(crate) fn init_with_slice(vals: &[T], bump: &'a Bump) -> Self
-    where
-        T: Clone,
-    {
-        debug_assert!(vals.len() <= u32::MAX as usize);
-        if vals.len() <= INLINED_MAX {
-            let mut inlined = SmolListInlined::<T, INLINED_MAX>::default();
-            for (i, v) in vals.iter().enumerate() {
-                inlined.items[i].write(v.clone());
-            }
-            inlined.len = u32::try_from(vals.len()).expect("int cast");
-            return SmolList::Inlined(inlined);
-        }
-        let mut heap = Vec::with_capacity_in(vals.len(), bump);
-        heap.extend_from_slice(vals);
-        SmolList::Heap(heap)
-    }
-
-    // JSON serialization lives in `json_fmt.rs` (`write_stmt_smol` writes the
-    // slice as a JSON array).
-
-    #[inline]
-    pub fn len(&self) -> usize {
+    fn append(&mut self, new: T, bump: &'a Bump) {
         match self {
-            SmolList::Inlined(i) => i.len as usize,
-            SmolList::Heap(h) => h.len(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn slice(&self) -> &[T] {
-        match self {
-            SmolList::Inlined(i) => {
-                if i.len == 0 {
-                    return &[];
+            SmolList::Inlined(inlined) => match inlined.take() {
+                None => *inlined = Some(new),
+                Some(first) => {
+                    let mut heap = Vec::with_capacity_in(2, bump);
+                    heap.extend([first, new]);
+                    *self = SmolList::Heap(heap);
                 }
-                i.slice()
-            }
-            SmolList::Heap(h) => {
-                if h.is_empty() {
-                    return &[];
-                }
-                h.as_slice()
-            }
-        }
-    }
-
-    #[inline]
-    pub fn get_const(&self, idx: usize) -> &T {
-        &self.slice()[idx]
-    }
-
-    pub(crate) fn append(&mut self, new: T, bump: &'a Bump) {
-        match self {
-            SmolList::Inlined(inlined) => {
-                if inlined.len as usize == INLINED_MAX {
-                    let promoted = inlined.promote(INLINED_MAX, new, bump);
-                    *self = SmolList::Heap(promoted);
-                    return;
-                }
-                inlined.items[inlined.len as usize].write(new);
-                inlined.len += 1;
-            }
-            SmolList::Heap(heap) => {
-                heap.push(new);
-            }
+            },
+            SmolList::Heap(heap) => heap.push(new),
         }
     }
 }
 
-impl<T, const N: usize> core::ops::Index<usize> for SmolList<'_, T, N> {
-    type Output = T;
-    #[inline]
-    fn index(&self, idx: usize) -> &T {
-        self.get_const(idx)
-    }
-}
+impl<T> core::ops::Deref for SmolList<'_, T> {
+    type Target = [T];
 
-impl<T, const N: usize> Drop for SmolList<'_, T, N> {
-    fn drop(&mut self) {
-        // Heap: the Vec drops itself.
-        // Inlined: drop the initialized prefix so `T: Drop` elements are not
-        // leaked.
-        if let SmolList::Inlined(i) = self {
-            // SAFETY: `slice_mut` covers exactly the initialized prefix
-            // (first `len` elements); we are in `drop`, so nothing observes
-            // the elements afterwards.
-            unsafe { core::ptr::drop_in_place(i.slice_mut()) };
-            i.len = 0;
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            SmolList::Inlined(inlined) => inlined.as_slice(),
+            SmolList::Heap(heap) => heap,
         }
     }
 }

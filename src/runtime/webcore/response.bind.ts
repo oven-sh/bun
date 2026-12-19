@@ -5,8 +5,8 @@ const js = { capability: "js", throws: true } as const;
 const getter = { getter: b.any.returning("string"), capability: "js" } as const;
 const cached = { ...getter, cache: true, ...js } as const;
 const headers = { ...cached, getter: b.any.returning("Headers") } as const;
-/** Reads the whole body. The `stream` field of the receiver says whether a script already read from it. */
-const read = { returns: b.any.returning("Promise"), ...js, passThis: true } as const;
+/** Reads the whole body. */
+const read = { returns: b.any.returning("Promise"), ...js } as const;
 
 /** Members of the trait `BodyMixin`. */
 const body = {
@@ -27,6 +27,7 @@ const clone = (name: "Request" | "Response") =>
 export const Request = b.class({
   rustPath: "crate::webcore::Request",
   refCounted: true,
+  thisValue: "js_ref",
   final: false,
   overridesToJS: true,
   rustTraits: body.rustTraits,
@@ -67,7 +68,7 @@ const factory = { args: { args: b.any.variadic }, returns: b.any.returning("Resp
 export const Response = b.class({
   rustPath: "crate::webcore::Response",
   refCounted: true,
-  finalize: true,
+  thisValue: "js_ref",
   overridesToJS: true,
   rustTraits: body.rustTraits,
   estimatedSize: true,

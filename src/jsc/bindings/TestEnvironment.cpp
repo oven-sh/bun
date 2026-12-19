@@ -3,9 +3,8 @@
 #include "TestEnvironment.h"
 
 #include "BunClientData.h"
-#include "ConsoleObject.h"
 #include "InternalModuleRegistry.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/AOTRealmStartup.h>
 
@@ -37,7 +36,6 @@ static Zig::GlobalObject* lastingRealm(JSC::VM& vm)
         auto identifier = WebCore::ScriptExecutionContext::generateIdentifier();
         auto& methodTable = vm.hasCompiledCode() ? methodTableOfProgram(identifier) : Zig::GlobalObject::globalObjectMethodTable();
         auto* realm = Zig::GlobalObject::create(vm, Zig::GlobalObject::createStructure(vm), identifier, &methodTable);
-        realm->setConsole(static_cast<Bun::ConsoleObject&>(*defaultGlobalObject(vm)->consoleClient()).m_client);
 #if ENABLE(AOT)
         if (vm.hasCompiledCode())
             JSC::AOT::acceptForeignBinaryData(realm);
@@ -51,6 +49,11 @@ static Zig::GlobalObject* lastingRealm(JSC::VM& vm)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionTestEnvironmentModuleOfLastingRealm, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
 {
     return Bun__TestEnvironment__setupFunction(lastingRealm(JSC::getVM(globalObject)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionHasReadOnlyBuiltins, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    return JSC::JSValue::encode(JSC::jsBoolean(JSC::getVM(globalObject).hasCompiledCode()));
 }
 
 // Whether every change to an own property of `object` changes its structure or one of its property slots.

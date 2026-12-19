@@ -3,6 +3,7 @@
 use super::line_buffer::LineBuffer;
 use super::markers::is_block_marker_token;
 use super::text::{lines, push_spaces, trim_end_matches, trim_start_matches};
+use crate::options::LineWrappingStyle;
 use bun_core::strings;
 
 fn without_outer_pipes(line: &[u8]) -> &[u8] {
@@ -158,9 +159,7 @@ fn tokenize_words(text: &[u8]) -> Vec<&[u8]> {
 
 /// True if `token` looks like `{@link Foo}`, possibly with something after it.
 fn is_inline_tag(token: &[u8]) -> bool {
-    token.len() >= 3
-        && token.starts_with(b"{@")
-        && strings::contains_char(&token[2..], b' ')
+    matches!(token, [b'{', b'@', rest @ ..] if strings::contains_char(rest, b' '))
         && strings::contains_char(token, b'}')
 }
 
@@ -232,19 +231,23 @@ pub(super) fn wrap_paragraph(
     push_line(&current_line, is_first_line);
 }
 
-/// For text that's only paragraphs separated by empty lines. With `is_balanced`, a paragraph whose lines all fit keeps
-/// its line breaks.
-pub(super) fn wrap_plain_paragraphs(text: &[u8], max_width: usize, is_balanced: bool) -> Vec<u8> {
+/// For text that's only paragraphs separated by empty lines. With `Balance`, a paragraph whose lines all fit keeps its
+/// line breaks.
+pub(super) fn wrap_plain_paragraphs(
+    text: &[u8],
+    max_width: usize,
+    wrapping: LineWrappingStyle,
+) -> Vec<u8> {
     fn flush(
         paragraph: &mut Vec<&[u8]>,
         max_width: usize,
-        is_balanced: bool,
+        wrapping: LineWrappingStyle,
         out: &mut LineBuffer,
     ) {
         if paragraph.is_empty() {
             return;
         }
-        if is_balanced
+        if wrapping == LineWrappingStyle::Balance
             && paragraph.len() > 1
             && paragraph
                 .iter()
@@ -272,11 +275,11 @@ pub(super) fn wrap_plain_paragraphs(text: &[u8], max_width: usize, is_balanced: 
             paragraph.push(trimmed);
             continue;
         }
-        flush(&mut paragraph, max_width, is_balanced, &mut out);
+        flush(&mut paragraph, max_width, wrapping, &mut out);
         if !out.last_is_empty() {
             out.push_empty();
         }
     }
-    flush(&mut paragraph, max_width, is_balanced, &mut out);
+    flush(&mut paragraph, max_width, wrapping, &mut out);
     out.into_bytes()
 }

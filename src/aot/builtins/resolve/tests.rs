@@ -1,6 +1,7 @@
 use super::{
-    BuiltinPath, FileFacts, ImportTargets, ResolveInput, Resolved, ResolvedBuiltins, SourceDialect,
-    can_lay_key_that_native_code_asks_of_process, resolve_file, resolve_within, resolver,
+    BuiltinPath, FileFacts, ImportTargets, LanguageMembers, PartOfFile, ResolveInput, Resolved,
+    ResolvedBuiltins, SourceDialect, can_lay_key_that_native_code_asks_of_process, resolve_file,
+    resolve_within, resolver,
 };
 use crate::builtins::names::BuiltinNames;
 use crate::builtins::table::{
@@ -16,7 +17,7 @@ use bun_sema::hir::{self, ExprId, PatKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxMode};
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::{Arena, Session};
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 use core::ops::Range;
 use std::borrow::Cow;
 
@@ -36,6 +37,7 @@ mod evaluated_text;
 mod exposure;
 mod folding;
 mod imports;
+mod long_sources;
 mod module_cache;
 mod module_objects;
 mod module_values;
@@ -168,7 +170,7 @@ fn find_target(atoms: &Interner<'_>, specifier: ImportSpecifier) -> Option<Runti
 fn assert_same_answers(with_facts: &ResolvedBuiltins, without: &ResolvedBuiltins, source: &str) {
     let describe = |resolved: &ResolvedBuiltins| {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             resolved.exprs,
             resolved.expr_bits,
             resolved.exprs_with_side_effects,
@@ -187,8 +189,7 @@ fn assert_same_answers(with_facts: &ResolvedBuiltins, without: &ResolvedBuiltins
             resolved.mentioned,
             resolved.exposed,
             resolved.uses,
-            resolved.loads_unknown_modules,
-            resolved.hands_on_loader_of_paths,
+            resolved.unknown_loads,
         )
     };
     assert_eq!(describe(with_facts), describe(without), "{source}");
@@ -223,7 +224,8 @@ fn with_parts<R>(
         script_kind: None,
         experimental_decorators: setup.emits_decorator_metadata,
         every_file_is_a_module: false,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, source.as_bytes(), &atoms);
@@ -278,8 +280,10 @@ fn with_parts<R>(
         dialect: setup.dialect,
         replaced: setup.replaced,
         runs_tests: setup.runs_tests,
-        holds_language: false,
-        is_text_asked: setup.is_text_asked,
+        language_members: match setup.is_text_asked {
+            true => LanguageMembers::AskedOfText,
+            false => LanguageMembers::LeftToUnseenCode,
+        },
     };
     let range_of = |part: &&str| {
         let start = source.find(part).expect("the part stands in the source") as u32;
@@ -290,7 +294,7 @@ fn with_parts<R>(
         let resolved = resolve_within(&input, ranges, &facts);
         assert_same_answers(
             &resolved,
-            &resolver::run(&input, Some(ranges), None),
+            &resolver::run(&input, Some(PartOfFile::new(ranges, None))),
             source,
         );
         resolved

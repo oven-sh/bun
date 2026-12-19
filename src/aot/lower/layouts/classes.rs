@@ -1,19 +1,22 @@
-use bun_sema::atom::{Atom, written_name};
-use bun_sema::bind::{Binding, Decl, FnOwner, Parent};
+use bun_sema::atom::{Atom, known, written_name};
+use bun_sema::bind::{
+    Binding, BindingInitializer, ClassOwner, Decl, FnOwner, Parent, PrivateNameId, SymbolId,
+};
 use bun_sema::check::aot::{
-    ClassDeclaration, ClassMemberSource, ClassParent, ClassRef, ClassShape, FunctionRef,
-    MemberLookup, MemberName, ObjectMember, ObjectMemberKind, PositionTypes, ShapeKind,
+    ClassDeclaration, ClassMember, ClassMemberSource, ClassParent, ClassRef, ClassShape,
+    FunctionRef, MemberLookup, MemberName, ObjectMember, ObjectMemberKind, PositionTypes,
+    ShapeKind, UnknownParent,
 };
 use bun_sema::hir::{
-    self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
+    self, BinOp, ClassId, ClassSide, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
 };
-use bun_sema::program::FileId;
+use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::OwnFields;
 use super::object_types::can_be_field;
-use crate::diagnostic_codes::Code;
 use crate::ir::generated::{
     Field, FieldFlags, FieldForm, Layout, LayoutFlags, LayoutKind, LimitId, StaticField,
 };
@@ -22,17 +25,53 @@ use crate::ir::{
     PositionFlags, Primitives, PropertyKey, PropertyKeyId, StringId, Type, TypeId, TypeTable,
     VariableKey,
 };
+use crate::known_helpers::StateOwner;
 use crate::lower::class::ClassElement;
 use crate::lower::module::LibraryFunctionForm;
-use crate::lower::{CheckerTypeId, FileLowering, SourceKind, class, module};
+use crate::lower::positions::is_made_by_its_file;
+use crate::lower::{
+    CheckerTypeId, FileLowering, NameOfHeir, SourceKind, class, known_call, module,
+};
+use crate::modules::{InnerModuleKind, ModuleRef};
 
 type Supertypes = SmallVec<[LayoutId; 4]>;
+
+/// The engine holds the slots of such a class to what its constructor stores.
+const FEWEST_FIELDS_OF_LARGE_CLASS: usize = 8;
+
+/// The names that every function has or inherits and that a program may assign.
+fn is_name_of_functions(name: Atom) -> bool {
+    const NAMES: [Atom; 9] = [
+        known::length,
+        known::prototype,
+        known::caller,
+        known::arguments,
+        known::constructor,
+        known::apply,
+        known::bind,
+        known::call,
+        known::__proto__,
+    ];
+    NAMES.contains(&name)
+}
 
 const MOST_PARENTS_THAT_A_CLASS_HAS_ROOM_FOR: usize = 4;
 
 impl FileLowering<'_, '_, '_, '_> {
     pub(in crate::lower) fn class_binding(&self, class: ClassId) -> Binding {
         Binding::Symbol(self.bound.declared_symbol(Decl::Class(class)))
+    }
+
+    /// Whether the class has a name of its own, and shows it.
+    pub(in crate::lower) fn shows_own_class_name(&mut self, class: ClassId) -> bool {
+        if self.hir[class].name.is_none() {
+            return false;
+        }
+        let ClassOwner::Expr(value) = self.bound.class_owner[class.idx()] else {
+            return true;
+        };
+        self.has_standard_class_decorators(class)
+            || !self.leaves_out_own_name(value, self.class_binding(class))
     }
 
     pub(in crate::lower) fn intern_class_name(&mut self, class: ClassId) -> StringId {
@@ -46,6 +85,10 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn hidden_key(&mut self, owner: LayoutId, text: &[u8]) -> PropertyKeyId {
         let text = self.intern_bytes(text);
+        self.private_key_of_text(owner, text)
+    }
+
+    fn private_key_of_text(&mut self, owner: LayoutId, text: StringId) -> PropertyKeyId {
         let key = PropertyKey::from_private_name(text, owner);
         self.fragment.property_keys.intern(key)
     }
@@ -63,7 +106,11 @@ impl FileLowering<'_, '_, '_, '_> {
         types: PositionTypes,
     ) -> DeclaredType {
         if home != self.file || types.written.written().is_some() || !self.is_checked() {
-            return self.create_field_position(home, types);
+            let position = self.create_field_position(home, types);
+            return match home == self.file {
+                true => self.mark_never(position, types.written.written()),
+                false => position,
+            };
         }
         let position = self.create_position(types);
         match [TypeTable::UNDEFINED, TypeTable::NULL, TypeTable::NULLISH].contains(&position.ty) {
@@ -106,10 +153,15 @@ impl FileLowering<'_, '_, '_, '_> {
         shape: &ClassShape<'_>,
         declared_this: Option<CheckerTypeId>,
         mut public_capacity: u64,
+        is_listed: &dyn Fn(&ClassMember) -> bool,
     ) {
         let hir = self.queries.files().hir(home);
         let mut accessor_keys: SmallVec<[PropertyKeyId; 8]> = SmallVec::new();
-        for entry in shape.members.iter().filter(|entry| !entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Instance)
+        {
             match entry.kind {
                 ObjectMemberKind::Getter
                 | ObjectMemberKind::Setter
@@ -121,9 +173,18 @@ impl FileLowering<'_, '_, '_, '_> {
                 MemberName::Symbol(_) | MemberName::Private(_) => {}
             }
         }
-        accessor_keys.sort_unstable();
+        accessor_keys.sort_numbers();
         accessor_keys.dedup();
-        for entry in shape.members.iter().filter(|entry| !entry.is_static) {
+        let is_field = |entry: &&ClassMember| {
+            entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field
+        };
+        let is_large =
+            shape.members.iter().filter(is_field).count() >= FEWEST_FIELDS_OF_LARGE_CLASS;
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Instance && is_listed(entry))
+        {
             match entry.kind {
                 ObjectMemberKind::Field => {}
                 _ => continue,
@@ -133,18 +194,14 @@ impl FileLowering<'_, '_, '_, '_> {
                     continue;
                 }
                 ClassMemberSource::Member(_) | ClassMemberSource::ParameterProperty(_) => true,
-                ClassMemberSource::ThisStore(_) => false,
+                ClassMemberSource::ThisStore { .. } => false,
                 ClassMemberSource::PrototypeStore(_) | ClassMemberSource::StaticStore(_) => {
                     continue;
                 }
             };
-            let Some((key, mut flags)) = self.find_field_key(layout, entry.name) else {
+            let Some((key, mut flags)) = self.find_field_key(layout, home, entry) else {
                 continue;
             };
-            let is_decorated = matches!(entry.source, ClassMemberSource::Member(node) if class::has_decorators(hir, hir[node].modifiers));
-            if is_decorated && flags.contains(FieldFlags::IS_PRIVATE) {
-                flags |= FieldFlags::IS_HIDDEN;
-            }
             if !is_declared
                 && (accessor_keys.binary_search(&key).is_ok()
                     || self.queries.inherits_accessor(shape, entry.name))
@@ -153,6 +210,9 @@ impl FileLowering<'_, '_, '_, '_> {
             }
             if !entry.is_optional {
                 flags |= FieldFlags::IS_REQUIRED;
+            }
+            if entry.source.may_be_defined_above() {
+                flags |= FieldFlags::MAY_BE_DEFINED_ABOVE;
             }
             let declared_member = match (is_declared, declared_this) {
                 (false, Some(receiver)) => self.find_declared_member(receiver, entry.name),
@@ -198,15 +258,13 @@ impl FileLowering<'_, '_, '_, '_> {
                             && types.written.written().is_none();
                         let mut drawn = declared;
                         if says_nothing {
-                            let checked = self.queries.what_uses_of_field_say(shape, entry);
-                            let types = PositionTypes { checked, ..types };
-                            let expected = self.create_expected_position(types, false);
-                            let said = self.fragment.types.get(expected.ty);
-                            let names_built_in_classes_alone = !said.classes.is_empty()
-                                && said.layouts.is_empty()
-                                && said.functions.is_empty()
-                                && said.primitives & Primitives::NULLISH == said.primitives;
-                            if expected.is_expected() && names_built_in_classes_alone {
+                            let mut expected = self.create_position_from_later_stores(shape, entry);
+                            if !expected.is_expected() {
+                                let checked = self.queries.what_uses_of_field_say(shape, entry);
+                                let types = PositionTypes { checked, ..types };
+                                expected = self.create_expected_position(types, false);
+                            }
+                            if self.names_built_in_classes_alone(expected) {
                                 drawn = DeclaredType {
                                     ty: self.without_contents_that_are_never(expected.ty),
                                     ..expected
@@ -216,13 +274,27 @@ impl FileLowering<'_, '_, '_, '_> {
                         drawn
                     }
                     false if home == self.file && types.written.written().is_none() => {
-                        let mut expected = self.create_expected_position(types, false);
+                        let admits_records = self.stores_value_of_its_file(entry.source);
+                        let mut expected = self.create_expected_position(types, admits_records);
                         if !expected.is_expected()
                             && let Some(default) = self.find_default_of_store(entry.source)
                         {
                             let checked = self.queries.expression_type(default);
                             let types = PositionTypes { checked, ..types };
                             expected = self.create_expected_position(types, false);
+                        }
+                        if !expected.is_expected()
+                            && let Some(call) = self.find_call_of_store(entry.source)
+                        {
+                            let checked = self.queries.predicted_expression_type(call);
+                            let types = PositionTypes { checked, ..types };
+                            expected = self.create_expected_position(types, false);
+                        }
+                        if self.says_nullish_alone(expected) {
+                            let later = self.create_position_from_later_stores(shape, entry);
+                            if later.is_expected() {
+                                expected = later;
+                            }
                         }
                         let mut is_drawn_from_use = false;
                         if !expected.is_expected() {
@@ -231,12 +303,19 @@ impl FileLowering<'_, '_, '_, '_> {
                             expected = self.create_expected_position(types, false);
                             is_drawn_from_use = expected.is_expected();
                         }
-                        let said = self.fragment.types.get(expected.ty);
-                        let names_built_in_classes_alone = !said.classes.is_empty()
-                            && said.layouts.is_empty()
-                            && said.functions.is_empty()
-                            && said.primitives & Primitives::NULLISH == said.primitives;
-                        match expected.is_expected() && names_built_in_classes_alone {
+                        if self.says_nullish_alone(expected) {
+                            let checked =
+                                Ok(self.queries.typed_array_in_named_fields(shape, entry));
+                            let types = PositionTypes { checked, ..types };
+                            let named_alike = self.create_expected_position(types, false);
+                            if named_alike.is_expected() {
+                                expected = named_alike;
+                            }
+                        }
+                        let keeps_parameter = !is_drawn_from_use && self.stores_name(entry.source);
+                        let names_kept_classes = self.names_built_in_classes_alone(expected)
+                            || (keeps_parameter && self.names_only_program_classes(expected));
+                        match names_kept_classes {
                             true if is_drawn_from_use => DeclaredType {
                                 ty: self.without_contents_that_are_never(expected.ty),
                                 ..expected
@@ -246,7 +325,17 @@ impl FileLowering<'_, '_, '_, '_> {
                                 flags: expected.flags | PositionFlags::IS_FROM_COMPILER,
                                 ..expected
                             },
-                            false => DeclaredType::untyped(),
+                            false
+                                if !is_drawn_from_use
+                                    && (self.names_layouts_alone(expected)
+                                        || is_large && self.names_strings_alone(expected)) =>
+                            {
+                                DeclaredType {
+                                    flags: expected.flags | PositionFlags::IS_FROM_COMPILER,
+                                    ..expected
+                                }
+                            }
+                            false => self.find_inherited_expectation(shape, entry.name),
                         }
                     }
                     false => self.create_field_position(home, types),
@@ -260,6 +349,104 @@ impl FileLowering<'_, '_, '_, '_> {
                 None => _ = fields.add(field),
             }
         }
+    }
+
+    fn create_position_from_later_stores(
+        &mut self,
+        shape: &ClassShape<'_>,
+        entry: &ClassMember,
+    ) -> DeclaredType {
+        let checked = self.queries.type_from_later_field_stores(shape, entry);
+        let types = PositionTypes {
+            checked,
+            ..entry.types
+        };
+        let expected = self.create_expected_position(types, false);
+        match self.names_built_in_classes_alone(expected) {
+            true => expected,
+            false => DeclaredType::untyped(),
+        }
+    }
+
+    /// `this.state = saved` in a subclass: the constructor above says what the field holds.
+    fn find_inherited_expectation(
+        &mut self,
+        shape: &ClassShape<'_>,
+        name: MemberName,
+    ) -> DeclaredType {
+        let mut silent: SmallVec<[ClassDeclaration; 4]> = SmallVec::new();
+        let mut above = self.queries.nearest_field_above(shape.declaration, name);
+        let found = loop {
+            let Some((class, types)) = above else {
+                break DeclaredType::untyped();
+            };
+            if let Some(&known) = self.expectations_at_or_above.get(&(class, name)) {
+                break known;
+            }
+            silent.push(class);
+            let expected = self.create_expected_position(types, false);
+            if self.names_layouts_alone(expected) || self.names_built_in_classes_alone(expected) {
+                break DeclaredType {
+                    ty: self.without_contents_that_are_never(expected.ty),
+                    flags: expected.flags | PositionFlags::IS_FROM_COMPILER,
+                    ..expected
+                };
+            }
+            above = self.queries.nearest_field_above(class, name);
+        };
+        let known = silent.into_iter().map(|class| ((class, name), found));
+        self.expectations_at_or_above.extend(known);
+        found
+    }
+
+    fn says_nullish_alone(&self, position: DeclaredType) -> bool {
+        let said = self.fragment.types.get(position.ty);
+        !position.is_expected()
+            || (said.primitives & Primitives::NULLISH == said.primitives
+                && said.classes.is_empty()
+                && said.layouts.is_empty()
+                && said.functions.is_empty()
+                && said.builtins.is_empty())
+    }
+
+    fn names_built_in_classes_alone(&self, position: DeclaredType) -> bool {
+        let said = self.fragment.types.get(position.ty);
+        position.is_expected()
+            && !said.classes.is_empty()
+            && said.layouts.is_empty()
+            && said.functions.is_empty()
+            && said.primitives & Primitives::NULLISH == said.primitives
+    }
+
+    fn names_layouts_alone(&self, position: DeclaredType) -> bool {
+        let said = self.fragment.types.get(position.ty);
+        position.is_expected()
+            && !said.layouts.is_empty()
+            && said.classes.is_empty()
+            && said.builtins.is_empty()
+            && said.functions.is_empty()
+            && said.primitives & Primitives::NULLISH == said.primitives
+    }
+
+    /// `this.input = String(input)`, but no literal, to which anything may be assigned later.
+    fn names_strings_alone(&self, position: DeclaredType) -> bool {
+        let said = self.fragment.types.get(position.ty);
+        position.is_expected()
+            && said.primitives.contains(Primitives::STRING)
+            && (said.primitives & Primitives::NULLISH) | Primitives::STRING == said.primitives
+            && said.layouts.is_empty()
+            && said.classes.is_empty()
+            && said.builtins.is_empty()
+            && said.functions.is_empty()
+    }
+
+    fn names_only_program_classes(&self, position: DeclaredType) -> bool {
+        let said = self.fragment.types.get(position.ty);
+        position.is_expected()
+            && said.classes.is_empty()
+            && !said.layouts.is_empty()
+            && said.functions.is_empty()
+            && said.primitives & Primitives::NULLISH == said.primitives
     }
 
     fn without_contents_that_are_never(&mut self, ty: TypeId) -> TypeId {
@@ -310,8 +497,8 @@ impl FileLowering<'_, '_, '_, '_> {
         answer
     }
 
-    fn find_default_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
-        let ClassMemberSource::ThisStore(store) = source else {
+    fn find_value_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
+        let ClassMemberSource::ThisStore { store, .. } = source else {
             return None;
         };
         let assignment = match self.bound.parent_of_expr(store) {
@@ -320,12 +507,47 @@ impl FileLowering<'_, '_, '_, '_> {
             }
             _ => store,
         };
-        let ExprKind::Assign {
-            op: None, value, ..
-        } = self.hir[assignment].kind
-        else {
-            return None;
-        };
+        match self.hir[assignment].kind {
+            ExprKind::Assign {
+                op: None, value, ..
+            } => Some(value),
+            _ => None,
+        }
+    }
+
+    fn find_last_value_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
+        let mut value = self.find_value_of_store(source)?;
+        while let ExprKind::Assign {
+            op: None,
+            value: inner,
+            ..
+        } = self.hir[value].kind
+        {
+            value = inner;
+        }
+        Some(value)
+    }
+
+    /// `this.startPlace = this.endPlace = this.findPlace()`
+    fn find_call_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
+        let value = self.find_last_value_of_store(source)?;
+        matches!(self.hir[value].kind, ExprKind::Call(_)).then_some(value)
+    }
+
+    /// `this.options = options = readOptions(options)`, where the file declares `readOptions`.
+    fn stores_value_of_its_file(&self, source: ClassMemberSource) -> bool {
+        self.find_last_value_of_store(source)
+            .is_some_and(|value| is_made_by_its_file(self.hir, self.bound, value))
+    }
+
+    /// A parameter, most likely one with a default: what the constructor makes itself is followed.
+    fn stores_name(&self, source: ClassMemberSource) -> bool {
+        let value = self.find_value_of_store(source);
+        value.is_some_and(|value| matches!(self.hir[value].kind, ExprKind::Ident(_)))
+    }
+
+    fn find_default_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
+        let value = self.find_value_of_store(source)?;
         match self.hir[value].kind {
             ExprKind::Binary {
                 op: BinOp::Or | BinOp::Nullish,
@@ -477,23 +699,45 @@ impl FileLowering<'_, '_, '_, '_> {
         self.set_field_origins(&mut fields, &supertypes);
         let parent = self.queries.constructor_function_parent(function);
         let base = parent.and_then(|parent| self.find_layout_of_parent(parent));
+        let base = base.filter(|&it| it != layout);
+        let mut flags = LayoutFlags::IS_CONSTRUCTOR_FUNCTION;
+        if base.is_none()
+            && let Some(parent) = self.queries.unknown_parent_of_function(function)
+        {
+            flags |= LayoutFlags::HAS_HERITAGE;
+            self.note_names_of_heir(layout, ClassDeclaration::Function(function), parent);
+        }
         let definition = Layout {
             kind: LayoutKind::Instance,
-            name: node
-                .name
-                .is_some()
+            name: self
+                .shows_own_name(function.function)
                 .then(|| self.intern_own_name(function.function)),
             module: Some(self.module_id()),
             position: node.start,
-            base: base.filter(|&it| it != layout),
+            base,
             constructor,
             fields,
-            flags: LayoutFlags::IS_CONSTRUCTOR_FUNCTION,
+            flags,
             ..Layout::default()
         };
         self.fragment.define_layout(layout, definition);
         for supertype in supertypes {
             self.add_conversion(layout, supertype);
+        }
+    }
+
+    /// The names speak for the class that the heir is below.
+    fn note_names_of_heir(
+        &mut self,
+        heir: LayoutId,
+        class: ClassDeclaration,
+        parent: UnknownParent,
+    ) {
+        for name in self.queries.names_used_off_instances(class) {
+            let name = self.name_key(name);
+            if can_be_field(self, name) {
+                (self.fragment).note_name_of_heir(NameOfHeir { heir, parent, name });
+            }
         }
     }
 
@@ -509,6 +753,11 @@ impl FileLowering<'_, '_, '_, '_> {
             return None;
         }
         self.queries.constructor_function_shape(function)?;
+        // `this` of such a body is the exports of its module.
+        let wrapped = self.inputs.modules.wrapped();
+        if (wrapped.of_callback(function.file, function.function)).is_some_and(|it| it.reads_this) {
+            return None;
+        }
         if function.file == self.file {
             match module::library_function_form(self, function.function) {
                 Some(LibraryFunctionForm::Method | LibraryFunctionForm::NakedConstructor) => {
@@ -527,7 +776,9 @@ impl FileLowering<'_, '_, '_, '_> {
     ) -> Option<LayoutId> {
         let layout = self.declare_constructor_function_layout(function)?;
         if function.file == self.file && !self.fragment.is_layout_defined(layout) {
-            let constructor = match self.decisions().is_dead_function(function.function) {
+            let is_never_made = self.decisions().is_dead_function(function.function)
+                || known_call::is_left_out(self, self.file, function.function);
+            let constructor = match is_never_made {
                 true => None,
                 false => Some(self.reference_function(FunctionKey::Source(function))),
             };
@@ -539,15 +790,22 @@ impl FileLowering<'_, '_, '_, '_> {
     fn find_field_key(
         &mut self,
         owner: LayoutId,
-        name: MemberName,
+        home: FileId,
+        entry: &ClassMember,
     ) -> Option<(PropertyKeyId, FieldFlags)> {
-        match name {
+        match entry.name {
             MemberName::String(name) => {
                 let key = self.name_key(name);
                 can_be_field(self, key).then_some((key, FieldFlags::default()))
             }
             MemberName::Private(name) => {
-                let key = private_key(self, owner, name);
+                let text = match entry.source {
+                    ClassMemberSource::Member(member) => {
+                        self.intern_private_name_of_member(home, member, name)
+                    }
+                    _ => self.intern_bytes(written_name(self.queries.atom_bytes(name))),
+                };
+                let key = self.private_key_of_text(owner, text);
                 Some((key, FieldFlags::IS_PRIVATE))
             }
             MemberName::Symbol(name) => {
@@ -564,41 +822,103 @@ impl FileLowering<'_, '_, '_, '_> {
         let home = class.file;
         let mut fields = OwnFields::default();
         if class::has_instance_brand(hir, bound, class.class) {
-            let token = Type::opaque(OpaqueKind::ClassToken);
-            let token = self.fragment.types.intern(token);
-            fields.add(Field {
-                key: Some(self.hidden_key(layout, b"class brand")),
-                declared: DeclaredType::from_compiler(token),
-                flags: FieldFlags::IS_REQUIRED
-                    | FieldFlags::IS_PRIVATE
-                    | FieldFlags::IS_HIDDEN
-                    | FieldFlags::IS_BRAND
-                    | FieldFlags::IS_IMMUTABLE
-                    | if class::brand_is_of_methods(hir, bound, class.class) {
-                        FieldFlags::IS_BRAND_OF_METHODS
-                    } else {
-                        FieldFlags::default()
-                    },
-                ..Field::default()
-            });
+            self.add_brand(&mut fields, layout, class);
         }
+        let is_listed = |entry: &ClassMember| is_of_layout(hir, class.class, entry, None);
         let written_private_field_count = fields.as_slice().len()
-            + count_private_fields(shape)
-            + instance_accessor_members(hir, class.class).count();
+            + count_private_fields(shape, &is_listed)
+            + (instance_accessor_members(hir, class.class))
+                .filter(|&member| is_stored_in(hir, class.class, member, None))
+                .count();
         let limit = self.inputs.limits.get(LimitId::FieldsInKeyOrder);
-        let mut states = self.private_state_fields(layout, class);
+        let owner = StateOwner::Class(class.class);
+        let mut states = self.private_state_fields(layout, home, owner);
         states.truncate(limit.saturating_sub(written_private_field_count as u64) as usize);
         let private_field_count = written_private_field_count + states.len();
         let public_capacity = limit.saturating_sub(private_field_count as u64);
-        self.add_named_fields(&mut fields, home, layout, shape, None, public_capacity);
+        self.add_named_fields(
+            &mut fields,
+            home,
+            layout,
+            shape,
+            None,
+            public_capacity,
+            &is_listed,
+        );
+        self.add_accessor_storages(&mut fields, layout, class, None);
+        for state in states {
+            fields.add(state);
+        }
+        fields.finish()
+    }
+
+    pub(super) fn compute_more_private_fields(
+        &mut self,
+        layout: LayoutId,
+        class: ClassRef,
+        first: MemberId,
+    ) -> OwnFields {
+        let hir = self.queries.files().hir(class.file);
+        let shape = self.queries.class_shape(class);
+        let mut fields = OwnFields::default();
+        self.add_brand(&mut fields, layout, class);
+        let is_listed = |entry: &ClassMember| is_of_layout(hir, class.class, entry, Some(first));
+        self.add_named_fields(&mut fields, class.file, layout, shape, None, 0, &is_listed);
+        self.add_accessor_storages(&mut fields, layout, class, Some(first));
+        fields.finish()
+    }
+
+    fn add_brand(&mut self, fields: &mut OwnFields, layout: LayoutId, class: ClassRef) {
+        let files = self.queries.files();
+        let (hir, bound) = (files.hir(class.file), files.bound(class.file));
+        let token = Type::opaque(OpaqueKind::ClassToken);
+        let token = self.fragment.types.intern(token);
+        fields.add(Field {
+            key: Some(self.hidden_key(layout, b"class brand")),
+            declared: DeclaredType::from_compiler(token),
+            flags: FieldFlags::IS_REQUIRED
+                | FieldFlags::IS_PRIVATE
+                | FieldFlags::IS_HIDDEN
+                | FieldFlags::IS_BRAND
+                | FieldFlags::IS_IMMUTABLE
+                | if class::brand_is_of_methods(hir, bound, class.class) {
+                    FieldFlags::IS_BRAND_OF_METHODS
+                } else {
+                    FieldFlags::default()
+                },
+            ..Field::default()
+        });
+    }
+
+    fn add_accessor_storages(
+        &mut self,
+        fields: &mut OwnFields,
+        layout: LayoutId,
+        class: ClassRef,
+        first: Option<MemberId>,
+    ) {
+        let home = class.file;
+        let hir = self.queries.files().hir(home);
+        let shape = self.queries.class_shape(class);
         for member in instance_accessor_members(hir, class.class) {
+            if !is_stored_in(hir, class.class, member, first) {
+                continue;
+            }
             let flags = FieldFlags::IS_REQUIRED | FieldFlags::IS_PRIVATE;
             let (key, flags) = match hir.runtime_member_key(member) {
-                PropKey::Private(name) => (private_key(self, layout, name), flags),
+                PropKey::Private(name) => {
+                    let text = self.intern_private_name_of_member(home, member, name);
+                    (self.private_key_of_text(layout, text), flags)
+                }
                 PropKey::None | PropKey::Name(_) | PropKey::Computed(_) => {
                     let text = format!("#{}", member.0 - hir[class.class].members.start);
                     let key = self.hidden_key(layout, text.as_bytes());
-                    (key, flags | FieldFlags::IS_HIDDEN)
+                    let is_in_weak_map = class::has_decorators(hir, hir[member].modifiers)
+                        && !(hir.has_typescript_semantics() && hir.legacy_decorators);
+                    match is_in_weak_map {
+                        true => (key, flags | FieldFlags::IS_HIDDEN),
+                        false => (key, flags),
+                    }
                 }
             };
             let source = ClassMemberSource::Member(member);
@@ -614,20 +934,6 @@ impl FileLowering<'_, '_, '_, '_> {
             };
             fields.add_accessor_storage(member, storage);
         }
-        for state in states {
-            fields.add(state);
-        }
-        let count = fields.as_slice().len() as u64;
-        if count > limit && class.file == self.file {
-            let position = class_position(&hir[class.class]);
-            let span = self.span_at(position);
-            let (limit, count) = (limit.to_string(), count.to_string());
-            let purpose = LimitId::FieldsInKeyOrder.purpose();
-            let arguments = [purpose.as_bytes(), limit.as_bytes(), count.as_bytes()];
-            self.diagnostics
-                .report(Code::ProgramLimitExceeded, span, &arguments);
-        }
-        fields.finish()
     }
 
     pub(super) fn compute_constructor_function_fields(
@@ -641,8 +947,23 @@ impl FileLowering<'_, '_, '_, '_> {
         let (home, layout) = (function.file, self.fragment.declare_layout(key));
         let limit = self.inputs.limits.get(LimitId::FieldsInKeyOrder);
         let declared_this = self.find_declared_this_type(function);
+        let owner = StateOwner::Function(function.function);
+        let mut states = self.private_state_fields(layout, home, owner);
+        states.truncate(limit as usize);
+        let public_capacity = limit - states.len() as u64;
         let mut fields = OwnFields::default();
-        self.add_named_fields(&mut fields, home, layout, shape, declared_this, limit);
+        self.add_named_fields(
+            &mut fields,
+            home,
+            layout,
+            shape,
+            declared_this,
+            public_capacity,
+            &|_| true,
+        );
+        for state in states {
+            fields.add(state);
+        }
         fields.finish()
     }
 
@@ -651,7 +972,52 @@ impl FileLowering<'_, '_, '_, '_> {
         let ty = self.queries.expression_type(extends).ok()?;
         match self.queries.type_shape(ty).ok()?.kind {
             ShapeKind::ClassConstructor(base) if base != derived => Some(base),
-            _ => None,
+            ShapeKind::ClassConstructor(_) => None,
+            _ => {
+                let base = (self.queries.only_class_stored_in_variable(extends))
+                    .or_else(|| self.find_class_exported_by_inner_module(extends));
+                base.filter(|&base| base != derived)
+            }
+        }
+    }
+
+    /// The class that a module of a bundle exports as a whole, where `heritage` holds the result of its require.
+    fn find_class_exported_by_inner_module(&mut self, heritage: ExprId) -> Option<ClassRef> {
+        let (hir, bound, modules) = (self.hir, self.bound, self.inputs.modules);
+        if modules.wrapped().of_file(self.file).is_empty() {
+            return None;
+        }
+        let mut followed: SmallVec<[SymbolId; 4]> = SmallVec::new();
+        let mut required = hir.skip_type_assertions(heritage);
+        while let (ExprKind::Ident(_), Binding::Symbol(symbol)) =
+            (hir[required].kind, bound.binding(required))
+        {
+            let BindingInitializer::Expression(initializer) =
+                bound.binding_initializer(hir, symbol)
+            else {
+                return None;
+            };
+            if followed.contains(&symbol) {
+                return None;
+            }
+            followed.push(symbol);
+            required = hir.skip_type_assertions(initializer);
+        }
+        let inner = modules
+            .wrapped()
+            .of_call(self.queries.files(), self.file, required)?;
+        if inner.kind != InnerModuleKind::CommonJs {
+            return None;
+        }
+        let module = ModuleRef::Inner {
+            file: self.file,
+            callback: inner.callback,
+        };
+        let exported = modules.commonjs().replacing_value(module)?;
+        let ty = self.queries.expression_type(exported).ok()?;
+        match self.queries.type_shape(ty).ok()?.kind {
+            ShapeKind::ClassConstructor(class) => Some(class),
+            _ => self.queries.only_class_stored_in_variable(exported),
         }
     }
 
@@ -662,16 +1028,20 @@ impl FileLowering<'_, '_, '_, '_> {
         let Ok(ty) = self.queries.predicted_expression_type(extends) else {
             return Vec::new();
         };
+        let most = MOST_PARENTS_THAT_A_CLASS_HAS_ROOM_FOR;
         let members = match self.queries.type_shape(ty).map(|shape| shape.kind) {
             Ok(ShapeKind::Union(members)) => members,
             Ok(ShapeKind::ClassConstructor(parent)) if parent != derived => return vec![parent],
             Ok(ShapeKind::TypeVariable { .. }) => {
-                let most = MOST_PARENTS_THAT_A_CLASS_HAS_ROOM_FOR;
                 let mut parents = self.queries.classes_handed_to_mixin(extends, most);
                 parents.retain(|&parent| parent != derived);
                 return parents;
             }
-            _ => return Vec::new(),
+            _ => {
+                let mut parents = self.queries.classes_stored_in_variable(extends, most);
+                parents.retain(|&parent| parent != derived);
+                return parents;
+            }
         };
         let parents =
             members
@@ -681,7 +1051,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     _ => None,
                 });
         let parents: Vec<ClassRef> = parents.collect();
-        match parents.len() > MOST_PARENTS_THAT_A_CLASS_HAS_ROOM_FOR {
+        match parents.len() > most {
             true => Vec::new(),
             false => parents,
         }
@@ -703,10 +1073,16 @@ impl FileLowering<'_, '_, '_, '_> {
         let names_of_functions: FxHashSet<MemberName> = shape
             .members
             .iter()
-            .filter(|entry| entry.is_static && entry.kind != ObjectMemberKind::Field)
+            .filter(|entry| {
+                entry.side == ClassSide::Static && entry.kind != ObjectMemberKind::Field
+            })
             .map(|entry| entry.name)
             .collect();
-        for entry in shape.members.iter().filter(|entry| entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Static)
+        {
             match entry.kind {
                 ObjectMemberKind::Field if !names_of_functions.contains(&entry.name) => {}
                 _ => continue,
@@ -718,7 +1094,7 @@ impl FileLowering<'_, '_, '_, '_> {
             if class::has_private_static_storage(hir, node) {
                 continue;
             }
-            let Some((key, _)) = self.find_field_key(layout, entry.name) else {
+            let Some((key, _)) = self.find_field_key(layout, class.file, entry) else {
                 continue;
             };
             if keys.insert(key) {
@@ -729,14 +1105,70 @@ impl FileLowering<'_, '_, '_, '_> {
                 });
             }
         }
+        for property in self.added_statics(class) {
+            let key = self.name_key(self.bound.symbol(property).name);
+            if can_be_field(self, key) && keys.insert(key) {
+                let variable = VariableKey::AddedStatic(Sym {
+                    file: class.file,
+                    id: property,
+                });
+                static_fields.push(StaticField {
+                    key,
+                    variable: self.ensure_variable(variable),
+                });
+            }
+        }
         static_fields
+    }
+
+    /// The names that plain assignments add to a class without heritage, in the order of the first
+    /// assignment of each. Until one has run the field is absent, as before its initializer.
+    fn added_statics(&self, class: ClassRef) -> Vec<SymbolId> {
+        if class.file != self.file || class::is_derived_class(self.hir, class.class) {
+            return Vec::new();
+        }
+        let owner = self.bound.class_symbol[class.class.idx()];
+        let mut added: Vec<(ExprId, SymbolId)> = Vec::new();
+        for &(name, property) in self.bound.table(self.bound.symbol(owner).exports) {
+            let decls = self.bound.symbol(property).decls;
+            let is_assigned = |decl: &Decl| match *decl {
+                Decl::Expando(expression) => {
+                    matches!(self.hir[expression].kind, ExprKind::Assign { .. })
+                }
+                _ => false,
+            };
+            if let Some(&Decl::Expando(first)) = decls.first()
+                && decls.iter().all(is_assigned)
+                && name != known::assignment_declaration
+                && !is_name_of_functions(name)
+            {
+                added.push((first, property));
+            }
+        }
+        added.sort_numbers();
+        added.into_iter().map(|(_, property)| property).collect()
+    }
+
+    pub(in crate::lower) fn class_with_added_static(&self, property: SymbolId) -> ClassRef {
+        let owner = self.bound.symbol(self.bound.symbol(property).parent);
+        let class = owner.decls.iter().find_map(|decl| match *decl {
+            Decl::Class(class) => Some(class),
+            _ => None,
+        });
+        ClassRef {
+            file: self.file,
+            class: class.expect("a static field is added to a class"),
+        }
     }
 
     pub(super) fn define_remaining_class_layouts(&mut self) {
         let (hir, bound) = (self.hir, self.bound);
         for class in (0..hir.classes.len() as u32).map(ClassId) {
             let is_ambient = hir[class].flags.contains(Flags::AMBIENT);
-            if is_ambient || bound.class_scope[class.idx()].is_none() {
+            if is_ambient
+                || bound.class_scope[class.idx()].is_none()
+                || self.is_class_of_other_part(class)
+            {
                 continue;
             }
             let reference = ClassRef {
@@ -745,10 +1177,14 @@ impl FileLowering<'_, '_, '_, '_> {
             };
             let layout = self.class_layout(reference);
             if !self.fragment.is_layout_defined(layout) {
-                define_class_layout(self, class, None);
+                let constructor = self.constructor_of_class_evaluated_elsewhere(class);
+                define_class_layout(self, class, constructor);
             }
         }
         for function in (0..hir.fns.len() as u32).map(FnId) {
+            if self.is_of_other_part(function) {
+                continue;
+            }
             let reference = FunctionRef {
                 file: self.file,
                 function,
@@ -765,10 +1201,20 @@ impl FileLowering<'_, '_, '_, '_> {
 pub(in crate::lower) fn private_key(
     file: &mut FileLowering<'_, '_, '_, '_>,
     owner: LayoutId,
-    name: Atom,
+    name: PrivateNameId,
 ) -> PropertyKeyId {
-    let text = written_name(file.queries.atom_bytes(name));
-    file.hidden_key(owner, text)
+    let text = file.intern_private_name(file.file, name);
+    file.private_key_of_text(owner, text)
+}
+
+pub(in crate::lower) fn private_state_key(
+    file: &mut FileLowering<'_, '_, '_, '_>,
+    owner: LayoutId,
+    home: FileId,
+    state: SymbolId,
+) -> PropertyKeyId {
+    let text = file.intern_private_state_name(home, state);
+    file.private_key_of_text(owner, text)
 }
 
 pub(in crate::lower) fn class_position(node: &hir::Class) -> u32 {
@@ -778,10 +1224,34 @@ pub(in crate::lower) fn class_position(node: &hir::Class) -> u32 {
     }
 }
 
-fn count_private_fields(shape: &ClassShape<'_>) -> usize {
+fn is_stored_in(
+    hir: &hir::File<'_>,
+    class: ClassId,
+    member: MemberId,
+    first: Option<MemberId>,
+) -> bool {
+    class::find_first_of_more_private_names(hir, class, member) == first
+}
+
+fn is_of_layout(
+    hir: &hir::File<'_>,
+    class: ClassId,
+    entry: &ClassMember,
+    first: Option<MemberId>,
+) -> bool {
+    match (entry.name, entry.source) {
+        (MemberName::Private(_), ClassMemberSource::Member(member)) => {
+            is_stored_in(hir, class, member, first)
+        }
+        _ => first.is_none(),
+    }
+}
+
+fn count_private_fields(shape: &ClassShape<'_>, is_listed: &dyn Fn(&ClassMember) -> bool) -> usize {
     let members = shape.members.iter();
     members
-        .filter(|entry| !entry.is_static && entry.kind == ObjectMemberKind::Field)
+        .filter(|entry| is_listed(entry))
+        .filter(|entry| entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field)
         .filter(|entry| match entry.name {
             MemberName::Private(_) => true,
             MemberName::String(_) | MemberName::Symbol(_) => false,
@@ -850,6 +1320,11 @@ pub(in crate::lower) fn define_class_layout(
             }
         }
     }
+    if supertypes.is_empty()
+        && let Some(parent) = file.queries.unknown_parent_of_class(reference)
+    {
+        file.note_names_of_heir(layout, ClassDeclaration::Class(reference), parent);
+    }
     for written in file.hir.ids(node.implements) {
         if let Some(ty) = file.queries.written_type(written).written()
             && let Some(implemented) = file.find_layout_of_written_type(ty)
@@ -867,7 +1342,9 @@ pub(in crate::lower) fn define_class_layout(
     };
     let definition = Layout {
         kind: LayoutKind::Instance,
-        name: node.name.is_some().then(|| file.intern_class_name(class)),
+        name: file
+            .shows_own_class_name(class)
+            .then(|| file.intern_class_name(class)),
         module: Some(file.module_id()),
         position: class_position(&node),
         base,
@@ -878,6 +1355,17 @@ pub(in crate::lower) fn define_class_layout(
         ..Layout::default()
     };
     file.fragment.define_layout(layout, definition);
+    for first in class::list_more_private_names(file.hir, class) {
+        let layout = file.layout_of_more_private_names(reference, first);
+        let definition = Layout {
+            kind: LayoutKind::Instance,
+            module: Some(file.module_id()),
+            position: class_position(&node),
+            fields: super::own_fields(file, layout).as_slice().to_vec(),
+            ..Layout::default()
+        };
+        file.fragment.define_layout(layout, definition);
+    }
     for supertype in supertypes {
         file.add_conversion(layout, supertype);
     }
@@ -909,6 +1397,31 @@ export const dropped = function Dropped(y) { this.y = y; }, made = [new Kept(1),
             }
         }
         left_out
+    }
+
+    #[test]
+    fn functions_stored_as_methods_have_no_layout() {
+        const PROGRAM: &str = "function setScope() { this.scope = 1; }
+function _call() { this.called = 1; }
+function make() { this.made = 1; }
+function e() { this.short = 1; }
+function lru() { this.size = 1; }
+function point() { this.x = 1; }
+exports.setScope = setScope;
+exports.all = { setScope: setScope, _call, get setScope() { return setScope; }, call: () => _call };
+exports.Made = make;
+exports.short = e;
+module.exports = lru;
+exports.point = point;
+exports.origin = new point();
+";
+        let lowered =
+            lower_program_without(&[("a.cjs", PROGRAM)], |_| LeftOutDeclarations::default());
+        let fragment = &lowered[0].1.fragment;
+        let layouts = fragment.layouts.iter().map(|(_, layout)| layout);
+        let of_functions =
+            layouts.filter(|layout| layout.flags.contains(LayoutFlags::IS_CONSTRUCTOR_FUNCTION));
+        assert_eq!(of_functions.count(), 4);
     }
 
     #[test]

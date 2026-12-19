@@ -167,6 +167,12 @@ pub fn resets_modules(id: BuiltinId) -> bool {
     )
 }
 
+#[inline]
+pub fn mocks_modules(object: BuiltinId) -> bool {
+    let mut members = members(object).iter();
+    object == canonical_id(BuiltinId::BunTestMock) || members.any(|&member| resets_modules(member))
+}
+
 pub fn fakes_timers(id: BuiltinId) -> bool {
     matches!(
         canonical_id(id),
@@ -315,6 +321,13 @@ pub fn well_known_symbol(id: BuiltinId) -> Option<WellKnownSymbol> {
         .binary_search_by_key(&id, |&(constant, _, _)| constant)
         .ok()?;
     Some(SYMBOL_CONSTANTS[position].2)
+}
+
+pub fn number_constant(id: BuiltinId) -> Option<f64> {
+    let position = NUMBER_CONSTANTS
+        .binary_search_by_key(&id, |&(constant, _)| constant)
+        .ok()?;
+    Some(NUMBER_CONSTANTS[position].1)
 }
 
 pub fn is_callable(id: BuiltinId) -> bool {

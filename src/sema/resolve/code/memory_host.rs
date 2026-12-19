@@ -1,5 +1,6 @@
 use super::*;
 use crate::program::HostModuleId;
+use crate::resolve::parent_directory;
 
 const MAX_FOLLOWED_LINKS: usize = 16;
 
@@ -113,7 +114,7 @@ impl MemoryHost {
     }
 
     fn add_parent_directories(&mut self, path: &[u8]) {
-        let parents = ancestors(dirname::<Posix>(path));
+        let parents = ancestors(parent_directory(path));
         self.directories.extend(parents.map(<[u8]>::to_vec));
     }
 
@@ -357,9 +358,10 @@ pub(crate) fn resolve_in(
     format_resolution(resolver.resolve_code(&CodeRequest {
         specifier: specifier.as_bytes(),
         importer,
-        directory: dirname::<Posix>(importer),
+        directory: parent_directory(importer),
         kind,
         form: CodeImportForm::Static,
+        attributes: &[],
     }))
 }
 
@@ -382,7 +384,7 @@ pub(crate) fn resolve_computed_in(
     suffix: &str,
     kind: CodeImportKind,
 ) -> String {
-    let options = CodeOptions::bun_run(dirname::<Posix>(importer.as_bytes()));
+    let options = CodeOptions::bun_run(parent_directory(importer.as_bytes()));
     let pattern = ComputedPattern {
         importer,
         prefix,
@@ -413,7 +415,7 @@ pub(crate) fn resolve_computed_with(
         prefix: pattern.prefix.as_bytes(),
         suffix: pattern.suffix.as_bytes(),
         importer,
-        directory: dirname::<Posix>(importer),
+        directory: parent_directory(importer),
         kind: pattern.kind,
         form: CodeImportForm::Static,
         site: Default::default(),
@@ -659,6 +661,7 @@ mod tests {
                 directory: b"/p",
                 kind: Import,
                 form: CodeImportForm::Static,
+                attributes: &[],
             })
         };
         assert_eq!(claim(b"node:fs"), HostResolution::Module(HostModuleId(7)));
@@ -680,6 +683,7 @@ mod tests {
                 directory: b"/p",
                 kind: Import,
                 form: CodeImportForm::Static,
+                attributes: &[],
             };
             (
                 host.resolve_code(&request),
@@ -736,6 +740,7 @@ mod tests {
                 directory: b"/p",
                 kind: Import,
                 form: CodeImportForm::Static,
+                attributes: &[],
             })
         };
         let importers: [&[u8]; 3] = [b"/p/a.ts", b"/p/b.ts", b""];

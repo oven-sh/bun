@@ -26,10 +26,7 @@
 // on both sides, frames or no frames, so a wrong line would pass.
 // The line of a program that passes so says `framesDiffer: true`, and the last line of the run says how many did, and how many are skipped by a `// Todo: only frames (..): <why this driver cannot tell>`.
 //
-// THE REFERENCE IS ASKED AGAIN WHERE THE TWO PART. `bun <file>` itself answers otherwise once in some hundred runs of some programs.
-// It is run again, twice at most, and the program passes if one of those runs ends and prints as the executable did.
-// The executable is not run again: what it printed stands, so an executable that answers now one way, now the other, fails as ever. Not under a mark: that stands for a difference.
-// The line of a program that passes so says `referenceWavered: true`, stderr names it at once, and the last lines of the run name them all.
+// NEITHER RUN IS MADE AGAIN WHERE THE TWO PART. A program of which plain Bun has more than one answer fails, and what it races for is fixed in the program.
 //
 // Every program is built in each way of harness/ways.ts: as written, and with its types erased.
 // Each executable is held to the same run of plain Bun. Only the first build is asked what the program says that a build counts or prints.
@@ -52,7 +49,7 @@
 //   // Env of the build: A=b            the same, for the build alone
 //   // Build prints: 2 x <line>         how often the build prints exactly that line
 //   // Build prints on x64: 2 x <line>  the same where process.arch is that word, and nothing anywhere else: what a compiler says of its machine code
-//   // Reference: bun build --compile  it is compared with an executable built without --aot, with the flags that do not begin with --aot
+//   // Reference: bun build --compile  it is compared with an executable built without --aot, with the flags that such a build takes
 //   // Exit code: 3                    what both runs end with. Without the line a reference that does not end with 0 fails the program: two runs that
 //                                      stop at the same error agree and show nothing
 //   // Todo: <what>: <why>             it does not pass today. It is run all the same and reported as skipped, and fails once it passes: the line goes out.
@@ -80,6 +77,7 @@
 //                                      Every other build is made and run: `ways` says "built and run, not compared" of it, not "pass"
 //   // Prints what goes by the copy that runs: <what>   the same, for what the language leaves open and a typed copy of its code answers otherwise than the closed one: the bytes of a NaN
 //   // STATISTIC: <name> (= | >= | <=) <n>   what the build must have counted
+//   // STATISTIC on x64: <name> (= | >= | <=) <n>   the same where process.arch is that word, and nothing anywhere else. The word is x64 or arm64
 //   // COUNT: <name> (= | >= | <=) <n>       what the executable of the first build must have counted when it ends: no clock, and the same on every machine.
 //                                      A name as BUN_JSC_aotCountsPath writes it (operation:operationAOTGetById, counter:CompiledStructuresCreated), or
 //                                      `operations`: all calls into the run time. The run has no collection. What the program starts counts too
@@ -106,8 +104,10 @@
 //   // Grows: the build, linear        the program is a WRITER: it prints a program of the size SIZE that holds PASSES copies of its function under names of their own. Any three
 //                                      rising sizes. Each of the three programs is built with one thread, and its executable must print what plain Bun prints of it. What the
 //                                      build holds at its peak may rise by 200 bytes for each byte that the program grows by (the dearest takes 70), and 32 MB.
-//                                      The peak is the largest resident set that the kernel counted for the build. It holds what is mapped from files too, which is the same
-//                                      at all three sizes. What a watcher sees in looks 50 ms apart differs from one run to the next by more than the 32 MB leave room for.
+//                                      The peak is the most memory of its own that the build held (its anonymous pages, looks 2 ms apart, of the first and the last size): one
+//                                      reading where that is inside the bound by 10 MB, else the greatest of three. It holds no page of the executable: how many of those a build
+//                                      maps hangs on how they came into the page cache, and differs by 25 MB for the same build. Where anonymous pages can't be read (macOS,
+//                                      Windows) it is the largest resident set that the kernel counted for the build.
 //   // Room of the peak: 62 MB: <why>  in place of the 32 MB, for a writer whose short lines each copy much code in line: its peak rises in line with its size and by more than its
 //                                      text says. The why names the cause and the numbers that were read.
 //                                      WHERE INSTRUCTIONS ARE COUNTED what the build takes must grow as the size does: (t3 - t2) / (t2 - t1) is at most 1.5 times (s3 - s2) / (s2 - s1).
@@ -117,6 +117,7 @@
 // Those lines may also stand at the end, in front of the last comment: a stored output may name lines of the program, and a line more at the top moves them.
 // It may end with a comment that says what is expected where that is not what plain Bun does:
 //   /* Output: .. */                   what the executable prints. Behind a line `exit code <n>` stands the line that names the error
+//   /* Output under ASAN: .. */        the same under ASAN, where plain Bun cannot say it. Elsewhere plain Bun is the reference
 //   /* Build errors: .. */             the build ends with exit code 1 and these `error:` lines
 //
 // Prints a line of JSON when it takes a file ({ file, state: "compiling" }) and one when the file is through
@@ -337,13 +338,30 @@ let hasFailed = false;
 
 let free = jobs;
 const waiting: (() => void)[] = [];
-const waitingBuilds: { weight: number; start: (slots: number) => void }[] = [];
+type WaitingBuild = { weight: number; asksFor: { room: boolean; last: boolean }; start: (slots: number) => void };
+const waitingBuilds: WaitingBuild[] = [];
 /** The longest first: what is left for the end is short. */
 function takeLongestBuild() {
-  let longest = 0;
-  for (let index = 1; index < waitingBuilds.length; index++)
-    if (waitingBuilds[index].weight > waitingBuilds[longest].weight) longest = index;
-  return waitingBuilds.splice(longest, 1)[0];
+  const isFull = !hasRoomForExecutables();
+  let longest = -1;
+  for (let index = 0; index < waitingBuilds.length; index++) {
+    const [one, other] = [waitingBuilds[index], waitingBuilds[longest]];
+    if (isFull && one.asksFor.room) continue;
+    if (!other || (one.asksFor.last === other.asksFor.last ? one.weight > other.weight : other.asksFor.last))
+      longest = index;
+  }
+  return longest < 0 ? undefined : waitingBuilds.splice(longest, 1)[0];
+}
+/** Whenever slots are free again, or an executable is gone. A build that waits for room holds no slots: the runs that make room need them. */
+function startBuilds() {
+  while (free > 0) {
+    const build = takeLongestBuild();
+    if (!build) return;
+    const given = Math.min(free, sharesOf(build.weight));
+    takeFreeSlots(given);
+    onDisk.underWay++;
+    build.start(given);
+  }
 }
 let expectedTimeOfAll = Infinity;
 /** On one thread the longest build of a shard takes nearly as long as all the others together on the other slots. How many slots' worth of all the builds one is. */
@@ -400,15 +418,12 @@ function withEverySlot<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 function giveBack(slots: number) {
-  while (slots > 0) {
+  for (; slots > 0; slots--) {
     const next = waiting.shift();
-    const build = next ? undefined : takeLongestBuild();
-    const given = build ? Math.min(slots, sharesOf(build.weight)) : 1;
     if (next) next();
-    else if (build) build.start(given);
     else takeFreeSlots(-1);
-    slots -= given;
   }
+  startBuilds();
 }
 const memory = endAtMemoryLimitTogether(
   Number(option("memory")) * 2 ** 20 || (availableMemory() * 7) / 8,
@@ -430,12 +445,16 @@ async function untilThereIsRoom(isBuild = false) {
   noteTime();
   waitForMemory--;
 }
-const onDisk = { bytes: 0, executables: 0, mostBytes: 0, mostExecutables: 0 };
+const onDisk = { bytes: 0, executables: 0, mostBytes: 0, mostExecutables: 0, largest: 0, underWay: 0 };
+/** Where starts are slow (seconds for the first start of each executable on macOS), builds would fill the disk with what waits for its run. With nothing under way one build may always start. */
+const hasRoomForExecutables = () =>
+  free === jobs || onDisk.bytes + onDisk.underWay * onDisk.largest <= leftOnDisk() / 4;
 /** Answers what removes it. */
 function noteExecutable(path: string) {
   let size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
   onDisk.bytes += size;
   onDisk.executables += size ? 1 : 0;
+  onDisk.largest = Math.max(onDisk.largest, size);
   onDisk.mostBytes = Math.max(onDisk.mostBytes, onDisk.bytes);
   onDisk.mostExecutables = Math.max(onDisk.mostExecutables, onDisk.executables);
   return () => {
@@ -443,17 +462,22 @@ function noteExecutable(path: string) {
     onDisk.bytes -= size;
     onDisk.executables -= size ? 1 : 0;
     size = 0;
+    startBuilds();
   };
 }
 let buildsToStart = 0;
 /** A build has a thread for each slot that it holds: as many as it has shares of all the builds while others wait, and its share of the free ones when few are left. */
-async function withSlotsOfBuild<T>(weight: number, work: (threads: number) => Promise<T>): Promise<T> {
+async function withSlotsOfBuild<T>(
+  weight: number,
+  asksFor: WaitingBuild["asksFor"],
+  work: (threads: number) => Promise<T>,
+): Promise<T> {
   buildsToStart++;
+  const slots = new Promise<number>(start => waitingBuilds.push({ weight, asksFor, start }));
   // The builds that are asked for in one turn all count.
   await Promise.resolve();
-  let held = 1;
-  if (free > 0) takeFreeSlots(1);
-  else held = await new Promise<number>(start => waitingBuilds.push({ weight, start }));
+  startBuilds();
+  let held = await slots;
   const more = Math.max(Math.min(sharesOf(weight) - held, free), Math.floor(free / buildsToStart--));
   takeFreeSlots(more);
   held += more;
@@ -461,6 +485,7 @@ async function withSlotsOfBuild<T>(weight: number, work: (threads: number) => Pr
     await untilThereIsRoom(true);
     return await work(held);
   } finally {
+    onDisk.underWay--;
     // Once whoever waits for the build has asked for the runs of what it made: they come first.
     setImmediate(giveBack, held);
   }
@@ -686,7 +711,6 @@ function differOnlyInLinesWithFrames(one: string, other: string, oneAgain: strin
   return lines.every((line, at) => line === others[at] || (line !== again[at] && others[at] !== othersAgain[at]));
 }
 let programsWhoseFramesDiffer = 0;
-const programsWhoseReferenceWavered = new Set<string>();
 let programsMarkedForFramesAlone = 0;
 /** The lines of `text` that are not the same in `other`, each with the line before and the line after it. */
 function differingLines(text: string, other: string) {
@@ -794,7 +818,6 @@ function settle(program: Program, verdict: Record<string, unknown>) {
     ways: Object.fromEntries(
       all.map(({ way, state, isCompared }) => [way, isCompared === false ? "built and run, not compared" : state]),
     ),
-    ...(all.some(({ referenceWavered }) => referenceWavered) && { referenceWavered: true }),
     ...(statisticsKept.has(program.file) && { statistics: statisticsKept.get(program.file) }),
     ...goalsNotMetOf(program.file),
   });
@@ -812,6 +835,7 @@ function fail(
   actual?: Output,
   expected?: Output,
   alikeBut?: AlikeBut,
+  again?: { buildAgain: Output } | { expectedAgain: Output; actualAgain: Output },
 ) {
   settle(program, {
     state: "fail",
@@ -821,19 +845,20 @@ function fail(
     alikeBut,
     expected: expected && shown(actual ? leavingOutTheSame(expected, actual) : expected),
     actual: actual && shown(expected ? leavingOutTheSame(actual, expected) : actual),
+    ...again,
   });
 }
 
 /** Only a COUNT names what is counted with its kind in front. */
 function readBound(line: string): (Bound & { kind: string }) | undefined {
-  const [, kind, name, relation, bound, platform, arch, todo] =
-    /^\/\/ (STATISTIC|COUNT|COUNTER|COUNTER in every build): ([\w:]+) (=|>=|<=) (\d+)(?: Todo(?: on (\w+)(?: (\w+))?)?: (.+))?$/.exec(
+  const [, kind, processor = process.arch, name, relation, bound, platform, arch, todo] =
+    /^\/\/ (STATISTIC(?: on (x64|arm64))?|COUNT|COUNTER|COUNTER in every build): ([\w:]+) (=|>=|<=) (\d+)(?: Todo(?: on (\w+)(?: (\w+))?)?: (.+))?$/.exec(
       line,
     ) ?? [];
   if (kind === undefined || (kind !== "COUNT" && name.includes(":"))) return undefined;
   const isTodoHere =
     (platform === undefined || platform === process.platform) && (arch === undefined || arch === process.arch);
-  return { kind, name, relation, bound: Number(bound), todo: isTodoHere ? todo : undefined };
+  return { kind: processor === process.arch ? kind.replace(/ on .*/, "") : kind, name, relation, bound: Number(bound), todo: isTodoHere ? todo : undefined };
 }
 
 function read(file: string): Program {
@@ -841,7 +866,7 @@ function read(file: string): Program {
   const text = readFileSync(path, "utf8");
   const head =
     /^(?:#!.*\r?\n)?(?:\/\/.*\r?\n)*/.exec(text)![0] +
-    (/\n((?:\/\/.*\r?\n)+)\/\* (?:Output|Build errors):\r?\n(?:(?!\*\/)[^])*\*\/\s*$/.exec(text)?.[1] ?? "");
+    (/\n((?:\/\/.*\r?\n)+)\/\* (?:Output|Output under ASAN|Build errors):\r?\n(?:(?!\*\/)[^])*\*\/\s*$/.exec(text)?.[1] ?? "");
   const lines = (name: string) =>
     [...head.matchAll(new RegExp(`^// ${name}:[ \\t]+(.*)$`, "gm"))].map(([, value]) => value.trim());
   const words = (name: string) => lines(name).flatMap(value => value.split(/\s+/));
@@ -859,7 +884,7 @@ function read(file: string): Program {
     : [];
   const texts = [text, ...others.map(other => readFileSync(other, "utf8"))];
   const boundLines = texts.flatMap(text =>
-    Array.from(text.matchAll(/^\/\/ (?:STATISTIC|COUNT|COUNTER|COUNTER in every build):.*$/gm), ([line]) => line),
+    Array.from(text.matchAll(/^\/\/ (?:STATISTIC(?: on \w+)?|COUNT|COUNTER|COUNTER in every build):.*$/gm), ([line]) => line),
   );
   const bounds = boundLines.map(readBound).filter(bound => bound !== undefined);
   const namesModules = someFileOf(path, text => namesMuchOfTheLibrary.test(text));
@@ -944,7 +969,7 @@ function read(file: string): Program {
         ? undefined
         : "not of the form `// Sizes: <n> <4n> <16n>`, `// Passes: <n>`, `// Grows: linear`, each once" +
           ", or three rising sizes and `// Grows: the build, linear` or `the build, a square`",
-    output: last("Output"),
+    output: last("Output") ?? (isASAN ? last("Output under ASAN") : undefined),
     buildErrors: last("Build errors"),
     way: "compiled",
   };
@@ -1049,7 +1074,8 @@ async function measureGrowth(
   const passes = isCounted ? Math.max(1, Math.round(growth!.passes / 8)) : growth!.passes;
   const counted = `${executable}.instructions`;
   const take = async (size: number): Promise<{ output: Output; taken: number }> => {
-    const sized = { ...env, SIZE: String(size), PASSES: String(passes) };
+    // How much the collector's helper threads count hangs on how busy the machine is.
+    const sized = { BUN_JSC_numberOfGCMarkers: "1", ...env, SIZE: String(size), PASSES: String(passes) };
     if (isCounted && !countsInstructions) {
       const run = await withSlot(() => measureHere(cwd, [executable], timeLimit([executable]) * 1000, sized));
       const output = {
@@ -1097,6 +1123,8 @@ async function measureGrowth(
 }
 
 const roomOfPeakMB = 32;
+const readingsOfPeak = 3;
+const marginOfOneReadingMB = 10;
 const bytesOfPeakForAByteOfProgram = 200;
 const mostThatGrowsAsProgram = 1.5;
 const parserOfJavaScript = new Bun.Transpiler({ loader: "js" });
@@ -1121,8 +1149,11 @@ async function measureGrowthOfBuild(
   const { sizes, passes, power, roomOfPeakMB: room = roomOfPeakMB } = growth!;
   const counted = `${executable}.instructions`;
   const taken: number[] = [];
-  const peaks: number[] = [];
   const bytes: number[] = [];
+  const resident: number[] = [];
+  const built: { size: number; cmd: string[]; output: Output }[] = [];
+  const removals: (() => void)[] = [];
+  using _ = { [Symbol.dispose]: () => removals.forEach(remove => remove()) };
   for (const size of sizes) {
     const written = await withSlot(() =>
       start([process.execPath, path], cwd, { ...env, SIZE: String(size), PASSES: String(passes) }),
@@ -1132,54 +1163,73 @@ async function measureGrowthOfBuild(
     const entry = `${executable}-of-the-size-${size}.${isJavaScript(written.output.stdout) ? "js" : "ts"}`;
     const outfile = nextExecutable("written");
     writeFileSync(entry, written.output.stdout);
-    let remove = () => {};
-    try {
-      const cmd = command(entry, outfile);
-      const build = await withSlot(() =>
-        start(
-          countsInstructions ? ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd] : cmd,
-          folder,
-          environmentOfBuilds,
-          timeLimit(cmd, 8),
-        ),
-      );
-      remove = noteExecutable(outfile);
-      if (build.output.overLimit || build.output.exitCode !== 0)
-        return {
-          message: `the build of its program of the size ${size} ended with ${describeEnd(build.output)}`,
-          output: build.output,
-        };
-      const compiled = await withSlot(() => start([outfile], folder, env));
-      const plain = await withSlot(() => start([process.execPath, entry], folder, env));
-      if (compiled.output.stdout !== plain.output.stdout || compiled.output.exitCode !== plain.output.exitCode)
-        return { message: `its program of the size ${size} does not print as plain Bun does`, output: compiled.output };
-      peaks.push(build.mostResidentMB || build.peakMB);
-      bytes.push(written.output.stdout.length);
-      if (!countsInstructions) {
-        if (!opensCounterOfItsOwn()) continue;
-        const again = await withSlot(() => measureHere(folder, cmd, timeLimit(cmd, 8) * 1000, environmentOfBuilds));
-        if (again.exitCode !== 0 || again.instructions === undefined)
-          return { message: "nothing was counted", output: build.output };
-        taken.push(again.instructions / 1e6);
-        continue;
-      }
-      const text = await Bun.file(counted)
-        .text()
-        .catch(() => "");
-      rmSync(counted, { force: true });
-      const [, instructions] = /^(\d+),,instructions/m.exec(text) ?? [];
-      if (instructions === undefined) return { message: "nothing was counted", output: build.output };
-      taken.push(Number(instructions) / 1e6);
-    } finally {
-      remove();
-      rmSync(entry, { force: true });
+    removals.push(() => rmSync(entry, { force: true }));
+    const cmd = command(entry, outfile);
+    const build = await withSlot(() =>
+      start(
+        countsInstructions ? ["perf", "stat", "-x,", "-e", "instructions:u", "-o", counted, "--", ...cmd] : cmd,
+        folder,
+        // What is freed goes back to the system on a timer: when that comes moves the peak by 30 MB.
+        { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" },
+        timeLimit(cmd, 8),
+      ),
+    );
+    removals.push(noteExecutable(outfile));
+    if (build.output.overLimit || build.output.exitCode !== 0)
+      return {
+        message: `the build of its program of the size ${size} ended with ${describeEnd(build.output)}`,
+        output: build.output,
+      };
+    const compiled = await withSlot(() => start([outfile], folder, env));
+    const plain = await withSlot(() => start([process.execPath, entry], folder, env));
+    if (compiled.output.stdout !== plain.output.stdout || compiled.output.exitCode !== plain.output.exitCode)
+      return { message: `its program of the size ${size} does not print as plain Bun does`, output: compiled.output };
+    built.push({ size, cmd, output: build.output });
+    resident.push(build.mostResidentMB || build.peakMB);
+    bytes.push(written.output.stdout.length);
+    if (!countsInstructions) {
+      if (!opensCounterOfItsOwn()) continue;
+      const again = await withSlot(() => measureHere(folder, cmd, timeLimit(cmd, 8) * 1000, environmentOfBuilds));
+      if (again.exitCode !== 0 || again.instructions === undefined)
+        return { message: "nothing was counted", output: build.output };
+      taken.push(again.instructions / 1e6);
+      continue;
     }
+    const text = await Bun.file(counted)
+      .text()
+      .catch(() => "");
+    rmSync(counted, { force: true });
+    const [, instructions] = /^(\d+),,instructions/m.exec(text) ?? [];
+    if (instructions === undefined) return { message: "nothing was counted", output: build.output };
+    taken.push(Number(instructions) / 1e6);
   }
+  const mayHoldAbove = (first: number) =>
+    first + room + (bytesOfPeakForAByteOfProgram * (bytes[2] - bytes[0])) / 2 ** 20;
+  // Read after all three programs were built, the first and the last size in turn. A look may come too late to see the most, so the greatest reading is the peak.
+  const readings: [number[], number[]] = [[], []];
+  let isReadable = process.platform === "linux";
+  for (let turn = 0; turn < readingsOfPeak && isReadable; turn++) {
+    for (const [index, { size, cmd, output }] of [built[0], built[2]].entries()) {
+      const told = await withSlot(() =>
+        startWatched(cmd, folder, { ...environmentOfBuilds, MIMALLOC_PURGE_DELAY: "0" }, timeLimit(cmd, 8)),
+      );
+      const peak = mostResidentTold(told.output, output);
+      if (peak === undefined)
+        return {
+          message: `the build of its program of the size ${size} ended otherwise when its peak was read`,
+          output: told.output,
+        };
+      if (peak === 0) isReadable = false;
+      readings[index].push(peak);
+    }
+    if (turn === 0 && readings[1][0] + marginOfOneReadingMB <= mayHoldAbove(readings[0][0])) break;
+  }
+  const [first, last] = isReadable ? readings.map(all => Math.max(...all)) : [resident[0], resident[2]];
   const said = `at the sizes ${sizes.join(" | ")}, ${passes} copies`;
-  const mayHold = peaks[0] + room + (bytesOfPeakForAByteOfProgram * (bytes[2] - bytes[0])) / 2 ** 20;
-  if (peaks[2] > mayHold)
+  const mayHold = mayHoldAbove(first);
+  if (last > mayHold)
     return {
-      message: `what the build holds at its peak grows faster than its program: ${peaks.join(" | ")} MB ${said}, and at most ${Math.round(mayHold)} MB at the last`,
+      message: `what the build holds at its peak grows faster than its program: ${first} | ${last} MB at the sizes ${sizes[0]} | ${sizes[2]}, ${passes} copies, and at most ${Math.round(mayHold)} MB at the last`,
     };
   if (taken.length !== sizes.length) return {};
   const asTheSizes = (sizes[2] ** power - sizes[1] ** power) / (sizes[1] ** power - sizes[0] ** power);
@@ -1194,6 +1244,44 @@ async function measureGrowthOfBuild(
   };
 }
 
+/**
+ * A run below a process that holds little and prints how the run ended and what it held at most. Linux counts for a child what the process that
+ * starts it holds, until the child runs its program: a driver that held 334 MB was told so of /bin/true.
+ */
+function startBelowSmallProcess(cmd: string[], cwd: string, env: Parameters<typeof start>[2], envOfRunAlone = {}) {
+  const script = `const env = { ...process.env, ...${JSON.stringify(envOfRunAlone)} };
+    const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, env, stdio: ["ignore", "ignore", "ignore"] });
+    await child.exited;
+    console.log(child.exitCode + " " + child.resourceUsage().maxRSS);`;
+  return start([process.execPath, "-e", script], cwd, env);
+}
+
+/**
+ * A build below a process that holds little and prints how the build ended and the most anonymous memory that looks 2 ms apart saw of it (0 where no look saw any).
+ * The kernel keeps no such count of its own, and the resident set it does keep holds the pages of the executable, which differ by how they came into the page cache.
+ */
+function startWatched(cmd: string[], cwd: string, env: Parameters<typeof start>[2], seconds: number) {
+  const script = `const { readFileSync } = require("node:fs");
+    const child = Bun.spawn({ cmd: ${JSON.stringify(cmd)}, env: process.env, stdio: ["ignore", "ignore", "ignore"] });
+    let most = 0;
+    while (child.exitCode === null && child.signalCode === null) {
+      try {
+        most = Math.max(most, Number(/^Anonymous: +(\\d+) kB/m.exec(readFileSync("/proc/" + child.pid + "/smaps_rollup", "utf8"))[1]));
+      } catch {}
+      await Bun.sleep(2);
+    }
+    await child.exited;
+    console.log(child.exitCode + " " + most * 1024);`;
+  return start([process.execPath, "-e", script], cwd, env, seconds);
+}
+
+/** What the small process told, where it ended by itself and its run ended as `run` did. */
+function mostResidentTold(told: Output, run: Output) {
+  const [, exitCode, bytes] = /^(\d+) (\d+)\n$/.exec(told.stdout) ?? [];
+  const isTold = told.exitCode === 0 && !told.overLimit && exitCode === `${run.exitCode}`;
+  return isTold ? Math.round(Number(bytes) / 2 ** 20) : undefined;
+}
+
 /** Every way to build a file is held to one run of the reference. */
 const references = new Map<string, ReturnType<typeof start>>();
 
@@ -1202,7 +1290,7 @@ async function run(program: Program): Promise<void> {
     return fail(
       program,
       "read",
-      `not of the form \`// STATISTIC | COUNT | COUNTER | COUNTER in every build: <name> (= | >= | <=) <n>\`: ${program.boundsNotRead.join("; ")}`,
+      `not of the form \`// STATISTIC | STATISTIC on x64 | COUNT | COUNTER | COUNTER in every build: <name> (= | >= | <=) <n>\`: ${program.boundsNotRead.join("; ")}`,
     );
   if (program.growthNotRead) return fail(program, "read", program.growthNotRead);
   if (program.marksNotRead.length)
@@ -1236,7 +1324,9 @@ async function run(program: Program): Promise<void> {
     "--outfile",
     outfile,
   ];
-  const build = await withSlotsOfBuild(expectedTimeOf(program), threads => {
+  // What runs by itself runs behind all others, and until then its executable would take the room of theirs.
+  const asksFor = { room: true, last: program.runsByItself };
+  const build = await withSlotsOfBuild(expectedTimeOf(program), asksFor, threads => {
     say((lastTaken = { file: program.file, way: program.way, state: "compiling" }));
     const cmd = command(threads);
     return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
@@ -1292,12 +1382,12 @@ async function run(program: Program): Promise<void> {
     const { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: _, ...envOfRuns } = env;
     const stored = program.output;
     const withSlotOfRun = program.runsByItself ? withEverySlot : withSlot;
-    const runReference = async (entry = program.path) => {
-      if (!program.comparesWithCompiled) return withSlotOfRun(() => start([process.execPath, entry], cwd, envOfRuns));
+    const runReference = async (entry = program.path, run = start) => {
+      if (!program.comparesWithCompiled) return withSlotOfRun(() => run([process.execPath, entry], cwd, envOfRuns));
       const other = nextExecutable("reference");
       let remove = () => {};
       try {
-        const flags = program.flags.filter(flag => !flag.startsWith("--aot"));
+        const flags = program.flags.filter(flag => !/^--(aot|no-compile-function-source$)/.test(flag));
         const built = await withSlot(() =>
           start(
             [
@@ -1316,7 +1406,7 @@ async function run(program: Program): Promise<void> {
         );
         remove = noteExecutable(other);
         if (built.output.exitCode !== 0) return built;
-        return await withSlotOfRun(() => start([other], cwd, envOfRuns));
+        return await withSlotOfRun(() => run([other], cwd, envOfRuns));
       } finally {
         remove();
       }
@@ -1356,23 +1446,33 @@ async function run(program: Program): Promise<void> {
     compiled.output.stderr = withoutLinesOfImage(compiled.output.stderr);
     // What compiled code lays in store ahead of a deed shows in nothing that a program prints. Of 8,046 programs the worst held 1.48 times what plain Bun held.
     // Not where a program grows its data on purpose, where collections are off for a count, or under a sanitizer.
-    const [mostOfCompiled, mostOfPlain] = [compiled.mostResidentMB, plain?.mostResidentMB ?? 0];
+    // Both sides are told with the driver's memory in them, and the watcher may look at neither at its most: what looks too much is run again.
+    // Then the largest process of each side is compared. What all processes of a run hold together is known by the watcher's looks alone.
+    const isTooMuch = (most: number, mostOfPlain: number) => most > 2 * mostOfPlain + 64;
     if (
       !isASAN &&
       !moreFlags.length &&
       runsAreAsUsersRunThem &&
       !program.growth &&
       !asksFirstBuild &&
-      mostOfPlain &&
-      mostOfCompiled > 2 * mostOfPlain + 64
-    )
-      return fail(
-        program,
-        "memory",
-        `it held ${mostOfCompiled} MB at most, and plain Bun ${mostOfPlain} MB`,
-        compiled.output,
-        plain?.output,
+      plain &&
+      (isTooMuch(compiled.mostResidentMB, plain.mostResidentMB) || isTooMuch(compiled.peakMB, plain.peakMB))
+    ) {
+      const again = await withSlotOfRun(() =>
+        startBelowSmallProcess([executable], cwd, envOfRuns, program.envOfExecutable),
       );
+      const plainAgain = await runReference(program.path, (cmd, cwd, env) => startBelowSmallProcess(cmd, cwd, env));
+      const most = mostResidentTold(again.output, compiled.output);
+      const mostOfPlain = mostResidentTold(plainAgain.output, plain.output);
+      if (most === undefined || mostOfPlain === undefined || isTooMuch(most, mostOfPlain))
+        return fail(
+          program,
+          "memory",
+          `it held ${most ?? "untold"} MB at most, and plain Bun ${mostOfPlain ?? "untold"} MB`,
+          again.output,
+          plainAgain.output,
+        );
+    }
     const askedOfRun = [...(asksFirstBuild ? program.counts : []), ...program.countsInEveryBuild];
     const unmetByRun = unmetBounds(program.file, counted, askedOfRun, "executable");
     if (unmetByRun.length) return fail(program, "count", unmetByRun.join("; "), compiled.output, plain?.output);
@@ -1423,19 +1523,7 @@ async function run(program: Program): Promise<void> {
     if (Bun.deepEquals(comparedWithPlain(compiled.output), comparedWithPlain(plain!.output)))
       return settle(program, { ...passes, plainMs: plain!.ms });
     if (agreeButForFrames(comparedWithPlain(compiled.output), comparedWithPlain(plain!.output))) return passesButForFrames();
-    if (program.todo === undefined && program.todoOfWay === undefined)
-      for (let asked = 0; asked < 2; asked++) {
-        const again = await runReference();
-        if (!Bun.deepEquals(comparedWithPlain(compiled.output), comparedWithPlain(again.output))) continue;
-        references.set(program.path, Promise.resolve(again));
-        programsWhoseReferenceWavered.add(program.file);
-        console.error(
-          `THE REFERENCE WAVERED: ${program.file}: plain Bun printed ${JSON.stringify(differingLines(plain!.output.stdout, again.output.stdout))} at first, ` +
-            `and asked again what the executable printed: ${JSON.stringify(differingLines(again.output.stdout, plain!.output.stdout))}`,
-        );
-        return settle(program, { ...passes, plainMs: plain!.ms + again.ms, referenceWavered: true });
-      }
-    const differs = () =>
+    const differs = (again?: Parameters<typeof fail>[6]) =>
       fail(
         program,
         "compare",
@@ -1449,6 +1537,7 @@ async function run(program: Program): Promise<void> {
             { ...its, stdout: its.stdout.replaceAll(one, other) },
           );
         },
+        again,
       );
     if (program.asksForEntryPoint) return differs();
     const entry = `${executable}-behind-the-same-frames.mjs`;
@@ -1456,25 +1545,32 @@ async function run(program: Program): Promise<void> {
     writeFileSync(entry, behindTheSameFrames(program.path));
     let removeOther = () => {};
     try {
-      const rebuilt = await withSlotsOfBuild(expectedTimeOf(program), threads => {
+      // The first executable is still there: whoever holds one does not wait for room.
+      const asksFor = { room: false, last: false };
+      const rebuilt = await withSlotsOfBuild(expectedTimeOf(program), asksFor, threads => {
         const cmd = command(threads, entry, other);
         return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
       });
       removeOther = noteExecutable(other);
-      if (rebuilt.output.overLimit || rebuilt.output.exitCode !== 0) return differs();
+      if (rebuilt.output.overLimit || rebuilt.output.exitCode !== 0) return differs({ buildAgain: shown(rebuilt.output) });
       const compiledAgain = await withSlotOfRun(() => start([other], cwd, { ...envOfRuns, ...program.envOfExecutable }));
       const plainAgain = await runReference(entry);
       compiledAgain.output.stderr = withoutLinesOfImage(compiledAgain.output.stderr);
-      if (compiledAgain.output.overLimit || compiledAgain.output.signal || plainAgain.output.overLimit) return differs();
+      const isTheSameAgain = Bun.deepEquals(plainAgain.output, compiledAgain.output);
+      const again = {
+        expectedAgain: shown(isTheSameAgain ? plainAgain.output : leavingOutTheSame(plainAgain.output, compiledAgain.output)),
+        actualAgain: shown(leavingOutTheSame(compiledAgain.output, plainAgain.output)),
+      };
+      if (compiledAgain.output.overLimit || compiledAgain.output.signal || plainAgain.output.overLimit) return differs(again);
       const [first, reference, second, referenceAgain] = [compiled, plain!, compiledAgain, plainAgain].map(run => comparedWithPlain(run.output));
-      if ([first, second, referenceAgain].some(({ exitCode }) => exitCode !== reference.exitCode)) return differs();
+      if ([first, second, referenceAgain].some(({ exitCode }) => exitCode !== reference.exitCode)) return differs(again);
       if (
         agreeButForFrames(second, referenceAgain) &&
         differOnlyInLinesWithFrames(first.stdout, reference.stdout, second.stdout, referenceAgain.stdout) &&
         differOnlyInLinesWithFrames(first.stderr, reference.stderr, second.stderr, referenceAgain.stderr)
       )
         return passesButForFrames();
-      differs();
+      differs(again);
     } finally {
       removeOther();
       rmSync(entry, { force: true });
@@ -1561,10 +1657,5 @@ if (programsWhoseFramesDiffer || programsMarkedForFramesAlone)
   console.error(
     `${programsWhoseFramesDiffer} builds differ from their reference in the frames of stack traces alone, and pass | ` +
       `${programsMarkedForFramesAlone} programs are skipped because a \`// Todo: only frames\` says that of them where this driver cannot tell`,
-  );
-if (programsWhoseReferenceWavered.size)
-  console.error(
-    `${programsWhoseReferenceWavered.size} programs pass though plain Bun printed otherwise at first: asked again it printed what the executable had printed: ` +
-      [...programsWhoseReferenceWavered].join(" "),
   );
 process.exit(hasFailed ? 1 : 0);

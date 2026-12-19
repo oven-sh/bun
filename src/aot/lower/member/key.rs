@@ -1,5 +1,6 @@
 use bun_sema::atom::{Atom, number_to_string};
 use bun_sema::bind::Binding;
+use bun_sema::check::aot::SymbolCreation;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{ExprId, Flags, MemberId, MemberKey, PropKey};
 
@@ -42,20 +43,23 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn created_symbol_key(&mut self, name: Atom) -> Option<PropertyKeyId> {
-        let creation = self.queries.symbol_creation(name)?;
-        if creation.is_registered {
-            let text = self.intern_atom(creation.description?);
-            let key = PropertyKey::from_registered_symbol(text);
-            return Some(self.fragment.property_keys.intern(key));
-        }
-        if !self.queries.files().is_compiled(creation.file)
-            || self.inputs.is_left_out(creation.file)
-        {
-            return None;
-        }
-        let module = self.fragment.declare_module(ModuleRef::File(creation.file));
-        let description = creation.description.map(|text| self.intern_atom(text));
-        let key = PropertyKey::from_created_symbol(module, creation.call_number, description);
+        let key = match self.queries.symbol_creation(name)? {
+            SymbolCreation::Registered { key } => {
+                PropertyKey::from_registered_symbol(self.intern_atom(key))
+            }
+            SymbolCreation::Unique {
+                file,
+                call_number,
+                description,
+            } => {
+                if !self.queries.files().is_compiled(file) || self.inputs.is_left_out(file) {
+                    return None;
+                }
+                let module = self.fragment.declare_module(ModuleRef::File(file));
+                let description = description.map(|text| self.intern_atom(text));
+                PropertyKey::from_created_symbol(module, call_number, description)
+            }
+        };
         Some(self.fragment.property_keys.intern(key))
     }
 
@@ -77,7 +81,7 @@ impl FileLowering<'_, '_, '_, '_> {
             return None;
         };
         let symbol = self.queries.symbol_member_name(self.file, key)?;
-        let name = match self.queries.symbol_creation(symbol)?.description {
+        let name = match self.queries.symbol_creation(symbol)?.description() {
             Some(text) => [b"[", self.queries.atom_bytes(text), b"]"].concat(),
             None => Vec::new(),
         };
@@ -221,17 +225,21 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         let position = self.position();
         let value = self.lower_expression(computed);
-        if self.builder.is_constant(value) {
-            let constant = expression::find_constant_outside_dead_zone(self.file, computed);
-            if let Some(found) =
-                constant.and_then(|constant| self.file.find_key_of_constant(constant))
-            {
-                self.set_position(position);
-                return (PropertyName::Constant(found), Some(value));
-            }
+        if let Some(found) = self.find_lowered_key(computed, value) {
+            self.set_position(position);
+            return (PropertyName::Constant(found), Some(value));
         }
         let key = self.builder.to_property_key(value);
         (PropertyName::Computed(key), Some(value))
+    }
+
+    fn find_lowered_key(&mut self, key: ExprId, value: ValueId) -> Option<PropertyKeyId> {
+        let constant = expression::find_constant_outside_dead_zone(self.file, key);
+        let found = constant.and_then(|constant| self.file.find_key_of_constant(constant));
+        found.or_else(|| {
+            let text = self.builder.constant_string(value)?;
+            Some(self.file.text_key(text))
+        })
     }
 
     pub(crate) fn lower_computed_name_read_by_pattern(&mut self, computed: ExprId) -> PropertyName {
@@ -240,8 +248,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         let position = self.position();
         let value = self.lower_expression(computed);
-        let constant = expression::find_constant_outside_dead_zone(self.file, computed);
-        match constant.and_then(|constant| self.file.find_key_of_constant(constant)) {
+        match self.find_lowered_key(computed, value) {
             Some(found) => {
                 self.set_position(position);
                 PropertyName::Constant(found)
@@ -293,8 +300,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         let position = self.position();
         let value = self.lower_expression(key);
-        let constant = expression::find_constant_outside_dead_zone(self.file, key);
-        match constant.and_then(|constant| self.file.find_key_of_constant(constant)) {
+        match self.find_lowered_key(key, value) {
             Some(found) => {
                 self.set_position(position);
                 self.normalize_access_key(found)

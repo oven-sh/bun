@@ -1,35 +1,23 @@
 //! The query's one callback, `copy(chunk)`, is called when the server enters copy mode, then with
 //! each chunk (out) or each time the socket has drained (in).
 
-use super::{MAX_PIPELINE_SIZE, PostgresSQLConnection, Socket};
+use super::{PostgresSQLConnection, Seat, Socket};
 use crate::jsc::{AutoFlush as _, JSValue, JsResult, js_error_to_postgres};
 use crate::postgres::PostgresSQLQuery;
 use crate::postgres::error_jsc::postgres_error_to_js;
-use crate::postgres::postgres_request as PostgresRequest;
 use crate::postgres::postgres_sql_query::{CopyStream, js};
 use bun_core::String as BunString;
 use bun_core::strings;
 use bun_jsc::JSUint8Array;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
-use bun_ptr::{ParentRef, RefPtr};
 use bun_sql::postgres::AnyPostgresError;
-use bun_sql::postgres::postgres_protocol as protocol;
+use bun_sql::postgres::frontend;
+use bun_sql::postgres::pipeline::MAX_PIPELINE_SIZE;
 use bun_sql::shared::ConnectionFlags;
-
-const COPY_DONE: [u8; 5] = [b'c', 0, 0, 0, 4];
 
 // The server ends the session for a longer message.
 const MAX_COPY_DATA_LENGTH: usize = 0x3fff_fffe - 4;
 const MAX_COPY_FAIL_LENGTH: usize = 10_000 - 4 - 1;
-
-fn write_copy_data<Context: protocol::WriterContext>(
-    data: &[u8],
-    writer: protocol::NewWriter<Context>,
-) -> Result<(), AnyPostgresError> {
-    writer.write(b"d")?;
-    writer.int4((data.len() + 4) as u32)?;
-    writer.write(data)
-}
 
 fn copy_fail_message(message: &[u8]) -> &[u8] {
     let mut end = message.len().min(MAX_COPY_FAIL_LENGTH);
@@ -83,17 +71,14 @@ fn starts_with_copy(text: &BunString) -> bool {
 }
 
 impl PostgresSQLConnection {
-    fn copying(&self, state: CopyStream) -> Option<ParentRef<PostgresSQLQuery>> {
-        self.current().filter(|head| head.is_copy(state))
+    fn copying(&self, state: CopyStream) -> Option<&PostgresSQLQuery> {
+        let head = self.pipeline.get().head().ok()?;
+        (head.request.copy.get() == state && !head.is_rejected()).then_some(&head.request)
     }
 
-    fn call_copy(&self, request: &PostgresSQLQuery, chunk: JSValue) -> JSValue {
-        let Some(callback) = request
-            .this_value
-            .get()
-            .try_get()
-            .and_then(js::copy_get_cached)
-        else {
+    /// Does not borrow the request, because `callback` can remove it from the queue.
+    fn call_copy(&self, callback: Option<JSValue>, chunk: JSValue) -> JSValue {
+        let Some(callback) = callback else {
             return JSValue::ZERO;
         };
         self.event_loop().run_callback_with_result(
@@ -105,48 +90,44 @@ impl PostgresSQLConnection {
         )
     }
 
-    /// `false`: `request` has no stream for that direction.
-    fn open_copy(&self, request: &PostgresSQLQuery, waiting: CopyStream, open: CopyStream) -> bool {
-        if !request.is_copy(waiting) || !request.flags.get().simple {
+    /// `false`: the head has no stream for that direction.
+    fn open_copy(&self, simple: bool, waiting: CopyStream, open: CopyStream) -> bool {
+        let Some(request) = self.copying(waiting).filter(|_| simple) else {
             return false;
-        }
-        request.update_flags(|f| f.copy = open);
-        self.call_copy(request, JSValue::UNDEFINED);
+        };
+        request.copy.set(open);
+        self.call_copy(request.copy_callback(), JSValue::UNDEFINED);
         true
     }
 
-    fn reject_copy(&self, request: &PostgresSQLQuery) {
-        request.reject_in_flight(
+    pub(super) fn on_copy_response(&self, writable: bool) -> Result<(), AnyPostgresError> {
+        let head = self.pipeline.get().head()?;
+        let (turn, simple) = (head.turn(), head.is_simple());
+        if writable {
+            if self.open_copy(simple, CopyStream::Writable, CopyStream::WritableOpen) {
+                return Ok(());
+            }
+            self.write(|out| {
+                frontend::copy_fail(out, b"no source stream")?;
+                // In copy-in mode the server ignored the Sync of the batch.
+                if !simple {
+                    out.extend_from_slice(&frontend::SYNC);
+                }
+                Ok(())
+            })?;
+            self.flush_data();
+        } else if self.open_copy(simple, CopyStream::Readable, CopyStream::ReadableOpen) {
+            return Ok(());
+        }
+        self.reject_in_flight(
+            turn,
             postgres_error_to_js(
                 self.global(),
                 Some(b"COPY ... FROM STDIN needs query.writable() and COPY ... TO STDOUT needs query.readable()"),
                 AnyPostgresError::CopyNotSupported,
             ),
-            self.global(),
         );
-    }
-
-    pub(super) fn on_copy_in_response(
-        &self,
-        request: &PostgresSQLQuery,
-    ) -> Result<(), AnyPostgresError> {
-        if self.open_copy(request, CopyStream::Writable, CopyStream::WritableOpen) {
-            return Ok(());
-        }
-        PostgresRequest::write_copy_fail(b"no source stream", self.writer())?;
-        // In copy-in mode the server ignored the Sync of the batch.
-        if !request.flags.get().simple {
-            self.writer().write(&protocol::SYNC)?;
-        }
-        self.flush_data();
-        self.reject_copy(request);
         Ok(())
-    }
-
-    pub(super) fn on_copy_out_response(&self, request: &PostgresSQLQuery) {
-        if !self.open_copy(request, CopyStream::Readable, CopyStream::ReadableOpen) {
-            self.reject_copy(request);
-        }
     }
 
     /// `upcoming`: how many bytes the read still holds, `data` included.
@@ -172,7 +153,7 @@ impl PostgresSQLConnection {
             return true;
         };
         match JSUint8Array::from_bytes(self.global(), bytes.into_boxed_slice()) {
-            Ok(chunk) => self.call_copy(&request, chunk) != JSValue::FALSE,
+            Ok(chunk) => self.call_copy(request.copy_callback(), chunk) != JSValue::FALSE,
             Err(err) => {
                 self.fail(b"Failed to read data", js_error_to_postgres(err));
                 true
@@ -184,7 +165,7 @@ impl PostgresSQLConnection {
     pub(super) fn on_copy_done(&self) {
         self.deliver_copy_out();
         if let Some(request) = self.copying(CopyStream::ReadableOpen) {
-            request.update_flags(|f| f.copy = CopyStream::Readable);
+            request.copy.set(CopyStream::Readable);
         }
     }
 
@@ -199,7 +180,7 @@ impl PostgresSQLConnection {
             return;
         }
         self.update_flags(|f| f.toggle(ConnectionFlags::COPY_OUT_PAUSED));
-        let _ = match *self.socket.get() {
+        let _ = match self.socket.get() {
             Socket::SocketTcp(socket) if reading => socket.resume_stream(),
             Socket::SocketTcp(socket) => socket.pause_stream(),
             Socket::SocketTls(socket) if reading => socket.resume_stream(),
@@ -213,14 +194,14 @@ impl PostgresSQLConnection {
             return;
         }
         if let Some(request) = self.copying(CopyStream::WritableOpen) {
-            self.call_copy(&request, JSValue::UNDEFINED);
+            self.call_copy(request.copy_callback(), JSValue::UNDEFINED);
         }
     }
 
     /// `false`: the socket is full, and the callback says when it has drained.
     fn write_copy_chunk(&self, bytes: &[u8]) -> bool {
         for data in bytes.chunks(MAX_COPY_DATA_LENGTH) {
-            if let Err(err) = write_copy_data(data, self.writer()) {
+            if let Err(err) = self.write(|out| frontend::copy_data(out, data)) {
                 return self.fail_write(err);
             }
         }
@@ -233,10 +214,10 @@ impl PostgresSQLConnection {
     }
 
     fn write_copy_end(&self, failure: Option<&[u8]>) {
-        if let Err(err) = match failure {
-            Some(message) => PostgresRequest::write_copy_fail(message, self.writer()),
-            None => self.writer().write(&COPY_DONE),
-        } {
+        if let Err(err) = self.write(|out| match failure {
+            Some(message) => frontend::copy_fail(out, message),
+            None => frontend::message(out, b'c', &[]),
+        }) {
             self.fail_write(err);
             return;
         }
@@ -249,30 +230,29 @@ impl PostgresSQLQuery {
         starts_with_copy(&self.query)
     }
 
-    fn is_copy(&self, state: CopyStream) -> bool {
-        self.flags.get().copy == state && !self.is_rejected()
+    fn copy_callback(&self) -> Option<JSValue> {
+        js::copy_get_cached(self.this_value.try_get()?)
     }
 
-    fn copy_connection(&self, open: CopyStream) -> Option<RefPtr<PostgresSQLConnection>> {
-        if self.is_copy(open) {
-            self.connection()
-        } else {
-            None
-        }
+    fn copy_seat(&self, open: CopyStream) -> Option<Seat> {
+        self.seat().filter(|seat| {
+            let running = seat.session.pipeline.get().running(seat.turn);
+            self.copy.get() == open && running.is_some_and(|it| !it.is_rejected())
+        })
     }
 
     fn end_copy_in(&self, failure: Option<&[u8]>) {
-        if let Some(connection) = self.copy_connection(CopyStream::WritableOpen) {
-            self.update_flags(|f| f.copy = CopyStream::None);
-            connection.write_copy_end(failure);
+        if let Some(seat) = self.copy_seat(CopyStream::WritableOpen) {
+            self.copy.set(CopyStream::None);
+            seat.session.write_copy_end(failure);
         }
     }
 
     /// A backend waiting for room in an unread socket ignores a CancelRequest.
     pub(super) fn cancel_copy(&self) {
-        if let Some(connection) = self.copy_connection(CopyStream::ReadableOpen) {
-            connection.set_reading(true);
-            self.reject_in_flight(connection.cancelled_error(None), connection.global());
+        if let Some(Seat { session, turn }) = self.copy_seat(CopyStream::ReadableOpen) {
+            session.set_reading(true);
+            session.reject_in_flight(turn, session.cancelled_error(None));
         }
     }
 
@@ -292,7 +272,7 @@ impl PostgresSQLQuery {
             (CopyStream::Readable, callback)
         };
         js::copy_set_cached(this_value.to_js(), cx.global(), callback);
-        self.update_flags(|f| f.copy = copy);
+        self.copy.set(copy);
     }
 
     pub fn copy_write(&self, cx: &mut JsScope<'_>, chunk: JsLocal<'_>) -> JsResult<bool> {
@@ -314,7 +294,8 @@ impl PostgresSQLQuery {
             ));
         };
         Ok(self
-            .copy_connection(CopyStream::WritableOpen)
+            .copy_seat(CopyStream::WritableOpen)
+            .map(|seat| seat.session)
             .is_none_or(|connection| connection.write_copy_chunk(bytes)))
     }
 
@@ -327,7 +308,11 @@ impl PostgresSQLQuery {
     }
 
     pub fn copy_resume(&self) {
-        if let Some(connection) = self.copy_connection(CopyStream::ReadableOpen) {
+        if let Some(Seat {
+            session: connection,
+            ..
+        }) = self.copy_seat(CopyStream::ReadableOpen)
+        {
             connection.set_reading(true);
         }
     }

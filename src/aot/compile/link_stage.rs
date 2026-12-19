@@ -5,7 +5,7 @@ use crate::builtins::{BuiltinId, table};
 use crate::emit::FunctionsWithoutCode;
 use crate::ir::generated::{
     BuiltinUsedAtStart, ModuleFlags, ModuleKind, NameClass, OpenedName, ReplaceableBuiltin,
-    SourceStamp,
+    SourceStamp, WebAssemblyModule,
 };
 use crate::ir::parallel::map_each;
 use crate::ir::{Id, ModuleId, StringId};
@@ -13,16 +13,23 @@ use crate::link::{
     self, LinkInput, LinkProject, LinkUnit, Linked, LinkedFunctions, ProgramModule,
     run_steps_beside,
 };
-use crate::load::runtime_roots::builtins_used_at_start;
+use crate::load::contents::load_names::is_object_handed_on;
+use crate::load::installed_packages::InstalledPackages;
+use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::{ProgramFile, ProjectId};
 use crate::module_keys::{path_without_form, stamp_of_file};
-use crate::modules::Shape;
+use crate::modules::{ModuleRef, Shape};
 use crate::statistics::{Stage, StatisticId, StepClock};
+use bun_options_types::aot_options::ExplainSet;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 
 impl Build<'_> {
+    pub(super) fn explains_causes(&self) -> bool {
+        (self.options.aot.explain).intersects(ExplainSet::TEXT | ExplainSet::JSON)
+    }
+
     pub(crate) fn take_unreached_runtime_files(&mut self) -> Vec<FileId> {
         core::mem::take(&mut self.unreached_runtime_files)
     }
@@ -40,6 +47,9 @@ impl Build<'_> {
         self.clock.start(Stage::LinkAndEmit);
         let erased_ranges_by_file: FxHashMap<ProgramFile, PackedTypeRanges> = (units.iter_mut())
             .filter_map(LinkUnit::take_erased_type_ranges)
+            .collect();
+        let mut appended_texts: FxHashMap<ProgramFile, _> = (units.iter_mut())
+            .filter_map(LinkUnit::take_appended_texts)
             .collect();
         let in_parallel = self.parallel_runner();
         let beside = self.beside_runner();
@@ -73,13 +83,20 @@ impl Build<'_> {
                 return Err(Stage::LinkAndEmit);
             }
         };
+        for (file, bytes) in core::mem::take(&mut self.adjacent_web_assembly) {
+            let project = ProjectId::Application;
+            let named_by = Some(ProgramFile { project, file });
+            if let Some(index) = modules.iter().position(|it| it.file() == named_by) {
+                let module = ModuleId::new(index);
+                let modules = &mut program.web_assembly_modules;
+                modules.push(WebAssemblyModule { module, bytes });
+            }
+        }
         let (mut with_names, mut with_value, mut facades) = (0, 0, 0);
         for &module in &modules {
-            let (project, own) = match module {
-                ProgramModule::File(_) | ProgramModule::Inner { .. } => module
-                    .in_own_project()
-                    .expect("the module has its text in a file"),
-                ProgramModule::Facade(_) => {
+            let (project, own) = match module.in_own_project() {
+                Some(found @ (_, ModuleRef::File(_) | ModuleRef::Inner { .. })) => found,
+                Some((_, ModuleRef::Facade(_))) => {
                     facades += 1;
                     continue;
                 }
@@ -98,7 +115,10 @@ impl Build<'_> {
         self.statistics.count(StatisticId::Facades, facades);
         let mut steps = StepClock::new(Stage::LinkAndEmit);
         let views = loaded.projects.as_ref().map(|_, project| project.view());
+        let host = loaded.project(ProjectId::Application).host;
+        let packages = InstalledPackages::new(host, &self.options.load.project_root);
         let runs_tests = self.options.aot.runs_tests;
+        let module_bodies = self.explains_causes().then(|| functions.module_bodies());
         let hands_code_over_beside_program = self.hands_code_over_beside_program;
         let (mut texts, (functions, added)) = run_steps_beside(
             &beside,
@@ -107,7 +127,16 @@ impl Build<'_> {
                 "source texts",
                 "functions without code, what the link stage adds to the program",
             ],
-            || collect_source_texts(&views, &modules, &erased_ranges_by_file, &in_parallel),
+            || {
+                collect_source_texts(
+                    &views,
+                    &packages,
+                    &modules,
+                    &erased_ranges_by_file,
+                    runs_tests,
+                    &in_parallel,
+                )
+            },
             || {
                 let mut steps = StepClock::new(Stage::LinkAndEmit);
                 run_steps_beside(
@@ -180,12 +209,25 @@ impl Build<'_> {
                                 );
                             }
                         }
-                        let used_at_start = builtins_used_at_start(self.options.aot).into_iter();
+                        let start = StartOfRun {
+                            keeps_code_without_names: loaded.keeps_library_code_without_names,
+                            stays_in_compiled_files: self.stays_in_compiled_files,
+                            may_ask_module_loader: loaded.may_ask_module_loader,
+                        };
+                        let used_at_start =
+                            builtins_used_at_start(self.options.aot, start).into_iter();
                         let comes_out = loaded
                             .contents
                             .method_that_hands_out_global_object_may_come_out;
                         let used_at_start =
                             used_at_start.chain(comes_out.then_some(BuiltinId::GlobalThis));
+                        let gives_loader = runs_tests
+                            && is_object_handed_on(
+                                application.loaded.files(),
+                                BuiltinId::NodeModule,
+                            );
+                        let used_at_start =
+                            used_at_start.chain(gives_loader.then_some(BuiltinId::NodeModule));
                         program.builtins_used_at_start = used_at_start
                             .map(|builtin| BuiltinUsedAtStart { builtin })
                             .collect();
@@ -249,8 +291,17 @@ impl Build<'_> {
                         }
                         debug_assert_eq!(entry_points.len(), program.entries.len());
                         steps.end("link stage: built-ins that are replaced, names, stamps");
-                        let listed_modules = (self.options.lists_modules)
-                            .then(|| collect_module_list(&loaded, &bound, &modules, runs_tests));
+                        let listed_modules = (self.options.lists_modules).then(|| {
+                            let project_root = &self.options.load.project_root;
+                            collect_module_list(
+                                &loaded,
+                                &bound,
+                                &program,
+                                &modules,
+                                project_root,
+                                runs_tests,
+                            )
+                        });
                         steps.end("link stage: list of modules");
                         (entry_points, folders, listed_modules)
                     },
@@ -258,6 +309,28 @@ impl Build<'_> {
             },
         );
         texts.set_written_names(core::mem::take(&mut self.written_function_names));
+        for (index, module) in modules.iter().enumerate() {
+            if let ProgramModule::File(file) = module
+                && let Some(appended) = appended_texts.remove(file)
+            {
+                texts.set_appended_texts(ModuleId::new(index), appended);
+            }
+        }
+        if let Some(module_bodies) = module_bodies {
+            texts.set_module_bodies(module_bodies);
+            let outlines = modules.iter().map(|module| match module {
+                ProgramModule::File(file) => self.outlines.remove(file),
+                _ => None,
+            });
+            texts.set_outlines(outlines.collect(), &self.parallel_runner());
+            for layout in &program.layouts {
+                let name = layout.name.map(|name| program.strings.get(name));
+                let keys = layout.fields.iter().filter_map(|field| field.key);
+                let fields = keys.filter_map(|key| program.property_keys.get(key).text);
+                let fields = fields.map(|name| program.strings.get(name));
+                texts.add_layout(name.unwrap_or_default(), layout.module, fields);
+            }
+        }
         let (entry_points, folders, listed_modules) = added;
         let (functions, functions_without_code) = functions;
         self.leftovers.push(leftovers);

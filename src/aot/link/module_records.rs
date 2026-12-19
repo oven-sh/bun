@@ -5,7 +5,9 @@ use super::entries::build_entries;
 use super::merged_keys::MergedKeys;
 use super::module_table::find_unit;
 use super::numbering::Numbering;
-use super::program_keys::{ProgramFunctionKey, ProgramModule, ProgramVariableKey};
+use super::program_keys::{
+    ProgramFunctionKey, ProgramLayoutKey, ProgramModule, ProgramVariableKey,
+};
 use super::state::{Definitions, ExportWriter, ModuleRecords, ModuleTable, VariableDefinition};
 use super::unit::LinkUnit;
 use super::{LinkProject, key_context};
@@ -16,24 +18,29 @@ use crate::ir::generated::{
 };
 use crate::ir::parallel::{extend_from_lists, map_each};
 use crate::ir::{
-    DataId, FunctionId, Id, IdMap, InParallel, ModuleId, StringId, StringTable, VariableId,
-    VariableKey, for_each_mut,
+    DataId, FunctionId, Id, IdMap, InParallel, LayoutId, LayoutKey, ModuleId, StringId,
+    StringTable, VariableId, VariableKey, for_each_mut,
 };
+use crate::load::loaders::BY_NAME;
+use crate::load::module_paths::requested_loader;
 use crate::load::sources::parsed_source;
 use crate::load::{PerProject, ProgramFile, ProjectId, SourceKind};
 use crate::lower::{KeptBetweenWays, find_file_that_asks_mock};
-use crate::module_keys::type_attribute_of;
+use crate::module_keys::{has_form_suffix, type_attribute_of};
 use crate::modules::{
-    self, ExportBinding, ExportLookup, ImportBinding, Interop, ModuleFailureKind, ModuleGraph,
-    ModuleKind, ModuleRef, Shape, Spelling, SyntheticExportRule, compare_code_units,
+    self, AskingExport, ExportBinding, ExportLookup, ExportOrigin, ImportBinding, Interop,
+    ModuleFailureKind, ModuleGraph, ModuleKind, ModuleRef, RequestForm, Shape, Spelling,
+    SyntheticExportRule, compare_code_units,
 };
 use bun_ast::Loader;
 use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
-use bun_sema::program::FileId;
+use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::SharedSort;
+use bun_sema_driver::host::to_native;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
@@ -45,6 +52,7 @@ pub(super) struct RecordInput<'a, 's> {
     pub modules: &'a ModuleTable,
     pub functions: &'a MergedKeys<'a, ProgramFunctionKey>,
     pub variables: &'a MergedKeys<'a, ProgramVariableKey>,
+    pub layouts: &'a MergedKeys<'a, ProgramLayoutKey>,
     pub definitions: &'a Definitions,
     pub numbering: &'a Numbering,
     pub in_parallel: InParallel<'a>,
@@ -70,6 +78,16 @@ impl RecordInput<'_, '_> {
         match merged.and_then(|merged| self.numbering.variables[merged as usize]) {
             Some(id) => id,
             None => panic!("the variable of an export that is read has no id: {key:?}"),
+        }
+    }
+
+    fn instance_layout_of(&self, project: ProjectId, file: FileId) -> LayoutId {
+        let key = LayoutKey::ModuleInstance(file);
+        let key = key_context(self.projects, project).layout_key(key);
+        let merged = self.layouts.find(&key);
+        match merged.and_then(|merged| self.numbering.layouts[merged as usize]) {
+            Some(id) => id,
+            None => panic!("the instance layout of an export that is read has no id: {key:?}"),
         }
     }
 
@@ -292,6 +310,7 @@ fn build_records_of_modules(
     let functions: Vec<Option<FunctionId>> = list_ids_as_they_are(counts.functions);
     let variables: Vec<Option<VariableId>> = list_ids_as_they_are(counts.variables);
     let data: Vec<Option<DataId>> = list_ids_as_they_are(counts.data);
+    let layouts: Vec<Option<LayoutId>> = list_ids_as_they_are(counts.layouts);
     let mut tasks: Vec<(&mut BuiltRecords, Vec<Option<StringId>>)> =
         built.iter_mut().zip(program_ids).collect();
     for_each_mut(&mut tasks, input.in_parallel, &|(records, strings)| {
@@ -301,7 +320,7 @@ fn build_records_of_modules(
             types: &[],
             type_sites: &[],
             expected_results: &[],
-            layouts: &[],
+            layouts: &layouts,
             variables: &variables,
             modules: &modules,
             module_failures: &[],
@@ -410,7 +429,13 @@ fn find_commonjs_records(input: &RecordInput<'_, '_>, count: usize) -> Vec<bool>
     is_commonjs
 }
 
-fn follow_only(module: &mut generated::Module, way: Option<ModuleId>, runs_before: &[bool]) {
+/// Of the imports in front of the way, only CommonJS files run before the load fails. In a test run it calls the factories of mocks that deferred imports name.
+fn follow_only(
+    module: &mut generated::Module,
+    way: Option<ModuleId>,
+    runs_before: &[bool],
+    runs_tests: bool,
+) {
     let mut written = core::mem::take(&mut module.requests);
     let is_way = |request: &generated::ModuleRequest| {
         request.kind == ModuleRequestKind::Import && Some(request.target) == way
@@ -423,6 +448,14 @@ fn follow_only(module: &mut generated::Module, way: Option<ModuleId>, runs_befor
         module.requests = first;
         written.splice(0..0, others);
     }
+    let is_deferred = |it: &generated::ModuleRequest| {
+        runs_tests
+            && it.kind == ModuleRequestKind::Import
+            && it.phase == ImportPhase::Defer
+            && !is_way(it)
+    };
+    let (deferred, written): (Vec<_>, Vec<_>) = written.into_iter().partition(is_deferred);
+    module.requests.extend(deferred);
     let followed = way.map(|target| generated::ModuleRequest {
         target,
         phase: ImportPhase::Evaluation,
@@ -482,7 +515,7 @@ fn end_loads_at_modules_that_throw(modules: &mut [generated::Module], input: &Re
     let mut is_found = vec![false; modules.len()];
     for &module in &on_the_way {
         is_found[module] = true;
-        follow_only(&mut modules[module], None, &runs_before);
+        follow_only(&mut modules[module], None, &runs_before, runs_tests);
     }
     let mut next = 0;
     while let Some(&target) = on_the_way.get(next) {
@@ -496,6 +529,7 @@ fn end_loads_at_modules_that_throw(modules: &mut [generated::Module], input: &Re
                     &mut modules[importer],
                     Some(ModuleId::new(target)),
                     &runs_before,
+                    runs_tests,
                 );
                 on_the_way.push(importer);
             }
@@ -602,11 +636,13 @@ const MOST_REQUESTS_WALKED_AS_THEY_STAND: usize = 8;
 type NamesLeftToRun = FxHashMap<(ProgramFile, Atom), Option<(ModuleRef, Atom)>>;
 type WritersOfExports = FxHashMap<(ProgramFile, Atom), FileId>;
 
+/// Where the stars of one file lead, by their places among its requests. A file is asked once for each name that it has from a star.
 struct StarsOfFile {
     first_that_leads_to: FxHashMap<FileId, usize>,
     first_that_lists: FxHashMap<Atom, usize>,
     files_that_run_follows: FxHashSet<FileId>,
     names_that_run_follows: FxHashSet<Atom>,
+    /// The stars that the run follows to a module that a mock names, or to a file that follows stars of its own.
     may_answer: Vec<usize>,
 }
 
@@ -621,37 +657,32 @@ impl StarsOfFile {
         };
         let requests = graph.in_order_of_stars(ModuleRef::File(file), graph.requests(file));
         for (place, request) in requests.iter().enumerate() {
-            let follows = request.is_dynamic_star_export;
+            let follows = request.is_dynamic_star_export();
             let ModuleRef::File(target) = request.target else {
                 if follows && graph.is_named_by_mock(request.target) {
                     stars.may_answer.push(place);
                 }
                 continue;
             };
-            if !request.is_star_export && !follows {
+            if !request.is_star_export() {
                 continue;
             }
             let listed = graph.exports(target).iter().map(|export| export.name);
             let listed = listed.filter(|&name| graph.lists_export(request.target, name, atoms));
             for name in listed {
-                if request.is_star_export {
-                    stars.first_that_lists.entry(name).or_insert(place);
-                }
+                stars.first_that_lists.entry(name).or_insert(place);
                 if follows {
                     stars.names_that_run_follows.insert(name);
                 }
             }
-            if request.is_star_export {
-                stars.first_that_leads_to.entry(target).or_insert(place);
-            }
+            stars.first_that_leads_to.entry(target).or_insert(place);
             if !follows {
                 continue;
             }
             stars.files_that_run_follows.insert(target);
             let mut below = graph.requests(target).iter();
-            if request.is_star_export
-                && (graph.is_named_by_mock(request.target)
-                    || below.any(|request| request.is_dynamic_star_export))
+            if graph.is_named_by_mock(request.target)
+                || below.any(|request| request.is_dynamic_star_export())
             {
                 stars.may_answer.push(place);
             }
@@ -668,7 +699,7 @@ fn exports_name_itself(
 ) -> bool {
     let (exports, name) = (graph.exports(file), atoms.bytes(name));
     let place = exports.binary_search_by(|it| compare_code_units(atoms.bytes(it.name), name));
-    place.is_ok_and(|place| !exports[place].is_from_star_export)
+    place.is_ok_and(|place| exports[place].origin == ExportOrigin::Own)
 }
 
 fn find_file_that_entry_comes_from(
@@ -705,7 +736,7 @@ fn takes_name_back_from_path(
                 return true;
             }
             answers.times_met_under_another_name += 1;
-        } else if requests.any(|request| request.is_dynamic_star_export) {
+        } else if requests.any(|request| request.is_dynamic_star_export()) {
             answers.files_found_off_path.push(source);
         }
         taken = (source, name_in_source);
@@ -730,7 +761,7 @@ fn find_first_star_that_lists(
         let place = stars.first_that_lists.get(&name);
         return place.map(|&place| requests[place].target);
     }
-    let mut stars = requests.iter().filter(|request| request.is_star_export);
+    let mut stars = requests.iter().filter(|request| request.is_star_export());
     let first = stars.find(|request| graph.lists_export(request.target, name, atoms));
     first.map(|request| request.target)
 }
@@ -759,10 +790,12 @@ fn mock_may_answer_ahead_of_declaration(
         }
     }
     let requests = graph.in_order_of_stars(ModuleRef::File(file.file), graph.requests(file.file));
+    // A chain of small files would make an index for every file below it, each with every name below: a file with few requests is walked as it stands.
     let stars = (requests.len() > MOST_REQUESTS_WALKED_AS_THEY_STAND).then(|| {
         let stars = answers.stars.entry(file);
         Rc::clone(stars.or_insert_with(|| Rc::new(StarsOfFile::of(graph, atoms, file.file))))
     });
+    // Only the file whose table would lose the name must find it again at the run. Below it a mock may add any name, but not ahead of what a file exports itself.
     let is_found_by_run = match &stars {
         _ if is_below_another => !exports_name_itself(graph, atoms, file.file, name),
         Some(stars) => {
@@ -770,7 +803,7 @@ fn mock_may_answer_ahead_of_declaration(
                 || stars.names_that_run_follows.contains(&name)
         }
         None => requests.iter().any(|request| {
-            request.is_dynamic_star_export
+            request.is_dynamic_star_export()
                 && (request.target == ModuleRef::File(declaring_file)
                     || graph.lists_export(request.target, name, atoms))
         }),
@@ -784,6 +817,7 @@ fn mock_may_answer_ahead_of_declaration(
     let places: &mut dyn Iterator<Item = usize> = match &stars {
         None => &mut (0..requests.len()),
         Some(stars) => {
+            // The walk below ends at the star that leads to the declaring file, or at the first whose file lists the name. Only a star that may answer can end it sooner.
             let ends = [
                 stars.first_that_leads_to.get(&declaring_file),
                 stars.first_that_lists.get(&name),
@@ -797,7 +831,7 @@ fn mock_may_answer_ahead_of_declaration(
     let first_found_off_path = answers.files_found_off_path.len();
     answers.on_path.insert(file.file);
     let may_bring_unlisted_name = |request: &modules::ModuleRequest| {
-        request.is_dynamic_star_export
+        request.is_dynamic_star_export()
             && (!graph.interop(request.target).has_export_table()
                 || matches!(request.target, ModuleRef::File(target) if graph.has_dynamic_names(target)))
     };
@@ -819,6 +853,7 @@ fn mock_may_answer_ahead_of_declaration(
             {
                 let comes_from =
                     find_file_that_entry_comes_from(graph, atoms, source, name_in_source);
+                // A file that lacks the name and is named by a mock has it from that mock or not at all.
                 let is_settled_by_own_mock =
                     comes_from.is_none() && graph.is_named_by_mock(ModuleRef::File(source));
                 return !is_settled_by_own_mock && comes_from != Some(declaring_file);
@@ -846,13 +881,13 @@ fn mock_may_answer_ahead_of_declaration(
             break;
         }
         let ModuleRef::File(target) = request.target else {
-            if request.is_dynamic_star_export && graph.is_named_by_mock(request.target) {
+            if request.is_dynamic_star_export() && graph.is_named_by_mock(request.target) {
                 answer = true;
                 break;
             }
             continue;
         };
-        if !request.is_star_export {
+        if !request.is_star_export() {
             continue;
         }
         if target == declaring_file {
@@ -867,7 +902,7 @@ fn mock_may_answer_ahead_of_declaration(
             answers.rings_met += usize::from(is_taken_back);
             !is_taken_back
         };
-        if !request.is_dynamic_star_export {
+        if !request.is_dynamic_star_export() {
             if has_name(answers) {
                 break;
             }
@@ -900,7 +935,7 @@ fn mock_may_answer_ahead_of_declaration(
     let end = last.filter(|_| !answer && is_found_by_run && !is_ring_met_below);
     let end = end.filter(|_| graph.is_named_by_mock(ModuleRef::File(declaring_file)));
     if let Some((place, ModuleRef::File(target))) = end.map(|end| (end, requests[end].target)) {
-        answer = (target == declaring_file || requests[place].is_dynamic_star_export)
+        answer = (target == declaring_file || requests[place].is_dynamic_star_export())
             && (is_behind_unlisted_names(place) || is_listed_for_run_alone(target));
     }
     answers.on_path.remove(&file.file);
@@ -965,6 +1000,7 @@ fn list_writers_of_exports(
     writers
 }
 
+/// The names from stars that a mock may answer ahead of the file that declares them. They are asked once for the whole program: each task that asked for itself walked the rest of a chain of stars anew.
 fn list_names_left_to_run(input: &RecordInput<'_, '_>) -> NamesLeftToRun {
     let mut answers = AnswersOfMocks::default();
     let mut left_to_run = NamesLeftToRun::default();
@@ -975,7 +1011,7 @@ fn list_names_left_to_run(input: &RecordInput<'_, '_>) -> NamesLeftToRun {
         let graph = input.projects.get(asking.project).graph;
         let mut requests = graph.requests(asking.file).iter();
         if !graph.is_any_module_named_by_mock()
-            || !requests.any(|request| request.is_dynamic_star_export)
+            || !requests.any(|request| request.is_dynamic_star_export())
         {
             continue;
         }
@@ -989,7 +1025,7 @@ fn list_names_left_to_run(input: &RecordInput<'_, '_>) -> NamesLeftToRun {
                 _ => continue,
             };
             let asked = (export.name, comes_from);
-            if export.is_from_star_export
+            if export.origin != ExportOrigin::Own
                 && mock_may_answer_ahead_of_declaration(
                     graph,
                     input.atoms,
@@ -1021,7 +1057,7 @@ fn list_names_left_to_run(input: &RecordInput<'_, '_>) -> NamesLeftToRun {
             }
         }
         for request in graph.requests(handing.file) {
-            if let (true, ModuleRef::File(file)) = (request.is_star_export, request.target) {
+            if let (true, ModuleRef::File(file)) = (request.is_star_export(), request.target) {
                 let source = ProgramFile { file, ..handing };
                 holding_stars.entry(source).or_default().push(handing);
             }
@@ -1127,7 +1163,13 @@ impl RecordBuilder<'_, '_, '_> {
         };
         let kind = graph.external_kind(own);
         let kind = kind.unwrap_or(ExternalKind::UncompiledCode);
-        let path = self.intern_atom(specifier);
+        let path = match kind {
+            ExternalKind::UncompiledCode => self.intern_atom(specifier),
+            ExternalKind::HostValue => {
+                let path = to_native(self.input.atoms.bytes(specifier));
+                self.strings.intern(path)
+            }
+        };
         let mut record = create_record(Interop::of_external(kind), path, path);
         let referrer = ModuleRef::File(importer.file);
         record.referrer = Some(self.input.id_of(importer.project, referrer));
@@ -1200,7 +1242,22 @@ impl RecordBuilder<'_, '_, '_> {
         }
         match interop.kind {
             ModuleKind::SourceText => {
-                record.flags |= self.planned_flags(file.project, ModuleRef::File(file.file));
+                let own = ModuleRef::File(file.file);
+                record.flags |= self.planned_flags(file.project, own);
+                record.exposes_global_object = graph.exposes_global_object(own);
+                let file_name = files.module(file.file).file_name();
+                let with_query =
+                    parsed_source(files, file.file).and_then(|it| it.file_with_query.as_ref());
+                let query = with_query.map_or(&b""[..], |it| &*it.query);
+                let asked_for = files.compiled(file.file).map_or(BY_NAME, |it| it.loader);
+                let loader =
+                    requested_loader(asked_for, with_query.map_or(file_name, |it| &*it.file));
+                if sources.is_second_form(file.file)
+                    && has_form_suffix(sources.public_path(file.file), file_name, query, loader)
+                {
+                    let attribute = type_attribute_of(loader).as_bytes();
+                    record.type_attribute = Some(self.strings.intern(attribute));
+                }
                 record.data = find_program_id(fragment.data, &ids.data);
                 self.fill_export_table_record(file, &mut record);
             }
@@ -1225,6 +1282,9 @@ impl RecordBuilder<'_, '_, '_> {
             ModuleKind::CommonJs => {
                 let own = ModuleRef::File(file.file);
                 record.flags |= self.planned_flags(file.project, own);
+                record.exposes_global_object = graph.exposes_global_object(own);
+                record.exports_are_read_off_module_object =
+                    graph.commonjs().uses_module_object(own);
                 record.requests = self.build_requests(file.project, own);
                 record.exports_variable = input.exports_variable(ProgramModule::File(file));
             }
@@ -1242,6 +1302,21 @@ impl RecordBuilder<'_, '_, '_> {
             }
             ModuleKind::Runtime | ModuleKind::External => {
                 unreachable!("a file is never a Runtime or External module")
+            }
+        }
+        // The engine refuses code that names a variable of a module to which no request or load leads. This request evaluates nothing.
+        for &named in &fragment.files_named_without_load {
+            let target = input.id_of(file.project, ModuleRef::File(named));
+            if !record.requests.iter().any(|it| it.target == target) {
+                record.requests.push(generated::ModuleRequest {
+                    target,
+                    phase: ImportPhase::Evaluation,
+                    is_dynamic_star_export: false,
+                    kind: ModuleRequestKind::Require,
+                    completes: false,
+                    is_hoisted: false,
+                    star_place: None,
+                });
             }
         }
         record
@@ -1266,6 +1341,7 @@ impl RecordBuilder<'_, '_, '_> {
         let interop = graph.interop(own);
         let mut record = create_record(interop, path, display_path);
         record.flags = self.planned_flags(project, own);
+        record.exposes_global_object = graph.exposes_global_object(own);
         if is_bundler_helper(sources.kind(file.file), interop.kind) {
             record.flags |= ModuleFlags::IS_BUNDLER_HELPER;
         }
@@ -1387,18 +1463,17 @@ impl RecordBuilder<'_, '_, '_> {
     ) -> Vec<generated::ModuleRequest> {
         let input = self.input;
         let requests = input.projects.get(project).graph.requests_of(module);
-        let is_star = |it: &modules::ModuleRequest| it.is_star_export || it.is_dynamic_star_export;
-        let stars = || requests.iter().filter(|it| is_star(it));
+        let stars = || requests.iter().filter(|it| it.is_star_export());
         let mut places: Vec<u32> = stars().map(|it| it.star_place).collect();
-        let follows_every_star = stars().all(|it| it.is_dynamic_star_export);
-        let follows_no_star = !stars().any(|it| it.is_dynamic_star_export);
+        let follows_every_star = stars().all(|it| it.is_dynamic_star_export());
+        let follows_no_star = !stars().any(|it| it.is_dynamic_star_export());
         let says_nothing_new = follows_no_star || (follows_every_star && places.is_sorted());
         if says_nothing_new || places.contains(&modules::NO_STAR_PLACE) {
             places.clear();
         }
-        places.sort_unstable();
+        places.sort_numbers();
         let rank_of = |request: &modules::ModuleRequest| {
-            let is_ranked = is_star(request) && !places.is_empty();
+            let is_ranked = request.is_star_export() && !places.is_empty();
             is_ranked.then(|| places.partition_point(|&place| place < request.star_place) as u32)
         };
         requests
@@ -1406,10 +1481,10 @@ impl RecordBuilder<'_, '_, '_> {
             .map(|request| generated::ModuleRequest {
                 target: input.id_of(project, request.target),
                 phase: request.phase,
-                is_dynamic_star_export: request.is_dynamic_star_export,
-                kind: request.kind,
-                completes: request.completes,
-                is_hoisted: request.is_hoisted,
+                is_dynamic_star_export: request.is_dynamic_star_export(),
+                kind: request.kind(),
+                completes: request.form != RequestForm::Require { completes: false },
+                is_hoisted: request.form == RequestForm::Import { is_hoisted: true },
                 star_place: rank_of(request),
             })
             .collect()
@@ -1426,7 +1501,7 @@ impl RecordBuilder<'_, '_, '_> {
             .filter(|export| export.is_read_from_object)
             .filter_map(|export| {
                 let writer = holder.and_then(|holder| self.find_writer(project, holder, export));
-                let record = self.build_export(project, export)?;
+                let record = self.build_export(project, holder, export)?;
                 Some(generated::ModuleExport { writer, ..record })
             })
             .collect()
@@ -1542,10 +1617,20 @@ impl RecordBuilder<'_, '_, '_> {
                 module: input.id_of(project, exporter_of(required)),
                 name: self.intern_atom(required.name),
                 may_be_absent: required.is_found_unless_mocked,
-                export_name: (required.asked_by).map(|it| self.intern_atom(it.export_name)),
-                specifier: (required.asked_by).map(|it| self.intern_atom(it.specifier)),
-                drops_export_if_absent: required.drops_export_if_absent,
-                is_requested_by_star_export: required.is_requested_by_star_export,
+                export_name: (required.asked_by)
+                    .map(|it| self.intern_atom(it.statement().export_name)),
+                specifier: (required.asked_by).map(|it| self.intern_atom(it.statement().specifier)),
+                drops_export_if_absent: matches!(
+                    required.asked_by,
+                    Some(AskingExport::Named {
+                        drops_if_absent: true,
+                        ..
+                    })
+                ),
+                is_requested_by_star_export: matches!(
+                    required.asked_by,
+                    Some(AskingExport::Star(_))
+                ),
             })
             .collect();
         let default_of = |export: modules::SyntheticExportId| {
@@ -1553,7 +1638,7 @@ impl RecordBuilder<'_, '_, '_> {
             (export.name == known::default).then_some(export.module)
         };
         let written = graph.exports(file).iter();
-        let handed_on = written.filter(|export| !export.is_from_star_export);
+        let handed_on = written.filter(|export| export.origin == ExportOrigin::Own);
         let handed_on = handed_on.filter_map(|export| match export.binding {
             ExportBinding::Synthetic(id) => Some((default_of(id)?, Some(export.name))),
             ExportBinding::Indirect { module, name } if name == known::default => {
@@ -1603,9 +1688,11 @@ impl RecordBuilder<'_, '_, '_> {
     fn build_export(
         &mut self,
         project: ProjectId,
+        holder: Option<FileId>,
         export: &modules::ModuleExport,
     ) -> Option<generated::ModuleExport> {
         let input = self.input;
+        let holder_project = project;
         let is_found_by_run = match export.binding {
             ExportBinding::Indirect {
                 module: ModuleRef::File(file),
@@ -1631,10 +1718,50 @@ impl RecordBuilder<'_, '_, '_> {
         };
         let unbound = generated::ModuleExport {
             name: self.intern_atom(export.name),
-            is_from_star_export: export.is_from_star_export,
+            is_from_star_export: export.origin != ExportOrigin::Own,
             ..generated::ModuleExport::default()
         };
+        let graph = input.projects.get(project).graph;
+        let field_of_instance = match binding {
+            ExportBinding::Variable(symbol) => {
+                let fields = graph.instance_layout(symbol.file);
+                let field = fields.and_then(|fields| fields.field_of_export(symbol.id));
+                field.map(|field| (symbol, field))
+            }
+            _ => None,
+        };
         Some(match binding {
+            _ if let Some((symbol, field)) = field_of_instance => {
+                let exporter = holder.filter(|_| holder_project == project);
+                let own = generated::ModuleExport {
+                    kind: ModuleExportKind::Field,
+                    layout: Some(input.instance_layout_of(project, symbol.file)),
+                    field: Some(field),
+                    ..unbound
+                };
+                if exporter == Some(symbol.file) {
+                    return Some(own);
+                }
+                let path =
+                    exporter.and_then(|file| graph.find_reexport_path(file, export.name, binding));
+                match path.and_then(|path| graph.field_of_path(exporter?, path)) {
+                    Some(link) => {
+                        let (next, name) = self.find_first_hop(project, exporter, export, symbol);
+                        generated::ModuleExport {
+                            link: Some(link),
+                            module: Some(next),
+                            import_name: Some(self.intern_atom(name)),
+                            ..own
+                        }
+                    }
+                    // Nobody reads it from an object, so the instance has no link for it.
+                    None if exporter.is_some_and(|file| graph.instance_layout(file).is_some()) => {
+                        return None;
+                    }
+                    // A module without instances passes on what the current instance holds.
+                    None => own,
+                }
+            }
             ExportBinding::Variable(_) | ExportBinding::Synthetic(_) => {
                 let key = exported_variable_key(input.projects.get(project).graph, binding);
                 let key = key.expect("the binding is a variable");
@@ -1643,19 +1770,35 @@ impl RecordBuilder<'_, '_, '_> {
                     ExportBinding::Synthetic(copy) => commonjs.may_stay_empty(copy),
                     _ => false,
                 };
+                let exporter = holder.filter(|_| holder_project == project);
+                let first = self.find_requested_module(project, exporter, export.name, binding);
                 generated::ModuleExport {
                     kind: ModuleExportKind::Variable,
                     variable: Some(input.exported_variable(project, key)),
                     is_hidden_until_initialized,
+                    requested: first.map(|it| it.0),
+                    import_name: first.map(|it| self.intern_atom(it.1)),
                     ..unbound
                 }
             }
-            ExportBinding::Namespace { module, phase } => generated::ModuleExport {
-                kind: ModuleExportKind::Namespace,
-                module: Some(input.id_of(project, module)),
-                phase,
-                ..unbound
-            },
+            ExportBinding::Namespace { module, phase } => {
+                let exporter = holder.filter(|_| holder_project == project);
+                let link = exporter.and_then(|file| {
+                    graph.instance_layout(file)?;
+                    let path = graph.find_reexport_path(file, export.name, binding)?;
+                    graph.field_of_path(file, path)
+                });
+                let first = self.find_requested_module(project, exporter, export.name, binding);
+                generated::ModuleExport {
+                    kind: ModuleExportKind::Namespace,
+                    module: Some(input.id_of(project, module)),
+                    phase,
+                    link: link.filter(|_| first.is_some()),
+                    requested: first.map(|it| it.0),
+                    import_name: first.map(|it| self.intern_atom(it.1)),
+                    ..unbound
+                }
+            }
             ExportBinding::Indirect { module, name } => generated::ModuleExport {
                 kind: ModuleExportKind::Indirect,
                 module: Some(input.id_of(project, module)),
@@ -1663,6 +1806,61 @@ impl RecordBuilder<'_, '_, '_> {
                 ..unbound
             },
         })
+    }
+
+    /// The module that the re-export `name` of `exporter` names, and the name there, if the instance of `exporter` holds
+    /// a link or a mock word for that module.
+    fn find_requested_module(
+        &self,
+        project: ProjectId,
+        exporter: Option<FileId>,
+        name: Atom,
+        binding: ExportBinding,
+    ) -> Option<(ModuleId, Atom)> {
+        let input = self.input;
+        let graph = input.projects.get(project).graph;
+        let exporter = exporter?;
+        let fields = graph.instance_layout(exporter)?;
+        let (next, name) = graph.find_reexport_of_binding(exporter, name, binding, |_| true)?;
+        if next == exporter || (fields.field_of_link(next).is_none() && !fields.holds_mock_of(next))
+        {
+            return None;
+        }
+        let next = key_context(input.projects, project).module(ModuleRef::File(next));
+        Some((input.find_id(next)?, name))
+    }
+
+    /// The first module with a record that the re-export `export` of `exporter` names, and the name there: at the latest
+    /// the module that declares the variable.
+    fn find_first_hop(
+        &self,
+        project: ProjectId,
+        exporter: Option<FileId>,
+        export: &modules::ModuleExport,
+        declared: Sym,
+    ) -> (ModuleId, Atom) {
+        let input = self.input;
+        let graph = input.projects.get(project).graph;
+        let binding = ExportBinding::Variable(declared);
+        let find_module = |file: FileId| {
+            let module = key_context(input.projects, project).module(ModuleRef::File(file));
+            input.find_id(module)
+        };
+        let first = exporter.and_then(|it| {
+            graph.find_reexport_of_binding(it, export.name, binding, |(file, _)| {
+                find_module(file).is_some()
+            })
+        });
+        if let Some((file, name)) = first
+            && let Some(module) = find_module(file)
+        {
+            return (module, name);
+        }
+        let is_declared = |it: &&modules::ModuleExport| it.binding == binding;
+        let listed = graph.exports(declared.file).iter().find(is_declared);
+        let listed = listed.expect("an instance holds only exported variables");
+        let module = input.id_of(project, ModuleRef::File(declared.file));
+        (module, listed.name)
     }
 
     fn build_synthetic_exports(&mut self, index: u32) -> Vec<generated::SyntheticExport> {

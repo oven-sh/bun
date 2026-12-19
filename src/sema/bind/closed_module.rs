@@ -1,10 +1,11 @@
 use crate::atom::Atom;
 use crate::hir::{File, FileKind, ImportEqualsTarget, ModuleName, StmtKind};
+use crate::resolve::ScriptKind;
 use crate::util::FxHashSet;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 
 pub fn specifiers_of_closed_module(file: &File) -> Option<Vec<Atom>> {
-    let is_typescript = matches!(file.kind, FileKind::Ts | FileKind::Tsx) && !file.is_js;
+    let is_typescript = matches!(file.kind, FileKind::Code(ScriptKind::Ts | ScriptKind::Tsx));
     let is_namespace = |name: ModuleName| matches!(name, ModuleName::Ident(_));
     if !is_typescript
         || !file.has_module_syntax

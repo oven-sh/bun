@@ -115,7 +115,7 @@ describe("bun install .env loading (#12011)", () => {
         argv: ["install"],
         setup: root => chmodSync(join(root, ".env.production"), 0o000),
       });
-      expect(stderr).toContain("EACCES error loading .env.production file");
+      expect(stderr).toContain("could not load .env.production: Permission denied (EACCES)");
     },
   );
 

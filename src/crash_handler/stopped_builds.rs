@@ -5,6 +5,9 @@ use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
+#[cfg(all(unix, bun_asan))]
+use bun_core::signal::{CurrentAction, sigaction};
+
 use crate::{Write, stderr_writer};
 
 /// Writes whole lines into the buffer and returns their length. It is called where the process stops, in a signal
@@ -106,8 +109,6 @@ pub fn report_stopped_builds(describers: BuildDescribers) -> impl Drop {
         }
     }
     let _ = DESCRIBERS.set(describers);
-    // An assertion of the compiler that fails calls `abort()`.
-    crate::report_aborts();
     #[cfg(unix)]
     crate::draft::report_crashes_of_several_threads();
     if BUILDS_UNDER_WAY.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -134,55 +135,21 @@ fn end_build_where_allocation_fails(layout: core::alloc::Layout) {
 
 /// Ctrl+C, `kill`, `timeout`, a closed terminal, `ulimit -t`.
 #[cfg(unix)]
-const INTERRUPTIONS: [c_int; 5] = [
-    libc::SIGINT,
-    libc::SIGTERM,
-    libc::SIGQUIT,
-    libc::SIGHUP,
-    libc::SIGXCPU,
-];
-
-#[cfg(unix)]
-fn raise_with_default_action(signal: c_int) {
-    // SAFETY: both are async-signal-safe. The signal is delivered when the handler returns.
-    unsafe {
-        libc::signal(signal, libc::SIG_DFL);
-        libc::raise(signal);
-    }
-}
-
-#[cfg(unix)]
-extern "C" fn handle_interruption(signal: c_int) {
+extern "C" fn handle_interruption(signal: c_int) -> ! {
     write_what_threads_are_compiling();
-    raise_with_default_action(signal);
+    bun_core::raise_default_action(signal)
 }
 
-/// A signal that the program handles or ignores stays as it is.
 #[cfg(unix)]
 fn set_reports_interruptions(reports: bool) {
-    let ours = handle_interruption as extern "C" fn(c_int) as usize;
+    let ours = handle_interruption as extern "C" fn(c_int) -> ! as usize;
     let (from, to) = if reports {
         (libc::SIG_DFL, ours)
     } else {
         (ours, libc::SIG_DFL)
     };
-    for signal in INTERRUPTIONS {
-        let mut current: libc::sigaction = bun_core::ffi::zeroed();
-        // SAFETY: a null new action only reads the current one into valid memory.
-        if unsafe { libc::sigaction(signal, core::ptr::null(), &raw mut current) } != 0
-            || current.sa_sigaction != from
-        {
-            continue;
-        }
-        let mut action: libc::sigaction = bun_core::ffi::zeroed();
-        action.sa_sigaction = to;
-        action.sa_flags = libc::SA_RESTART;
-        // SAFETY: both point to valid memory, and the handler is never unloaded.
-        unsafe {
-            libc::sigemptyset(&raw mut action.sa_mask);
-            libc::sigaction(signal, &raw const action, core::ptr::null_mut());
-        }
-    }
+    // SAFETY: the handler is async-signal-safe.
+    unsafe { bun_core::signal::replace_interruption_handlers(from, to) };
 }
 
 #[cfg(windows)]
@@ -210,17 +177,16 @@ fn report_what_the_sanitizer_leaves() {
     extern "C" fn write_at_death() {
         write_where_this_thread_stopped(&mut stderr_writer());
     }
-    type Handler = extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void);
-    extern "C" fn handle_crash(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+    type Handler = unsafe extern "C" fn(c_int, &libc::siginfo_t, *mut c_void);
+    /// # Safety
+    /// Only the kernel calls this, for a signal.
+    unsafe extern "C" fn handle_crash(signal: c_int, info: &libc::siginfo_t, context: *mut c_void) {
         write_at_death();
         let mut writer = stderr_writer();
-        // SAFETY: the kernel hands a valid record to a handler that asked for one.
-        let info = unsafe { &*info };
         let code = info.si_code;
         // SAFETY: both are words of the record. Which of them holds goes by the code.
         let (address, sender) = unsafe { (info.si_addr() as usize, info.si_pid()) };
-        // SAFETY: it has no conditions.
-        let this_process = unsafe { libc::getpid() };
+        let this_process = bun_core::ffi::getpid();
         let is_raised_by_instruction = (1..0x10000).contains(&code);
         let _ = if is_raised_by_instruction {
             write!(
@@ -236,13 +202,16 @@ fn report_what_the_sanitizer_leaves() {
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if is_raised_by_instruction {
+        if is_raised_by_instruction
+            // SAFETY: the third argument of this handler.
+            && let Some(context) = unsafe { crate::SignalContext::new(context) }
+        {
             crate::fault_registers::write_to(context, None, &mut |text| {
                 let _ = writer.write_all(text);
             });
         }
         let _ = context;
-        raise_with_default_action(signal);
+        bun_core::raise_default_action(signal)
     }
     if !bun_core::Environment::ENABLE_ASAN {
         return;
@@ -250,17 +219,13 @@ fn report_what_the_sanitizer_leaves() {
     #[cfg(bun_asan)]
     {
         unsafe extern "C" {
-            fn __sanitizer_set_death_callback(callback: Option<extern "C" fn()>);
+            safe fn __sanitizer_set_death_callback(callback: Option<extern "C" fn()>);
         }
-        // SAFETY: the callback is never unloaded.
-        unsafe { __sanitizer_set_death_callback(Some(write_at_death)) };
+        __sanitizer_set_death_callback(Some(write_at_death));
     }
     for signal in [libc::SIGABRT, libc::SIGILL, libc::SIGTRAP] {
-        let mut current: libc::sigaction = bun_core::ffi::zeroed();
-        // SAFETY: a null new action only reads the current one into valid memory.
-        if unsafe { libc::sigaction(signal, core::ptr::null(), &raw mut current) } != 0
-            || current.sa_sigaction != libc::SIG_DFL
-        {
+        let mut current = CurrentAction::default();
+        if sigaction(signal, None, Some(&mut current)) != 0 || current.handler() != libc::SIG_DFL {
             continue;
         }
         let mut action: libc::sigaction = bun_core::ffi::zeroed();
@@ -280,14 +245,11 @@ mod tests {
     use core::ffi::c_void;
 
     extern "C" fn work(_: *mut c_void) -> *mut c_void {
-        let _work = working_on(Step::Check, b"/project/checked.ts");
         // SAFETY: all-zero is a valid `stack_t`.
         let mut current: libc::stack_t = unsafe { core::mem::zeroed() };
         // SAFETY: `current` is a valid out-pointer.
-        assert_eq!(
-            unsafe { libc::sigaltstack(core::ptr::null(), &raw mut current) },
-            0
-        );
+        let ask = || unsafe { libc::sigaltstack(core::ptr::null(), &raw mut current) };
+        assert_eq!(working_on(Step::Check, b"/project/checked.ts", ask), 0);
         core::ptr::without_provenance_mut(usize::from(current.ss_flags & libc::SS_DISABLE == 0))
     }
 

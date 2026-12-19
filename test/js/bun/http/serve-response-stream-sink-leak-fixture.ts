@@ -4,7 +4,7 @@
 // heap HTTPServerWritable/JSSink plus the promise plumbing used to wait for
 // the close, and all of it must be released when end() completes the
 // response; otherwise each request leaks the struct plus its buffer.
-const rss = process.memoryUsage.rss;
+import { heapStats } from "bun:jsc";
 
 let controller: any;
 let pulled: { promise: Promise<void>; resolve: () => void };
@@ -27,6 +27,7 @@ const server = Bun.serve({
 });
 
 const url = server.url.href;
+let ok = 0;
 
 async function once() {
   pulled = Promise.withResolvers();
@@ -34,50 +35,16 @@ async function once() {
   await pulled.promise;
   controller.end();
   const res = await resPromise;
-  await res.arrayBuffer();
+  if ((await res.text()) === "x") ok++;
 }
 
-// RSS, not currentCommit (which ratchets under hole purging, a discarded hole
-// stays "committed"); a leaked sink keeps its page resident, so RSS sees it.
-// Floor over rounds spanning the 100ms sweep rate limit drops transient peaks.
-async function settledRss() {
-  let min = Infinity;
-  for (let i = 0; i < 5; i++) {
-    Bun.gc(true);
-    await Bun.sleep(50);
-    min = Math.min(min, rss());
-  }
-  return min;
-}
-
-const iterations = 10000;
-
-async function round() {
-  for (let i = 0; i < iterations; i++) {
-    await once();
-    if (i % 1000 === 0) Bun.gc(true);
-  }
-  return settledRss();
-}
-
-// Warm up with the SAME workload as the measured rounds: JIT tiering, caches and
-// pools are still growing over the first rounds (~20 MB, then ~7 MB, then ~1 MB on a
-// macOS debug build), and that decaying tail would otherwise swamp the leak.
-await round();
-await round();
-
-// Median of per-round deltas: a leak is linear (every round pays it), the warmup
-// tail inflates only the first, and a page-return round can dip negative. Median
-// is robust to both ends; a min would pass on one dip even while the sink leaks.
-let prev = await round();
-const deltas: number[] = [];
-for (let r = 0; r < 3; r++) {
-  const rss = await round();
-  deltas.push(rss - prev);
-  prev = rss;
-}
-
+// Run N requests and exit: the test counts the controllers that are left, and LeakSanitizer the sinks.
+const iterations = Number(process.env.SINK_LEAK_ITERATIONS);
+for (let i = 0; i < iterations; i++) await once();
 server.stop(true);
-
-const delta = [...deltas].sort((a, b) => a - b)[Math.floor(deltas.length / 2)];
-process.stdout.write(JSON.stringify({ delta, deltas, iterations }));
+Bun.gc(true);
+await Bun.sleep(0);
+Bun.gc(true);
+const sinkControllers = heapStats().objectTypeCounts.ReadableSinkController ?? 0;
+process.stdout.write(JSON.stringify({ ok, sinkControllers }));
+process.exit(0);

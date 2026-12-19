@@ -3,7 +3,9 @@
 use crate::js::ast_nodes::ExpressionStatement;
 use crate::js::print::binary_like_expression::{is_angular_pipe, should_flatten};
 use crate::js::print::return_or_throw_statement::has_argument_leading_comments;
-use crate::js::utils::typecast::{has_comments, has_comments_that_count, is_cast_target};
+use crate::js::utils::typecast::{
+    has_comments, is_cast_target, operand_gets_parentheses_for_comments,
+};
 use crate::prelude::*;
 use AstNodes as N;
 
@@ -132,7 +134,9 @@ fn start_of_token_after<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<u8> {
                 return Some(b'a');
             }
             // A unary expression prints parentheses around an operand with comments.
-            ExprKind::Unary { .. } if !f.is_quiet() && has_comments_that_count(current, f) => {
+            ExprKind::Unary { .. }
+                if !f.is_quiet() && operand_gets_parentheses_for_comments(current, f) =>
+            {
                 return None;
             }
             // `current` is the end of `parent`.
@@ -158,15 +162,17 @@ fn start_of_token_after<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<u8> {
 /// True if `first`, which the text of `e` starts with, would be parsed as the start of a block, a function declaration
 /// or a class declaration if `e` had no parentheses.
 fn would_start_statement<'a>(first: Expr<'a>, e: Expr<'a>) -> bool {
-    let (is_object, is_declaration) = match first.kind() {
-        ExprKind::Object(_) => (true, false),
-        ExprKind::Fn(func) => (false, !func.is_arrow()),
-        ExprKind::Class(_) => (false, true),
-        _ => (false, false),
-    };
-    if !is_object && !is_declaration {
-        return false;
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Start {
+        Block,
+        Declaration,
     }
+    let start = match first.kind() {
+        ExprKind::Object(_) => Start::Block,
+        ExprKind::Fn(func) if !func.is_arrow() => Start::Declaration,
+        ExprKind::Class(_) => Start::Declaration,
+        _ => return false,
+    };
     let (outermost, container) = left_edge_end(e, e.as_ast_nodes());
     let is_sequence = outermost.binary_op() == Some(BinOp::Comma);
     match container {
@@ -174,9 +180,11 @@ fn would_start_statement<'a>(first: Expr<'a>, e: Expr<'a>) -> bool {
         N::ExpressionStatement(ExpressionStatement::Stmt(_)) => !is_sequence,
         // So do a sequence and an assignment here.
         N::ExpressionStatement(ExpressionStatement::ArrowBody(_)) => {
-            is_object && !is_sequence && !matches!(outermost.kind(), ExprKind::Assign { .. })
+            start == Start::Block
+                && !is_sequence
+                && !matches!(outermost.kind(), ExprKind::Assign { .. })
         }
-        N::ExportDefaultDeclaration(_) => is_declaration,
+        N::ExportDefaultDeclaration(_) => start == Start::Declaration,
         _ => false,
     }
 }

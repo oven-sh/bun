@@ -3,17 +3,20 @@
 //!
 //! The order of the checks, the messages and their positions mirror `resolveCallExpression`, `resolveNewExpression`,
 //! `resolveTaggedTemplateExpression`, `resolveCall`, `chooseOverload`, `isSignatureApplicable`,
-//! `reportCallResolutionErrors` and `getArgumentArityError` in TypeScript 7.0.2's checker.go. One difference: an
+//! `reportCallResolutionErrors` and `getArgumentArityError` in TypeScript 7.1's checker.go. One difference: an
 //! argument that isn't a literal has a single type here, the one computed when the call was resolved, whereas tsgo
 //! rechecks it for each candidate (`check_argument`). Whenever that leaves a candidate's applicability undecided,
 //! nothing is reported.
 
 use super::call::{Arg, CallLike, CallState};
+use super::decl::MissingTypeArgument;
+use super::decorators::head_message_for_decorator_resolution;
 use super::explain::{Line, NOWHERE};
 use super::relate::Relation;
 use super::sink::{held, number_text};
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
+use crate::check::services::SignatureKind;
 
 /// The argument counts that a call's candidates accept.
 pub(super) struct ArgumentCounts {
@@ -74,8 +77,8 @@ impl Checker<'_, '_> {
             return;
         }
         match hir.exprs[i].kind {
-            ExprKind::Call(c) => self.check_call(file, e, c, false),
-            ExprKind::New(c) => self.check_call(file, e, c, true),
+            ExprKind::Call(c) => self.check_call(file, e, c, SignatureKind::Call),
+            ExprKind::New(c) => self.check_call(file, e, c, SignatureKind::Construct),
             ExprKind::TaggedTemplate(c) => self.check_tagged_template(file, e, c),
             _ => {}
         }
@@ -88,13 +91,13 @@ impl Checker<'_, '_> {
         file: FileId,
         callee: ExprId,
         called: TypeId,
-        is_new: bool,
+        kind: SignatureKind,
     ) -> TypeId {
         let from = self.reported.len();
         let called = self.check_non_null_type(file, callee, called);
         for i in from..self.reported.len() {
             let code = match self.reported[i].code {
-                other if is_new => other,
+                other if kind == SignatureKind::Construct => other,
                 18047 | 2531 => 2721,
                 18048 | 2532 => 2722,
                 18049 | 2533 => 2723,
@@ -111,11 +114,11 @@ impl Checker<'_, '_> {
         called
     }
 
-    fn check_call(&mut self, file: FileId, e: ExprId, c: CallId, is_new: bool) {
+    fn check_call(&mut self, file: FileId, e: ExprId, c: CallId, kind: SignatureKind) {
         let hir = self.hir(file);
         let data = hir[c];
         // The `super` of `new super()` is the same as in `super.x`: an instance of the base.
-        if !is_new && matches!(hir[data.callee].kind, ExprKind::Super) {
+        if kind == SignatureKind::Call && matches!(hir[data.callee].kind, ExprKind::Super) {
             self.check_super_call(file, e, c);
             return;
         }
@@ -128,14 +131,20 @@ impl Checker<'_, '_> {
         {
             self.reported.extend_from_slice(reported);
         }
-        let called = if is_new {
+        let was_any = resolved.sig.is_none()
+            && (self.p.accesses_of_any_in_cycles)
+                .get(&self.task, &(file, data.callee))
+                .is_some();
+        let called = if was_any {
+            TypeId::ANY
+        } else if kind == SignatureKind::Construct {
             self.type_of_expr(file, data.callee)
         } else {
             self.chain_receiver(file, data.callee, data.chain).0
         };
-        let called = self.check_non_null_callee(file, data.callee, called, is_new);
+        let called = self.check_non_null_callee(file, data.callee, called, kind);
         // `silentNeverSignature`
-        if called == TypeId::SILENT_NEVER {
+        if resolved.sig.is_none() && resolved.ret == TypeId::SILENT_NEVER {
             return;
         }
         let apparent = self.apparent_type(called);
@@ -158,21 +167,24 @@ impl Checker<'_, '_> {
         let call_sigs = if found_none {
             List::default()
         } else {
-            self.signatures(reduced, false)
+            self.signatures(reduced, SignatureKind::Call)
         };
         // These are ignored if the callee can be called.
-        let construct_sigs = if !found_none && (is_new || call_sigs.is_empty()) {
-            self.signatures(reduced, true)
-        } else {
-            List::default()
-        };
-        if !is_new {
+        let construct_sigs =
+            if !found_none && (kind == SignatureKind::Construct || call_sigs.is_empty()) {
+                self.signatures(reduced, SignatureKind::Construct)
+            } else {
+                List::default()
+            };
+        if kind == SignatureKind::Call {
             if self.is_untyped_function_call(
                 called,
                 apparent,
                 call_sigs.len(),
                 construct_sigs.len(),
             ) {
+                // It may have been resolved in a cycle, where the callee had another type.
+                self.report_call_resolution(file, e);
                 if has_type_args && !self.is_error_type(called) {
                     let node_start = self.start_inside_parentheses(file, e);
                     self.error_at(
@@ -210,7 +222,7 @@ impl Checker<'_, '_> {
                     }
                     _ => self.error_end_of(file, data.callee),
                 };
-                let how = (false, data.args.len() == 1);
+                let how = (SignatureKind::Call, data.args.len() == 1);
                 self.invocation_error((file, start, end), code, data.callee, apparent, how, None);
                 return;
             }
@@ -219,6 +231,7 @@ impl Checker<'_, '_> {
             return;
         }
         if self.is_any(apparent) {
+            self.report_call_resolution(file, e);
             if has_type_args {
                 let node_start = self.start_inside_parentheses(file, e);
                 self.error_at(
@@ -230,9 +243,12 @@ impl Checker<'_, '_> {
             return;
         }
         if !construct_sigs.is_empty() {
-            if let Some((modifiers, class)) =
-                self.inaccessible_constructor(file, e, construct_sigs[0])
-            {
+            if let Some((modifiers, class)) = self.constructor_accessibility_error(
+                file,
+                e,
+                &construct_sigs,
+                Flags::PRIVATE | Flags::PROTECTED,
+            ) {
                 let node_start = self.start_inside_parentheses(file, e);
                 let end = self.end_inside_parentheses(file, e);
                 let declaring = self.declared_type(class);
@@ -300,7 +316,14 @@ impl Checker<'_, '_> {
             return;
         }
         let at = self.span_of_parenthesized_expr(file, data.callee);
-        self.invocation_error(at, 2351, data.callee, apparent, (true, false), None);
+        self.invocation_error(
+            at,
+            2351,
+            data.callee,
+            apparent,
+            (SignatureKind::Construct, false),
+            None,
+        );
     }
 
     /// `getResolvedSignature(node) == silentNeverSignature`, for the call or the `new` expression `e`:
@@ -308,6 +331,25 @@ impl Checker<'_, '_> {
     pub(super) fn is_silent_never_signature(&mut self, file: FileId, e: ExprId) -> bool {
         let resolved = self.resolved_signature(file, e);
         resolved.sig.is_none() && resolved.ret == TypeId::SILENT_NEVER
+    }
+
+    /// `getResolvedSignature(node) == unknownSignature`, if `e` is a call of `super`: no constructor of the base class
+    /// accepts as many type arguments as the `extends` clause has, and `resolveCall` returned before checking any argument.
+    pub(super) fn is_super_call_without_candidates(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        callee: ExprId,
+    ) -> bool {
+        let hir = self.hir(file);
+        callee.is_some()
+            && matches!(hir[callee].kind, ExprKind::Super)
+            && matches!(hir[e].kind, ExprKind::Call(_))
+            && self.resolved_signature(file, e).sig.is_none()
+            && {
+                let called = self.type_of_expr(file, callee);
+                !self.is_any(called)
+            }
     }
 
     /// `invocationError`. `head` is the head message that `resolveDecorator` chains on top of `invocationErrorDetails`,
@@ -318,14 +360,14 @@ impl Checker<'_, '_> {
         code: u32,
         target: ExprId,
         apparent: TypeId,
-        (construct, has_one_argument): (bool, bool),
+        (kind, has_one_argument): (SignatureKind, bool),
         head: Option<u32>,
     ) {
         let mut diagnostic = Reported::bare(at, code);
-        let lines = self.invocation_error_lines(apparent, construct);
+        let lines = self.invocation_error_lines(apparent, kind);
         super::explain::add_lines(&mut diagnostic.message_chain, lines);
         diagnostic.related_information =
-            self.related_to_invocation_error(at.0, target, apparent, construct, has_one_argument);
+            self.related_to_invocation_error(at.0, target, apparent, kind, has_one_argument);
         if let Some(head) = head {
             diagnostic = self.new_diagnostic_chain(Some(diagnostic), at, head, &[]);
         }
@@ -340,7 +382,7 @@ impl Checker<'_, '_> {
         file: FileId,
         target: ExprId,
         apparent: TypeId,
-        construct: bool,
+        kind: SignatureKind,
         has_one_argument: bool,
     ) -> Vec<Reported> {
         let hir = self.hir(file);
@@ -351,7 +393,7 @@ impl Checker<'_, '_> {
         if let Some(awaited) = self.awaited_or_none(apparent) {
             let awaited = self.reduced_apparent_type(awaited);
             // `apparent` had none when the call was resolved.
-            if awaited != apparent && !self.signatures(awaited, construct).is_empty() {
+            if awaited != apparent && !self.signatures(awaited, kind).is_empty() {
                 related.push(here(2773));
             }
         }
@@ -363,7 +405,7 @@ impl Checker<'_, '_> {
         // `invocationErrorRecovery`
         if let Some((module, import)) = self.originating_import(apparent) {
             let imported = self.type_of_symbol(module);
-            if !self.signatures(imported, construct).is_empty() {
+            if !self.signatures(imported, kind).is_empty() {
                 related.push(import);
             }
         }
@@ -413,17 +455,16 @@ impl Checker<'_, '_> {
     pub(super) fn invocation_error_lines(
         &mut self,
         apparent: TypeId,
-        construct: bool,
+        kind: SignatureKind,
     ) -> Vec<Line> {
         let line = |code: u32, name: Vec<u8>, level: u32| Line {
             code,
             args: held(vec![name]),
             level,
         };
-        let (none_of_type, not_all, no_constituent, incompatible) = if construct {
-            (2761, 2760, 2759, 2762)
-        } else {
-            (2757, 2756, 2755, 2758)
+        let (none_of_type, not_all, no_constituent, incompatible) = match kind {
+            SignatureKind::Construct => (2761, 2760, 2759, 2762),
+            SignatureKind::Call => (2757, 2756, 2755, 2758),
         };
         // `apparent_type` returns some intersections unchanged.
         let printed = self.apparent_type_of_intersection(apparent);
@@ -436,7 +477,7 @@ impl Checker<'_, '_> {
         let mut without = None;
         for &part in self.parts(apparent) {
             let reduced = self.reduced_apparent_type(part);
-            if !self.signatures(reduced, construct).is_empty() {
+            if !self.signatures(reduced, kind).is_empty() {
                 has_signatures = true;
                 if without.is_some() {
                     break;
@@ -513,7 +554,7 @@ impl Checker<'_, '_> {
         // in the `extends` clause, instantiated with them.
         let actual = self.types_from_nodes(file, hir[class].extends_args);
         let mut sigs = Vec::new();
-        for sig in self.signatures(called, true) {
+        for sig in self.signatures(called, SignatureKind::Construct) {
             let type_params = self.sig_type_params(sig);
             if actual.len() < self.min_type_argument_count(&type_params)
                 || actual.len() > type_params.len()
@@ -545,8 +586,8 @@ impl Checker<'_, '_> {
             return;
         }
         let reduced = self.reduced(apparent);
-        let call_sigs = self.signatures(reduced, false);
-        let constructs = self.signatures(reduced, true).len();
+        let call_sigs = self.signatures(reduced, SignatureKind::Call);
+        let constructs = self.signatures(reduced, SignatureKind::Construct).len();
         if self.is_untyped_function_call(tag, apparent, call_sigs.len(), constructs) {
             return;
         }
@@ -558,7 +599,14 @@ impl Checker<'_, '_> {
             if is_element {
                 self.error_at(at, 2796, &[]);
             } else {
-                self.invocation_error(at, 2349, data.callee, apparent, (false, false), None);
+                self.invocation_error(
+                    at,
+                    2349,
+                    data.callee,
+                    apparent,
+                    (SignatureKind::Call, false),
+                    None,
+                );
             }
             return;
         }
@@ -633,53 +681,58 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `isConstructorAccessible`. Returns `None` if it is, otherwise the constructor's accessibility modifiers, each of
-    /// which is an error, and the class that declares it.
-    pub(super) fn inaccessible_constructor(
+    /// `getConstructorAccessibilityError`. Returns the accessibility modifiers in `mask`, each of which is an error, of
+    /// the first of `sigs` whose constructor isn't accessible at `e`, and the class that declares it.
+    pub(super) fn constructor_accessibility_error(
         &mut self,
         file: FileId,
         e: ExprId,
-        sig: SigId,
+        sigs: &[SigId],
+        mask: Flags,
     ) -> Option<(Flags, Sym)> {
+        let mut enclosing: Option<Vec<Sym>> = None;
+        for &sig in sigs {
+            let Some((declaring, of, func)) = self.constructor_declaration(sig) else {
+                continue;
+            };
+            let modifiers = self.hir(of)[func].flags & mask;
+            if modifiers.is_empty() {
+                continue;
+            }
+            let enclosing = enclosing.get_or_insert_with(|| {
+                (self.enclosing_classes(file, e))
+                    .map(|c| self.class_sym(file, c))
+                    .collect()
+            });
+            if enclosing.contains(&declaring) {
+                continue;
+            }
+            if modifiers.contains(Flags::PROTECTED)
+                && let Some(&containing) = enclosing.first()
+                && self.has_protected_accessible_base(declaring, containing, 0)
+            {
+                continue;
+            }
+            return Some((modifiers, declaring));
+        }
+        None
+    }
+
+    /// Returns the class, the file and the constructor that `sig` is declared by, if it's declared by a constructor.
+    fn constructor_declaration(&self, mut sig: SigId) -> Option<(Sym, FileId, FnId)> {
         // A cloned signature has its original's declaration.
-        let mut sig = sig;
-        let mut steps = 0;
-        let (declaring, of, func) = loop {
+        for _ in 0..64 {
             match *self.types().sig(self.types().sig_origin(sig)) {
                 SigData::Construct {
                     class, file, func, ..
-                } => break (class, file, func),
+                } => return Some((class, file, func)),
                 // `getDefaultConstructSignatures` clones the signatures of the base constructor type. The base types
                 // aren't requested, so that `new a()` in the base expression of `a` doesn't get 2310.
-                SigData::DefaultConstruct { base, .. } => {
-                    steps += 1;
-                    if steps > 64 {
-                        return None;
-                    }
-                    sig = base?;
-                }
+                SigData::DefaultConstruct { base, .. } => sig = base?,
                 _ => return None,
             }
-        };
-        let modifiers = self.hir(of)[func].flags & (Flags::PRIVATE | Flags::PROTECTED);
-        if modifiers.is_empty() {
-            return None;
         }
-        let enclosing: Vec<Sym> = self
-            .enclosing_classes(file, e)
-            .into_iter()
-            .map(|c| self.class_sym(file, c))
-            .collect();
-        if enclosing.contains(&declaring) {
-            return None;
-        }
-        if modifiers.contains(Flags::PROTECTED)
-            && let Some(&containing) = enclosing.first()
-            && self.has_protected_accessible_base(declaring, containing, 0)
-        {
-            return None;
-        }
-        Some((modifiers, declaring))
+        None
     }
 
     /// `typeHasProtectedAccessibleBase`: true if `class` derives from `target` through first base types. (Members that
@@ -781,23 +834,22 @@ impl Checker<'_, '_> {
     }
 
     /// `reportCallResolutionErrors`
-    pub(super) fn report_call_resolution_errors(
-        &mut self,
-        s: &CallState<'_>,
-        sigs: &[SigId],
-        head: Option<u32>,
-    ) {
+    pub(super) fn report_call_resolution_errors(&mut self, s: &CallState<'_>, sigs: &[SigId]) {
         let (file, node, type_args) = (s.file, s.node, s.type_args);
         let hir = self.hir(file);
+        let head = match node {
+            CallLike::InstanceOf { .. } => Some(2860),
+            CallLike::Decorator(owner) => Some(head_message_for_decorator_resolution(hir, owner)),
+            CallLike::Call(_) | CallLike::Jsx(_) => None,
+        };
         let type_argument_list = match node {
             CallLike::Call(c) => Some(hir.list_at(hir[c].type_args)),
             CallLike::Jsx(j) if hir[j].tag.is_some() => Some(hir[j].type_args),
             _ => None,
         };
         if let Some(&last) = s.candidates_for_argument_error.last() {
-            let from = self.reported.len();
-            self.is_signature_applicable(s, last, Relation::Assignable, CheckMode::empty(), true);
-            let reported = self.take_reported_from(from);
+            let (mode, mut reported) = (CheckMode::empty(), Vec::new());
+            self.is_signature_applicable(s, last, Relation::Assignable, mode, Some(&mut reported));
             let is_overloaded = s.candidates_for_argument_error.len() > 1;
             let related = if reported.is_empty() {
                 Vec::new()
@@ -899,8 +951,11 @@ impl Checker<'_, '_> {
         type_args: &[TypeId],
         error_nodes: Option<(FileId, IdList<TypeNodeId>)>,
     ) -> Option<Vec<TypeId>> {
-        let is_js = (self.sig_decl(sig)).is_some_and(|(file, ..)| self.hir(file).is_js);
-        let filled = self.fill_sig_type_args_as(sig, type_params, type_args, is_js);
+        let missing = match self.sig_decl(sig) {
+            Some((file, ..)) => MissingTypeArgument::in_file(self.hir(file)),
+            None => MissingTypeArgument::Unknown,
+        };
+        let filled = self.fill_sig_type_args_as(sig, type_params, type_args, missing);
         let mapper = self.mapper_from(type_params, &filled);
         let outer = self.outer_mapper_of_sig(sig);
         for i in 0..type_args.len().min(type_params.len()) {
@@ -924,31 +979,39 @@ impl Checker<'_, '_> {
     }
 
     /// `isSignatureApplicable`. If something couldn't be determined the result is true, except in the subtype pass.
+    /// `report` is `errorOutputContainer`: it gets the errors of the comparison that fails. What the check of an argument
+    /// reports on the way isn't among them. An argument is checked again here while a loop is analyzed.
     pub(super) fn is_signature_applicable(
         &mut self,
         s: &CallState<'_>,
         sig: SigId,
         relation: Relation,
         check_mode: CheckMode,
-        report: bool,
+        mut report: Option<&mut Vec<Reported>>,
     ) -> bool {
         if let CallLike::Jsx(_) = s.node {
-            return self.check_applicable_signature_for_jsx_call_like_element(
+            let mut from = usize::MAX;
+            let is_applicable = self.check_applicable_signature_for_jsx_call_like_element(
                 s.file,
                 s.call,
                 sig,
                 relation,
                 check_mode,
-                s.checks_arguments_once,
-                report,
+                s.checks_arguments_once && s.is_single_non_generic_candidate,
+                report.is_some().then_some(&mut from),
             );
+            if let Some(errors) = report {
+                // `addDiagnostic` already has the errors in the arguments.
+                errors.extend(self.take_reported_from(from.min(self.reported.len())));
+            }
+            return is_applicable;
         }
         let (file, e, node, args, this_arg) = (s.file, s.call, s.node, s.args, s.this_arg);
         let hir = self.hir(file);
         // A decorator's arguments are synthetic (`createSyntheticExpression`), so an error about one is reported at the
         // decorator expression.
         let decorator = match node {
-            CallLike::Decorator(_) if report => Some(self.decorator_position(file, e)),
+            CallLike::Decorator(_) if report.is_some() => Some(self.decorator_position(file, e)),
             _ => None,
         };
         if let Some(expected) = self.sig_this_type(sig)
@@ -957,17 +1020,23 @@ impl Checker<'_, '_> {
         {
             let actual = self.this_argument_type(file, this_arg);
             if !self.related(actual, expected, relation) {
-                if report {
-                    let at = match (this_arg, decorator) {
-                        (None, Some(decorator_span)) => {
-                            (file, decorator_span.at_sign, decorator_span.end)
-                        }
-                        _ => self.span_of_parenthesized_expr(file, this_arg.unwrap_or(e)),
-                    };
-                    // 2684, or a more specific error.
-                    self.report_this_not_assignable(actual, expected, at);
+                let Some(errors) = report.as_deref_mut() else {
+                    return false;
+                };
+                let at = match (this_arg, decorator) {
+                    (None, Some(decorator_span)) => {
+                        (file, decorator_span.at_sign, decorator_span.end)
+                    }
+                    (None, None) => self.span_of_expr(file, e),
+                    (Some(this_arg), _) => self.span_of_parenthesized_expr(file, this_arg),
+                };
+                let from = self.reported.len();
+                // 2684, or a more specific error. As below, this comparison can succeed.
+                let is_assignable = self.check_this_assignable(actual, expected, at);
+                errors.extend(self.take_reported_from(from));
+                if !is_assignable {
+                    return false;
                 }
-                return false;
             }
         }
         let mut params = self.sig_params_with_first(sig, args.len().min(1));
@@ -985,14 +1054,19 @@ impl Checker<'_, '_> {
             }
             // `getTypeAtPosition(signature, i)`: a cycle through a parameter's type is found here, but not for a
             // parameter after the first argument that fails.
-            if is_open {
+            if is_open && !self.requests_each_parameter(&params) {
+                cold_path();
                 params = self.sig_params_up_to(sig, i + 1);
             }
             let Some(expected) = self.param_type_asked_at(sig, &params, i) else {
                 continue;
             };
             let actual = match arg {
-                Arg::Expr(x) if s.checks_arguments_once => {
+                Arg::Expr(x)
+                    if s.checks_arguments_once
+                        && check_mode.is_empty()
+                        && !(is_open && self.is_type_of_parameter_unassigned(&params, i)) =>
+                {
                     self.cached_arg_type_for_param(file, x, expected)
                 }
                 _ => self.check_argument(file, arg, expected, None, check_mode),
@@ -1007,7 +1081,7 @@ impl Checker<'_, '_> {
                 continue;
             }
             self.note_parameter_types_resolved(sig, &params, i + 1);
-            if report {
+            if let Some(errors) = report.as_deref_mut() {
                 let check_node = self.effective_check_node(file, node);
                 let error_node = match decorator {
                     Some(decorator_span) => (file, decorator_span.start, decorator_span.end),
@@ -1017,7 +1091,6 @@ impl Checker<'_, '_> {
                     Arg::Expr(_) => Some((file, check_node)),
                     _ => None,
                 };
-                let reported = self.reported.len();
                 let mut diagnostics = Vec::new();
                 // `elaborateError` has no case for a `SyntheticExpression` or a `SpreadElement`.
                 let is_elaborated = expr.is_none()
@@ -1029,8 +1102,9 @@ impl Checker<'_, '_> {
                         Some(2345),
                         Some(&mut diagnostics),
                     );
-                if !is_elaborated {
-                    self.check_type_assignable_to_and_optionally_elaborate(
+                // The comparison that reports errors can succeed where the one above failed. See `relate_variances`.
+                if !is_elaborated
+                    && self.check_type_assignable_to_and_optionally_elaborate(
                         actual,
                         expected,
                         Some(error_node),
@@ -1038,11 +1112,14 @@ impl Checker<'_, '_> {
                         true,
                         Some(2345),
                         Some(&mut diagnostics),
-                    );
+                    )
+                {
+                    continue;
                 }
-                self.reported.extend(diagnostics);
                 let error_span = self.span_of_parenthesized_expr(file, node);
-                self.maybe_add_missing_await_info(error_span, actual, expected, reported);
+                let first = diagnostics.first_mut();
+                self.maybe_add_missing_await_info(error_span, actual, expected, first);
+                errors.extend(diagnostics);
             }
             return false;
         }
@@ -1050,7 +1127,7 @@ impl Checker<'_, '_> {
         if let Some(rest) = rest {
             let actual = self.spread_argument_type(file, args, count, rest, None, check_mode);
             if !self.related(actual, rest, relation) {
-                if report {
+                if let Some(errors) = report {
                     let (at, end) = match decorator {
                         Some(decorator_span) if count == args.len() => {
                             (decorator_span.at_sign, decorator_span.end)
@@ -1073,9 +1150,12 @@ impl Checker<'_, '_> {
                             ),
                         },
                     };
-                    let reported = self.reported.len();
+                    let from = self.reported.len();
                     self.check_assignable_with_end(file, actual, rest, at, end, ExprId::NONE, 2345);
-                    self.maybe_add_missing_await_info((file, at, end), actual, rest, reported);
+                    let mut diagnostics = self.take_reported_from(from);
+                    let first = diagnostics.first_mut();
+                    self.maybe_add_missing_await_info((file, at, end), actual, rest, first);
+                    errors.extend(diagnostics);
                 }
                 return false;
             }
@@ -1083,18 +1163,17 @@ impl Checker<'_, '_> {
         true
     }
 
-    /// `maybeAddMissingAwaitInfo`. `argument_span` is the argument's span. `reported` is the index in `self.reported`
-    /// of the first diagnostic for it.
+    /// `maybeAddMissingAwaitInfo`. `argument_span` is the argument's span. `first` is the first diagnostic for it.
     fn maybe_add_missing_await_info(
         &mut self,
         argument_span: (FileId, u32, u32),
         source: TypeId,
         target: TypeId,
-        reported: usize,
+        first: Option<&mut Reported>,
     ) {
-        if reported == self.reported.len() {
+        let Some(first) = first else {
             return;
-        }
+        };
         // `getAwaitedTypeOfPromise`
         let awaited_of_promise = |c: &mut Self, ty: TypeId| {
             let promised = c.thenable_value(ty)?;
@@ -1107,7 +1186,7 @@ impl Checker<'_, '_> {
             return;
         };
         if self.is_assignable(awaited, target) {
-            self.reported[reported].add_related_info(Reported::bare(argument_span, 2773));
+            first.add_related_info(Reported::bare(argument_span, 2773));
         }
     }
 
@@ -1264,7 +1343,7 @@ impl Checker<'_, '_> {
             && matches!(node, CallLike::Call(c) if self.is_promise_resolve_arity_error(file, e, c))
         {
             // In JavaScript there's no type argument to put `void` in.
-            if self.hir(file).is_js { 2810 } else { 2794 }
+            if self.hir(file).is_js() { 2810 } else { 2794 }
         } else {
             2554
         };

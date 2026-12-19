@@ -1,16 +1,19 @@
 use bun_ast::import_record::is_test_module;
+use bun_paths::fs::PathName;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Decl, SymbolId};
 use bun_sema::hir::{
     BinOp, Chain, ExportSpecId, ExprFlags, ExprId, ExprKind, FAR_IN_BRACKETS, File, FileBuilder,
-    Flags, Import, ImportEqualsId, ImportId, PatKind, PropKind, ResolutionMode, Span,
+    Flags, Import, ImportEqualsId, ImportId, ImportPhase, PatKind, PropKind, ResolutionMode, Span,
     SpecifierKind, SpecifierUse, StmtId, StmtKind, TypeNodeId, UnOp, VarDecl, VarKind, rare,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::TransformRequest;
 use bun_sema::util::FxHashMap;
+use bun_sort::SortByNumber;
 
 use crate::builtins::{RuntimeModule, table};
+use crate::load::test_runner_names::{FileOfTestRun, Runner};
 
 const NAMESPACE_PREFIX: &str = "%import:";
 
@@ -18,11 +21,8 @@ pub(crate) fn is_namespace_of_hoisted_import(name: &[u8]) -> bool {
     name.starts_with(NAMESPACE_PREFIX.as_bytes())
 }
 
-fn text_of<'a>(atoms: &'a Interner<'_>, text: Atom) -> &'a [u8] {
-    match text.is_none() {
-        true => b"",
-        false => atoms.bytes(text),
-    }
+pub(crate) fn shown_name_of_namespace(name: &[u8]) -> Option<&[u8]> {
+    is_namespace_of_hoisted_import(name).then(|| &name[NAMESPACE_PREFIX.len()..])
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -68,23 +68,19 @@ struct Planner<'a, 'r, 's> {
     hir: &'a File<'s>,
     request: &'a TransformRequest<'r, 's>,
     atoms: &'a Interner<'s>,
-    has_globals_of_vitest: bool,
+    runner: Runner,
     imported_apis: Vec<(SymbolId, MockApi)>,
 }
 
 impl<'a, 'r, 's> Planner<'a, 'r, 's> {
-    fn new(
-        request: &'a TransformRequest<'r, 's>,
-        atoms: &'a Interner<'s>,
-        has_globals_of_vitest: bool,
-    ) -> Self {
+    fn new(request: &'a TransformRequest<'r, 's>, atoms: &'a Interner<'s>, runner: Runner) -> Self {
         let hir: &File<'s> = &*request.hir;
         let imports = hir.ids(hir.body).filter_map(|it| match hir[it].kind {
             StmtKind::Import(import) => Some(import),
             _ => None,
         });
-        let of_runner = imports
-            .filter(|&it| !hir[it].type_only && is_test_module(text_of(atoms, hir[it].spec)));
+        let of_runner =
+            imports.filter(|&it| !hir[it].type_only && is_test_module(atoms.bytes(hir[it].spec)));
         let imported_apis = of_runner
             .flat_map(|it| hir[it].named.iter())
             .filter_map(|it| {
@@ -96,7 +92,7 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
             hir,
             request,
             atoms,
-            has_globals_of_vitest,
+            runner,
             imported_apis: imported_apis.collect(),
         }
     }
@@ -107,7 +103,7 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
         };
         match self.request.bound.binding(object) {
             Binding::Free => match MockApi::from_export_name(name)? {
-                MockApi::Jest if self.has_globals_of_vitest => None,
+                MockApi::Jest if self.runner == Runner::Vitest => None,
                 api => Some(api),
             },
             Binding::Symbol(symbol) => {
@@ -225,11 +221,11 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
         let imports = body.iter().filter(|&&it| match self.hir[it].kind {
             StmtKind::Import(import) => {
                 !self.hir.is_type_only_import(import)
-                    && !is_test_module(text_of(self.atoms, self.hir[import].spec))
+                    && !is_test_module(self.atoms.bytes(self.hir[import].spec))
             }
             _ => false,
         });
-        self.has_globals_of_vitest && imports.count() >= 2
+        self.runner == Runner::Vitest && imports.count() >= 2
     }
 
     fn find_names_in_export_clauses(&self, body: &[StmtId]) -> Vec<Atom> {
@@ -287,7 +283,7 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
         if node.type_only || node.spec.is_none() {
             return Place::InPlace;
         }
-        let path = text_of(self.atoms, node.spec);
+        let path = self.atoms.bytes(node.spec);
         if is_test_module(path) || table::module_by_specifier(path) == Some(RuntimeModule::Bun) {
             return Place::BeforeHoisted;
         }
@@ -296,7 +292,9 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
             keys.iter()
                 .any(|&key| self.hir.import_attribute(attributes, key).is_some())
         };
-        if node.is_deferred || node.attributes.some().is_some_and(chooses_loader) {
+        if node.phase != ImportPhase::Evaluation
+            || node.attributes.some().is_some_and(chooses_loader)
+        {
             return Place::InPlace;
         }
         let names = self.names_of(import);
@@ -371,7 +369,7 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
                 ExprKind::Await(value) => self.without_type_syntax(value),
                 _ => first,
             };
-            let ExprKind::ImportCall { args } = self.hir[written].kind else {
+            let ExprKind::ImportCall { args, .. } = self.hir[written].kind else {
                 return None;
             };
             let path = self.hir.ids(args).next()?;
@@ -389,15 +387,15 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
 pub(crate) fn plan<'s>(
     request: &TransformRequest<'_, 's>,
     atoms: &Interner<'s>,
-    has_globals_of_vitest: bool,
-    is_entry_point: bool,
+    runner: Runner,
+    file_of_run: FileOfTestRun,
 ) -> Option<Plan> {
-    let planner = Planner::new(request, atoms, has_globals_of_vitest);
+    let planner = Planner::new(request, atoms, runner);
     let hir = planner.hir;
     let paths_written_as_imports = planner.find_paths_written_as_imports();
     let body: Vec<StmtId> = hir.ids(hir.body).collect();
     let moves = body.iter().any(|&it| planner.is_hoisted(it))
-        || (is_entry_point && planner.runs_imports_in_turn(&body));
+        || (file_of_run.is_entry_point() && planner.runs_imports_in_turn(&body));
     if !moves {
         return (!paths_written_as_imports.is_empty()).then_some(Plan {
             places: Vec::new(),
@@ -438,7 +436,7 @@ pub(crate) fn plan<'s>(
         .filter(|&it| planner.is_named_implicitly(it))
         .collect();
     let exported_namespaces = planner.find_exported_namespaces(&body, &lowered);
-    if !hir.is_js {
+    if !hir.is_js() {
         let is_removed = |import: ImportId| {
             let node = hir[import];
             let has_names = node.default != Atom::NONE
@@ -487,7 +485,7 @@ fn find_callees(file: &FileBuilder) -> Vec<ExprId> {
             callee
         })
         .collect();
-    callees.sort_unstable();
+    callees.sort_numbers();
     callees
 }
 
@@ -537,7 +535,8 @@ fn write_load(file: &mut FileBuilder, statement: StmtId, import: ImportId, local
     });
     let path = file.expr(ExprKind::String(path), start, loc.end);
     let args = file.list(&[path]);
-    let load = file.expr(ExprKind::ImportCall { args }, start, loc.end);
+    let phase = ImportPhase::Evaluation;
+    let load = file.expr(ExprKind::ImportCall { args, phase }, start, loc.end);
     let loaded = file.expr(ExprKind::Await(load), start, loc.end);
     let kind = if local == Atom::NONE {
         StmtKind::Expr(loaded)
@@ -565,7 +564,7 @@ fn keep_for_types_alone(
     file[import].type_only = true;
     let node = file[import];
     let stands_beside_others = node.has_named_imports || node.namespace != Atom::NONE;
-    if file.is_js || (node.default == Atom::NONE && !stands_beside_others) {
+    if file.is_js() || (node.default == Atom::NONE && !stands_beside_others) {
         return Vec::new();
     }
     for name in node.named.iter() {
@@ -599,11 +598,18 @@ impl Plan {
         });
         let lowered: Vec<(StmtId, ImportId)> = lowered.collect();
         let locals = lowered.iter().enumerate().map(|(position, it)| {
-            let local = atoms.intern(format!("{NAMESPACE_PREFIX}{position}").as_bytes());
-            (it.1, local)
+            let mut local = NAMESPACE_PREFIX.as_bytes().to_vec();
+            match atoms.bytes(file[it.1].namespace) {
+                b"" => {
+                    let path = PathName::init(atoms.bytes(file[it.1].spec)).fmt_identifier();
+                    local.extend(format!("import_{path}${}", position + 1).into_bytes());
+                }
+                written => local.extend_from_slice(written),
+            }
+            (it.1, atoms.intern(&local))
         });
         let mut locals: Vec<(ImportId, Atom)> = locals.collect();
-        locals.sort_unstable_by_key(|it| it.0);
+        locals.sort_by_number(|it| it.0);
         let local_of = |import: ImportId| {
             let position = locals.binary_search_by_key(&import, |it| it.0);
             locals[position.expect("a use names an import that is lowered")].1
@@ -619,7 +625,7 @@ impl Plan {
                 is_callee,
             );
         }
-        file.parens.sort_by_key(|it| it.0);
+        file.parens.sort_by_number(|it| it.0);
         let find_use = |expression: ExprId| {
             let position = self
                 .uses
@@ -742,7 +748,7 @@ mod tests {
                 let ExprKind::Await(load) = hir[expression].kind else {
                     return None;
                 };
-                let ExprKind::ImportCall { args } = hir[load].kind else {
+                let ExprKind::ImportCall { args, .. } = hir[load].kind else {
                     return None;
                 };
                 text_of(hir.ids(args).next()?)
@@ -981,7 +987,7 @@ mod tests {
         let loads_what_it_mocks = |text: &str| {
             with_tree("a.test.ts", text, |hir, _, text_of| {
                 hir.exprs.iter().any(|it| match it.kind {
-                    ExprKind::ImportCall { args } => {
+                    ExprKind::ImportCall { args, .. } => {
                         let path = hir.ids(args).next().and_then(text_of);
                         path.as_deref() == Some("./mod")
                     }

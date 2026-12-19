@@ -11,6 +11,7 @@ import { placeAt } from "../places";
 import { FUNCTIONS, PART_LINKS, RUNTIME } from "../runtime";
 import { HIDDEN } from "../scope";
 import type { Key } from "../snapshot";
+import type { LiveTable } from "../stale";
 import { imageOf, progress, writeSymbols } from "../tools";
 import { TYPEOF } from "../types";
 import { QuoteTable } from "../wording";
@@ -21,6 +22,7 @@ import {
   CALLS,
   CODE,
   COLUMNS,
+  LIVE,
   encodingOf,
   FRAMES,
   GROUP,
@@ -580,7 +582,7 @@ export class Linker {
       groups.push(mark ? this.#searched(mark) : UNUSED);
     });
     order.sort((a, b) => this.#placeOf(groups[b]) - this.#placeOf(groups[a]));
-    const { code, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
+    const { code, live, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
     if (prelude.original) {
       const met = checkLinked(code, originalsOf(prelude.original, names, starts, RUNTIME.CODE));
       progress(`verified ${JSON.stringify(met)} in the prelude`);
@@ -589,7 +591,7 @@ export class Linker {
     for (const [at, n] of prelude.fixups) this.#image.words(at, starts[n]);
     for (const [at, n] of matchers.fixups) this.#image.words(at, starts[first + n]);
     const common = starts[order.find(n => this.#isCommon(groups[n]))!];
-    return { code, starts, common, symbols: order.map(n => [starts[n], names[n]] as const) };
+    return { code, live, starts, common, symbols: order.map(n => [starts[n], names[n]] as const) };
   }
   /** Those that have all of their addresses by now. Shapes get theirs last. */
   #assemble() {
@@ -648,7 +650,7 @@ export class Linker {
     const gathered = await this.#gather();
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);
-    const { code, notes, symbols, rare } = this.#join(inferred.code, gathered, traces, kept);
+    const { code, notes, symbols, rare } = this.#join(inferred.code, inferred.live, gathered, traces, kept);
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
     if (options.keep) writeFileSync(join(options.keep, "removed.txt"), this.#removed());
@@ -672,6 +674,7 @@ export class Linker {
         data,
         code,
         notes,
+        live: inferred.live.finish(),
         quotes: new QuoteTable().finish(""),
         frames: defersFrames ? Buffer.alloc(8) : await this.#frames(),
       },
@@ -758,7 +761,13 @@ export class Linker {
     }
     return all;
   }
-  #join(first: Buffer, { assembled, functions, leads, table }: Gathered, traces: FrameTable, kept: string) {
+  #join(
+    first: Buffer,
+    live: LiveTable,
+    { assembled, functions, leads, table }: Gathered,
+    traces: FrameTable,
+    kept: string,
+  ) {
     const [image, parts, checking] = [this.#image, this.#parts, !!this.front.options.check];
     // All that follows is by the number of a piece.
     const count = assembled.reduce((sum, { pieces }) => sum + pieces.length / COLUMNS - 1, 0);
@@ -894,6 +903,7 @@ export class Linker {
     order.forEach((n, position) => {
       const at = starts[n];
       [index[position], index[count + position]] = [RUNTIME.CODE + at, noteStarts[n]];
+      live.add(RUNTIME.CODE + at, assembled[partOf[n]].live.subarray(column(n, LIVE), column(n, COLUMNS + LIVE)));
       const link = column(n, PIECE) ? undefined : described[n].info;
       const info = link === undefined ? 0 : this.#addresses[link];
       if (info)

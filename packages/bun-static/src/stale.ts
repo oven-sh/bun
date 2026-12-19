@@ -1,0 +1,91 @@
+// The table from which static_tier/stale.h learns which words of a frame are still needed during a call.
+
+/** One function of what "--assemble --unlinked" gives. See AOTStaticCode.h. */
+export interface Unlinked {
+  alignment: number;
+  saves: Uint32Array;
+  fixups: Uint32Array;
+  code: Uint8Array;
+  /** The size of the frame, then for each call its end and a bit for each word. It may be empty. */
+  live: Uint32Array;
+}
+export function readUnlinked(bytes: Uint8Array) {
+  const [words, found] = [new Uint32Array(new Uint8Array(bytes).buffer), [] as Unlinked[]];
+  let at = 0;
+  const take = (length: number) => words.subarray(at, (at += length));
+  while (at < words.length) {
+    const [size, packed, saved, count] = take(4);
+    const [saves, fixups] = [take(2 * saved), take(4 * count)];
+    const code = new Uint8Array(words.buffer, take(Math.ceil(size / 4)).byteOffset, size);
+    found.push({ alignment: packed & 255, saves, fixups, code, live: take(packed >>> 8) });
+  }
+  return found;
+}
+
+export const NO_WORDS: Uint32Array = new Uint32Array(0);
+export const sizeOfRow = (live: Uint32Array) => 1 + Math.ceil(live[0] / 128);
+
+/** Appends the rows of the calls that end in some code, which now ends at "newEnd". */
+export function moveRows(live: Uint32Array, start: number, end: number, newEnd: number, out: number[]) {
+  if (!live.length) return;
+  const size = sizeOfRow(live);
+  let low = 0;
+  for (let high = (live.length - 1) / size; low < high;) {
+    const middle = (low + high) >> 1;
+    live[1 + middle * size] > start ? (high = middle) : (low = middle + 1);
+  }
+  for (let at = 1 + low * size; at < live.length && live[at] <= end; at += size) {
+    if (!out.length) out.push(live[0]);
+    out.push(live[at] + newEnd - end);
+    for (let n = 1; n < size; n++) out.push(live[at + n]);
+  }
+}
+
+/** For `next_number` of parts.h. */
+export function bytesOf(n: number, out: number[] = []) {
+  for (; n > 127; n >>>= 7) out.push(n | 128);
+  return (out.push(n), out);
+}
+
+/** Appends what `LiveWords` reads, unless there is no call. */
+export function packLive(live: Uint32Array, saves: Uint32Array, out: number[]) {
+  if (!live.length) return out;
+  const [size, pairs] = [sizeOfRow(live), live[0] / 8];
+  let registers = 0;
+  for (let n = 0; n < saves.length; n += 2) {
+    if (saves[n + 1] !== saves[1] - 4 * n || saves[n] <= saves[n - 2]) throw new Error("saved registers out of order");
+    if (saves[n] < 32) registers |= 1 << saves[n];
+  }
+  bytesOf(pairs, out);
+  if ((bytesOf(saves.length / 2, out), saves.length)) (bytesOf(saves[1] / 8, out), bytesOf(registers >>> 3, out));
+  for (let at = 1, end = 0; at < live.length; end = live[at], at += size) {
+    if (live[at] <= end) throw new Error("calls out of order");
+    for (let n = 1; n < size; n++)
+      for (
+        let pair = 16 * (n - 1), changed = live[at + n] ^ (end && live[at + n - size]);
+        changed && pair < pairs;
+        pair++, changed >>>= 2
+      )
+        if (changed & 3) bytesOf(4 * pair + (changed & 3), out);
+    bytesOf(4 * (live[at] - end), out);
+  }
+  return (out.push(0), out);
+}
+
+/** The number of entries, the address of the code of each, where its bytes are, and those bytes. */
+export class LiveTable {
+  #addresses: number[] = [];
+  #packed: Uint8Array[] = [];
+  /** In the order of the addresses. */
+  add(address: number, packed: Uint8Array) {
+    if (packed.length) (this.#addresses.push(address), this.#packed.push(packed));
+  }
+  finish() {
+    const count = this.#addresses.length;
+    const index = new Uint32Array(1 + 2 * count);
+    let size = index.byteLength;
+    ((index[0] = count), index.set(this.#addresses, 1));
+    this.#packed.forEach((packed, n) => (size = (index[1 + count + n] = size) + packed.length));
+    return new Uint8Array(Bun.concatArrayBuffers([index, ...this.#packed, new Uint8Array(-size & 3)]));
+  }
+}

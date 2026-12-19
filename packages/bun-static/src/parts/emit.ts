@@ -484,7 +484,8 @@ export class PartEmitter {
     this.#census?.write();
     if (check >= 0 && !this.#mayRecurse)
       for (let n = check; !this.lines[n].startsWith("Branch"); n++) this.lines[n] = "Const w 0";
-    if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch}`;
+    // As `listSlot` of lir.ts.
+    if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch} 1`;
     if (RECHECK) (this.frames.push(this.frames[0]), this.calls.push(2 * this.#group), this.notes.push(undefined));
   }
   /** One for the audit, and one for BUN_STATIC_RECHECK. Neither does any harm if the first argument is an object. */

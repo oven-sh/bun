@@ -37,28 +37,31 @@ export async function runBun(args: string[], input = new Blob(), cwd?: string, b
   return Buffer.from(stdout);
 }
 
-export const assembleUnlinked = (text: Blob) => runBun(["--static-tier", "--assemble", "--unlinked"], text);
+export const assembleUnlinked = (text: Blob) =>
+  runBun(["--static-tier", "--assemble", "--unlinked", "--live-words"], text);
 
 export const HUGE_PAGE = 2 << 20;
-export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array>;
+export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array> & { live?: Uint8Array };
 /** "fields" are those of `Program` in layout.h. The first of the result is the header. */
-export function imageOf(fields: Record<string, number>, { data, code, notes, quotes, frames }: Sections) {
+export function imageOf(fields: Record<string, number>, { data, code, notes, live, quotes, frames }: Sections) {
   progress(`assembled ${code.length} bytes`);
   if (code.length > RUNTIME.CARDS - RUNTIME.CODE) throw new Error("unsupported: this much machine code");
-  const gap = Buffer.alloc(-notes.length & 3);
+  // An offset of 0 means that there is no table.
+  const table = Buffer.concat(live ? [Buffer.alloc(4 - (notes.length & 3)), live] : []);
   const header: Record<string, number> = {
     ...fields,
     interface: RUNTIME.INTERFACE,
     inspects: parseInt(process.env.BUN_STATIC_INSPECT ?? "") >>> 0,
     data_size: data.length,
     code_size: code.length,
-    notes_size: notes.length + gap.length + quotes.length + frames.length,
-    quotes: notes.length + gap.length,
-    frames: notes.length + gap.length + quotes.length,
+    notes_size: notes.length + table.length + quotes.length + frames.length,
+    live_words: live ? (notes.length + 4) & ~3 : 0,
+    quotes: notes.length + table.length,
+    frames: notes.length + table.length + quotes.length,
   };
   const head = Buffer.alloc(RUNTIME.SEGMENT);
   PROGRAM_FIELDS.forEach((name, n) => head.writeUInt32LE(header[name] ?? 0, RUNTIME.HEADER_OFFSET + 4 * n));
-  return [head, data, code, notes, gap, quotes, frames] as const;
+  return [head, data, code, notes, table, quotes, frames] as const;
 }
 export type ImageBytes = ReturnType<typeof imageOf>;
 export const fieldOf = ([head]: ImageBytes, name: string) =>

@@ -20,6 +20,7 @@ import {
   int,
   label,
   likely,
+  listSlot,
   low,
   mul,
   ne,
@@ -815,7 +816,7 @@ export class OpenEmitter extends Emitter {
     return this.#either(isKnown, () => this.put(at!, value), slowly);
   }
   #enter(callee: Node, receiver: Node, args: Node[], target?: Node): Node {
-    const list = args.length ? slot("arguments", 8 * Math.max(args.length, 4)) : int(0);
+    const list = args.length ? listSlot("arguments", 8 * args.length) : int(0);
     const field = (base: Node, offset: number) => load(place("R", base, offset, "constant"));
     const info = field(callee, 20);
     const entry = this.hasParts ? field(field(info, INFO.kind), KIND.entry) : field(info, OWN_KIND + KIND.entry);

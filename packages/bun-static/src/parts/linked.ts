@@ -327,7 +327,7 @@ export function checkLinked(linked: Buffer, functions: Iterable<Original>, notes
 export function* originalsOf(unlinked: Uint8Array, names: string[], starts: number[], base: number) {
   const words = new Uint32Array(new Uint8Array(unlinked).buffer);
   for (let at = 0, n = 0; at < words.length; n++) {
-    const [size, , saves, count] = words.subarray(at, (at += 4));
+    const [size, packed, saves, count] = words.subarray(at, (at += 4));
     const fixups = words.subarray((at += 2 * saves), (at += 4 * count));
     const code = new Uint8Array(words.buffer, 4 * at, size);
     yield {
@@ -337,6 +337,6 @@ export function* originalsOf(unlinked: Uint8Array, names: string[], starts: numb
       entry: starts[n] - base,
       targetOf: (callee: number) => starts[callee - 1] - base,
     };
-    at += Math.ceil(size / 4);
+    at += Math.ceil(size / 4) + (packed >>> 8);
   }
 }

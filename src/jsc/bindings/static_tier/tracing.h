@@ -569,8 +569,12 @@ struct Marker {
         if (stress.below(2) && cell_at(p) == p) pins ? pinned.append(p), (void)(may_be_pinned[p / 16 % 4096] = true) : found.append(p);
   }
   void search_stack(P from) {
+    List<P> skipped;
+    // A small heap has not leaked much yet.
+    if (reason & FULLY && (STRESSING || state.used_pages > (4 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
     // The first frame only links to the engine's stack.
-    each_pointee(from, (P)state.stack_top - 16, [&](R cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
+    std::ranges::sort(skipped), skipped.append((P)state.stack_top - 16);
+    for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, [&](R cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
     std::ranges::sort(pinned), removeRepeatedElements(pinned);
   }
@@ -918,6 +922,8 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (!program.realm) reason &= ~AMID_OBJECT;
   auto start = HAS_PARTS ? MonotonicTime::now() : MonotonicTime();
   if (program.trims && !is_prebuilding && !has_finished) purge_unneeded(start, reason);
+  // An even seed tests the skipping.
+  if (STRESSING && stress.seed & 1) poison_stale_words();
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };

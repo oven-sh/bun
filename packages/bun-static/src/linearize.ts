@@ -234,7 +234,7 @@ export function linearize(
         case "set":
           return emit("Set", value(args[1]), numberOf(args[0]));
         case "slot":
-          if (!frame.bound.has(n)) frame.bound.set(n, (slots[slots.length] = ["Slot", x[0]]));
+          if (!frame.bound.has(n)) frame.bound.set(n, (slots[slots.length] = ["Slot", x[0], ...x.slice(2)]));
           return frame.bound.get(n)!;
         case "bound":
           return frame.bound.get(n)!;

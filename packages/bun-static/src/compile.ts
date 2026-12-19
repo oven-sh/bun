@@ -385,7 +385,11 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
   for (const [position, fn] of [...plan.inference.snapshot.awaits].sort(([a], [b]) => a - b))
     frames.add(position, [[ownerOf(fn), placeAt(position)]]);
   const quotes = new QuoteTable();
-  const { code: inferred, starts } = linkProcedures([await assembling], order, (address, note) => {
+  const {
+    code: inferred,
+    live,
+    starts,
+  } = linkProcedures([await assembling], order, (address, note) => {
     frames.add(
       address,
       chains[note].map(n => emitter.frames[n]),
@@ -410,6 +414,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
       data,
       code,
       notes: Buffer.alloc(0),
+      live: live.finish(),
       quotes: quotes.finish(plan.inference.snapshot.shownSource),
       frames: frames.finish(),
     },

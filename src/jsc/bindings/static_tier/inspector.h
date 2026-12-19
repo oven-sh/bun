@@ -660,6 +660,7 @@ OUTLINE B inspect_freeing(P p) { return inspector->frees(P_R(p)); }
 OUTLINE void inspect_eviction(P cell) { inspector->frees(P_R(cell)), inspector->count(Inspector::TEXTS_EVICTED), shelf.has_been_full = inspector->below(2); }
 OUTLINE void inspect_collection(u32 reason) {
   volatile R stale_words[512] {};
+  poison_stale_words();
   reason = inspector->choose(reason), inspector->invent_stale_words(stale_words), inspector->before((P)stale_words), wipe_stack<1024>();
   mark_and_sweep(reason);
   // "inspect_run" may be further up.

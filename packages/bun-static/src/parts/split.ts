@@ -1,5 +1,6 @@
 // Cuts a function's machine code into pieces, so that the blocks which few runs need are not on the pages of those which all need.
 
+import { moveRows } from "../stale";
 import { ARM64 } from "./arm64";
 import { CALLEE, END, FIXUP, HANDLER, NOTE, type Piece } from "./assemble";
 import { BUILT, NOT_TAKEN, SELDOM, SPARE, UNUSED } from "./groups";
@@ -342,7 +343,7 @@ export function split(
     const constants = (size + 15) & -16;
     const out = Buffer.alloc(hasConstants ? constants + code.length - found.constants : size);
     if (hasConstants) code.copy(out, constants + found.skipped, found.constants + found.skipped);
-    const [fixups, leads] = [[] as number[], [] as (string | undefined)[]];
+    const [fixups, live, leads] = [[] as number[], [] as number[], [] as (string | undefined)[]];
     for (const { b, jumps } of steps) {
       let at = b.offset;
       for (const i of b.instructions) {
@@ -351,6 +352,8 @@ export function split(
         if (bytes) for (let from = 0; from < bytes.length;) out[at++] = bytes[from++];
         else for (let from = start; from < end;) out[at++] = code[from++];
         if (needsConstant(i)) machine.adjust(out, start + shift, constants - found.constants - shift);
+        // Of what has been rewritten, only the end is known.
+        if (whole.live) moveRows(whole.live, bytes ? end - 1 : start, end, at, live);
         if (call === undefined) continue;
         const handler = calls[call + HANDLER] && found.blockAt.get(calls[call + HANDLER]);
         leads.push(i.lead);
@@ -372,6 +375,7 @@ export function split(
       code: out,
       leads,
       fixups: new Uint32Array(fixups),
+      live: new Uint32Array(live),
       alignment: hasConstants ? 16 : machine.alignment,
     };
   });

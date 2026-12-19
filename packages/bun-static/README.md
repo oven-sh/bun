@@ -138,7 +138,7 @@ most members of `Bun`, and most invalid arguments. The library differs from Bun 
 - In a stack trace, the library's functions may have other names than Bun's native ones.
 - Code that the engine evaluates has its own `https.globalAgent`, and its `tls.setDefaultCACertificates` does not reach static code.
 - `beforeExit` comes twice if its listener starts the engine. Once the engine has one of its signals, the listeners of `AbortSignal.any` come before those of its source.
-- **A `WeakRef` may be cleared sooner than in Bun.** An async function keeps its parameters while it waits, and `this` if it mentions that, provided the program spells `WeakRef` or `FinalizationRegistry`. Of an argument that is not used again, collections mostly free what no weak reference needs. Captured variables, and the parameters of a plain generator, may go after their last use. An `AbortController` that only those hold can then miss an abort.
+- **A `WeakRef` may be cleared sooner than in Bun.** An async function keeps its parameters while it waits, and `this` if it mentions that, provided the program spells `WeakRef` or `FinalizationRegistry`. Of an argument that is not used again, collections mostly free what no weak reference needs. Local and captured variables, and other parameters, may go after their last use. An `AbortController` that only those hold can then miss an abort.
 - Only a collection clears a `WeakRef`. A `FinalizationRegistry` calls back when the number of registered targets has doubled, or after `Bun.gc(true)`.
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
 - As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
@@ -544,6 +544,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
   `Date` objects, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
   which mostly makes the program open. In a dependency, a statement that only sets variables is postponed alone (`src/postpone.ts`).
+- **A stale word on the stack may keep garbage,** and from a linked queue all that has been added since, until the heap is full. Most such words are known, but not all. Clearing the link of a node that leaves the queue avoids it.
 - **Aborts when reached:** [a full heap](DESIGN.md#a-full-heap), outside parts a string that passes 2^29 characters by a short addition outside a `try`, and `JSON.stringify` of an array with a fixed layout that is longer than 2^29. The engine extending a static class, changing the
   prototype of a static object or giving attributes to one element, where the build has not seen it coming. The other `sys_trap` messages of the runtime.
 - **Throws a `TypeError` where Bun does not:** setting the prototype of an array or a function through the computed key `"__proto__"`, and keeping a built-in

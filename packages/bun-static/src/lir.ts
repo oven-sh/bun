@@ -123,6 +123,8 @@ export const wordsOf = (a: Node) => (a.kind === "tuple" ? a.args : [a]);
 export const variable = (name: string, kind: Kind = "i") => node("variable", kind, [], name);
 export const parameter = (name: string, kind: Kind = "i") => node("bound", kind, [], name);
 export const slot = (name: string, size: number) => node("slot", "i", [], [size, name]);
+/** One that is filled from its start, for calls that are given its address and do not keep it. At other times the collector skips it. */
+export const listSlot = (name: string, size: number) => node("slot", "i", [], [size, name, 1]);
 /** A condition that is decided once the whole program has been emitted. */
 export const flag = (name: string) => node("flag", "w", [], name);
 export const set = (to: Node, value: Operand): Node =>

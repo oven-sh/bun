@@ -151,10 +151,12 @@ struct CallNote {
     }
   }
 };
-template<typename... Values> INLINE V helper(u32 which, Values... values) {
+template<typename... Values> INLINE V enter_helper(u32 which, Values... values) {
   V args[] = { (V)values... };
   return enter(R_P(parts.helpers[which]), 0, sizeof...(values), args, 0);
 }
+// Inlined, its list would be a hole in the frames of stubs that seldom come here, with some stale word in it.
+template<typename... Values> OUTLINE V helper(u32 which, Values... values) { return enter_helper(which, values...); }
 // An error whose message quotes the source. Only the unwinder knows where that is.
 enum { NOT_AN_OBJECT = 1, NOT_A_FUNCTION, NOT_A_CONSTRUCTOR, UNINITIALIZED, NOT_BRANDED };
 static struct { u32 kind; V value; } complaint;
@@ -205,7 +207,7 @@ template<auto body, typename... Values> OUTLINE V counted(V first, Values... res
   asm("" : "+r"(leave));
   TAIL leave((V)find_handler, rest...);
 }
-template<u32 which, typename... Values> INLINE V helped(Values... values) { return helper(which, values...); }
+template<u32 which, typename... Values> INLINE V helped(Values... values) { return enter_helper(which, values...); }
 #define COUNTED(name, ...) INLINE V name##_counted(__VA_ARGS__)
 template<auto body> constexpr auto through = []<typename... Values>(V (*)(V, Values...)) { return counted<body, Values...>; }(body);
 #define ONLY_COUNTED(name, ...) COUNTED(name, __VA_ARGS__); constexpr auto part_##name = through<name##_counted>; COUNTED(name, __VA_ARGS__)

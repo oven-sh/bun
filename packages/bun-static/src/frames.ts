@@ -9,6 +9,7 @@ import { RUNTIME } from "./runtime";
 import { isCoroutine, type Fn } from "./scope";
 import type { Snapshot } from "./snapshot";
 import type { SystemLibrary } from "./system";
+import { LiveTable, packLive, readUnlinked, type Unlinked } from "./stale";
 
 /** As in frames.h. */
 export const [MODULE, CONSTRUCTS, BUILTIN, WRITTEN_IN_JS, MAKES_TRACE, UNSEEN, ACCESSOR, DERIVED, RESUMES, TRACKED] = [
@@ -226,22 +227,19 @@ export class FrameTable {
 
 /** Lays out what "--assemble --unlinked" gives, in each of which callees count from 1. Reports the return address of each note of the first. */
 export function linkProcedures(units: Uint8Array[], order: number[], noted: (address: number, note: number) => void) {
-  const procedures: { offset: number; first: number; fixups: Uint32Array; bytes: Uint8Array }[] = [];
+  const procedures: (Unlinked & { offset: number; first: number })[] = [];
   let length = 0;
   for (const unlinked of units) {
-    const words = new Uint32Array(new Uint8Array(unlinked).buffer);
-    for (let at = 0, first = procedures.length; at < words.length;) {
-      const [size, , saves, count] = words.subarray(at, (at += 4));
-      const fixups = words.subarray((at += 2 * saves), (at += 4 * count));
-      procedures.push({ offset: 0, first, fixups, bytes: unlinked.subarray(4 * at, 4 * at + size) });
-      at += Math.ceil(size / 4);
-    }
+    const first = procedures.length;
+    for (const p of readUnlinked(unlinked)) procedures.push({ offset: 0, first, ...p });
   }
   const placed = order.map(n => procedures[n]);
-  for (const p of placed) length = (p.offset = length) + ((p.bytes.length + 15) & ~15);
+  for (const p of placed) length = (p.offset = length) + ((p.code.length + 15) & ~15);
   if (process.arch === "arm64" && length >= 2 ** 27) throw new Error("unsupported: this much machine code");
   const code = Buffer.alloc(length);
-  for (const { offset, first, fixups, bytes } of placed) {
+  const live = new LiveTable();
+  for (const p of placed) live.add(RUNTIME.CODE + p.offset, new Uint8Array(packLive(p.live, p.saves, [])));
+  for (const { offset, first, fixups, code: bytes } of placed) {
     code.set(bytes, offset);
     for (let n = 0; n < fixups.length; n += 4) {
       const [end, callee, note] = [offset + fixups[n], fixups[n + 1], fixups[n + 2]];
@@ -253,5 +251,5 @@ export function linkProcedures(units: Uint8Array[], order: number[], noted: (add
       code.writeInt32LE(bits, end - 4);
     }
   }
-  return { code, starts: procedures.map(p => RUNTIME.CODE + p.offset) };
+  return { code, live, starts: procedures.map(p => RUNTIME.CODE + p.offset) };
 }

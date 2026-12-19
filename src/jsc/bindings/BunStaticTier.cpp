@@ -524,8 +524,14 @@ extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initia
     else if (!strcmp(argv[0], "--solve") && argc == 2)
         StaticSolver::solve(argv[1]);
     else if (!strcmp(argv[0], "--assemble")) {
+        bool links = argc < 2 || strcmp(argv[1], "--unlinked");
+        // With that, the caller says that it can read them.
+        if (!links && (argc < 3 || strcmp(argv[2], "--live-words"))) {
+            fputs("error: this bun-static is older than this Bun: --unlinked needs --live-words\n", stderr);
+            _exit(1);
+        }
         initializeEngine();
-        assemble(argc < 2 || strcmp(argv[1], "--unlinked"));
+        assemble(links);
     } else {
         fprintf(stderr, "error: cannot run the static image \"%s\": %s\n", argv[0], REMOVABLE(runImage)(argv[0], 0, argc, argv) ?: "it needs AOT");
         _exit(1);

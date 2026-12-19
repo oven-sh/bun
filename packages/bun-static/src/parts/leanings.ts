@@ -3,6 +3,7 @@
 // A branch is known by a hash, so what is said of it may be meant for another. That only affects where the blocks are.
 
 import type { Line } from "../linearize";
+import { NO_WORDS, readUnlinked } from "../stale";
 import { B } from "./arm64";
 import { CALLEE, END, FIXUP, HANDLER, type Piece } from "./assemble";
 import { FIRST_PIECE, split } from "./split";
@@ -67,22 +68,18 @@ export class Leanings {
   }
   /** Takes and gives what "--assemble --unlinked" does. The ways that no run has taken follow as more procedures, and "spared" has whose they are. */
   reorder(unlinked: Uint8Array, names: string[], spares: boolean) {
-    const [words, pieces, spared] = [new Uint32Array(new Uint8Array(unlinked).buffer), [] as Piece[], [] as number[]];
-    let at = 0;
-    const take = (length: number) => words.subarray(at, (at += length));
+    const [functions, pieces, spared] = [readUnlinked(unlinked), [] as Piece[], [] as number[]];
     names.forEach((name, n) => {
-      const [size, alignment, saved, count] = take(4);
-      const fixups = (take(2 * saved), take(FIXUP * count));
-      const code = new Uint8Array(words.buffer, take(Math.ceil(size / 4)).byteOffset, size);
-      const whole = { group: 0, alignment, fixups, code };
+      const whole = { group: 0, ...functions[n] };
       const own = this.#weighed.has(name) ? split(whole, () => 0, spares ? undefined : new Uint8Array(1)) : [whole];
       const numbers = own.map((_, piece) => (piece ? names.length + spared.push(n) - 1 : n));
       own.forEach((p, piece) => (pieces[numbers[piece]] = withJumpsAsCalls(p, numbers)));
     });
-    const out = pieces.flatMap(({ code, alignment, fixups }) => [
-      ...[Uint32Array.of(code.length, alignment, 0, fixups.length / FIXUP), fixups],
-      ...[code, new Uint8Array(-code.length & 3)],
-    ]);
+    const out = pieces.flatMap(({ code, alignment, fixups, live = NO_WORDS }, n) => {
+      const { saves } = functions[n] ?? functions[spared[n - names.length]];
+      const head = Uint32Array.of(code.length, alignment | (live.length << 8), saves.length / 2, fixups.length / FIXUP);
+      return [head, saves, fixups, code, new Uint8Array(-code.length & 3), live];
+    });
     return { unlinked: new Uint8Array(Bun.concatArrayBuffers(out)), spared };
   }
 }

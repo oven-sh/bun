@@ -39,6 +39,7 @@ import {
   label,
   le,
   likely,
+  listSlot,
   loop,
   low,
   lt,
@@ -2045,7 +2046,7 @@ export class Emitter {
     const web = this.#builders?.appends.get(this.instr);
     if (parts.length === 2 && web === undefined)
       return when(areStrings, this.made(native(repeats ? "str_append" : "str_add", ...parts), "P"), otherwise?.());
-    const [list, own] = [slot("parts", 8 * parts.length), local(`own${web}`, "P")];
+    const [list, own] = [listSlot("parts", 8 * parts.length), local(`own${web}`, "P")];
     if (parts.length === 2)
       return once(native("str_extend", ...parts, own), sum => [
         when(and(ne(sum, parts[0]), ne(sum, parts[1])), set(own, sum)),

@@ -463,6 +463,7 @@ PROCESS_VARIABLES
 #include "prebuilt.h"
 #include "stress.h"
 BEGIN_UNSANITIZED
+#include "stale.h"
 #include "tracing.h"
 #include "weak.h"
 #include "idle.h"

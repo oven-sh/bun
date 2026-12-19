@@ -1,6 +1,7 @@
 // Text to machine code that is not yet linked, and the notes by which it is unwound.
 
 import { HOME } from "../home";
+import { bytesOf, NO_WORDS, packLive, readUnlinked } from "../stale";
 import { BUILT, SELDOM, UNUSED } from "./groups";
 import { WEIGHT_IF_USED, type Lead, type Leads } from "./leads";
 import { MACHINE, split } from "./split";
@@ -33,11 +34,13 @@ export interface Piece {
   alignment: number;
   code: Uint8Array;
   fixups: Uint32Array;
+  /** See stale.ts. */
+  live?: Uint32Array;
   /** By the number of a fixup. */
   leads?: (string | undefined)[];
 }
 export interface Assembled {
-  /** A row for each piece. Its last four columns are offsets in the lists below, and a last row has the ends of those. */
+  /** A row for each piece. Its last five columns are offsets in the lists below, and a last row has the ends of those. */
   pieces: Uint32Array;
   code: Uint8Array;
   /** For each direct call, its end and its callee. */
@@ -48,19 +51,16 @@ export interface Assembled {
   notes: Uint8Array;
   /** For each frame of each call: the end of that, a function and a place. */
   frames: Uint32Array;
+  /** From `packLive`. */
+  live: Uint8Array;
   /** For linked.ts. */
   originals: Translated;
 }
-export const [PROCEDURE, PIECE, GROUP, ALIGNMENT, CODE, CALLS, NOTES, FRAMES, COLUMNS] = Array(9).keys();
+export const [PROCEDURE, PIECE, GROUP, ALIGNMENT, CODE, CALLS, NOTES, FRAMES, LIVE, COLUMNS] = Array(10).keys();
 /** As in AOTStaticCode.h. */
 export const [END, CALLEE, NOTE, HANDLER, FIXUP] = [0, 1, 2, 3, 4];
 export const encodingOf = (text: string): BufferEncoding => (/[^\0-\xff]/.test(text) ? "utf16le" : "latin1");
 
-/** For `next_number` of parts.h. */
-export function bytesOf(n: number, out: number[] = []) {
-  for (; n > 127; n >>>= 7) out.push(n | 128);
-  return (out.push(n), out);
-}
 /**
  * Its name, its saved registers, each call that may throw, and a 0. `CallNote` of parts.h reads it.
  * Without spans, a call also stands for those before it that have the same handler, and the 0 for the last ones that have none.
@@ -108,18 +108,17 @@ export function withAddresses(out: Buffer, addresses: Int32Array) {
 export type Translated = (readonly [Procedure, Uint32Array, Piece])[];
 /** Several parts at once, since starting the back end takes longer than it needs for one. */
 export function translate(parts: { procedures: Procedure[]; text: Uint8Array }[]): Translated[] {
-  const { success, stdout, stderr } = Bun.spawnSync([HOME.bun, "--static-tier", "--assemble", "--unlinked"], {
-    stdin: Buffer.concat(parts.map(part => part.text)),
-  });
+  const { success, stdout, stderr } = Bun.spawnSync(
+    [HOME.bun, "--static-tier", "--assemble", "--unlinked", "--live-words"],
+    {
+      stdin: Buffer.concat(parts.map(part => part.text)),
+    },
+  );
   if (!success) throw new Error(`bun --static-tier failed:\n${stderr}`);
-  const words = new Uint32Array(new Uint8Array(stdout).buffer);
-  let at = 0;
-  const take = (length: number) => words.subarray(at, (at += length));
+  const functions = readUnlinked(stdout).values();
   function next(p: Procedure) {
-    const [size, alignment, saved, count] = take(4);
-    const [saves, fixups] = [take(2 * saved), take(FIXUP * count)];
-    const code = new Uint8Array(words.buffer, take(Math.ceil(size / 4)).byteOffset, size);
-    return [p, saves, { group: p.group, alignment, code, fixups }] as const;
+    const { alignment, saves, fixups, code, live } = functions.next().value!;
+    return [p, saves, { group: p.group, alignment, code, fixups, live }] as const;
   }
   return parts.map(({ procedures }) => procedures.map(next));
 }
@@ -136,7 +135,7 @@ export function countLeads(functions: Translated, leads: Leads) {
 export function assemble(functions: Translated, runs?: Uint8Array, shared?: Leads): Assembled {
   const piecesOf = ({ group, calls }: Procedure, whole: Piece) =>
     runs && (group !== UNUSED || shared) ? split(whole, note => calls[note] >> 1, runs, MACHINE, shared) : [whole];
-  const [rows, calls, leadOfCall, notes, frames]: number[][] = [[], [], [], [], []];
+  const [rows, calls, leadOfCall, notes, frames, packed]: number[][] = [[], [], [], [], [], []];
   const [numbers, distinct] = [new Map<number, Map<string, number>>(), [] as Lead[]];
   function numberOf(bytes: string | undefined, callee: number, group: number) {
     if (!bytes) return 0;
@@ -147,10 +146,11 @@ export function assemble(functions: Translated, runs?: Uint8Array, shared?: Lead
   const codes: Uint8Array[] = [];
   let size = 0;
   functions.forEach(([p, saves, whole], procedure) =>
-    piecesOf(p, whole).forEach(({ group, alignment, code, fixups, leads }, piece) => {
-      rows.push(procedure, piece, group, alignment, size, calls.length, notes.length, frames.length);
+    piecesOf(p, whole).forEach(({ group, alignment, code, fixups, leads, live = NO_WORDS }, piece) => {
+      rows.push(procedure, piece, group, alignment, size, calls.length, notes.length, frames.length, packed.length);
       size += (codes.push(code), code.length);
       noteOf(piece && !p.hasTrap ? "" : p.name, p, saves, fixups, notes);
+      packLive(live, saves, packed);
       for (let at = 0; at < fixups.length; at += FIXUP) {
         const [end, note] = [fixups[at + END], fixups[at + NOTE]];
         if (fixups[at + CALLEE]) calls.push(end, fixups[at + CALLEE]);
@@ -159,7 +159,7 @@ export function assemble(functions: Translated, runs?: Uint8Array, shared?: Lead
       }
     }),
   );
-  rows.push(0, 0, 0, 0, size, calls.length, notes.length, frames.length);
+  rows.push(0, 0, 0, 0, size, calls.length, notes.length, frames.length, packed.length);
   return {
     pieces: new Uint32Array(rows),
     code: new Uint8Array(Bun.concatArrayBuffers(codes)),
@@ -168,6 +168,7 @@ export function assemble(functions: Translated, runs?: Uint8Array, shared?: Lead
     leads: distinct,
     notes: new Uint8Array(notes),
     frames: new Uint32Array(frames),
+    live: new Uint8Array(packed),
     originals: process.env.BUN_STATIC_VERIFY ? functions : [],
   };
 }

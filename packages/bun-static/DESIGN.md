@@ -623,7 +623,16 @@ The runtime has to keep to these rules:
 
 Each live cell is read by exactly one of two paths: a pinned one word by word in each collection, and any other by its tag when it is first marked or has a card. So the set of pinned cells must not change once the cards are sorted out.
 
-Only the page says whether a cell can go unread, since numbers can spell any header. A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. That matters where single strings take a good part of the heap, so a `catch` clears the stack below it once the heap is large, and a loop that carries references is not inlined into the top level or around a `try`.
+Only the page says whether a cell can go unread, since numbers can spell any header.
+
+A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. So **a full collection of over 4 MB first clears the dead words** of the outermost 256 frames (`stale.h`). `--check` and the inspector do that at every collection.
+
+- For each call, the back end says which words of the frame and which saved registers may still be read, by a handler too. `stale.ts` packs that into a table. A frame whose return address is not in it is left alone.
+- A word that is read again stays, whatever it holds, so the table need not know what points where.
+- A slot whose address is used stays too, unless it is a `listSlot`, like the arguments of a call.
+- A dead register is cleared where generated code has saved it. The runtime does not say where it saves one, so a loop clears its own.
+
+What is left are the frames of the runtime, objects in frames, and numbers that look like addresses. That matters where single strings take a good part of the heap, so a `catch` clears the stack below it once the heap is large, and a loop that carries references is not inlined into the top level or around a `try`.
 
 ### Moving
 

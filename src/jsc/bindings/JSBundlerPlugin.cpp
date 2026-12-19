@@ -321,6 +321,7 @@ bool BundlerPlugin::FilterRegExp::match(JSC::VM& vm, const String& path)
 {
     if (!m_bytecode || path.isNull())
         return false;
+    // `filter: /.*/` is common and matches every path with any flags, so skip the regex interpreter.
     if (m_pattern == ".*"_s)
         return true;
     WTF::Locker locker { lock };
@@ -603,7 +604,7 @@ void JSBundlerPlugin::finishCreation(JSC::VM& vm)
     this->putDirect(vm, Identifier::fromString(vm, String("onResolve"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("onEndCallbacks"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("promises"_s)), jsUndefined(), 0);
-    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "requestsByFile"_s, "runRequest"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "dataForOnLoad"_s, "loadPluginData"_s, "storePluginData"_s })
+    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "requestsByFile"_s, "enterRequest"_s, "failRequestIfRejected"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "dataForOnLoad"_s, "loadPluginData"_s, "storePluginData"_s })
         this->putDirect(vm, Identifier::fromString(vm, name), jsUndefined(), 0);
     Bun::reifyStaticPropertyTable(vm, JSBundlerPlugin::info(), JSBundlerPluginHashTable, *this);
 }

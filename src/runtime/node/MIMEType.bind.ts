@@ -10,6 +10,8 @@ const shape = { jsType: "JSC::ObjectType", configurable: true, call: heap } as c
 
 export const MIMEParams = b.class({
   rustPath: "crate::node::mime_type::MIMEParams",
+  threads: "locked",
+  ownerMayMove: true,
   ...shape,
   construct: { capability: "heap", passStructure: true, fresh: true },
   internalFields: {
@@ -34,6 +36,8 @@ const part = { getter: name, setter: true, ...accessor } as const;
 
 export const MIMEType = b.class({
   rustPath: "crate::node::mime_type::MIMEType",
+  threads: "locked",
+  ownerMayMove: true,
   ...shape,
   construct: { args: { input: b.any }, passStructure: true, fresh: true, ...js },
   internalFields: { params: b.instance(() => MIMEParams) },

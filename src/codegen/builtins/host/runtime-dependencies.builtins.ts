@@ -38,6 +38,7 @@ import {
   stylizeWithColorCell,
   stylizeWithNoColorCell,
   throwsWarningCell,
+  tickQueueOfThreadCell,
   tickShownToHooksCell,
   versionsCell,
   windowsEnvironmentNamesCell,
@@ -960,11 +961,22 @@ export default b.declarations(
     locked: { holder: "process.release", names: ["name"] },
   }),
   b.hostObject(featuresCell, { otherNames: [b.bool, b.string] }),
-  // `$asyncContext`: its field holds the frame of AsyncLocalStorage that is current, undefined from the start.
-  b.hostObject(asyncContextCell, { prototype: null, internalFields: { 0: [b.inspectedByHost] } }),
+  // `$asyncContext`: its field holds the frame of AsyncLocalStorage that is current, undefined from the start. On a spawned thread, field 1 has the queue of its ticks.
+  b.hostObject(asyncContextCell, {
+    prototype: null,
+    internalFields: { 0: [b.inspectedByHost], 1: [b.inspectedByHost] },
+  }),
   b.hostObject(nextTickQueueCell, {
     prototype: null,
     internalFields: { 2: [b.calledByHost({ times: "Repeatedly", this: b.undefined, args: [], result: b.dropped })] },
+  }),
+  // Field 1 is what internal/threads keeps for the thread.
+  b.hostObject(tickQueueOfThreadCell, {
+    prototype: null,
+    internalFields: {
+      1: [b.inspectedByHost],
+      2: [b.calledByHost({ times: "Repeatedly", this: b.undefined, args: [], result: b.dropped })],
+    },
   }),
   b.hostFunction(drainMicrotasksCell, "BunProcess.cpp", "jsFunctionDrainMicrotaskQueue", {
     returns: b.undefined,

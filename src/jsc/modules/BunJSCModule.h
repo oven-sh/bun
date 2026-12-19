@@ -2,6 +2,9 @@
 #include "_NativeModule.h"
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
+#include <JavaScriptCore/AOTRemovableFeature.h>
+#include <JavaScriptCore/ThreadScheduler.h>
+#include <JavaScriptCore/VMGroup.h>
 
 #include "ExceptionOr.h"
 #include "JavaScriptCore/CallData.h"
@@ -149,6 +152,7 @@ JSC_DEFINE_HOST_FUNCTION(functionStartRemoteDebugger,
 JSC_DECLARE_HOST_FUNCTION(functionDescribe);
 JSC_DEFINE_HOST_FUNCTION(functionDescribe, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    JSC::SharedCellLocker locker { JSC::objectToLock(callFrame->argument(0)) };
     VM& vm = globalObject->vm();
     if (callFrame->argumentCount() < 1)
         return JSValue::encode(jsUndefined());
@@ -164,6 +168,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDescribeArray, (JSGlobalObject * globalObject, 
     JSObject* object = dynamicDowncast<JSObject>(callFrame->argument(0));
     if (!object)
         return JSValue::encode(jsNontrivialString(vm, "<not object>"_s));
+    JSC::SharedCellLocker locker { object };
     return JSValue::encode(jsNontrivialString(
         vm, toString("<Butterfly: ", RawPointer(object->butterfly()), "; public length: ", object->getArrayLength(), "; vector length: ", object->getVectorLength(), ">")));
 }
@@ -236,8 +241,11 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
 
     auto& vm = JSC::getVM(globalObject);
 
+    // size() and objectCount() go by marks, and another Thread can keep the collection from happening.
+    bool isUnmarked = false;
     if (vm.heap.size() == 0) {
         vm.heap.collectNow(Sync, CollectionScope::Full);
+        isUnmarked = JSC::threadsEnabled() && vm.heap.size() == 0;
     }
 
     const auto createdSortedTypeCounts =
@@ -280,18 +288,29 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
         return objectTypeCounts;
     };
 
-    JSValue objectTypeCounts = createdSortedTypeCounts(vm.heap.objectTypeCounts());
+    TypeCountSet typeCounts = vm.heap.objectTypeCounts();
+    JSValue objectTypeCounts = createdSortedTypeCounts(typeCounts);
+    size_t unmarkedCount = 0;
+    if (isUnmarked) {
+        for (auto& it : typeCounts)
+            unmarkedCount += it.value;
+    }
 
     // bun_jsc::Strong handles live in StrongRootBlock cells instead of the
     // HandleSet, so merge those slots into the protected counts.
     TypeCountSet protectedTypeCounts = vm.heap.protectedObjectTypeCounts();
     size_t strongRootCount = 0;
-    for (auto* block = WebCore::clientData(vm)->m_strongRootBlockHead; block; block = block->next()) {
-        block->forEachOccupiedCell([&](JSC::JSCell* cell) {
-            protectedTypeCounts.add(cell->classInfo()->className);
-            ++strongRootCount;
-        });
-    }
+    vm.heap.forEachHeapOfGroup([&](JSC::Heap& heap) {
+        // The VM of a thread that is starting.
+        if (!heap.vm().clientData)
+            return;
+        for (auto* block = WebCore::clientData(heap.vm())->m_strongRootBlockHead; block; block = block->next()) {
+            block->forEachOccupiedCell([&](JSC::JSCell* cell) {
+                protectedTypeCounts.add(cell->classInfo()->className);
+                ++strongRootCount;
+            });
+        }
+    });
     JSValue protectedCounts = createdSortedTypeCounts(WTF::move(protectedTypeCounts));
 
     JSObject* object = constructEmptyObject(globalObject);
@@ -302,13 +321,13 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
         Identifier::fromString(vm, "protectedObjectTypeCounts"_s),
         protectedCounts);
     object->putDirect(vm, Identifier::fromString(vm, "heapSize"_s),
-        jsNumber(vm.heap.size()));
+        jsNumber(isUnmarked ? vm.heap.capacity() : vm.heap.size()));
     object->putDirect(vm, Identifier::fromString(vm, "heapCapacity"_s),
         jsNumber(vm.heap.capacity()));
     object->putDirect(vm, Identifier::fromString(vm, "extraMemorySize"_s),
         jsNumber(vm.heap.extraMemorySize()));
     object->putDirect(vm, Identifier::fromString(vm, "objectCount"_s),
-        jsNumber(vm.heap.objectCount()));
+        jsNumber(isUnmarked ? unmarkedCount : vm.heap.objectCount()));
     object->putDirect(vm, Identifier::fromString(vm, "protectedObjectCount"_s),
         jsNumber(vm.heap.protectedObjectCount() + strongRootCount));
     object->putDirect(vm, Identifier::fromString(vm, "globalObjectCount"_s),
@@ -709,6 +728,8 @@ JSC_DEFINE_HOST_FUNCTION(functionDrainMicrotasks,
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (threadsEnabled()) [[unlikely]]
+        callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, ThreadScheduler::takeDeliveries>(vm, nullptr);
     vm.drainMicrotasks();
     RETURN_IF_EXCEPTION(scope, {});
     defaultGlobalObject()->drainMicrotasks();
@@ -747,6 +768,8 @@ JSC_DEFINE_HOST_FUNCTION(functionSetTimeZone, (JSGlobalObject * globalObject, Ca
     WTF::String timeZoneString(buffer.span());
     return JSValue::encode(jsString(vm, timeZoneString));
 }
+
+extern "C" EncodedJSValue Bun__JSThreads__keepToThisThread(JSGlobalObject*, EncodedJSValue function);
 
 JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
@@ -853,7 +876,12 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
                 throwException(globalObject, scope, error.value());
                 return JSValue::encode({});
             });
-        promise->performPromiseThen(vm, globalObject, resolve, reject, afterOngoingPromiseCapability);
+        // Each thread has its own profiler.
+        JSValue onFulfilled = JSValue::decode(Bun__JSThreads__keepToThisThread(globalObject, JSValue::encode(resolve)));
+        RETURN_IF_EXCEPTION(throwScope, {});
+        JSValue onRejected = JSValue::decode(Bun__JSThreads__keepToThisThread(globalObject, JSValue::encode(reject)));
+        RETURN_IF_EXCEPTION(throwScope, {});
+        promise->performPromiseThen(vm, globalObject, onFulfilled, onRejected, afterOngoingPromiseCapability);
         RETURN_IF_EXCEPTION(throwScope, {});
         return JSValue::encode(afterOngoingPromiseCapability);
     }
@@ -868,8 +896,10 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshotForDebugging,
 {
     VM& vm = globalObject->vm();
     JSLockHolder lock(vm);
-    DeferTermination deferScope(vm);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    ThreadScheduler::prepareForHeapSnapshot(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    DeferTermination deferScope(vm);
 
     Bun__Feature__heap_snapshot += 1;
 
@@ -924,6 +954,8 @@ JSC_DEFINE_HOST_FUNCTION(functionCodeCoverageForFile,
 
 JSC_DEFINE_HOST_FUNCTION(functionEstimateDirectMemoryUsageOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    // As for a heap snapshot: the native state of most classes is not under the lock of the cell.
+    JSC::StopOtherThreadsScope stopOtherThreads { globalObject->vm() };
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSValue value = callFrame->argument(0);
     if (value.isCell()) {

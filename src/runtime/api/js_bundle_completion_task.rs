@@ -199,7 +199,7 @@ impl JSBundleCompletionTask {
             build_id: super::bundler_plugin::next_build_id(),
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
-            env: vm.env_loader().clone_loaded(),
+            env: vm.latest_env_loader().clone_loaded(),
             cli_args: Arc::clone(vm.transpiler.get().options.cli_args()),
             log,
             result: Err(bun_bundler::Error::BuildFailed),
@@ -1111,6 +1111,9 @@ impl JSBundleCompletionTask {
                 .options
                 .conditions
                 .append_slice(&[b"development"]);
+        }
+        if config.asks_for_js_threads {
+            transpiler.options.add_threads_condition();
         }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.

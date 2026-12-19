@@ -41,6 +41,8 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
       if (!isBuiltinKey(key)) {
         const namespace = $esmNamespaceForCjs(key, owner);
         if (namespace !== undefined) {
+          // Another thread has just imported it, and it is a CommonJS module.
+          if (USES_THREADS && requireMap.$has(key)) return requireMap.$get(key);
           const mod = $createCommonJSModule(key, namespace, true, owner);
           requireMap.$set(key, mod);
           return mod;
@@ -64,8 +66,12 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
     deleteProperty(_target, key: string) {
       if (isHidden(key)) return delete inner[key];
       $requireCacheDidDelete(key, owner);
-      requireMap.$delete(key);
-      $esmRegistryDelete(key, owner);
+      if (USES_THREADS) {
+        $esmRegistryDelete(key, owner, requireMap);
+      } else {
+        requireMap.$delete(key);
+        $esmRegistryDelete(key, owner);
+      }
       $evictIsolationSourceProviderCache(key);
       return true;
     },
@@ -77,6 +83,8 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
           $arrayPush(array, key);
         }
       }
+      // Another thread can have deleted a key and added it again.
+      if (USES_THREADS) array = [...new Set(array)];
       if (!hidesFiles) return array;
       var shown: string[] = [];
       for (var index = 0; index < array.length; index++) {

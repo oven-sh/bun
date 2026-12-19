@@ -136,6 +136,7 @@ Transform.prototype._write = function (chunk, encoding, callback) {
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if (err) {
       callback(err);
       return;

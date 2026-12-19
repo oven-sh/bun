@@ -308,6 +308,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((__always_inline__)) void* Bun_
     return stackBoundsForCurrentThread.end();
 }
 
+extern "C" WTF::StackBounds* Bun__StackCheck__bounds()
+{
+    return &stackBoundsForCurrentThread;
+}
+
 extern "C" void WTF__DumpStackTrace(void** stack, size_t stack_count)
 {
     WTFPrintBacktrace({ stack, stack_count });

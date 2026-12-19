@@ -18,7 +18,7 @@ const tsconfig = JSON.stringify({
     types: [],
   },
 });
-const reports = "text, json, guards, guards-json, trim, allocations, forms, statistics";
+const reports = "text, json, guards, guards-json, trim, allocations, sharing, forms, statistics";
 
 // Adding a name to Array.prototype is allowed. Replacing one is not, and here the store always runs.
 const replaces = `(Array.prototype as any).last = function () {};\n(Array.prototype as any).push = function () {};\n`;

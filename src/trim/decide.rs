@@ -259,6 +259,7 @@ fn retain_what_its_executables_enter(retained: &mut RetainedFeatures, removed: &
             &Feature::all_entered_from(EnteredFrom::CompiledCode),
             reason,
         );
+        retained.insert(Feature::Threads, reason);
     }
 }
 
@@ -281,6 +282,13 @@ fn retain_all_a_program_can_enter(retained: &mut RetainedFeatures, input: &TrimI
         features.subtract(&Feature::all_entered_from(EnteredFrom::CompiledCode));
         if !builds_executables && !can_enter_test_runner(input.used) {
             features.subtract(&FeatureSet::from_features(&[Feature::Test]));
+        }
+        // Compiled code has threads only if its image lists them. The command line runs and builds other programs.
+        let has_command_line = (Feature::all_entered_from(EnteredFrom::CommandLine).iter())
+            .filter(|feature| !input.request.remove_internal.contains(feature))
+            .any(|feature| retained.set.contains(feature));
+        if !has_command_line && !input.used.has_cause(UnseenCodeCause::ReportMissing) {
+            features.subtract(&FeatureSet::from_features(&[Feature::Threads]));
         }
     }
     retained.insert_set(&features, RetainReason::NotRequested);
@@ -904,6 +912,7 @@ mod tests {
                 let is_expected = match cause {
                     UnseenCodeCause::ProgramNotCompiled => false,
                     _ if feature.entered_from() == EnteredFrom::CompiledCode => !keeps_compilers,
+                    _ if feature == Feature::Threads => !keeps_compilers,
                     _ => {
                         outside.contains(feature)
                             && !(keeps_compilers && ENTERED_BY_BUNDLER.contains(&feature))
@@ -938,6 +947,25 @@ mod tests {
             decide_request(&used, &template).unused,
             Feature::all_outside_compiled_programs()
         );
+    }
+
+    #[test]
+    fn threads_stay_where_they_can_be_turned_on() {
+        let keeps = |used: &UsedFeatures| {
+            !(decide_request(used, &TrimRequest::default()).unused).contains(Feature::Threads)
+        };
+        assert!(!keeps(&using(&[Feature::Sql])));
+        for feature in [Feature::Threads, Feature::Tools, Feature::AotCompiler] {
+            assert!(keeps(&using(&[feature])), "{feature:?}");
+        }
+        for cause in [
+            UnseenCodeCause::ProgramNotCompiled,
+            UnseenCodeCause::ReportMissing,
+        ] {
+            assert!(keeps(&UsedFeatures::with_cause(cause)), "{cause:?}");
+        }
+        let trimmed_compiler = decide_request(&using(&[Feature::AotCompiler]), &removing_unused());
+        assert!(!trimmed_compiler.unused.contains(Feature::Threads));
     }
 
     #[test]

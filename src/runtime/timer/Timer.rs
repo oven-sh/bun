@@ -4,7 +4,7 @@ use bun_core::String as BunString;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _, js_threads};
 use bun_removable_features::removable_body_behind_value;
 
 use super::timeout_object::Kind;
@@ -20,6 +20,9 @@ impl All {
         countdown: f64,
         warning_type: TimeoutWarning,
     ) -> JsResult<()> {
+        unsafe extern "C" {
+            safe fn Bun__Process__programListensForWarnings(global: &JSGlobalObject) -> bool;
+        }
         const SUFFIX: &str = ".\nTimeout duration was set to 1.";
 
         let warning_string = match warning_type {
@@ -57,12 +60,18 @@ impl All {
             BunString::create_atom_if_possible(<&'static str>::from(warning_type).as_bytes());
         let warning_js = warning_string.into_js(global_this)?;
         let warning_type_js = warning_type_string.into_js(global_this)?;
-        global_this.emit_warning(
-            warning_js,
-            warning_type_js,
-            JSValue::UNDEFINED,
-            JSValue::UNDEFINED,
-        )?;
+        let pair = JSValue::create_array_from_slice(global_this, &[warning_js, warning_type_js])?;
+        let emit: js_threads::PostedFunction = |global, pair| {
+            let (warning, name) = (pair.get_index(global, 0)?, pair.get_index(global, 1)?);
+            global.emit_warning(warning, name, JSValue::UNDEFINED, JSValue::UNDEFINED)
+        };
+        if !global_this.bun_vm().is_js_thread()
+            || Bun__Process__programListensForWarnings(global_this)
+        {
+            return emit(global_this, pair);
+        }
+        // The compiler counts on this to keep built-in modules off a Thread (`RunsNoLibraryOnThreads`).
+        js_threads::post_to_root(global_this, pair, emit);
         Ok(())
     }
 
@@ -80,7 +89,10 @@ impl All {
         // in that range.
         // We don't deal with nesting levels directly
         // but we do set the minimum timeout to be 1ms for repeating timers
-        let countdown_double = countdown.to_number(global_this)?;
+        let countdown_double = match countdown.get_number() {
+            Some(number) => number,
+            None => countdown.to_number(global_this)?,
+        };
         let countdown_int: u32 = match overflow_behavior {
             CountdownOverflowBehavior::Clamp => {
                 // Saturating cast to [0, i32::MAX]: Rust `as` saturates
@@ -175,6 +187,7 @@ impl All {
         )
     }
 
+    #[inline(always)]
     pub(crate) fn set_timeout(
         cx: &bun_jsc::JsThread<'_>,
         callback: JSValue,
@@ -210,6 +223,7 @@ impl All {
         Ok(timeout.to_js())
     }
 
+    #[inline(always)]
     pub(crate) fn set_interval(
         cx: &bun_jsc::JsThread<'_>,
         callback: JSValue,
@@ -274,9 +288,7 @@ impl All {
                 Self::timer_id_from_digits(string.latin1())
             }
         } else {
-            if let Some(timeout) = timer.as_class_ref::<TimeoutObject>() {
-                timeout.cancel();
-            }
+            TimeoutObject::clear(timer);
             None
         };
         if let Some(id) = id {
@@ -435,7 +447,8 @@ pub(crate) fn fake_request_animation_frame_export(
         JSValue::js_number((now_ns + to_next_frame * NS_PER_MS) as f64 / NS_PER_MS as f64),
         clock,
     );
-    timeout.to_primitive().map(JSValue::js_number_from_uint64)
+    let id = timeout.read_id(timeout.to_js());
+    Ok(JSValue::js_number_from_uint64(id))
 }
 
 // HOST_EXPORT(Bun__FakeTimers__queueTick, c)
@@ -481,9 +494,7 @@ pub(crate) fn clear_immediate_export(global: &JSGlobalObject, id: JSValue) -> Js
     if id.is_number() || id.is_string_literal() {
         return All::clear_timeout(global, id);
     }
-    if let Some(immediate) = id.as_class_ref::<ImmediateObject>() {
-        immediate.cancel();
-    }
+    ImmediateObject::clear(id);
     Ok(JSValue::UNDEFINED)
 }
 

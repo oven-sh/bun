@@ -74,6 +74,9 @@ public:
         return !--m_occupiedCount;
     }
 
+    // clear() for a thread other than the block's. The slot holds the block itself until acquire() takes it back.
+    void abandon(unsigned index);
+
     bool isFull() const { return m_occupiedCount == capacity; }
     bool isEmpty() const { return !m_occupiedCount; }
 
@@ -94,7 +97,7 @@ public:
     {
         m_occupied.forEachSetBit([&](size_t i) {
             JSC::JSValue v = m_slots[i].get();
-            if (v && v.isCell())
+            if (v && v.isCell() && v.asCell() != this)
                 func(v.asCell());
         });
     }
@@ -105,8 +108,11 @@ public:
     static constexpr ptrdiff_t slotsOffset() { return OBJECT_OFFSETOF(StrongRootBlock, m_slots); }
 
 private:
+    void clearAbandonedSlots();
+
     JSC::WriteBarrier<StrongRootBlock> m_next;
     unsigned m_occupiedCount { 0 };
+    std::atomic<bool> m_hasAbandonedSlots { false };
     WTF::BitSet<capacity> m_occupied;
     std::array<Slot, capacity> m_slots {};
 

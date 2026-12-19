@@ -470,7 +470,18 @@ impl TextDecoder {
         input: Option<&'a [u8]>,
         options: &TextDecodeOptions,
     ) -> bindgen::Result<'a, JsLocal<'a, JSString>> {
-        self.decode_chunk(heap, input.unwrap_or_default(), options.stream)
+        let input = input.unwrap_or_default();
+        if jsc::js_threads::enabled() && !options.stream && !self.do_not_flush {
+            // Threads that share a decoder do not wait for each other.
+            let mut own = Self {
+                fatal: self.fatal,
+                ignore_bom: self.ignore_bom,
+                encoding: self.encoding,
+                ..Self::default()
+            };
+            return bindgen::threads::without_locks(|| own.decode_chunk(heap, input, false));
+        }
+        self.decode_chunk(heap, input, options.stream)
     }
 
     pub(crate) fn get_encoding<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a, JSString> {

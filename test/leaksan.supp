@@ -143,3 +143,8 @@ leak:TemporalCore::withTimeZone
 # one of the op lambdas withCalendar runs would still be reported
 # (withTimeZone has no builder frame; its ucal_open is inline).
 leak:TemporalCore::buildCalendarTemplate
+
+# test/js/bun/threads/compiled-modules-from-disk.test.ts
+# One list for each image, kept for good in a HashMap whose table is in bmalloc,
+# which LSAN does not scan. With Malloc=1 it is found to be reachable.
+leak:JSC::AOT::isExternalSpecifier

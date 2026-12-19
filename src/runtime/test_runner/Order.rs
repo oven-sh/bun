@@ -83,6 +83,7 @@ impl<'a> Order<'a> {
         let has_callback = current.base.has_callback.get();
         let use_hooks = self.cfg.always_use_hooks || has_callback;
         let hooks = current.hooks.take();
+        self.buntest.mark_before_all_hooks(&hooks);
 
         // gather aroundAll
         let aroundall_order: AllOrderResult = if use_hooks {

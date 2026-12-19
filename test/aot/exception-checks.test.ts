@@ -151,6 +151,20 @@ try {
     },
     stdout: "console.Console was not compiled into this executable\n",
   },
+  "an empty array that other threads have read is joined and made a Set": {
+    main: "main.mjs",
+    files: {
+      "main.mjs": `const list = JSON.parse("[]");
+const threads = [0, 1, 2].map(() => new Thread(() => {
+  let size = 0;
+  for (let i = 0; i < 5000; i++) size += Object.entries(list).length;
+  return Array.isArray(list) ? size + list.join("-").length + new Set(list).size : -1;
+}));
+console.log(Math.min(...threads.map(thread => thread.join())));
+`,
+    },
+    stdout: "0\n",
+  },
 };
 
 describe.concurrent("compile/aot/exception checks", () => {

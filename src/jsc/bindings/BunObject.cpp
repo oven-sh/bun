@@ -2,8 +2,10 @@
 #include "RemovableFeatures.h"
 
 #include "JavaScriptCore/HeapProfiler.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/AOTMembersLeftOut.h>
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include "ZigGlobalObject.h"
 #include "JavaScriptCore/ArgList.h"
 #include "GeneratedDOMURL.h"
@@ -530,7 +532,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParse, (JSGlobalObject * globalObject, C
         auto* data = static_cast<const uint8_t*>(view->vector());
         size_t length = view->byteLength();
         Vector<uint8_t> copyOfSharedBytes;
-        if (view->isShared()) {
+        if (Bun::hasRacyBytes(view)) {
             if (!copyOfSharedBytes.tryAppend(std::span { data, length })) {
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
@@ -637,7 +639,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParseChunk, (JSGlobalObject * globalObje
         const uint8_t* sliceData = data + start;
         size_t sliceLen = end - start;
         Vector<uint8_t> copyOfSharedBytes;
-        if (view->isShared()) {
+        if (Bun::hasRacyBytes(view)) {
             if (!copyOfSharedBytes.tryAppend(std::span { sliceData, sliceLen })) {
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
@@ -844,6 +846,10 @@ extern "C" SYSV_ABI double AOT__nanoseconds(JSC::JSGlobalObject* globalObject)
 JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::ThreadScheduler::prepareForHeapSnapshot(globalObject);
+    RETURN_IF_EXCEPTION(throwScope, {});
+
     vm.ensureHeapProfiler();
     auto& heapProfiler = *vm.heapProfiler();
     heapProfiler.clearSnapshots();
@@ -851,7 +857,6 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     Bun__Feature__heap_snapshot += 1;
 
     JSValue arg0 = callFrame->argument(0);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
     bool useV8 = false;
     bool useArrayBuffer = false;
     if (!arg0.isUndefined()) {

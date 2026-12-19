@@ -33,6 +33,7 @@
 #include "headers.h"
 
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "StructureProperties.h"
 #include "GCDefferalContext.h"
 #include "WebCoreJSBuiltins.h"
@@ -51,6 +52,7 @@
 #include "JavaScriptCore/FunctionConstructor.h"
 #include "JavaScriptCore/HeapProfiler.h"
 #include "JavaScriptCore/HeapSnapshotBuilder.h"
+#include "JavaScriptCore/ThreadScheduler.h"
 #include "JavaScriptCore/Identifier.h"
 #include "JavaScriptCore/IteratorOperations.h"
 #include "JavaScriptCore/JSArray.h"
@@ -175,6 +177,7 @@
 #include <JavaScriptCore/JSWeakMap.h>
 
 #include "AsyncContextFrame.h"
+#include "NativePromiseContext.h"
 #include "ModuleGraph.h"
 #include "JavaScriptCore/InternalFieldTuple.h"
 #include "JavaScriptCore/JSAsyncFunctionGenerator.h"
@@ -609,6 +612,9 @@ static void handlePromise(PromiseType* promise, JSC::JSGlobalObject* globalObjec
     auto globalThis = static_cast<Zig::GlobalObject*>(globalObject);
 
     if constexpr (!isInternal) {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return Bun::NativeReaction::add(globalThis, promise, resolverFunction, rejecterFunction, JSValue::decode(ctx));
+
         JSFunction* performPromiseThenFunction = globalObject->performPromiseThenFunction();
         auto callData = JSC::getCallData(performPromiseThenFunction);
         ASSERT(callData.type != CallData::Type::None);
@@ -730,6 +736,7 @@ static JSValue asymmetricMatchMethod(JSGlobalObject* globalObject, JSValue value
 #endif
         if (object->type() != FinalObjectType && object->type() != ObjectType)
             return {};
+        JSC::SharedCellLocker locker { object };
         Structure* structure = object->structure();
         unsigned attributes;
         PropertyOffset offset = structure->get(vm, name, attributes);
@@ -868,8 +875,8 @@ static NEVER_INLINE std::optional<bool> domNodesDequal(JSGlobalObject* globalObj
 
 JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
 {
-    if (obj->canGetIndexQuickly(i)) {
-        return obj->tryGetIndexQuickly(i);
+    if (JSValue value = obj->tryGetIndexQuickly(i)) {
+        return value;
     }
 
     auto& vm = JSC::getVM(globalObject);
@@ -1470,6 +1477,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
         }
     }
 
+    JSC::SharedCellLocker locker1 { o1 };
+    JSC::SharedCellLocker locker2 { o2 };
     JSC::Structure* o1Structure = o1->structure();
     if (Bun::listsOwnProperties(o1Structure)) {
         JSC::Structure* o2Structure = o2->structure();
@@ -1566,6 +1575,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
             }
 
             // An equality tester can say a value doesn't equal itself, so identical pairs can't be skipped.
+            locker2.unlockEarly();
+            locker1.unlockEarly();
             bool sameIsEqual = true;
             if constexpr (enableAsymmetricMatchers)
                 sameIsEqual = !hasEqualityTesters(globalObject);
@@ -1591,6 +1602,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
             return true;
         }
     }
+    locker2.unlockEarly();
+    locker1.unlockEarly();
 
 #if ENABLE(AOT)
     if (JSC::AOT::PropertyWalk::isCompiledObject(o1) || JSC::AOT::PropertyWalk::isCompiledObject(o2)) {
@@ -2576,7 +2589,7 @@ bool Bun__deepMatch(
 
     PropertyNameArrayBuilder subsetProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
 #if ENABLE(AOT)
-    bool mayHavePrivateFieldsOfCompiledClasses = vm.aotState().someClassHasPrivateNames;
+    bool mayHavePrivateFieldsOfCompiledClasses = vm.rootVM().aotState().someClassHasPrivateNames;
     JSC::AOT::PropertyWalk::ObjectsOnChain chainOfSubset;
     if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]]
         JSC::AOT::PropertyWalk::getPropertyNames(globalObject, subsetObj, subsetProps, DontEnumPropertiesMode::Exclude, chainOfSubset);
@@ -3056,6 +3069,7 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
             return headers->count();
 
         if (auto* blob = dynamicDowncast<Bun::Bindgen::Generated::JSBlob>(cell)) {
+            JSC::CellLocker threadLocker { blob };
             uint64_t size = Bun__Blob__getSizeForBindings(blob->wrapped());
             if (size == std::numeric_limits<uint64_t>::max())
                 return std::numeric_limits<double>::max();
@@ -3064,6 +3078,12 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
     }
 
     default: {
+        // Looking the length up would allocate rare data and property storage for it.
+        if (type == JSC::JSFunctionType) {
+            auto* function = uncheckedDowncast<JSC::JSFunction>(cell);
+            if (!function->isHostOrBuiltinFunction() && !function->rareData() && !function->hasCustomProperties())
+                return function->originalLength(globalObject->vm());
+        }
 
         if (auto* object = dynamicDowncast<JSObject>(cell)) {
             auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -3256,7 +3276,7 @@ static JSObject* shallowCopyForDeepMatch(JSGlobalObject* globalObject, ThrowScop
 {
     auto& vm = JSC::getVM(globalObject);
     JSObject* copy = nullptr;
-    if (isJSArray(object)) {
+    if (Bun::isJSArrayEvenIfRestricted(object)) {
         copy = constructEmptyArray(globalObject, nullptr, 0);
         RETURN_IF_EXCEPTION(scope, nullptr);
     } else if (object->type() == FinalObjectType || JSC::AOT::PropertyWalk::isCompiledObject(object)) {
@@ -3389,7 +3409,7 @@ extern "C" JSC::EncodedJSValue Bun__JSValue__call(JSC::JSGlobalObject* globalObj
         if (Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(globalObject), wrapper->context.get())) [[unlikely]]
             return JSValue::encode(jsUndefined());
         jsObject = wrapper->callback.get();
-        asyncContextData = globalObject->m_asyncContextData.get();
+        asyncContextData = globalObject->asyncContextData();
         restoreAsyncContext = asyncContextData->getInternalField(0);
         asyncContextData->putInternalField(vm, 0, wrapper->context.get());
     }
@@ -3550,7 +3570,8 @@ extern "C" uint32_t JSC__JSString__firstCharacters(const JSC::JSString* string, 
 // How many pieces the rope has. 0 for no rope or a substring (resolving it copies nothing), more than `capacity` pieces, or a surrogate pair that may be split.
 extern "C" uint32_t JSC__JSString__leavesOfRope(const JSC::JSString* string, BunString* leaves, uint32_t capacity)
 {
-    if (!string->isRope() || string->isSubstring())
+    // Another thread could resolve the rope, after which nothing keeps the pieces alive.
+    if (!string->isRope() || string->isSubstring() || JSC::threadsEnabled())
         return 0;
     static_assert(JSC::JSRopeString::CompactFibers::offsetOfLength() == 0 && JSC::JSRopeString::s_maxInternalRopeLength == 3);
     // Not a LeafIterator over the whole rope, which goes all the way down a deep one for its first piece.
@@ -3799,7 +3820,7 @@ CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 
 // Returns the WebAssembly.Memory that `v` is a view of and sets `out_offset` to where `v` starts in it.
 // Returns empty if `v` isn't a view of a non-shared memory or that memory was collected.
-// A fixed-length buffer doesn't point to its memory, so this checks every live one.
+// Without threads a fixed-length buffer doesn't point to its memory, so this checks every live one.
 CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v, size_t* out_offset)
 {
 #if ENABLE(WEBASSEMBLY)
@@ -3809,6 +3830,17 @@ CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v,
         return {};
     auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value);
     *out_offset = view ? view->byteOffset() : 0;
+
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        JSC::SharedStateReadLocker locker { buf->threadLock() };
+        auto* wrapper = buf->m_wrapper.get();
+        auto* memory = wrapper ? wrapper->associatedWasmMemoryWrapper() : nullptr;
+        if (!memory || buf->isDetached())
+            return {};
+        if (&memory->owningVM() != &memory->vm())
+            memory->memory().willBeUsedByAnotherThread();
+        return JSC::JSValue::encode(memory);
+    }
 
     auto* space = value.asCell()->vm().heap.webAssemblyMemorySpace<JSC::SubspaceAccess::OnMainThread>();
     JSC::JSWebAssemblyMemory* found = nullptr;
@@ -4222,6 +4254,8 @@ JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObjec
     JSC::JSLockHolder lock(vm);
     // JSC::DeferTermination deferScope(vm);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::ThreadScheduler::prepareForHeapSnapshot(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
 
     Bun__Feature__heap_snapshot += 1;
 
@@ -5585,6 +5619,9 @@ restart:
         } else
 #endif
         {
+            JSC::SharedCellLocker locker { objectToUse };
+            if (JSC::threadsEnabled()) [[unlikely]]
+                structure = objectToUse->structure();
             structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
 #if ENABLE(AOT)
                 if (entry.key()->isSymbol() && vm.hasCompiledCode() && JSC::AOT::PropertyWalk::isRuntimeProperty(vm, entry.key(), objectToUse->getDirect(entry.offset()))) [[unlikely]]
@@ -5964,7 +6001,7 @@ extern "C" void JSC__JSGlobalObject__queueMicrotaskJob(JSC::JSGlobalObject* arg0
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(arg0);
     JSValue microtaskArgs[] = {
         JSValue::decode(JSValue1),
-        globalObject->m_asyncContextData.get()->getInternalField(0),
+        globalObject->asyncContextData()->getInternalField(0),
         JSValue::decode(JSValue3),
         JSValue::decode(JSValue4)
     };
@@ -6278,12 +6315,13 @@ extern "C" int JSC__JSValue__toISOString(EncodedJSValue dateValue, JSC::JSGlobal
     if (!thisDateObj)
         return -1;
 
-    if (!std::isfinite(thisDateObj->internalNumber()))
+    double time = thisDateObj->internalNumber();
+    if (!std::isfinite(time))
         return -1;
 
     auto& vm = JSC::getVM(globalObject);
 
-    return static_cast<int>(Bun::toISOString(vm, thisDateObj->internalNumber(), buf));
+    return static_cast<int>(Bun::toISOString(vm, time, buf));
 }
 
 #pragma mark - JSC::JSMap
@@ -6334,6 +6372,7 @@ CPP_DECL [[ZIG_EXPORT(nothrow)]] uint32_t JSC__JSMap__size(JSC::JSMap* map)
 // so it lives as long as the VM (see JSInspectorProfiler.cpp).
 CPP_DECL void JSC__VM__enableControlFlowProfiler(JSC::VM* vm)
 {
+    JSC::JSLockHolder locker(vm);
     if (!vm->controlFlowProfiler())
         vm->enableControlFlowProfiler();
 }
@@ -6607,12 +6646,14 @@ bool Bun::takeTerminationOutsideScript(JSC::VM& vm, JSC::TopExceptionScope& scop
         return false;
     // Every termination that unwinds past the outermost script frame is the VM's stop (node:vm withdraws its own
     // beneath script), and the stop closed the gate before firing the trap.
-    ASSERT(!WebCore::clientData(vm)->scriptAllowed());
+    ASSERT(!WebCore::clientData(vm)->scriptAllowed() || vm.isThreadVM());
     scope.clearException();
     // Thrown by a trap check out here, no VM entry exit will reset this for JSC (VM::executeEntryScopeServicesOnExit).
     if (vm.hasTerminationRequest() && !vm.traps().needHandling(JSC::VMTraps::NeedTermination))
         vm.clearHasTerminationRequest();
     vm.setExecutionForbidden();
+    if (JSC::threadsEnabled())
+        Bun__JSThreads__didStopRunningScript(WebCore::clientData(vm)->bunVM);
     return true;
 }
 
@@ -6902,7 +6943,7 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (!value.isCell() || !JSC::isJSArray(value.asCell()))
+    if (!Bun::isJSArrayEvenIfRestricted(value))
         return 1;
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(value.asCell());
 
@@ -6950,7 +6991,7 @@ extern "C" const JSC::EncodedJSValue* Bun__JSArray__getContiguousVector(
         return nullptr;
 
     JSC::JSCell* cell = value.asCell();
-    if (!JSC::isJSArray(cell))
+    if (!JSC::isJSArray(cell) || JSC::threadsEnabled())
         return nullptr;
 
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(cell);
@@ -7005,6 +7046,7 @@ extern "C" uint64_t Bun__JSArray__nextPresentIndex(
 
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(JSC::JSValue::decode(encodedValue).asCell());
 
+    JSC::SharedCellLocker locker { array };
     switch (array->indexingType()) {
     case ALL_BLANK_INDEXING_TYPES:
     case ALL_UNDECIDED_INDEXING_TYPES:

@@ -6,7 +6,7 @@ const diffNumbers: (actual: Uint32Array, expected: Uint32Array) => number[] = $b
 );
 
 function validateInput(value, name) {
-  if (!$isJSArray(value)) {
+  if (!(USES_THREADS ? !$isProxyObject(value) && $isArray(value) : $isJSArray(value))) {
     validateString(value, name);
     return;
   }

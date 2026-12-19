@@ -648,6 +648,37 @@ function matchKnownFields(field, lowercased?) {
   return matchKnownFields(field.toLowerCase(), true);
 }
 
+// What matchKnownFields() leaves in `matchedFieldFlag` when it answers `field`, which another thread may have overwritten.
+function flagOfField(field: string) {
+  switch (field) {
+    case "age":
+    case "host":
+    case "from":
+    case "etag":
+    case "server":
+    case "referer":
+    case "expires":
+    case "location":
+    case "user-agent":
+    case "retry-after":
+    case "content-type":
+    case "max-forwards":
+    case "authorization":
+    case "last-modified":
+    case "content-length":
+    case "if-modified-since":
+    case "proxy-authorization":
+    case "if-unmodified-since":
+      return kFieldUnique;
+    case "cookie":
+      return kFieldCookie;
+    case "set-cookie":
+      return kFieldSetCookie;
+    default:
+      return kFieldList;
+  }
+}
+
 // Add the given (field, value) pair to the message
 //
 // Per RFC2616, section 4.2 it is acceptable to join multiple instances of the
@@ -664,7 +695,7 @@ function matchKnownFields(field, lowercased?) {
 IncomingMessage.prototype._addHeaderLine = _addHeaderLine;
 function _addHeaderLine(this: any, field, value, dest) {
   field = matchKnownFields(field);
-  const flag = matchedFieldFlag;
+  const flag = USES_THREADS ? flagOfField(field) : matchedFieldFlag;
   if (flag === kFieldList || flag === kFieldCookie) {
     // Make a delimited list
     if (typeof dest[field] === "string") {

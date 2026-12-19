@@ -1,0 +1,4 @@
+bun.lock
+data
+node_modules
+out*

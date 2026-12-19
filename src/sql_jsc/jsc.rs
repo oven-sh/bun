@@ -212,6 +212,24 @@ impl RareData {
         on_query_reject_fn.clear();
         array_literal_fn.clear();
     }
+
+    /// Each `Thread` of a VM has callbacks of its own.
+    pub fn swap(&self, other: &Self) {
+        let crate::mysql::MySQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+        } = &self.mysql_context;
+        on_query_resolve_fn.exchange(&other.mysql_context.on_query_resolve_fn);
+        on_query_reject_fn.exchange(&other.mysql_context.on_query_reject_fn);
+        let crate::postgres::PostgresSQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+            array_literal_fn,
+        } = &self.postgresql_context;
+        on_query_resolve_fn.exchange(&other.postgresql_context.on_query_resolve_fn);
+        on_query_reject_fn.exchange(&other.postgresql_context.on_query_reject_fn);
+        array_literal_fn.exchange(&other.postgresql_context.array_literal_fn);
+    }
 }
 
 /// SQL-specific accessors on [VirtualMachine] for state owned by the

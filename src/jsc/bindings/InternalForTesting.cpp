@@ -516,7 +516,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_cellsAmongOtherKinds, (JSC::JSGlobalObject *
             return &kinds[1];
         if (cell->classInfo()->className == "SavedFrame"_s)
             return &kinds[2];
-        if (cell->classInfo()->className == "CompactTable"_s)
+        if (cell->classInfo()->className == "CompactTable"_s || cell->classInfo()->className == "StripedTableSegment"_s)
             return &kinds[3];
         if (!cell->isObject())
             return nullptr;

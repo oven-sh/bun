@@ -6,6 +6,7 @@
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/SamplingProfiler.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/ScriptExecutable.h>
 #include <JavaScriptCore/FunctionExecutable.h>
@@ -314,7 +315,7 @@ static WTF::String generateEmptyProfileJSON()
 }
 
 // Unified function that stops the profiler and generates requested output formats
-void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
+__attribute__((minsize)) void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 {
     s_isProfilerRunning = false;
 
@@ -328,6 +329,8 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
     // JSLock is re-entrant, so always acquiring it handles both JS and shutdown contexts
     JSC::JSLockHolder locker(vm);
 
+    std::optional<JSC::StopOtherThreadsScope> stopOtherThreads { std::in_place, vm };
+
     // Defer GC while we're working with stack traces
     JSC::DeferGC deferGC(vm);
 
@@ -338,6 +341,7 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 
     // releaseStackTraces() calls processUnverifiedStackTraces() internally
     auto stackTraces = profiler->releaseStackTraces();
+    stopOtherThreads.reset();
     profiler->clearData();
 
     // If neither output is requested, we're done

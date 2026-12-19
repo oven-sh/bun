@@ -23,6 +23,7 @@
 #include "GeneratedReadableStream.h"
 #include "GeneratedSink.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSArrayBufferView.h>
@@ -1228,6 +1229,12 @@ JSValue JSReadableSinkController::assignToStream(JSGlobalObject* globalObject, J
     auto* stream = dynamicDowncast<JSReadableStream>(possibleReadableStream);
     if (!stream) [[unlikely]]
         return JSC::Exception::create(vm, createTypeError(globalObject, "Expected a ReadableStream"_s));
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]] {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        JSC::Exception* exception = scope.exception();
+        scope.clearExceptionExceptTermination();
+        return exception;
+    }
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* directSource = stream->m_directSource.get();
     JSValue result = stream->m_bunMode == BunStreamMode::DirectPending && directSource

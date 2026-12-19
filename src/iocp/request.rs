@@ -396,6 +396,8 @@ impl Request {
             Some(slot) if slot.state.get() == State::PendingIo => slot,
             _ => return self.take_sync_completion(),
         };
+        self.port.notify_if_watched();
+        self.port.stop_watching();
         while slot.status.get().0 == NTSTATUS::PENDING {
             if !self.port.prefetch_packets(Timeout::Zero) {
                 return Err(self);

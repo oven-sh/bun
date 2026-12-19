@@ -1381,6 +1381,12 @@ fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
 }
 
 impl<'a> BundleOptions<'a> {
+    /// Leaves `transform_options` alone: macros get those, and run in this process, which may have no threads.
+    pub fn add_threads_condition(&mut self) {
+        (self.conditions).append_slice(&[bun_core::js_threads::CONDITION]);
+        bun_core::js_threads::add_condition(&mut self.custom_conditions);
+    }
+
     pub(crate) fn is_test(&self) -> bool {
         self.rewrite_jest_for_tests
     }
@@ -1419,7 +1425,7 @@ impl<'a> BundleOptions<'a> {
     /// These fields are owned as `Box`,
     /// so a per-worker clone allocates. Profile if it shows up on a hot path;
     /// the hot fields (`define`, `loaders`, `conditions`) are O(dozens) entries.
-    pub(crate) fn for_worker(&self) -> BundleOptions<'a> {
+    pub fn for_worker(&self) -> BundleOptions<'a> {
         debug_assert!(
             self.defines_loaded,
             "BundleOptions::for_worker requires configure_defines() to have run on the parent",

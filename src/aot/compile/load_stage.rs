@@ -1,5 +1,6 @@
 use super::guessed_workers::{describe_excluded_names, find_guessed_files};
 use super::runtime_reach::ReachWhileLoading;
+use super::thread_use::ThreadUse;
 use super::{
     Build, CodeLoadedAtRunTime, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options,
 };
@@ -972,6 +973,9 @@ impl<'a> Build<'a> {
             self.caches.drop_parser_caches();
         }
         steps.end("contents of the program");
+        if contents.uses_threads && self.thread_use == ThreadUse::None {
+            self.thread_use = ThreadUse::Found;
+        }
         (self.importers).extend_from_slice(&contents.run.importers);
         self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests() {
             true => Vec::new(),
@@ -1008,6 +1012,7 @@ impl<'a> Build<'a> {
             serves_unseen_code,
             loads_code_from_disk: options.aot.loads_code_from_disk,
             has_file_that_asks_for_it: host.has_file_that_asks_for_what_unseen_code_finds(),
+            may_use_threads: self.uses_js_threads(),
         };
         let roots = collect_runtime_roots(
             files,
@@ -1212,6 +1217,7 @@ impl<'a> Build<'a> {
                         || contents.loads_by_unknown_name
                         || roots.loads_path,
                     takes_first_texts: options.aot.takes_first_texts,
+                    may_use_threads: self.uses_js_threads(),
                 },
             ),
             code: CodeOptions {

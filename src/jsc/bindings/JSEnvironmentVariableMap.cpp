@@ -4,6 +4,7 @@
 #include "helpers.h"
 #include "JSEnvironmentVariableMap.h"
 #include "RemovableFeatures.h"
+#include <JavaScriptCore/VMGroup.h>
 
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/JSObject.h>
@@ -65,6 +66,8 @@ void resetDateCachesAfterTimeZoneChange(JSC::VM& vm)
     // The shared DateCache reset and the per-instance gregorian-cache
     // invalidation must always travel together; callers use this pair.
     WTF::timeZoneDidChange();
+    if (vm.group() && vm.group()->hasThreads()) [[unlikely]]
+        return vm.clearForTimeZoneChange();
     vm.dateCache.clearForTimeZoneChange();
     invalidateLiveDateInstanceCaches(vm);
 }
@@ -167,6 +170,25 @@ static void applyTLSRejectEnvValue(JSGlobalObject* globalObject, JSC::JSString* 
     applyTLSRejectFromString(globalObject, view->toString());
 }
 
+// Makes one step of a variable's new value and its native effect. No JavaScript may run inside.
+class EnvWriteLocker {
+public:
+    EnvWriteLocker(VM& vm, JSCell* env, PropertyName name)
+        : m_locker(env)
+    {
+        // Applying a time zone stops the other threads, which lets go of the lock unless they are stopped already.
+        if (JSC::threadsEnabled() && name.publicName() && SharedEnvStore::normalizeKey(String(name.publicName())) == "TZ"_s) [[unlikely]] {
+            m_stopOtherThreads.emplace(vm);
+            m_deferGC.emplace(vm);
+        }
+    }
+
+private:
+    JSC::CellLocker m_locker;
+    std::optional<JSC::StopOtherThreadsScope> m_stopOtherThreads;
+    std::optional<JSC::DeferGCForAWhile> m_deferGC;
+};
+
 bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     VM& vm = globalObject->vm();
@@ -207,10 +229,12 @@ bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, P
     // PutById: a dictionary after 512 properties, not 128.
     PutPropertySlot ownSlot(cell, slot.isStrictMode(), PutPropertySlot::PutById);
     auto* thisObject = static_cast<JSEnvironmentVariableMap*>(cell);
+    JSC::CellLocker locker { cell };
 
     // Node's RealEnvStore::Set name-matches TZ on every write, so delete-then-set still
     // updates Date caches. putDirect bypasses the accessor so the side effect fires once.
     if (uid && WTF::equal(uid, "TZ"_s)) [[unlikely]] {
+        EnvWriteLocker writeLocker { vm, cell, propertyName };
         applyTimeZoneEnvValue(globalObject, string);
         RETURN_IF_EXCEPTION(scope, false);
         thisObject->putDirect(vm, propertyName, string, 0, ownSlot);
@@ -296,6 +320,7 @@ static bool isHandedBackByCompiledObjects(JSObject* environment, JSGlobalObject*
 
 bool JSEnvironmentVariableMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, const PropertyDescriptor& descriptor, bool shouldThrow)
 {
+    JSC::CellLocker locker { object };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -380,6 +405,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsTimeZoneEnvironmentVariableSetter, (JSGlobalObject * 
 bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
 {
     VM& vm = globalObject->vm();
+    EnvWriteLocker locker { vm, cell, propertyName };
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // Node's RealEnvStore::Delete resets Date caches for TZ; without this, delete drops
@@ -706,6 +732,8 @@ bool JSSharedEnvMap::getOwnPropertySlot(JSObject* object, JSGlobalObject* global
         return Base::getOwnPropertySlot(object, globalObject, propertyName, slot);
     }
 
+    // defineOwnProperty() can move the variable from the store to the object.
+    JSC::SharedCellLocker locker { object };
     auto* store = sharedEnvStoreFor(object);
     String value = store ? store->get(String(uid)) : String();
     if (value.isNull()) {
@@ -738,13 +766,13 @@ static void applyTZFromString(JSGlobalObject* globalObject, const String& value)
 }
 extern "C" void Bun__VM__restoreTestTimeZone(void* bunVM);
 
-// `bun test` goes back to the zone it started with: $TZ, or UTC if that isn't set.
+// `bun test` goes back to the zone it started with: $TZ, or UTC if that isn't set. The VM of a Thread does not know it.
 static void applyTZDeleted(JSGlobalObject* globalObject)
 {
     if (!isBunTest)
         applyTZFromString(globalObject, String());
     else if (shouldApplyTZSideEffect(globalObject))
-        Bun__VM__restoreTestTimeZone(bunVM(globalObject));
+        Bun__VM__restoreTestTimeZone(WebCore::clientData(globalObject->vm().rootVM())->bunVM);
 }
 static void applyTLSRejectFromString(JSGlobalObject*, const String& value)
 {
@@ -821,6 +849,7 @@ bool JSSharedEnvMap::put(JSCell* cell, JSGlobalObject* globalObject, PropertyNam
     String stringValue = value.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
 
+    EnvWriteLocker locker { vm, cell, propertyName };
     String keyStr = String(uid);
     applySharedEnvSideEffects(globalObject, keyStr, stringValue);
     syncWindowsEnv(store, keyStr, &stringValue);
@@ -840,6 +869,8 @@ bool JSSharedEnvMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, 
         ASSERT_NOT_REACHED();
         return Base::deleteProperty(cell, globalObject, propertyName, slot);
     }
+
+    EnvWriteLocker locker { JSC::getVM(globalObject), cell, propertyName };
 
     // Mirror JSEnvironmentVariableMap::deleteProperty: put() applies the TZ
     // side effect via applySharedEnvSideEffects, so delete has to undo it or
@@ -863,6 +894,7 @@ bool JSSharedEnvMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, 
 void JSSharedEnvMap::getOwnPropertyNames(JSObject* object, JSGlobalObject* globalObject, PropertyNameArrayBuilder& propertyNames, DontEnumPropertiesMode mode)
 {
     VM& vm = JSC::getVM(globalObject);
+    JSC::SharedCellLocker locker { object };
     if (auto* store = sharedEnvStoreFor(object)) {
         for (const auto& key : store->keys())
             propertyNames.add(JSC::Identifier::fromString(vm, key));
@@ -885,6 +917,7 @@ bool JSSharedEnvMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalO
     }
 
     if (propertyName.isSymbol() || !uid || !descriptor.isDataDescriptor() || !descriptor.value()) {
+        JSC::CellLocker locker { object };
         // getOwnPropertySlot reads the store first; move the entry onto Base so a partial
         // descriptor keeps enumerability. Node's EnvDefiner also rejects partials (the regular
         // map does); tightening SHARE_ENV is a separate behavior change with its own tests.
@@ -914,6 +947,7 @@ bool JSSharedEnvMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalO
         RELEASE_AND_RETURN(scope, Base::defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrow));
     }
 
+    EnvWriteLocker locker { vm, object, propertyName };
     String keyStr = String(uid);
     applySharedEnvSideEffects(globalObject, keyStr, stringValue);
     syncWindowsEnv(store, keyStr, &stringValue);
@@ -944,6 +978,7 @@ bool JSSharedEnvMap::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalO
         return Base::deletePropertyByIndex(cell, globalObject, index);
     }
 
+    JSC::CellLocker locker { cell };
     String keyStr = String::number(index);
     syncWindowsEnv(store, keyStr, nullptr);
     store->remove(keyStr);
@@ -1001,6 +1036,7 @@ static RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* g
         store->set(String(key.impl()), str);
     }
 
+    JSC::CellLocker locker { globalObject };
     // Enumerating or reading process.env can run user JS (an accessor, or Windows'
     // Proxy traps) that spawns a SHARE_ENV worker and founds the tree first. Defer
     // to it instead of overwriting its store and re-swapping process.env.

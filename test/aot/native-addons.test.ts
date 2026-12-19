@@ -11,6 +11,7 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
 import { built, slot, spawned, unsupported } from "./harness/commands";
 import { afterAll, beforeAll, test } from "./harness/default-timeout";
+import { analyze, passed } from "./harness/sharing";
 
 const systemCC = process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 const programs = join(import.meta.dir, "native-addons");
@@ -127,6 +128,33 @@ describe.skipIf(!systemCC || !!unsupported)("compile/aot/native-addons", () => {
         if (hidden.some(isNotFound)) expect(hidden.filter(line => !isNotFound(line))).toEqual([]);
         else expect(hidden.filter(line => !asPlain.has(line))).toEqual([]);
       }),
+    600_000,
+  );
+
+  test.concurrent.each([
+    [
+      "Thread.current",
+      `const list = (Thread.current.list = []), alias = addon.read(addon.readGlobal("Thread"), "current").list;`,
+    ],
+    ["a static that it reads", `const list = (Map.pool = []), alias = addon.read(addon.readGlobal("Map"), "pool");`],
+    [
+      "a static that it stores",
+      `const alias = []; Map.pool = []; addon.storeIntoGlobal("Map", "pool", alias); const list = Map.pool;`,
+    ],
+  ])(
+    "threads lose no write to a list that the addon passes on through %s",
+    async (_, setUp) => {
+      const program = `
+        const loaded = { exports: {} };
+        process.dlopen(loaded, ${JSON.stringify(addon)});
+        const addon = loaded.exports;
+        ${setUp}
+        const thread = new Thread(() => { for (let i = 0; i < 20000; i++) alias.push(i); });
+        for (let i = 0; i < 20000; i++) list.push(i); // shared
+        thread.join();
+        console.log(list.length);`;
+      expect(await analyze(program)).toMatchObject({ missed: [], run: { ...passed, stdout: "40000\n" } });
+    },
     600_000,
   );
 });

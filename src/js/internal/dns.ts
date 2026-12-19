@@ -193,6 +193,8 @@ class ResolverBase {
 let defaultHandle: $Bindgen.ChannelWrap | undefined;
 const defaultResolver = {
   get _handle() {
+    // Each thread has its own.
+    if (USES_THREADS) return globalChannel();
     return (defaultHandle ??= globalChannel());
   },
 };
@@ -264,6 +266,7 @@ function setDefaultResultOrder(value: string) {
 }
 
 function getDefaultResultOrder(): string {
+  if (USES_THREADS) return dnsOrder ?? getRuntimeDefaultResultOrderOption();
   return (dnsOrder ??= getRuntimeDefaultResultOrderOption());
 }
 

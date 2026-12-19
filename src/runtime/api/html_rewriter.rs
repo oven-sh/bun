@@ -246,6 +246,9 @@ impl HTMLRewriter {
 
         let is_string = input.is_string();
         if !is_string && !input.js_type().is_array_buffer_like() {
+            if js_Response::is_instance(input) {
+                webcore::body::refuse_if_of_another_thread(cx.global(), input)?;
+            }
             return Err(cx
                 .global()
                 .throw_invalid_arguments(format_args!("Expected Response or Body")));

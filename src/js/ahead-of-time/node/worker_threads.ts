@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6d899583d6b2a78b67a16e9e437f8b5350b8c67995c8f19210f59a57eedf5e41.
+// Written against that file with the SHA-256 739689d7be7ab972ef1334758a8a2830af916fb0551358a94b4da869b79402cc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -951,7 +951,9 @@ class Worker extends EventEmitter {
       this.#publicPort = publicChannel.port1;
       const parentPortForWorker = publicChannel.port2;
       const workerDataWrapper: any = {
-        [BUN_WORKER_MESSAGING_KEY]: portToWorker,
+        // The hub's ports are the main thread's: postMessageToThread() does not reach the Worker of a Thread.
+        [BUN_WORKER_MESSAGING_KEY]:
+          USES_THREADS && require("internal/threads").onSpawnedThread() ? undefined : portToWorker,
         [BUN_WORKER_PARENT_PORT_KEY]: parentPortForWorker,
         data: options.workerData,
       };
@@ -1001,8 +1003,10 @@ class Worker extends EventEmitter {
     }
     // threadId is only assigned once the WebWorker exists; register the hub-side
     // control port with the messaging hub now.
-    this.#messagingThreadId = this.#worker.threadId;
-    messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    if (!(USES_THREADS && require("internal/threads").onSpawnedThread())) {
+      this.#messagingThreadId = this.#worker.threadId;
+      messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    }
     // The transfer is committed - release fds that were transferred but are
     // not referenced from workerData (nothing will deserialize them).
     options[kFinalizeJSTransferables]?.();
@@ -1035,6 +1039,10 @@ class Worker extends EventEmitter {
     this.#worker.addEventListener("messageerror", this.#onMessageError.bind(this));
 
     if (this.#urlToRevoke) {
+      if (USES_THREADS && !urlRevokeRegistry) {
+        const made = new FinalizationRegistry<string>(url => URL.revokeObjectURL(url));
+        require("internal/threads").exclusively(() => (urlRevokeRegistry ??= made));
+      }
       if (!urlRevokeRegistry) {
         urlRevokeRegistry = new FinalizationRegistry<string>(url => {
           URL.revokeObjectURL(url);

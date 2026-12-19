@@ -168,10 +168,27 @@ fn on_require_extension_modify_non_function(global: &JSGlobalObject, str: &[u8])
     tell_resolver_the_extensions(vm);
 }
 
-pub(crate) fn forget_require_extensions(vm: &VirtualMachine) {
-    drop(vm.commonjs_custom_extensions.take());
-    vm.has_mutated_built_in_extensions.set(0);
+pub(crate) fn replace_extensions<'a>(
+    vm: &VirtualMachine,
+    loaders: impl Iterator<Item = (&'a [u8], CustomLoader)>,
+) {
+    let mut extensions = bun_collections::StringArrayHashMap::default();
+    let mut built_in = 0;
+    for (name, loader) in loaders {
+        built_in += u32::from(DEFAULT_LOADERS.get(name).is_some());
+        extensions.put(name, loader);
+    }
+    vm.commonjs_custom_extensions.set(extensions);
+    vm.has_mutated_built_in_extensions.set(built_in);
     tell_resolver_the_extensions(vm);
+}
+
+pub(crate) fn forget_require_extensions(vm: &VirtualMachine) {
+    vm.change_require_extensions(|| {
+        drop(vm.commonjs_custom_extensions.take());
+        vm.has_mutated_built_in_extensions.set(0);
+        tell_resolver_the_extensions(vm);
+    });
 }
 
 fn tell_resolver_the_extensions(vm: &VirtualMachine) {
@@ -206,7 +223,8 @@ extern "C" fn NodeModuleModule__onRequireExtensionModify(
     value: JSValue,
 ) {
     let str_slice = str.to_utf8();
-    on_require_extension_modify(global, str_slice.slice(), loader, value);
+    let change = || on_require_extension_modify(global, str_slice.slice(), loader, value);
+    global.bun_vm().change_require_extensions(change);
 }
 
 #[unsafe(no_mangle)]
@@ -215,5 +233,6 @@ extern "C" fn NodeModuleModule__onRequireExtensionModifyNonFunction(
     str: &BunString,
 ) {
     let str_slice = str.to_utf8();
-    on_require_extension_modify_non_function(global, str_slice.slice());
+    let change = || on_require_extension_modify_non_function(global, str_slice.slice());
+    global.bun_vm().change_require_extensions(change);
 }

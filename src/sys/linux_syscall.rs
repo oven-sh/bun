@@ -180,6 +180,7 @@ bitflags::bitflags! {
         const NO_SYMLINKS = 0x04;
         const BENEATH = 0x08;
         const IN_ROOT = 0x10;
+        const CACHED = 0x20;
     }
 }
 
@@ -189,6 +190,7 @@ const _: () = assert!(
         && ResolveFlags::NO_SYMLINKS.bits() == libc::RESOLVE_NO_SYMLINKS
         && ResolveFlags::BENEATH.bits() == libc::RESOLVE_BENEATH
         && ResolveFlags::IN_ROOT.bits() == libc::RESOLVE_IN_ROOT
+        && ResolveFlags::CACHED.bits() == libc::RESOLVE_CACHED
 );
 
 #[inline]

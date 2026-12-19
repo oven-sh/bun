@@ -740,6 +740,8 @@ fn spawn_maybe_sync(
                     }
                     // Check if it's an existing Terminal object
                     terminal_slot = terminal_val;
+                    terminal_slot
+                        .refuse_if_of_another_thread(cx.global(), terminal_body::js::is_instance)?;
                     if let Some(term) = terminal_body::js::from_js(&terminal_slot) {
                         if term.is_closed() {
                             return Err(cx
@@ -835,7 +837,7 @@ fn spawn_maybe_sync(
     let mut env_array = match &env_override {
         Some(lines) => borrow_c_strings(lines),
         None => {
-            inherited_env = jsc_vm.env_loader().map.to_envp();
+            inherited_env = jsc_vm.latest_env_loader().map.to_envp();
             let entries = inherited_env.unterminated();
             let mut env_array = Vec::with_capacity(entries.len() + SPARE_SLOTS);
             env_array.extend_from_slice(entries);
@@ -918,6 +920,7 @@ fn spawn_maybe_sync(
     // - No auto killer (for tests)
     // - No IPC
     // - No inspector (since they might want to press pause or step)
+    // - No other Threads on this VM
     let can_block_entire_thread_to_reduce_cpu_usage_in_fast_path = flavor == Flavor::Sync
         && abort_signal.is_none()
         && timeout.is_none()
@@ -928,18 +931,21 @@ fn spawn_maybe_sync(
         && extra_fds.is_empty()
         && !jsc_vm.auto_killer.enabled.get()
         && !jsc_vm.is_inspector_enabled()
+        && !jsc::js_threads::shares_vm()
         && !bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_SPAWNSYNC_FAST_PATH
             .get()
             .unwrap_or(false);
 
     // For spawnSync, use an isolated event loop to prevent JavaScript timers from firing
     // and to avoid interfering with the main event loop.
+    let held_sync_loop;
     let sync_loop = match flavor {
         Flavor::Sync => {
             let Some(sync_loop) = jsc_vm.rare_data().spawn_sync_event_loop(jsc_vm) else {
                 return Err(throw_spawn_sync_loop_init_failed(cx.global()));
             };
-            Some(sync_loop.prepare())
+            held_sync_loop = sync_loop;
+            Some(held_sync_loop.prepare())
         }
         Flavor::Async => None,
     };
@@ -1139,7 +1145,7 @@ fn spawn_maybe_sync(
         this_value: Default::default(),
         abort_handle: bun_jsc::AbortHandle::for_owner::<SubprocessT>(),
         context: cx.context().id(),
-        event_loop_timer_refd: Cell::new(false),
+        event_loop_timer_refd: Cell::new(None),
         event_loop_timer: crate::timer::EventLoopTimer::init_paused(
             crate::timer::EventLoopTimerTag::SubprocessTimeout,
         ),

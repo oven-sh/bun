@@ -12,11 +12,11 @@ STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(JSClassConstructor, InternalFunction);
 STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(JSClassConstructor);
 static_assert(Counts::maxCellSize <= MarkedSpace::largeCutoff);
 
-NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned classIndex, size_t cellSize)
+NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned classIndex, size_t cellSize, WebCore::SubspaceForInit::Owner owner)
 {
     return WebCore::subspaceForImplSlow(
         vm,
-        WebCore::SubspaceForInit { static_cast<unsigned>(cellSize), JSDestructibleObject::numberOfLowerTierPreciseCells, WebCore::SubspaceForInit::CellType::Destructible, false },
+        WebCore::SubspaceForInit { static_cast<unsigned>(cellSize), JSDestructibleObject::numberOfLowerTierPreciseCells, WebCore::SubspaceForInit::CellType::Destructible, false, owner },
         WebCore::SubspaceSlots {
             OBJECT_OFFSETOF(WebCore::ExtendedDOMClientIsoSubspaces, m_clientSubspaceForBindgenClass) + classIndex * sizeof(GCClient::IsoSubspace*),
             OBJECT_OFFSETOF(WebCore::ExtendedDOMIsoSubspaces, m_subspaceForBindgenClass) + classIndex * sizeof(IsoSubspace*),
@@ -156,7 +156,11 @@ extern "C" void Bun__Bindgen__notifyInitialized(JSC::JSGlobalObject* globalObjec
 extern "C" void Bun__Bindgen__setInternalField(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, uint32_t offset, JSC::EncodedJSValue value)
 {
     auto* field = reinterpret_cast<JSC::WriteBarrier<JSC::Unknown>*>(reinterpret_cast<uint8_t*>(cell) + offset);
-    field->set(JSC::getVM(globalObject), cell, JSC::JSValue::decode(value));
+    JSC::JSValue decoded = JSC::JSValue::decode(value);
+    JSC::publicationFence();
+    if (!decoded.isCell())
+        return field->setWithoutWriteBarrier(decoded);
+    field->set(JSC::getVM(globalObject), cell, decoded);
 }
 
 extern "C" JSC::JSGlobalObject* Bun__Bindgen__defaultGlobalObject(JSC::JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject); }

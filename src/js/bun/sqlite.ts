@@ -45,6 +45,15 @@ function createChangesObject(): Changes {
   };
 }
 
+// Another thread could fill `internalFieldTuple` between a run and the reads, so with threads each run has a tuple of its own.
+const createChangesTuple: () => $Node.SQLChangesTuple = USES_THREADS
+  ? $newCppFunction("JSSQLStatement.cpp", "jsCreateSQLChangesTuple", 0)
+  : (undefined as never);
+
+function changesIn(tuple: $Node.SQLChangesTuple): Changes {
+  return { changes: $getInternalField(tuple, 0), lastInsertRowid: $getInternalField(tuple, 1) };
+}
+
 const constants = {
   SQLITE_OPEN_READONLY: 0x00000001 /* Ok for sqlite3_open_v2() */,
   SQLITE_OPEN_READWRITE: 0x00000002 /* Ok for sqlite3_open_v2() */,
@@ -168,6 +177,7 @@ interface TransactionController {
   exclusive: TransactionStatements;
 }
 let controllers: WeakMap<Database, TransactionController> | undefined;
+if (USES_THREADS) controllers = new WeakMap();
 
 class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = any[]> {
   constructor(raw: CppSQLStatement<ReturnType>) {
@@ -249,6 +259,11 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
   }
 
   #runNoArgs() {
+    if (USES_THREADS) {
+      const tuple = createChangesTuple();
+      this.#raw.run(tuple);
+      return changesIn(tuple);
+    }
     this.#raw.run(internalFieldTuple);
 
     return createChangesObject();
@@ -284,6 +299,27 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
   *#iterate(...args: ParamsType | []) {
     const raw = this.#raw;
     let row = raw.iterate(args);
+    if (USES_THREADS) {
+      // Once the run is over another thread may have the connection, and a further call could time out.
+      if (!row) return;
+      const run = raw.runCount;
+      let hasFailed = false;
+      try {
+        while (row) {
+          yield row;
+          hasFailed = true;
+          row = raw.iterateNext(run);
+          hasFailed = false;
+        }
+      } finally {
+        try {
+          if (row) raw.iterateEnd(run);
+        } catch (error) {
+          if (!hasFailed) throw error;
+        }
+      }
+      return;
+    }
     const run = raw.runCount;
     try {
       for (; row; row = raw.iterateNext(run)) yield row;
@@ -301,6 +337,11 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
   }
 
   #run(...args: ParamsType) {
+    if (USES_THREADS) {
+      const tuple = createChangesTuple();
+      this.#raw.run(tuple, args);
+      return changesIn(tuple);
+    }
     this.#raw.run(internalFieldTuple, args);
     return createChangesObject();
   }
@@ -345,6 +386,22 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
 }
 
 const cachedCount = Symbol.for("Bun.Database.cache.count");
+
+const SafeWeakMap = USES_THREADS ? WeakMap : (undefined as never);
+const WeakMapPrototypeGet = USES_THREADS ? WeakMap.prototype.get : (undefined as never);
+const WeakMapPrototypeSet = USES_THREADS ? WeakMap.prototype.set : (undefined as never);
+const newQueryCaches = () => new SafeWeakMap<object, Map<string, Statement>>();
+
+// Otherwise as(), safeIntegers() and finalize() would change the statement that query() has just given to another thread.
+function queryCacheOfThread(handle: object, cacheOfOpener: Map<string, Statement>): Map<string, Statement> {
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(handle)) {
+    const caches = require("internal/threads").ofThread(newQueryCaches);
+    let cache = WeakMapPrototypeGet.$call(caches, handle);
+    if (cache === undefined) WeakMapPrototypeSet.$call(caches, handle, (cache = new Map()));
+    return cache;
+  }
+  return cacheOfOpener;
+}
 
 // SQLite opens paths of the disk alone. The binding of node:fs reads what an executable holds.
 function readEmbeddedDatabase(filename: string) {
@@ -500,16 +557,23 @@ class Database implements SqliteTypes.Database {
 
   close(throwOnError = false) {
     // native close finalizes every kOwnedByDatabaseFlag statement (query cache + transaction controller)
-    this.#queryCache.$clear();
+    const cache = USES_THREADS ? queryCacheOfThread(this.#handle, this.#queryCache) : this.#queryCache;
+    cache.$clear();
     controllers?.delete(this);
     return SQL.close(this.#handle, throwOnError);
   }
   clearQueryCache() {
-    this.#queryCache.$forEach(stmt => stmt.finalize());
-    this.#queryCache.$clear();
+    const cache = USES_THREADS ? queryCacheOfThread(this.#handle, this.#queryCache) : this.#queryCache;
+    cache.$forEach(stmt => stmt.finalize());
+    cache.$clear();
   }
 
   run(query, ...params) {
+    if (USES_THREADS) {
+      const tuple = createChangesTuple();
+      SQL.run(this.#handle, this.#internalFlags, tuple, query, params);
+      return changesIn(tuple);
+    }
     SQL.run(this.#handle, this.#internalFlags, internalFieldTuple, query, params);
     return createChangesObject();
   }
@@ -593,7 +657,8 @@ class Database implements SqliteTypes.Database {
   static MAX_QUERY_CACHE_SIZE = 20;
 
   get [cachedCount]() {
-    return this.#queryCache.$size;
+    const cache = USES_THREADS ? queryCacheOfThread(this.#handle, this.#queryCache) : this.#queryCache;
+    return cache.$size;
   }
 
   query(query) {
@@ -605,7 +670,7 @@ class Database implements SqliteTypes.Database {
       throw new Error("SQL query cannot be empty.");
     }
 
-    const cache = this.#queryCache;
+    const cache = USES_THREADS ? queryCacheOfThread(this.#handle, this.#queryCache) : this.#queryCache;
     let stmt: Statement<any> | undefined = cache.$get(query);
     if (stmt !== undefined) {
       // LRU: re-insert so the most recently used key is last
@@ -687,8 +752,18 @@ const getController = (db: Database, _self: unknown): TransactionController => {
   return controller;
 };
 
+// A thread is never refused while it has a transaction open.
+function isInOwnTransaction(db: Database) {
+  try {
+    return db.inTransaction;
+  } catch (error) {
+    if ((error as Error)?.name === "ConcurrentAccessError") return false;
+    throw error;
+  }
+}
+
 function undoTransaction(db: Database, undo: Statement, after: Statement, rollback: Statement) {
-  if (db.inTransaction) {
+  if (USES_THREADS ? isInOwnTransaction(db) : db.inTransaction) {
     undo.run();
     if (undo !== rollback) after.run();
   }

@@ -82,6 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
+import { looksForRaces, mayBeRace } from "./ci-retries.ts";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -296,7 +297,7 @@ const { promise: earlyBun, resolve: foundEarlyBun } = Promise.withResolvers<stri
 // What the other archive of such a step holds: scripts/build/ci.ts strips a plain release only.
 const profileName = "bun-profile";
 const buildsManyExecutables = (testPath: string) =>
-  /^(?:aot\/|cli\/aot-|cli\/run\/run-aot\.|cli\/crash-if-interpreter-is-used\.|cli\/inspect\/compile-aot-|cli\/test\/test-aot\.|bundler\/bundler_compile_aot\.|bundler\/compile-(?:aot|trim)-|bundler\/trim-(?:by-use|runtime-icu)\/)/.test(
+  /^(?:aot\/|cli\/aot-|cli\/run\/run-aot\.|cli\/crash-if-interpreter-is-used\.|cli\/inspect\/compile-aot-|cli\/test\/test-aot\.|bundler\/bundler_compile_aot\.|bundler\/compile-(?:aot|trim)-|bundler\/trim-(?:by-use|runtime-icu)\/|js\/bun\/threads\/(?:compiled-(?:libraries|races)|same-thread|startup-graphs)\.)/.test(
     testPath.replaceAll("\\", "/"),
   );
 // Every test of the ahead-of-time compiler runs on every push, on x64 and on arm64. Two lanes share them, so that neither carries
@@ -821,6 +822,8 @@ const parallelAllowlist = (() => {
 })();
 
 const isParallelAllowlisted = (testPath: string) => {
+  // What fails in a bucket runs again by itself.
+  if (looksForRaces(testPath)) return false;
   const path = testPath.replaceAll("\\", "/");
   const slash = path.lastIndexOf("/");
   return (
@@ -1286,8 +1289,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         break;
       }
 
+      const isRace = mayBeRace(result);
       // A job that is ended at its limit does not say which file hung, so each further try may take less of what is left.
-      const isLastAttempt = attempt >= maxAttempts || Date.now() - startedAt > jobBudgetMs() / attempt;
+      const isLastAttempt = isRace || attempt >= maxAttempts || Date.now() - startedAt > jobBudgetMs() / attempt;
       const color = isLastAttempt ? "red" : "yellow";
       const label = `${getAnsi(color)}[${index}/${total}] ${title} - ${error}${getAnsi("reset")}`;
       if (concurrent) {
@@ -1302,7 +1306,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         });
       }
 
-      failure ||= result;
+      if (!failure || isRace) failure = result;
       flaky ||= true;
 
       if (isLastAttempt || isAlwaysFailure(error)) {
@@ -1472,6 +1476,12 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           // the test process. Scoped to sequential/ because parallel/ has
           // tests that assert a detached grandchild survives its parent
           // (test-child-process-*-detached.js), which this flag defeats.
+          env.BUN_FEATURE_FLAG_NO_ORPHANS = "1";
+        }
+        if (!isWindows && title.includes("-docker-")) {
+          // A file that is ended at its time limit would leave its `docker build` running, and the next try begins
+          // seconds later. BuildKit gives a build the steps that another build of the same Dockerfile is still
+          // running, with --no-cache too. So every try would wait for the one download that stalled in the first.
           env.BUN_FEATURE_FLAG_NO_ORPHANS = "1";
         }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(testPath)) {
@@ -2127,6 +2137,8 @@ interface SpawnOptions {
   gracefulTimeout?: boolean | undefined;
   /** Milliseconds without any output after which the process counts as timed out ("stalled"). */
   idleTimeout?: number | undefined;
+  /** However the process ends, what it has started ends with it. On Windows, Bun's job object does that anyway. */
+  endsDescendants?: boolean | undefined;
   /** How many times spawning has already been retried after EBUSY or UNKNOWN. */
   retries?: number;
 }
@@ -2179,6 +2191,15 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       done(resolve);
     }
   };
+  const hasOwnGroup = !!options.endsDescendants && !isWindows;
+  const endGroup = () => {
+    try {
+      if (subprocess?.pid) process.kill(-subprocess.pid, "SIGKILL");
+    } catch {
+      // Nothing is left of it.
+    }
+  };
+  if (hasOwnGroup) process.once("exit", endGroup);
   const done = (resolve: () => void) => {
     if (timer) {
       clearTimeout(timer);
@@ -2220,6 +2241,7 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       subprocess = spawn(command, args, {
         stdio: ["ignore", "pipe", "pipe"],
         timeout: options.gracefulTimeout ? undefined : timeout,
+        detached: hasOwnGroup,
         cwd,
         env,
       }) as SpawnedProcess;
@@ -2287,6 +2309,10 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       resolve();
     }
   });
+  if (hasOwnGroup) {
+    process.off("exit", endGroup);
+    endGroup();
+  }
   if (spawnError && retries < 5) {
     const { code } = spawnError;
     if (code === "EBUSY" || code === "UNKNOWN") {
@@ -2519,7 +2545,7 @@ function checkThatBunUses(folder: string, execPath: string) {
 
 async function spawnBun(
   execPath: string,
-  { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr }: SpawnBunOptions,
+  { args, cwd, timeout, gracefulTimeout, idleTimeout, endsDescendants, env, stdout, stderr }: SpawnBunOptions,
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
   const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
@@ -2589,6 +2615,7 @@ async function spawnBun(
       timeout,
       gracefulTimeout,
       idleTimeout,
+      endsDescendants,
       env: bunEnv,
       stdout,
       stderr,
@@ -2675,10 +2702,18 @@ async function spawnBun(
     if (crashes.length > 0) result.crashes = crashes;
     return result;
   } finally {
-    try {
-      rmSync(tmpdirPath, { recursive: true, force: true });
-    } catch (error) {
-      console.warn(error);
+    // Windows keeps the executable and the directory of a killed process until it has really ended.
+    for (let triesLeft = endsDescendants ? 50 : 0; ; triesLeft--) {
+      try {
+        rmSync(tmpdirPath, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (!triesLeft) {
+          console.warn(error);
+          break;
+        }
+        await setTimeoutPromise(200);
+      }
     }
   }
 }
@@ -2802,6 +2837,8 @@ async function spawnBunTest(
     // the file wall before any individual test times out. Kept below the
     // per-test multiplier so the overall shard stays inside the job timeout.
     timeout: isReallyTest ? Math.ceil(timeout * (isAsan ? 2 : 1)) : 30_000,
+    // Threads that hang often spin. On macOS, --no-orphans only ends a process that gets to its event loop.
+    endsDescendants: /^js[\\/]bun[\\/]threads/.test(pathInTests),
     env,
     stdout: opts.stdout ?? pipeTestStdout(process.stdout),
     stderr: opts.stderr ?? pipeTestStdout(process.stderr),

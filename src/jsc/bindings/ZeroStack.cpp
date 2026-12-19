@@ -21,5 +21,6 @@ extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
 extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackForTestCommand()
 {
     // The frame of TestCommand::exec takes 41 KB in a debug build.
+    // Startup takes 23 KB below it in a release build with ASAN.
     zeroStack<64 * 1024>();
 }

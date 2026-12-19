@@ -81,8 +81,18 @@ public:
     static constexpr int INVALID_CORK_SLOT = -1;
 
     LoopData() {
+        allocateCorkBuffers();
+    }
+
+    void allocateCorkBuffers() {
         corkSlots[0].buffer = allocateCorkBuffer();
         corkSlots[1].buffer = allocateCorkBuffer();
+    }
+
+    /* For a loop without sockets. */
+    void freeCorkBuffers() {
+        corkSlots[0] = {};
+        corkSlots[1] = {};
     }
 
     /* Returns the slot index this socket is corked in, or INVALID_CORK_SLOT. */

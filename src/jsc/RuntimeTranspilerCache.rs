@@ -841,10 +841,11 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
             return CacheLookup::Skipped;
         }
 
-        // The hash names the file. `bun lint` and `bun run` would take turns to overwrite it.
+        // The hash names the file. `bun lint`, `bun run` and `bun --useJSThreads` would take turns to overwrite it.
         let features = &parser_options.features;
         let defers_more = features.defers_requires && has_react_compiler(source.path.text);
-        let variant = u64::from(features.lists_loads) + u64::from(defers_more);
+        let lint_variant = u8::from(features.lists_loads) + u8::from(defers_more);
+        let variant = u64::from(lint_variant) | (u64::from(features.keeps_read_order) << u8::BITS);
         let input_hash = hash(&source.contents).wrapping_add(variant);
 
         let mut features_hasher = Wyhash::init(SEED);

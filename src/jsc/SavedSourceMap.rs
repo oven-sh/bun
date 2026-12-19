@@ -6,8 +6,7 @@ use std::sync::Arc;
 use bun_collections::{HashMap, IdentityContext};
 use bun_core::MutableString;
 use bun_core::Ordinal;
-use bun_sourcemap::parsed_source_map::AnySourceProvider;
-use bun_sourcemap::{self as SourceMap, InternalSourceMap, ParsedSourceMap};
+use bun_sourcemap::{self as SourceMap, InternalSourceMap, ParsedSourceMap, RegisteredSource};
 use bun_threading::Guarded;
 use bun_wyhash::hash;
 
@@ -23,8 +22,8 @@ pub struct SavedSourceMap {
 enum Value {
     /// The `InternalSourceMap` blob of a module that the runtime transpiled.
     Internal(Box<[u8]>),
-    /// A lazy external source provider. The FFI handle in it is borrowed.
-    Provider(AnySourceProvider),
+    /// Its map has not been looked for yet.
+    Provider(Arc<RegisteredSource>),
     Parsed(Arc<ParsedSourceMap>),
 }
 
@@ -40,9 +39,9 @@ pub(crate) mod missing_source_map_note_info {
 
 impl SavedSourceMap {
     /// Registers a lazy external source provider for `path`, replacing any
-    /// existing entry. The provider FFI handle is borrowed — its owner
-    /// unregisters it via [`Self::remove_source_provider`] before freeing it.
-    pub fn put_source_provider(&self, provider: AnySourceProvider, path: &[u8]) {
+    /// existing entry. Its owner unregisters it via
+    /// [`Self::remove_source_provider`] before freeing it.
+    pub fn put_source_provider(&self, provider: Arc<RegisteredSource>, path: &[u8]) {
         self.put_value(path, Value::Provider(provider));
     }
 
@@ -60,12 +59,36 @@ impl SavedSourceMap {
         // we already have in hand.
         let key = hash(path);
         let provider = match map.get(&key) {
-            Some(Value::Provider(provider)) => Some(*provider),
+            Some(Value::Provider(provider)) => Some(provider),
             Some(Value::Parsed(parsed)) => parsed.underlying_provider.provider(),
             Some(Value::Internal(_)) | None => None,
         };
-        if provider.is_some_and(|provider| provider.ptr() == opaque_source_provider) {
+        if provider.is_some_and(|provider| provider.is_of(opaque_source_provider)) {
             map.remove(&key);
+        }
+    }
+
+    /// Replaces the entry of `provider`, or removes it. Another thread can have unregistered or replaced it meanwhile. A map that
+    /// is stored after that would stay, since nothing removes it.
+    fn finish_provider(
+        &self,
+        key: u64,
+        provider: &Arc<RegisteredSource>,
+        map: Option<Arc<ParsedSourceMap>>,
+    ) {
+        let mut table = self.map.lock();
+        let is_registered =
+            matches!(table.get(&key), Some(Value::Provider(entry)) if Arc::ptr_eq(entry, provider));
+        if !is_registered {
+            return;
+        }
+        match map {
+            Some(map) => {
+                table.insert(key, Value::Parsed(map));
+            }
+            None => {
+                table.remove(&key);
+            }
         }
     }
 }
@@ -154,22 +177,21 @@ impl SavedSourceMap {
                     ..Default::default()
                 };
             }
-            Value::Provider(provider) => *provider,
+            Value::Provider(provider) => Arc::clone(provider),
         };
         drop(map);
 
-        // Not under the lock: this parses JSON. The handle's owner unregisters it before freeing it.
+        // Not under the lock: this parses JSON.
         if let Some(parse) = provider.get_source_map(path, Default::default(), hint) {
             if let Some(ref parsed_map) = parse.map {
-                self.put_parsed(path, Arc::clone(parsed_map));
+                self.finish_provider(h, &provider, Some(Arc::clone(parsed_map)));
 
                 return parse;
             }
         }
 
-        let mut map = self.map.lock();
         // does not have a valid source map. let's not try again
-        map.remove(&h);
+        self.finish_provider(h, &provider, None);
 
         // Store path for a user note.
         missing_source_map_note_info::record(path);

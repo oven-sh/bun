@@ -20,6 +20,7 @@ JSC_DECLARE_HOST_FUNCTION(constructHmac);
 class JSHmac final : public JSC::JSDestructibleObject {
 public:
     using Base = JSC::JSDestructibleObject;
+    static constexpr bool ownerMayMove = true;
     static constexpr unsigned StructureFlags = Base::StructureFlags;
 
     static JSHmac* create(JSC::VM& vm, JSC::Structure* structure);

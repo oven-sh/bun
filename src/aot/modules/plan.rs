@@ -782,6 +782,7 @@ pub(super) struct Plan {
     exposed_runtime_modules: Vec<RuntimeModule>,
     exposes_all_runtime_modules: bool,
     runs_tests: bool,
+    may_use_threads: bool,
     is_imported_without_extension: Vec<bool>,
     is_imported_with_other_extension: Vec<bool>,
     is_imported_as_directory: Vec<bool>,
@@ -842,6 +843,7 @@ impl Plan {
             exposed_runtime_modules: Vec::new(),
             exposes_all_runtime_modules: false,
             runs_tests: false,
+            may_use_threads: false,
             is_imported_without_extension: vec![false; order.numbers.len()],
             is_imported_with_other_extension: vec![false; order.numbers.len()],
             is_imported_as_directory: vec![false; order.numbers.len()],
@@ -939,6 +941,10 @@ impl Plan {
 
     pub(super) fn expose_all_runtime_modules(&mut self) {
         self.exposes_all_runtime_modules = true;
+    }
+
+    pub(super) fn set_may_use_threads(&mut self) {
+        self.may_use_threads = true;
     }
 
     pub(super) fn set_runs_tests(&mut self) {
@@ -1949,6 +1955,11 @@ impl ModuleGraph {
         self.plan.add(|plan| &mut plan.is_namespace_seen, module);
     }
 
+    pub fn forget_threads(&mut self) {
+        debug_assert!(self.plan.stage != PlanStage::Finished);
+        self.plan.may_use_threads = false;
+    }
+
     pub fn finish_plan(&mut self, in_parallel: InParallel<'_>) {
         if self.plan.stage == PlanStage::Finished {
             return;
@@ -2162,8 +2173,10 @@ impl ModuleGraph {
         let files = self.record_files().iter().copied();
         files
             .filter(|&file| {
+                // A thread's `import()` closes a cycle if one of the file's imports has started the thread.
+                let is_open_to_threads = self.plan.may_use_threads && self.is_prefix_root(file);
                 is_entered[file.idx()]
-                    && sizes[component_of[file.idx()] as usize] > 1
+                    && (sizes[component_of[file.idx()] as usize] > 1 || is_open_to_threads)
                     && !linked.by_importer[file.idx()].is_empty()
             })
             .collect()

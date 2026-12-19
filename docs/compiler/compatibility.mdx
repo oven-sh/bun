@@ -286,6 +286,7 @@ You can't:
 - Change what a built-in inherits from: `Object.setPrototypeOf(Array.prototype, null)`
 - Use a method of `Object.prototype` as a property name after changing what it prints: `obj[Object.prototype.valueOf]` with another `Function.prototype.toString`. In some programs, this throws a `TypeError`
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
+- Replace `Thread`, `Lock`, `Condition`, `ThreadLocal` or `ConcurrentAccessError` in a program that has [threads](/runtime/threads)
 - Change `process.versions`, `process.release` or `process.isBun`
 
 The build has to see a replacement like `Date.now = fake` in your code. The same assignment inside an `eval` string throws.
@@ -457,3 +458,5 @@ A warning doesn't stop the build, but the line it points at may fail at runtime.
 | `TS100177`                         | The `type` option of a `require()` isn't a literal                                                   | Write it out: `require("./a.json", { type: "file" })`                                                                                        |
 | `TS100309`                         | The options of an `import.defer()` or `import.source()` aren't a literal                             | Write them out: `{ with: { type: "json" } }`                                                                                                 |
 | `TS100302`                         | Code reads `fn.caller` or `fn.arguments`                                                             | Pass what you need as an argument                                                                                                            |
+| `TS100700`                         | A package may define a global `Thread`                                                               | For [threads](/runtime/threads), add `--useJSThreads` to `--compile-exec-argv`                                                               |
+| `TS100701`                         | `Lock`, `Condition` or `ThreadLocal` in a program without threads                                    | For [threads](/runtime/threads), add `--useJSThreads` to `--compile-exec-argv`                                                               |

@@ -263,6 +263,9 @@ extern "C" GlobalObject* BakeCreateProdGlobal()
     JSC::gcProtect(global);
 
     global->isThreadLocalDefaultGlobalObject = true;
+    // Where a Thread finds its realm.
+    if (JSC::threadsEnabled())
+        WebCore::clientData(vm)->defaultGlobalObject = global;
 
     vm.heap.disableStopIfNecessaryTimer();
 

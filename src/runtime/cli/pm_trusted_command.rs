@@ -393,6 +393,7 @@ impl TrustCommand {
         Output::flush();
     }
 
+    #[optimize(size)]
     pub(crate) fn exec(
         ctx: Command::Context,
         pm: &mut PackageManager,

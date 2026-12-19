@@ -94,6 +94,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     });
 
     this[_adapter] = adapter;
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
 
     if (typeof strings === "string" && !(flags & SQLQueryFlags.unsafe)) {
       // identifier (cannot be executed in safe mode); the adapter that runs the statement quotes it
@@ -123,6 +124,8 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     if (status & (SQLQueryStatus.executed | SQLQueryStatus.error)) {
       return;
     }
+
+    if (USES_THREADS) require("internal/threads").checkOwner(this[_adapter], "An SQL client");
 
     if (flags & SQLQueryFlags.notTagged) {
       this.reject(this[_adapter].notTaggedCallError());
@@ -205,6 +208,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   cancel() {
+    if (USES_THREADS) require("internal/threads").checkOwner(this[_adapter], "An SQL client");
     const status = this[_queryStatus];
     if (status & SQLQueryStatus.cancelled) {
       return this;

@@ -88,6 +88,11 @@ impl Optional {
         drop(self.take());
     }
 
+    /// Trades slots with `other` without using the JavaScript heap.
+    pub fn exchange(&self, other: &Optional) {
+        self.handle.swap(&other.handle);
+    }
+
     pub fn take(&self) -> Optional {
         Optional {
             handle: Cell::new(self.handle.take()),

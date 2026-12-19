@@ -118,6 +118,11 @@ export default b.declarations(
   privateGlobalValues.flatMap(name => b.intrinsic(name, "Value", privateGlobal)),
   b.intrinsic("overridableRequire", "Value", { intrinsic: "ReplaceablePrivateGlobal" }),
 
+  operation("beginHold", "BeginHold"),
+  operation("acquireLock", "AcquireLock"),
+  operation("endHold", "EndHold"),
+  operation("lockForLibrary", "LockForLibrary"),
+  operation("unlockForLibrary", "UnlockForLibrary"),
   operation("arrayStorageKind", "ArrayStorageKind"),
   b.intrinsic("call", "Call", inlinableCall),
   b.intrinsic("callNoInline", "Call", { intrinsic: "Call", isNeverInlined: true }),
@@ -168,4 +173,5 @@ export default b.declarations(
   prefixedBuiltins.flatMap(name => b.prefixedGlobal(name, builtin(name))),
   b.prefixedGlobal("undefined", { intrinsic: "Undefined" }),
   b.prefixedGlobal("Infinity", { intrinsic: "Double", value: Infinity }),
+  b.prefixedGlobal("USES_THREADS", { intrinsic: "UsesThreads" }),
 );

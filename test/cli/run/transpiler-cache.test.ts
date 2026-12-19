@@ -77,6 +77,17 @@ describe("transpiler cache", () => {
     expect(await bunRun(join(temp_dir, "a.js"), env)).toSpawn("a");
     expect(newCacheCount()).toBe(0);
   });
+  test("has separate entries with and without threads", async () => {
+    const code = `String((x, y) => { const first = x; return [y, first]; }).includes("first")`;
+    const file = join(temp_dir, "a.js");
+    writeFileSync(file, dummyFile(50 * 1024, "1", { code }));
+    for (const newEntries of [1, 0]) {
+      expect(await bunRun(file, env)).toSpawn("false");
+      expect(newCacheCount()).toBe(newEntries);
+      expect(await bunRun(["--useJSThreads", file], env)).toSpawn("true");
+      expect(newCacheCount()).toBe(newEntries);
+    }
+  });
   test("works with empty files", async () => {
     writeFileSync(join(temp_dir, "a.js"), "//" + "a".repeat(50 * 1024 * 1.5));
     expect(await bunRun(join(temp_dir, "a.js"), env)).toSpawn("");

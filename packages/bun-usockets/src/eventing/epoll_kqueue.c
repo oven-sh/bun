@@ -601,14 +601,18 @@ int us_poll_start_rc(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     int ret;
     do {
         ret = epoll_ctl(loop->fd, EPOLL_CTL_ADD, p->state.fd, &event);
-    } while (IS_EINTR(ret));
+    } while (ret == -1 && (loop->fd == -1 ? us_loop_try_open(loop) : errno == EINTR));
     return ret;
 #else
     /* A socket that starts without read interest (LIBUS_SOCKET_OPEN_PAUSED) takes the same
      * transition as one that pauses, so it too keeps the read knote that reports the peer's
      * FIN or RST while it is paused (see kqueue_change). */
     int starts_paused = kqueue_is_socket_poll(p) && !(events & LIBUS_SOCKET_READABLE);
-    return kqueue_change(loop->fd, p->state.fd, starts_paused ? LIBUS_SOCKET_READABLE : 0, events, p, starts_paused);
+    int ret;
+    do {
+        ret = kqueue_change(loop->fd, p->state.fd, starts_paused ? LIBUS_SOCKET_READABLE : 0, events, p, starts_paused);
+    } while (ret != 0 && loop->fd == -1 && us_loop_try_open(loop));
+    return ret;
 #endif
 }
 
@@ -686,14 +690,51 @@ void us_poll_stop(struct us_poll_t *p, struct us_loop_t *loop) {
 struct us_internal_async {
     alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
     struct us_loop_t *loop;
+    int is_closable;
+    /* Only if it is closable. Keeps a wakeup from going to the next owner of a descriptor's number. */
+    zig_mutex_t mutex;
 #ifdef __APPLE__
     mach_port_t port;
     void *machport_buf;
 #endif
 };
 
+struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop), unsigned int ext_size) {
+    struct us_loop_t *loop = (struct us_loop_t *) us_xcalloc(1, sizeof(struct us_loop_t) + ext_size);
+    loop->fd = -1;
+    us_internal_loop_data_init(loop, pre_cb, post_cb);
+    loop->data.wakeup_async->is_closable = 1;
+    return loop;
+}
+
 #ifdef LIBUS_USE_EPOLL
+int us_loop_try_open(struct us_loop_t *loop) {
+    if (loop->fd != -1) return 1;
+    struct us_poll_t *p = &loop->data.wakeup_async->p;
+    struct epoll_event event = {EPOLLIN | EPOLLET, {.ptr = p}};
+    int fd = epoll_create1(EPOLL_CLOEXEC);
+    /* It starts out readable, for the wakeups that have been lost so far. */
+    int efd = fd == -1 ? -1 : eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd == -1 || epoll_ctl(fd, EPOLL_CTL_ADD, efd, &event)) {
+        int err = errno;
+        if (fd != -1) close(fd);
+        if (efd != -1) close(efd);
+        errno = err;
+        return 0;
+    }
+    us_poll_init(p, efd, POLL_TYPE_CALLBACK | POLL_TYPE_POLLING_IN);
+    loop->fd = fd;
+    __atomic_fetch_add(&loop->pending_wakeups, 1, __ATOMIC_ACQ_REL);
+    return 1;
+}
+
 struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
+    if (loop->fd == -1) {
+        struct us_internal_async *a = CLEAR_POINTER_TAG(us_xcalloc(1, sizeof(struct us_internal_async)));
+        a->loop = loop;
+        us_poll_init(&a->p, -1, POLL_TYPE_CALLBACK);
+        return a;
+    }
     int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd == -1) {
         /* EMFILE/ENFILE: us_create_loop unwinds and returns NULL. */
@@ -731,7 +772,7 @@ void us_internal_async_close(struct us_internal_async *a) {
     us_free(a);
 }
 
-void us_internal_async_wakeup(struct us_internal_async *a) {
+static void us_internal_async_send(struct us_internal_async *a) {
     int fd = us_poll_fd(&a->p);
     uint64_t val;
     for (val = 1; ; val = 1) {
@@ -773,44 +814,49 @@ static void us_internal_async_register(struct us_internal_async *a) {
     }
 }
 
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
-    struct us_internal_async *a = us_xcalloc(1, sizeof(struct us_internal_async));
-    a->loop = loop;
-    a->p.state.poll_type = POLL_TYPE_POLLING_IN | POLL_TYPE_CALLBACK;
-
-    a->machport_buf = us_xmalloc(MACHPORT_BUF_LEN);
+static int us_internal_async_try_open(struct us_internal_async *a) {
     mach_port_t self = mach_task_self();
-    kern_return_t kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &a->port);
+    mach_port_t port;
+    kern_return_t kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &port);
 
     if (kr == KERN_SUCCESS) {
         // Insert a send right into the port since we also use this to send
-        kr = mach_port_insert_right(self, a->port, a->port, MACH_MSG_TYPE_MAKE_SEND);
+        kr = mach_port_insert_right(self, port, port, MACH_MSG_TYPE_MAKE_SEND);
         if (kr == KERN_SUCCESS) {
             // Modify the port queue size to be 1 because we are only
             // using it for notifications and not for any other purpose.
             mach_port_limits_t limits = { .mpl_qlimit = 1 };
-            kr = mach_port_set_attributes(self, a->port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT);
+            kr = mach_port_set_attributes(self, port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT);
             if (kr == KERN_SUCCESS) {
+                a->port = port;
+                a->machport_buf = us_xmalloc(MACHPORT_BUF_LEN);
                 us_internal_async_register(a);
-                return a;
+                return 1;
             }
         }
         /* Dropping the receive right destroys the port; release the send
          * right (now a dead name) so the port-name-table entry is freed too.
          * mach_port_deallocate is a harmless KERN_INVALID_RIGHT no-op when
          * insert_right failed and no send right exists. */
-        mach_port_mod_refs(self, a->port, MACH_PORT_RIGHT_RECEIVE, -1);
-        mach_port_deallocate(self, a->port);
+        mach_port_mod_refs(self, port, MACH_PORT_RIGHT_RECEIVE, -1);
+        mach_port_deallocate(self, port);
     }
 
+    return 0;
+}
+
+static void us_internal_async_destroy_port(struct us_internal_async *a) {
+    mach_port_mod_refs(mach_task_self(), a->port, MACH_PORT_RIGHT_RECEIVE, -1);
+    mach_port_deallocate(mach_task_self(), a->port);
     us_free(a->machport_buf);
-    us_free(a);
-    /* Mach sets no errno, and the caller of us_create_loop reads one. */
-    errno = ENOMEM;
-    return NULL;
 }
 
 void us_internal_async_close(struct us_internal_async *a) {
+    if (a->port == MACH_PORT_NULL) {
+        us_free(a);
+        return;
+    }
+
     struct kevent64_s event;
     EV_SET64(&event, a->port, EVFILT_MACHPORT, EV_DELETE, 0, 0, (uint64_t)(void*)a, 0,0);
 
@@ -819,13 +865,13 @@ void us_internal_async_close(struct us_internal_async *a) {
         ret = kevent64(a->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
     } while (IS_EINTR(ret));
 
-    mach_port_mod_refs(mach_task_self(), a->port, MACH_PORT_RIGHT_RECEIVE, -1);
-    mach_port_deallocate(mach_task_self(), a->port);
-    us_free(a->machport_buf);
+    us_internal_async_destroy_port(a);
     us_free(a);
 }
 
-void us_internal_async_wakeup(struct us_internal_async *a) {
+static void us_internal_async_send(struct us_internal_async *a) {
+    if (a->port == MACH_PORT_NULL) return;
+
     mach_msg_header_t msg = {
         .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
         .msgh_size = sizeof(mach_msg_header_t),
@@ -868,23 +914,19 @@ void us_internal_async_wakeup(struct us_internal_async *a) {
 }
 #else
 /* FreeBSD: kqueue async wakeup via EVFILT_USER + NOTE_TRIGGER. */
-struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
-    struct us_internal_async *a = us_xcalloc(1, sizeof(struct us_internal_async));
-    a->loop = loop;
-    a->p.state.poll_type = POLL_TYPE_POLLING_IN | POLL_TYPE_CALLBACK;
-
+static int us_internal_async_try_open(struct us_internal_async *a) {
     struct kevent64_s event;
     EV_SET64(&event, (uintptr_t)a, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, (uint64_t)(void*)a, 0, 0);
     int ret;
     do {
-        ret = kevent64(loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
+        ret = kevent64(a->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
     } while (IS_EINTR(ret));
 
     if (UNLIKELY(ret == -1)) {
         abort();
     }
 
-    return a;
+    return 1;
 }
 
 void us_internal_async_close(struct us_internal_async *a) {
@@ -898,7 +940,7 @@ void us_internal_async_close(struct us_internal_async *a) {
     us_free(a);
 }
 
-void us_internal_async_wakeup(struct us_internal_async *a) {
+static void us_internal_async_send(struct us_internal_async *a) {
     struct kevent64_s event;
     EV_SET64(&event, (uintptr_t)a, EVFILT_USER, 0, NOTE_TRIGGER, 0, (uint64_t)(void*)a, 0, 0);
     int ret;
@@ -909,5 +951,66 @@ void us_internal_async_wakeup(struct us_internal_async *a) {
     } while (IS_EINTR(ret));
 }
 #endif
+
+#ifdef LIBUS_USE_KQUEUE
+struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
+    struct us_internal_async *a = us_xcalloc(1, sizeof(struct us_internal_async));
+    a->loop = loop;
+    a->p.state.poll_type = POLL_TYPE_POLLING_IN | POLL_TYPE_CALLBACK;
+
+    if (loop->fd != -1 && !us_internal_async_try_open(a)) {
+        us_free(a);
+        /* Mach sets no errno, and the caller of us_create_loop reads one. */
+        errno = ENOMEM;
+        return NULL;
+    }
+    return a;
+}
+
+int us_loop_try_open(struct us_loop_t *loop) {
+    if (loop->fd != -1) return 1;
+    loop->fd = kqueue();
+    if (loop->fd == -1) return 0;
+    if (!us_internal_async_try_open(loop->data.wakeup_async)) {
+        close(loop->fd);
+        loop->fd = -1;
+        errno = ENOMEM;
+        return 0;
+    }
+    /* For the wakeups that have been lost so far. */
+    us_wakeup_loop(loop);
+    return 1;
+}
+#endif
+
+__attribute__((noinline)) void us_internal_async_wakeup_closable(struct us_internal_async *a) {
+    Bun__lock(&a->mutex);
+    if (a->loop->fd != -1) us_internal_async_send(a);
+    Bun__unlock(&a->mutex);
+}
+
+void us_internal_async_wakeup(struct us_internal_async *a) {
+    if (UNLIKELY(a->is_closable)) {
+        us_internal_async_wakeup_closable(a);
+    } else {
+        us_internal_async_send(a);
+    }
+}
+
+void us_loop_close_descriptors(struct us_loop_t *loop) {
+    struct us_internal_async *a = loop->data.wakeup_async;
+    if (!a->is_closable || loop->fd == -1) return;
+    Bun__lock(&a->mutex);
+    close(loop->fd);
+    loop->fd = -1;
+#ifdef LIBUS_USE_EPOLL
+    close(us_poll_fd(&a->p));
+    us_poll_init(&a->p, -1, POLL_TYPE_CALLBACK);
+#elif defined(__APPLE__)
+    us_internal_async_destroy_port(a);
+    a->port = MACH_PORT_NULL;
+#endif
+    Bun__unlock(&a->mutex);
+}
 
 #endif

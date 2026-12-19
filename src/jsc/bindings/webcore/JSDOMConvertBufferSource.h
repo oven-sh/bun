@@ -40,6 +40,9 @@ struct IDLUint8Array : IDLTypedArray<JSC::Uint8Array> {
 
 inline JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSGlobalObject*, JSC::ArrayBuffer& buffer)
 {
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return JSC::JSArrayBuffer::ensureWrapperWithThreads(lexicalGlobalObject, buffer);
+
     if (auto* result = buffer.m_wrapper.get())
         return result;
 

@@ -479,6 +479,7 @@ describe("layOut", () => {
           groupsOutsidePrograms: partition.groupsOutsidePrograms,
           nodes: [],
           unnamed: new Map(),
+          blocks: [],
         }),
         nameUnnamedSections: () => new Map(),
         writeTable: table => void tables.push(table),

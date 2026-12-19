@@ -26,6 +26,8 @@
 namespace WebCore {
 using namespace JSC;
 
+static constinit JSC::SharedStateLock clientListsLock;
+
 JSEventListener::JSEventListener(JSObject& function, JSObject& wrapper, DOMWrapperWorld& isolatedWorld)
     : EventListener(JSEventListenerType)
     , m_jsFunction(&function)
@@ -33,13 +35,16 @@ JSEventListener::JSEventListener(JSObject& function, JSObject& wrapper, DOMWrapp
     , m_isolatedWorld(&isolatedWorld)
 {
     auto* clientData = WebCore::clientData(isolatedWorld.vm());
-    if (clientData->isWorkerVM())
+    if (clientData->isWorkerVM()) {
+        JSC::SharedStateLocker locker { clientListsLock };
         clientData->addClient(*this);
+    }
 }
 
 JSEventListener::~JSEventListener()
 {
     // Still linked ⇒ the VM is alive (its teardown unlinks before invalidating).
+    JSC::SharedStateLocker locker { clientListsLock };
     if (isOnList())
         remove();
 }

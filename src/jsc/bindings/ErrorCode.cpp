@@ -205,7 +205,9 @@ JSObject* ErrorCodeCache::createError(VM& vm, Zig::GlobalObject* globalObject, E
     const auto& data = errors[static_cast<size_t>(code)];
     if (!cache->internalField(static_cast<unsigned>(code))) {
         auto* structure = createErrorStructure(vm, globalObject, data.type, data.name, data.code);
-        cache->internalField(static_cast<unsigned>(code)).set(vm, cache, structure);
+        CellLocker locker { cache };
+        if (!cache->internalField(static_cast<unsigned>(code)))
+            cache->internalField(static_cast<unsigned>(code)).set(vm, cache, structure);
     }
 
     auto* structure = uncheckedDowncast<Structure>(cache->internalField(static_cast<unsigned>(code)).get());

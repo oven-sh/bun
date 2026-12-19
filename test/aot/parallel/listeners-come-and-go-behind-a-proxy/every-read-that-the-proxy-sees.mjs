@@ -1,4 +1,5 @@
 // on() and removeListener() of Readable called on a Proxy of a stream, under "data", "readable" and other names: every read, store and question that the Proxy sees, in order.
+// Under: --aot-testing=Threads: listeners come and go in internal/shared_events
 import { Readable } from "node:stream";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));

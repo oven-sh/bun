@@ -314,6 +314,9 @@ pub(crate) struct NewServer<const SSL: bool> {
 
     pub(crate) inspector_server_id: core::cell::Cell<jsc::DebuggerId>,
 
+    /// Only with threads. Set before there is a wrapper.
+    shared_location: OnceCell<Box<server_body::Location>>,
+
     /// Callbacks for the `ws` package's sockets, set by its first upgrade on this server. Boxed
     /// because every such `ServerWebSocket` points at it. The wrapper's `wsPackageHandlers` slot
     /// keeps the callbacks alive.
@@ -426,6 +429,7 @@ impl<'a> DispatchedRequest<'a> {
 
 impl Drop for DispatchedRequest<'_> {
     fn drop(&mut self) {
+        let _locker = self.head_lock.lock();
         self.request_context.get().detach_request();
     }
 }
@@ -1082,6 +1086,9 @@ impl<const SSL: bool> NewServer<SSL> {
 
         let was_listening = listener.is_some();
         if let Some(listener) = listener {
+            if !abrupt {
+                listener.stop_taking_turns();
+            }
             if !SSL {
                 (self.vm()).remove_listening_socket_for_watch_mode(listener.fd());
             }
@@ -1112,9 +1119,12 @@ impl<const SSL: bool> NewServer<SSL> {
     pub(crate) fn stop(&self, connections: Connections) {
         if self.config.get().allow_hot && !self.config.get().id.is_empty() {
             if let Some(hot) = self.vm().hot_map() {
-                hot.remove(&bun_jsc::rare_data::HotKey::Server(
-                    self.config.get().id.clone(),
-                ));
+                // Its key names its Thread, which need not be the one that stops it.
+                if self.vm().is_js_thread() {
+                    hot.remove_entry_of(core::ptr::from_ref(self).cast());
+                } else {
+                    hot.remove(&self.vm().hot_map_key(&self.config.get().id));
+                }
             }
         }
 
@@ -1327,6 +1337,7 @@ impl<const SSL: bool> NewServer<SSL> {
             on_clienterror: core::cell::Cell::new(JSValue::ZERO),
             node_socket_config: JsCell::new(None),
             inspector_server_id: core::cell::Cell::new(jsc::DebuggerId::init(0)),
+            shared_location: OnceCell::new(),
             ws_package_handler: OnceCell::new(),
             _pin: core::marker::PhantomPinned,
         });
@@ -1828,6 +1839,11 @@ impl<const SSL: bool> NewServer<SSL> {
             }
             server_config::Address::Tcp { hostname: None, .. }
             | server_config::Address::Unix(_) => {}
+        }
+
+        // A loop passes from Thread to Thread, without the timer that expires its `Date` header.
+        if this_ref.vm().is_js_thread() {
+            this_ref.vm().uws_loop().expire_date_header();
         }
 
         let app;

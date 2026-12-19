@@ -461,6 +461,7 @@ fn find_all_that_is_reached_from(
 const MICROSECONDS_OF_TEST_FILES_FOR_THOUSAND_BYTES_TO_BUILD: u64 = 8300;
 
 // `bun test --aot --shard`. Keeps the files of the shard, compacted to the front of `test_files`, and returns how many they are.
+#[optimize(size)]
 fn select_shard_by_reach(
     vm: &VirtualMachine,
     ctx: &crate::cli::command::ContextData,
@@ -559,6 +560,31 @@ fn select_shard_by_reach(
         }
     }
     write
+}
+
+// The process that compiles does not know yet whether the tests have threads, and its own setting says nothing about them.
+fn with_threads_condition<R>(
+    vm: &VirtualMachine,
+    ctx: &crate::cli::command::ContextData,
+    matches: bool,
+    resolve: impl FnOnce() -> R,
+) -> R {
+    use bun_core::js_threads::CONDITION;
+    let replace = |matches: bool| {
+        vm.transpiler.with_mut(|t| {
+            let conditions = &mut t.resolver.opts.conditions.import;
+            let did_match = conditions.contains_key(CONDITION);
+            conditions.swap_remove(CONDITION);
+            if matches {
+                conditions.insert(CONDITION, ());
+            }
+            did_match
+        })
+    };
+    let did_match = replace(matches || ctx.args.conditions.iter().any(|it| **it == *CONDITION));
+    let result = resolve();
+    replace(did_match);
+    result
 }
 
 // A preload is named as it was written: "./test/preload.ts", "dotenv/config". Whoever looks for what it imports needs its file.
@@ -2044,6 +2070,10 @@ impl CommandLineReporter {
         self.jest.summary.get()
     }
 
+    pub(crate) fn has_failures(&self) -> bool {
+        self.summary().fail > 0 || self.jest.unhandled_errors_between_tests.get() > 0
+    }
+
     pub(crate) fn update_summary(&self, update: impl FnOnce(&mut Summary)) {
         self.jest.summary.with_taken(update);
     }
@@ -2586,6 +2616,12 @@ fn is_covered(test_name_str: &bun_core::String) -> bool {
 
 pub(crate) struct TestCommand;
 
+unsafe extern "C" {
+    /// To call before entering a frame that is live while every test file runs: what startup left in slots that the frame never
+    /// writes would keep the first file's global object alive.
+    safe fn Bun__zeroStackForTestCommand();
+}
+
 impl TestCommand {
     // pub use bun_options_types::code_coverage_options::{CodeCoverageOptions, Reporter, Reporters};
     // Re-exports moved to top-level `use` per crate map.
@@ -2795,6 +2831,7 @@ impl TestCommand {
 
         if ctx.test_options.isolate {
             vm.test_isolation_enabled.set(true);
+            vm.may_have_retired_realms.set(true);
             vm.auto_killer.enabled.set(true);
         }
         vm.test_isolation_state
@@ -2829,9 +2866,7 @@ impl TestCommand {
         }
 
         if !tz_name.is_empty() {
-            _ = vm
-                .global()
-                .set_time_zone(&EncodedSlice::from_bytes(tz_name));
+            Self::set_time_zone(vm, tz_name);
         }
         let _ = vm.test_isolation_state.time_zone.set(Box::from(tz_name));
         if vm.test_isolation_enabled.get() {
@@ -2847,6 +2882,7 @@ impl TestCommand {
             // Worker mode: skip discovery; files arrive over stdin and
             // results go out over fd 3. Never returns.
             crate::run_command::start_profilers(vm, ctx);
+            Bun__zeroStackForTestCommand();
             ParallelRunner::run_as_worker(reporter, vm, ctx);
         }
 
@@ -3036,7 +3072,12 @@ impl TestCommand {
                 let is_compiled =
                     run_compiled::is_requested(ctx) || run_compiled::runs_compiled_code();
                 if is_compiled && shard.count > 1 {
-                    write = select_shard_by_reach(vm, ctx, test_files, *shard, timings);
+                    write = with_threads_condition(
+                        vm,
+                        ctx,
+                        bun_core::js_threads::is_requested(),
+                        || select_shard_by_reach(vm, ctx, test_files, *shard, timings),
+                    );
                 } else if let Some(timings) = timings {
                     write = timings.select_shard(test_files, *shard);
                 } else {
@@ -3111,13 +3152,20 @@ impl TestCommand {
             if has_window {
                 entry_points.push(make_stand_in_for_window());
             }
-            let preloads = find_files_of_preloads(vm, &ctx.preloads);
+            let preloads = [false, true].map(|matches| {
+                with_threads_condition(vm, ctx, matches, || {
+                    find_files_of_preloads(vm, &ctx.preloads)
+                })
+            });
             if let Some(aot) = (ctx.bundler_options.aot.as_mut()).filter(|aot| !aot.checks_only) {
                 aot.replaced_by_tests = find_what_tests_replace(has_window);
                 aot.replaced_by_tests.test_files =
                     test_files.iter().map(|path| (**path).to_vec()).collect();
-                aot.replaced_by_tests.preloads =
-                    preloads.iter().map(|path| path.to_vec()).collect();
+                aot.replaced_by_tests.preloads = preloads
+                    .iter()
+                    .flatten()
+                    .map(|path| path.to_vec())
+                    .collect();
             }
             run_compiled::start(ctx, entry_points, file_count, &found_test_files);
         }
@@ -3173,6 +3221,7 @@ impl TestCommand {
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
+                Bun__zeroStackForTestCommand();
                 Self::run_all_tests(reporter, vm, test_files);
             }
         }
@@ -3613,6 +3662,17 @@ impl TestCommand {
         Ok(())
     }
 
+    pub(crate) fn swap_global(reporter: &CommandLineReporter, vm: &VirtualMachine) {
+        let sweep = crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
+        vm.swap_global_for_test_isolation();
+        // Otherwise it can have failed because its server or socket was closed just now.
+        if vm.take_late_failure_of_js_thread()
+            && matches!(sweep, bun_jsc::virtual_machine::SweepResult::Idle)
+        {
+            (reporter.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+        }
+    }
+
     fn run_event_loop_for_watch(vm: &VirtualMachine) {
         vm.event_loop().tick_possibly_forever();
 
@@ -3655,6 +3715,7 @@ impl TestCommand {
                             bun_test::FirstLast {
                                 first: isolate || i == 0,
                                 last: isolate,
+                                may_end_run: false,
                             },
                         ) {
                             handle_top_level_test_error_before_javascript_start(&err);
@@ -3663,8 +3724,7 @@ impl TestCommand {
                         reporter.jest.default_timeout_override.set(u32::MAX);
                         Global::mimalloc_cleanup(false);
                         if isolate {
-                            crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
-                            vm.swap_global_for_test_isolation();
+                            TestCommand::swap_global(reporter, vm);
                             reporter
                                 .jest
                                 .bun_test_root
@@ -3684,6 +3744,7 @@ impl TestCommand {
                     bun_test::FirstLast {
                         first: isolate || files.len() == 1,
                         last: true,
+                        may_end_run: true,
                     },
                 ) {
                     handle_top_level_test_error_before_javascript_start(&err);
@@ -3700,6 +3761,12 @@ impl TestCommand {
             }
             .begin()
         });
+    }
+
+    // Not inlined: the frame of `exec` is live while every file runs, and the GC scans it.
+    #[inline(never)]
+    fn set_time_zone(vm: &VirtualMachine, name: &[u8]) {
+        _ = vm.global().set_time_zone(&EncodedSlice::from_bytes(name));
     }
 
     // Not inlined: the bytes of the resolver's result that nothing wrote are old stack, and the GC scans `run`'s frame while the file runs.
@@ -3851,6 +3918,8 @@ impl TestCommand {
             let next_load_shares_global = !vm.test_isolation_enabled.get()
                 || vm.test_isolation_state.shares_global.get()
                 || repeat_index + 1 < repeat_count;
+            let is_last = !next_load_shares_global
+                || (first_last.may_end_run && repeat_index + 1 == repeat_count);
             let _entered_file = EnteredFile {
                 bun_test_root,
                 global,
@@ -3979,6 +4048,7 @@ impl TestCommand {
                 }
 
                 vm.event_loop().tick_immediate_tasks();
+                vm.finish_reactions_of_js_threads(is_last, &|| reporter.has_failures());
 
                 // Node parity: a node test file exits only when its loop drains.
                 // on_before_exit() drains and dispatches 'beforeExit' like `bun run`;
@@ -4027,6 +4097,9 @@ impl TestCommand {
             );
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
+            vm.end_test_file_for_js_threads(is_last, !next_load_shares_global, &|| {
+                reporter.has_failures()
+            });
 
             if Output::is_github_action() && reporter.worker.get().is_none() {
                 pretty_errorln!("<r>\n::endgroup::\n");

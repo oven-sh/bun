@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fbedec28f199e60f6012ae473a5ece336a7eb37871465023788d721fb0af42bd.
+// Written against that file with the SHA-256 6ddab740e56e4e40b81c0fd9c9743f225bc5ea093b948c3c6bb7c2cd3a6bc5ef.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -111,6 +111,8 @@ export function getStdioWriteStream(
     };
   }
 
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
+
   stream._isStdio = true;
   stream.fd = fd;
 
@@ -141,7 +143,12 @@ export function getNodeWorkerStdioStream(process: NodeJS.Process, fd: number, po
   if (fd === 0) {
     return ports.stdin ? stdio.makePortReadable(ports.stdin, true) : stdio.makeEndedReadable();
   }
-  const stream = stdio.makePortWritable(fd === 1 ? ports.stdout : ports.stderr);
+  const port = fd === 1 ? ports.stdout : ports.stderr;
+  if (USES_THREADS) {
+    const { createStreamOfWorker } = require("internal/process/shared_stdio");
+    return createStreamOfWorker(port, fd === 2, stdio.makePortWritable, stdio.kFlushSync);
+  }
+  const stream = stdio.makePortWritable(port);
   // A synchronous exit leaves no loop turn for the reader's ack; complete the parked
   // writev so buffered chunks are posted before the thread goes away (node's flushSync).
   process.on("exit", stream[stdio.kFlushSync]);
@@ -150,8 +157,46 @@ export function getNodeWorkerStdioStream(process: NodeJS.Process, fd: number, po
 
 export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boolean, fdType: BunProcessStdinFdType) {
   $assert(fd === 0);
-  const native: ReadableStream<Uint8Array> = Bun.stdin.stream();
-  const source: $Bindgen.FileInternalReadableStreamSource = native.$bunNativePtr;
+  // The source belongs to the thread that opens it: the first that reads, not the first that asks for `isTTY`.
+  let native: ReadableStream<Uint8Array> = USES_THREADS ? undefined! : Bun.stdin.stream();
+  let source: $Bindgen.FileInternalReadableStreamSource = USES_THREADS ? undefined! : native.$bunNativePtr;
+  // The program can replace it before the source is opened.
+  const blob = USES_THREADS ? Bun.stdin : undefined!;
+  function openStream() {
+    return (native ??= blob.stream());
+  }
+  function openSource() {
+    source = openStream().$bunNativePtr;
+  }
+  let wasUsedUnopened = false;
+  let wasDestroyedUnopened = false;
+  function sourceOfOpenedStream(): any {
+    if (USES_THREADS) return $newCppFunction("InternalThreads.cpp", "jsSourceOfOpenedStream", 1)(blob);
+  }
+  function isOpen(): boolean {
+    return native !== undefined || sourceOfOpenedStream() !== undefined;
+  }
+  function isOpenOnThisThread(): boolean {
+    return !USES_THREADS || (isOpen() && !require("internal/threads").isOfAnotherThread(openStream()));
+  }
+  // For what does not read, so does not open the source.
+  function findSource(): boolean {
+    if (source !== undefined) return true;
+    if (!isOpen()) {
+      wasUsedUnopened = true;
+      return false;
+    }
+    openSource();
+    // $bunNativePtr hides a source that Readable.fromWeb() has taken since.
+    if (wasUsedUnopened) source = sourceOfOpenedStream() ?? source;
+    return true;
+  }
+  // The source refuses another thread too, but only after that has changed the stream or taken what it has buffered.
+  function checkIsReader() {
+    if (stream.destroyed || stream.readableEnded) return;
+    if (!findSource()) openSource();
+    if (USES_THREADS) require("internal/threads").checkOwner(native, "The reader of process.stdin");
+  }
 
   var reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
@@ -163,6 +208,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
+    if (USES_THREADS && !findSource()) openSource();
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
@@ -172,6 +218,16 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
       needsInternalReadRefresh = false;
       internalRead(stream);
     }
+  }
+
+  // The thread that has destroyed it cannot release a reader of this one. own() refuses a source of another thread.
+  function staysReleased(): boolean {
+    return stream.destroyed && (!isOpen() || isOpenOnThisThread());
+  }
+
+  // process._exiting stays true after a process.exit() that has returned.
+  function isExiting(): boolean {
+    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsIsAnyThreadExiting", 0)();
   }
 
   function disown(wasHeldByAnotherReader = !reader && native.locked) {
@@ -193,12 +249,14 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream: StdinStream = new ReadStream(null, { fd, autoClose: false });
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
 
   const originalOn = stream.on;
 
   let stream_destroyed = false;
   let stream_reachedEof = false;
   stream.addListener = stream.on = function (this: StdinStream, event: $Node.EventName, listener: $Node.Listener) {
+    if (USES_THREADS && (event === "data" || event === "readable")) checkIsReader();
     // Streams don't generally required to present any data when only
     // `readable` events are present, i.e. `readableFlowing === false`
     //
@@ -209,7 +267,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // Therefore the following hack is only specific to `process.stdin`
     // and does not apply to the underlying Stream implementation.
     if (event === "readable") {
-      own();
+      if (!USES_THREADS || !staysReleased()) own();
     }
     return originalOn.$call(this, event, listener);
   };
@@ -219,6 +277,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   // The descriptor belongs to the process and children inherit it. Destroying
   // stdin, which the 'end' handler below does, must not close it.
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
+    if (USES_THREADS && !isOpen()) wasDestroyedUnopened = true;
     cb(err);
   };
 
@@ -226,13 +285,19 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     stream.ref = function (this: StdinStream) {
+      if (USES_THREADS) checkIsReader();
       forceUnref = false;
       own();
       return this;
     };
 
     stream.unref = function (this: StdinStream) {
+      if (USES_THREADS && isOpen()) checkIsReader();
       forceUnref = true;
+      if (USES_THREADS && source === undefined) {
+        $newCppFunction("InternalThreads.cpp", "jsUnrefStreamWhenOpened", 1)(blob);
+        if (!findSource()) return this;
+      }
       source?.updateRef?.(false);
       return this;
     };
@@ -240,23 +305,30 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   const originalPause = stream.pause;
   stream.pause = function (this: StdinStream) {
+    // "exit" listeners run on whichever thread exits.
+    if (USES_THREADS && stream.readableFlowing && !isExiting()) checkIsReader();
     return originalPause.$call(this);
   };
 
   const originalResume = stream.resume;
   stream.resume = function (this: StdinStream) {
+    if (USES_THREADS) checkIsReader();
     own();
     return originalResume.$call(this);
   };
 
   const originalRead = stream.read;
   stream.read = function (this: StdinStream, size?: number) {
+    if (USES_THREADS && size !== 0) checkIsReader();
     const ret = originalRead.$call(this, size);
     // An explicit read() must acquire the native reader: _read() without one only
     // records needsInternalReadRefresh, which own() replays. Owning afterwards so a
     // throwing size never refs stdin; read(0) kicks never own (pause() relies on it).
     if (size !== 0 && reader === undefined && !stream_destroyed) {
+      // Another thread that destroys it, before own() or meanwhile, cannot release this thread's reader.
+      if (USES_THREADS && stream.destroyed) return ret;
       own();
+      if (USES_THREADS && stream.destroyed && reader) disown();
     }
     return ret;
   };
@@ -333,8 +405,11 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._readableState.reading = false;
 
   stream.on("pause", () => {
-    const wasHeldByAnotherReader = !reader && native.locked;
+    if (USES_THREADS && (isExiting() || stream.readableEnded) && isOpen() && !isOpenOnThisThread()) return;
+    const wasUnopened = USES_THREADS && !findSource();
+    const wasHeldByAnotherReader = !wasUnopened && !reader && native.locked;
     process.nextTick(() => {
+      if (wasUnopened && !(isOpenOnThisThread() && findSource())) return;
       // Only disown if the stream is still paused (not resumed in the meantime)
       if (!stream.readableFlowing) {
         stream._readableState.reading = false;
@@ -359,6 +434,15 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
       stream_destroyed = true;
       process.nextTick(() => {
         stream.destroy();
+        if (USES_THREADS) {
+          const wasUnopened = wasDestroyedUnopened;
+          wasDestroyedUnopened = false;
+          if (wasUnopened && !isOpenOnThisThread()) {
+            wasUsedUnopened = true;
+            return;
+          }
+          if (!findSource()) return;
+        }
         disown();
       });
     }
@@ -377,20 +461,22 @@ type TickFrame = import("../internal/process/tick_ring").Frame;
 // test/js/node/process/process-nexttick-is-native-code.test.ts holds their frames, without the line and column.
 export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTickQueue, drain: DrainMicrotasks) {
   const { ring, takeTick, setUp, asyncContext, install } = require("internal/process/next_tick_queue");
-  $putInternalField(marker, 0, 0);
+  if (!USES_THREADS) $putInternalField(marker, 0, 0);
   function startRing() {
-    const tickRing = require("internal/process/tick_ring");
+    const tickRing = require("internal/process/tick_ring"),
+      thread = USES_THREADS ? require("internal/threads").currentThread() : (undefined as never);
     tickRing.start(process, marker, processTicksAndRejections);
     function processTicksAndRejections() {
-      const context = asyncContext;
+      const context = USES_THREADS ? $asyncContext : asyncContext,
+        ticks = USES_THREADS ? thread.ring : ring;
       do {
-        for (let tick: Tick; (tick = ring.read!) !== ring.write;) {
+        for (let tick: Tick; (tick = ticks.read!) !== ticks.write;) {
           const callback = tick.callback!;
           const count = tick.count;
           const frame = tick.frame;
           tick.callback = undefined;
           tick.frame = undefined;
-          ring.read = tick.next;
+          ticks.read = tick.next;
           var restore = $getInternalField(context, 0);
           $putInternalField(context, 0, frame);
           if (count === 0) {
@@ -445,8 +531,8 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
         }
 
         drain();
-      } while (ring.read !== ring.write);
-      $putInternalField(marker, 0, 0);
+      } while (ticks.read !== ticks.write);
+      $putInternalField(USES_THREADS ? thread.tickQueue : marker, 0, 0);
     }
   }
   // process.nextTick of a program that is not compiled ahead of time.
@@ -505,6 +591,16 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   }
   const asyncHooksTick = require("internal/async_hooks_tick");
   const tickInitHooks = asyncHooksTick.tickInitHooks;
+  if (USES_THREADS) {
+    const { onSpawnedThread } = require("internal/threads");
+    const ofEveryThread = {
+      nextTick(cb: TickCallback, ..._args: unknown[]) {
+        if (typeof cb !== "function" || !onSpawnedThread()) return nextTick.$apply(undefined, arguments);
+        require("internal/process/next_tick_queue").nextTick.$apply(undefined, arguments);
+      },
+    };
+    return install(process, marker, startRing, ofEveryThread.nextTick);
+  }
   return install(process, marker, startRing, nextTick);
 }
 
@@ -523,7 +619,7 @@ export function windowsEnv(
 ) {
   (internalEnv as any)[customInspect] = () => {
     let o = {};
-    for (let k of envMapList) {
+    for (let k of USES_THREADS ? envMapList.slice() : envMapList) {
       o[k] = internalEnv[k.toUpperCase()];
     }
     return o;
@@ -534,7 +630,7 @@ export function windowsEnv(
     // Spreading internalEnv directly would leak the canonical UPPERCASE
     // storage keys into JSON.stringify(process.env) and IPC env echoes.
     let o = {};
-    for (let k of envMapList) {
+    for (let k of USES_THREADS ? envMapList.slice() : envMapList) {
       o[k] = internalEnv[k.toUpperCase()];
     }
     return o;
@@ -546,16 +642,23 @@ export function windowsEnv(
   function writeEnvVar(p: string, k: string, value: unknown) {
     // Node's EnvSetter semantics (DEP0104 + ToString) and the TZ side effect;
     // name-matching TZ here survives a prior `delete process.env.TZ`.
-    const coerced = coerceForWrite(k, value);
-    // Track the key for enumeration if it isn't already there. Don't gate on
-    // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
-    // always exist as DontEnum CustomAccessors even when the variable was never set.
-    if (!envMapList.includes(p) && !envMapList.some(x => x.toUpperCase() === k)) {
-      envMapList.push(p);
-    }
-    if (internalEnv[k] !== coerced) {
-      editWindowsEnvVar(k, coerced);
-      internalEnv[k] = coerced;
+    const coerced = coerceForWrite(USES_THREADS ? "" : k, value);
+    if (USES_THREADS) require("internal/threads").lock(envMapList);
+    try {
+      // The side effect belongs under the lock, and toString() does not.
+      if (USES_THREADS) coerceForWrite(k, coerced);
+      // Track the key for enumeration if it isn't already there. Don't gate on
+      // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
+      // always exist as DontEnum CustomAccessors even when the variable was never set.
+      if (!envMapList.includes(p) && !envMapList.some(x => x.toUpperCase() === k)) {
+        envMapList.push(p);
+      }
+      if (internalEnv[k] !== coerced) {
+        editWindowsEnvVar(k, coerced);
+        internalEnv[k] = coerced;
+      }
+    } finally {
+      if (USES_THREADS) require("internal/threads").unlock(envMapList);
     }
   }
 
@@ -612,15 +715,20 @@ export function windowsEnv(
         return true;
       }
       const k = String(p).toUpperCase();
-      const i = envMapList.findIndex(x => x.toUpperCase() === k);
-      if (i !== -1) {
-        envMapList.splice(i, 1);
+      if (USES_THREADS) require("internal/threads").lock(envMapList);
+      try {
+        const i = envMapList.findIndex(x => x.toUpperCase() === k);
+        if (i !== -1) {
+          envMapList.splice(i, 1);
+        }
+        editWindowsEnvVar(k, null);
+        // internalEnv is a plain object here so `delete internalEnv[k]` never
+        // reaches the CustomAccessor — undo the native side effect explicitly.
+        if (k === "TZ" || k === "NODE_TLS_REJECT_UNAUTHORIZED") resetForDelete(k);
+        return delete internalEnv[k];
+      } finally {
+        if (USES_THREADS) require("internal/threads").unlock(envMapList);
       }
-      editWindowsEnvVar(k, null);
-      // internalEnv is a plain object here so `delete internalEnv[k]` never
-      // reaches the CustomAccessor — undo the native side effect explicitly.
-      if (k === "TZ" || k === "NODE_TLS_REJECT_UNAUTHORIZED") resetForDelete(k);
-      return delete internalEnv[k];
     },
     defineProperty(_, p, attributes) {
       // String(symbol) does not throw (it returns the descriptive string), so
@@ -826,6 +934,8 @@ export function createProcessFinalization(process: NodeJS.Process) {
   type FinalizationEvent = "exit" | "beforeExit";
   type FinalizationCallback = (obj: object, event: FinalizationEvent) => void;
   let entries: Array<{ ref: WeakRef<object>; fn: FinalizationCallback; evt: FinalizationEvent }> = [];
+  // In place of `entries`, since each change to a Map is atomic.
+  const sharedEntries = USES_THREADS ? new $Map<(typeof entries)[number], true>() : undefined!;
   let installed = false;
 
   // Node uses validateObject(obj, "obj", kValidateObjectAllowFunction): the
@@ -842,11 +952,17 @@ export function createProcessFinalization(process: NodeJS.Process) {
     // at most once even if beforeExit runs again. Splitting first also lets
     // a callback re-register for a later event without re-firing now.
     const toRun: typeof entries = [];
-    entries = entries.filter(e => {
-      if (e.evt !== event) return true;
-      toRun.push(e);
-      return false;
-    });
+    if (USES_THREADS) {
+      sharedEntries.$forEach((_, e) => {
+        if (e.evt === event && sharedEntries.$delete(e)) toRun.push(e);
+      });
+    } else {
+      entries = entries.filter(e => {
+        if (e.evt !== event) return true;
+        toRun.push(e);
+        return false;
+      });
+    }
     for (const entry of toRun) {
       const obj = entry.ref.deref();
       if (obj !== undefined) entry.fn(obj, event);
@@ -855,6 +971,7 @@ export function createProcessFinalization(process: NodeJS.Process) {
 
   function ensureInstalled() {
     if (installed) return;
+    if (USES_THREADS && !require("internal/threads").exclusively(() => !installed && (installed = true))) return;
     installed = true;
     // process.on (append), not prependListener: Node's install() uses
     // process.on so a user exit listener added before the first
@@ -868,7 +985,8 @@ export function createProcessFinalization(process: NodeJS.Process) {
     // Node does not validate `fn` here; a non-callable fn only throws at
     // exit/beforeExit time when it's invoked.
     ensureInstalled();
-    entries.push({ ref: new WeakRef(ref), fn, evt });
+    if (USES_THREADS) sharedEntries.$set({ ref: new WeakRef(ref), fn, evt }, true);
+    else entries.push({ ref: new WeakRef(ref), fn, evt });
   }
 
   return {
@@ -882,6 +1000,12 @@ export function createProcessFinalization(process: NodeJS.Process) {
       validateRef(ref);
       // Node also drops entries whose target was already collected, so a dead
       // registration stops pinning its callback.
+      if (USES_THREADS) {
+        return sharedEntries.$forEach((_, entry) => {
+          const target = entry.ref.deref();
+          if (target === undefined || target === ref) sharedEntries.$delete(entry);
+        });
+      }
       entries = entries.filter(entry => {
         const target = entry.ref.deref();
         return target !== undefined && target !== ref;

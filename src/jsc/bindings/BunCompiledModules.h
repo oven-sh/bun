@@ -109,6 +109,7 @@ inline void willRequire(JSC::JSGlobalObject* globalObject, JSC::JSValue specifie
 }
 // For a built-in that runs uncompiled code or exposes objects that the compiler treated as unreachable.
 JSC::JSValue errorIfUnseenCodeIsRefused(JSC::JSGlobalObject*, ASCIILiteral builtin);
+JSC::JSValue errorIfBuildSawNoAddon(JSC::JSGlobalObject*, const WTF::String& path);
 JSC::JSValue errorIfBuildSawNoPlugin(JSC::JSGlobalObject*);
 std::optional<JSC::EncodedJSValue> takeSavedResolution(JSC::JSGlobalObject*, const BunString* space, const BunString* name, const BunString* importer, bool& engineAsks);
 void saveResolution(JSC::JSGlobalObject*, const BunString* space, const BunString* name, const BunString* importer, JSC::JSValue resultOrThrownValue, bool isThrown);

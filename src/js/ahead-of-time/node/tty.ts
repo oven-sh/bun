@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 339e01857508388db1480bc1a8971d37749dfb33055b001e967b660853e6880b.
+// Written against that file with the SHA-256 440774e5f157f2cd62e32db08ae657dca5d88d0793083cb257cc8f50bd748add.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 
@@ -265,4 +265,9 @@ const tty = {
   WriteStream,
   isatty,
 };
+// Each prototype is installed before it is filled, and only once.
+if (USES_THREADS) {
+  Reflect.get(WriteStream, "prototype");
+  Reflect.get(tty.ReadStream, "prototype");
+}
 export default tty;

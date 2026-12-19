@@ -42,6 +42,9 @@ template<typename WrapperClass> inline JSC::Structure* getDOMStructure(JSC::VM& 
     constexpr auto slot = DOMStructureSlotOf<WrapperClass>::value;
     if (JSC::Structure* structure = globalObject.domStructure(slot))
         return structure;
+    JSC::EngineLocker locker { JSC::EngineLock::Code };
+    if (JSC::threadsEnabled() && globalObject.domStructure(slot)) [[unlikely]]
+        return globalObject.domStructure(slot);
     return globalObject.setDOMStructure(slot, WrapperClass::createStructure(vm, &globalObject, WrapperClass::createPrototype(vm, globalObject)));
 }
 

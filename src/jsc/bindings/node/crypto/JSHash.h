@@ -20,6 +20,7 @@ JSC_DECLARE_HOST_FUNCTION(constructHash);
 class JSHash final : public JSC::JSDestructibleObject {
 public:
     using Base = JSC::JSDestructibleObject;
+    static constexpr bool ownerMayMove = true;
     static constexpr unsigned StructureFlags = Base::StructureFlags;
 
     static JSHash* create(JSC::VM& vm, JSC::Structure* structure);

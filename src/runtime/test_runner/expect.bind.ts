@@ -14,35 +14,41 @@ const matcherWithNthExpected = { ...matcher, args: { nth: b.any, expected: b.any
 const chainable = { ...matcher, returns: b.any.returning("this", "undefined", "Promise") } as const;
 const chainableWithExpected = { ...chainable, args: { expected: b.any } } as const;
 
-export const ExpectAnything = b.class({ rustPath: "crate::test_runner::ExpectAnything" });
+export const ExpectAnything = b.class({ rustPath: "crate::test_runner::ExpectAnything", threads: "any" });
 
 export const ExpectAny = b.class({
   rustPath: "crate::test_runner::ExpectAny",
+  threads: "any",
   internalFields: ["constructorValue"],
 });
 
 export const ExpectArrayContaining = b.class({
   rustPath: "crate::test_runner::ExpectArrayContaining",
+  threads: "any",
   internalFields: ["arrayValue"],
 });
 
 export const ExpectCloseTo = b.class({
   rustPath: "crate::test_runner::ExpectCloseTo",
+  threads: "any",
   internalFields: ["numberValue", "digitsValue"],
 });
 
 export const ExpectObjectContaining = b.class({
   rustPath: "crate::test_runner::ExpectObjectContaining",
+  threads: "any",
   internalFields: ["objectValue"],
 });
 
 export const ExpectStringContaining = b.class({
   rustPath: "crate::test_runner::ExpectStringContaining",
+  threads: "any",
   internalFields: ["stringValue"],
 });
 
 export const ExpectStringMatching = b.class({
   rustPath: "crate::test_runner::ExpectStringMatching",
+  threads: "any",
   internalFields: ["testValue", "pattern"],
 });
 
@@ -62,6 +68,7 @@ const asymmetricMatchers = {
 /** `expect.not`, `expect.resolvesTo` and `expect.rejectsTo` */
 export const ExpectStatic = b.class({
   rustPath: "crate::test_runner::ExpectStatic",
+  threads: "any",
   proto: {
     any: asymmetricMatchers.any,
     anything: asymmetricMatchers.anything,
@@ -226,6 +233,7 @@ export const applyCustomMatcher = b.fn({
 /** What a matcher of `expect.extend()` makes when it is called on `expect` itself. */
 export const ExpectCustomAsymmetricMatcher = b.class({
   rustPath: "crate::test_runner::ExpectCustomAsymmetricMatcher",
+  threads: "any",
   internalFields: ["matcherFn", "capturedArgs"],
   proto: {
     asymmetricMatch: { args: { received: b.any }, returns: b.bool, passThis: true, ...js },
@@ -255,6 +263,7 @@ export const ExpectMatcherContext = b.class({
 /** `this.utils` in a matcher of `expect.extend()`. Its functions are own properties, which ignore `this`. */
 export const ExpectMatcherUtils = b.class({
   rustPath: "crate::test_runner::ExpectMatcherUtils",
+  threads: "locked",
   internalFields: ["equalityTesters", "equals", "state", "snapshotSerializers", "toSatisfy"],
 });
 
@@ -298,6 +307,7 @@ const typeProperty = { getter: b.self, capability: "heap", rustName: "type_prope
 /** Only the type checker looks at `expectTypeOf()`: at run time nothing is checked. */
 export const ExpectTypeOf = b.class({
   rustPath: "crate::test_runner::ExpectTypeOf",
+  threads: "any",
   construct: { capability: "heap", throws: true },
   call: { returns: b.self, capability: "heap" },
   proto: {

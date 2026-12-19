@@ -226,7 +226,7 @@ inline JSC::JSValue getDateField(JSC::JSGlobalObject* globalObject, JSC::Encoded
         return JSC::jsUndefined();
 
     JSValue value;
-    if (thisObject->structureID() == getStructure<isBigInt>(defaultGlobalObject(globalObject))->id()) {
+    if (thisObject->structureID() == getStructure<isBigInt>(defaultGlobalObject(globalObject))->id() && !JSC::threadsEnabled()) {
         value = thisObject->getDirect(static_cast<int>(field));
         ASSERT(thisObject->getDirectOffset(vm, identifier(vm, field)) == static_cast<int>(field));
     } else {
@@ -607,6 +607,14 @@ JSC::Structure* createJSBigIntStatsObjectStructure(JSC::VM& vm, JSC::JSGlobalObj
     return structure;
 }
 
+// The same value as jsNumber(). The hint keeps the compiler from computing the double ahead of the test.
+static ALWAYS_INLINE JSC::JSValue statNumber(uint64_t value)
+{
+    if (value <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) [[likely]]
+        return JSC::jsNumber(static_cast<int32_t>(value));
+    return JSC::jsNumber(value);
+}
+
 extern "C" JSC::EncodedJSValue Bun__createJSStatsObject(Zig::GlobalObject* globalObject, uint64_t dev,
     uint64_t ino,
     uint64_t mode,
@@ -615,16 +623,16 @@ extern "C" JSC::EncodedJSValue Bun__createJSStatsObject(Zig::GlobalObject* globa
 {
     auto& vm = globalObject->vm();
 
-    JSC::JSValue js_dev = JSC::jsNumber(dev);
-    JSC::JSValue js_ino = JSC::jsNumber(ino);
-    JSC::JSValue js_mode = JSC::jsNumber(mode);
-    JSC::JSValue js_nlink = JSC::jsNumber(nlink);
-    JSC::JSValue js_uid = JSC::jsNumber(uid);
-    JSC::JSValue js_gid = JSC::jsNumber(gid);
-    JSC::JSValue js_rdev = JSC::jsNumber(rdev);
-    JSC::JSValue js_size = JSC::jsNumber(size);
-    JSC::JSValue js_blksize = JSC::jsNumber(blksize);
-    JSC::JSValue js_blocks = JSC::jsNumber(blocks);
+    JSC::JSValue js_dev = statNumber(dev);
+    JSC::JSValue js_ino = statNumber(ino);
+    JSC::JSValue js_mode = statNumber(mode);
+    JSC::JSValue js_nlink = statNumber(nlink);
+    JSC::JSValue js_uid = statNumber(uid);
+    JSC::JSValue js_gid = statNumber(gid);
+    JSC::JSValue js_rdev = statNumber(rdev);
+    JSC::JSValue js_size = statNumber(size);
+    JSC::JSValue js_blksize = statNumber(blksize);
+    JSC::JSValue js_blocks = statNumber(blocks);
     JSC::JSValue js_atimeMs = JSC::jsNumber(atimeMs);
     JSC::JSValue js_mtimeMs = JSC::jsNumber(mtimeMs);
     JSC::JSValue js_ctimeMs = JSC::jsNumber(ctimeMs);

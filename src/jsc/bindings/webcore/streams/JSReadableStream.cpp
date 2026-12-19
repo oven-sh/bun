@@ -24,6 +24,7 @@
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/DOMAttributeGetterSetter.h>
 #include <JavaScriptCore/Error.h>
@@ -398,7 +399,7 @@ void JSReadableStream::finishCreation(VM& vm)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
     // Bun snapshots the ambient AsyncContext at construction; source callbacks restore it.
-    if (auto* asyncContextData = globalObject()->m_asyncContextData.get())
+    if (auto* asyncContextData = globalObject()->asyncContextData())
         m_asyncContext.set(vm, this, asyncContextData->getInternalField(0));
 }
 
@@ -541,6 +542,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamPrototypeGetter_nodeDisturbed, (JSGloba
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_cancel, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -555,6 +558,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_cancel, (JSGlobalObje
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_getReader, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -594,6 +599,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_getReader, (JSGlobalO
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeThrough, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -608,11 +615,15 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeThrough, (JSGloba
     JSValue readableValue = transformObject->get(lexicalGlobalObject, builtinNames(vm).readablePublicName());
     RETURN_IF_EXCEPTION(scope, {});
     auto* transformReadable = dynamicDowncast<JSReadableStream>(readableValue);
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, transformReadable)) [[unlikely]]
+        return {};
     if (!transformReadable)
         return throwVMTypeError(lexicalGlobalObject, scope, "The transform's 'readable' property must be a ReadableStream"_s);
     JSValue writableValue = transformObject->get(lexicalGlobalObject, builtinNames(vm).writablePublicName());
     RETURN_IF_EXCEPTION(scope, {});
     auto* transformWritable = dynamicDowncast<JSWritableStream>(writableValue);
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, transformWritable)) [[unlikely]]
+        return {};
     if (!transformWritable)
         return throwVMTypeError(lexicalGlobalObject, scope, "The transform's 'writable' property must be a WritableStream"_s);
 
@@ -632,12 +643,16 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeThrough, (JSGloba
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeTo, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "ReadableStream.prototype.pipeTo can only be called on a ReadableStream"_s))));
     auto* destination = dynamicDowncast<JSWritableStream>(callFrame->argument(0));
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, destination)) [[unlikely]]
+        return {};
     if (!destination)
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "ReadableStream.prototype.pipeTo requires a WritableStream destination"_s))));
 
@@ -659,6 +674,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeTo, (JSGlobalObje
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_tee, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -677,6 +694,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_tee, (JSGlobalObject 
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_values, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -720,6 +739,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamStaticFunction_from, (JSGlobalObject * 
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_text, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -730,6 +751,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_text, (JSGlobalObject
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_json, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -740,6 +763,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_json, (JSGlobalObject
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_bytes, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -750,6 +775,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_bytes, (JSGlobalObjec
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_blob, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
@@ -762,6 +789,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_blob, (JSGlobalObject
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamPrototype_nativePtrGetter, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName propertyName))
 {
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(thisValue));

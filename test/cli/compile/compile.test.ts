@@ -1,3 +1,4 @@
+// Runs alone: with AddressSanitizer its executables keep the disk busy for two minutes, and its time limits leave no room for those of another file.
 import { describe, expect, test } from "bun:test";
 import { existsSync, linkSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
@@ -142,7 +143,7 @@ describe.concurrent("bun compile", () => {
       expect(await bun(String(dir), "compile", "app.ts", "--explain=nonsense")).toEqual({
         stdout: "",
         stderr:
-          'error: Invalid value for --explain: "nonsense". Must be one of text, json, guards, guards-json, trim, allocations, forms, statistics\n',
+          'error: Invalid value for --explain: "nonsense". Must be one of text, json, guards, guards-json, trim, allocations, sharing, forms, statistics\n',
         exitCode: 1,
       });
     },

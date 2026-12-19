@@ -78,6 +78,8 @@ namespace WebCore {
 //   The two *Microtask entries are the tee chunk-steps "queue a microtask" jobs.
 //   onTextDecodeCancelDeferred: context = an InternalFieldTuple{source reader, result promise}.
 #define FOR_EACH_WEB_STREAMS_REACTION_HANDLER_RS_OPERATIONS(V) \
+    V(onSourceCancelFulfilled)                                 \
+    V(onSourceCancelRejected)                                  \
     V(onFromIterablePullFulfilled)                             \
     V(onFromIterableCancelFulfilled)                           \
     V(onDefaultTeeReadChunkMicrotask)                          \
@@ -415,7 +417,7 @@ private:
 
 inline std::pair<JSC::JSValue, JSC::JSValue> JSStreamsRuntime::readManyResult(JSC::JSGlobalObject* globalObject, JSC::JSObject* result) const
 {
-    if (result->structureID() == m_readManyResultStructure.getInitializedOnMainThread(m_globalObject)->id()) [[likely]]
+    if (!JSC::threadsEnabled() && result->structureID() == m_readManyResultStructure.getInitializedOnMainThread(m_globalObject)->id()) [[likely]]
         return { result->getDirect(readManyResultDoneOffset), result->getDirect(readManyResultValueOffset) };
 
     auto& vm = JSC::getVM(globalObject);

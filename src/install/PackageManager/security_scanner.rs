@@ -642,6 +642,7 @@ pub(crate) enum Attempt {
     AfterInstall,
 }
 
+#[optimize(size)]
 fn attempt_security_scan(
     manager: &mut PackageManager,
     security_scanner: &[u8],

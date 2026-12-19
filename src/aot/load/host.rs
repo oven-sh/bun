@@ -19,14 +19,14 @@ use bun_sema::fold::Decisions;
 use bun_sema::hir::{self, CallId, ExprId, ExprKind, File, NodeData, StmtId, StmtKind};
 use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
-use bun_sema::program::{HostLoader, HostModuleId};
+use bun_sema::program::{Files, HostLoader, HostModuleId, THREAD_DECLARATIONS_PATH};
 use bun_sema::resolve::{
     CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
     CodeRequest, CodeResolution, ComputedCodeRequest, EarlyTransformRequest, ExternalKind,
     FileSearch, FileStamp, FinishedFile, FoundCode, Host, HostPayload, HostResolution,
     LoaderRequest, MacroRequest, ModuleDetection, ParsedCode, PhaseRequest, ScriptKind,
-    TransformRequest, TreeChange, is_declaration_file_name, join, parent_directory, to_path,
-    to_path_in,
+    ThreadFacts, TransformRequest, TreeChange, is_declaration_file_name, join, parent_directory,
+    to_path, to_path_in,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -39,6 +39,7 @@ use bun_sema_parser::{
 };
 use bun_threading::Guarded;
 
+use crate::builtins::resolve::ThreadGlobals;
 use crate::builtins::table::{RuntimeModule, object_replacing_namespace};
 use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::diagnostic_codes::Code;
@@ -91,7 +92,7 @@ use crate::load::runtime_types;
 use crate::load::source_provider::{ModuleName, SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
-    parsed_source_mut,
+    parsed_source, parsed_source_mut,
 };
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
@@ -663,6 +664,9 @@ impl<'a> LoadHost<'a> {
         if path == compiler_declarations::PATH {
             return ServedBy::Declarations(compiler_declarations::TEXT);
         }
+        if path == THREAD_DECLARATIONS_PATH {
+            return ServedBy::Declarations(runtime_types::thread_declarations());
+        }
         if path == runtime_types::GLOBALS_THAT_NOTHING_DECLARES_PATH {
             return ServedBy::Declarations(runtime_types::globals_that_nothing_declares());
         }
@@ -1078,6 +1082,10 @@ impl Host for LoadHost<'_> {
         let mut paths = std::mem::take(&mut *self.unreadable.lock());
         paths.extend(self.disk.take_unreadable());
         paths
+    }
+
+    fn note_threads_condition(&self) {
+        self.input.provider.note_threads_condition();
     }
 
     fn log_steps_of_load(&self) -> Option<Box<dyn FnMut(&str) + '_>> {
@@ -1866,14 +1874,36 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn declarations_beside_bun_types(&self, are_installed: bool) -> Vec<Vec<u8>> {
+        let mut files = vec![THREAD_DECLARATIONS_PATH.to_vec()];
         if !self.input.options.load.runs_tests() {
-            return Vec::new();
+            return files;
         }
-        let mut files = vec![runtime_types::OTHER_NAMES_OF_TEST_RUNNER_PATH.to_vec()];
+        files.push(runtime_types::OTHER_NAMES_OF_TEST_RUNNER_PATH.to_vec());
         if !are_installed {
             files.push(runtime_types::GLOBALS_OF_TEST_RUNNER.to_vec());
         }
         files
+    }
+
+    #[optimize(size)]
+    fn thread_facts(&self, files: &Files<'_>) -> Option<ThreadFacts> {
+        let mut all = ThreadGlobals::default();
+        let mut files_with_pattern = Vec::new();
+        for &file in files.compiled_files() {
+            let Some(ParsedSource { builtins, .. }) = parsed_source(files, file) else {
+                continue;
+            };
+            all.add(builtins.thread_globals());
+            if builtins.mentions_that_observe_threads().contains(&None) {
+                files_with_pattern.push(file);
+            }
+        }
+        let has_flag = self.input.options.aot.asks_for_js_threads;
+        (has_flag || self.input.provider.has_threads() || all.need_threads()).then(|| ThreadFacts {
+            stored_names: all.stored_names(),
+            files_with_pattern,
+            has_flag,
+        })
     }
 
     fn declarations_in_place_of_bun_types(&self) -> Option<Vec<u8>> {

@@ -13,6 +13,8 @@ declare global {
     }
 
     interface Stream extends EventEmitter {
+      /** Only with threads: `becomeOwner` of internal/threads. */
+      $owningThread?: number;
       /** The destination is whatever has `write()`, `end()` and emits: a `Writable`, a response of node:http, an old-style stream. */
       pipe<T extends AnyStream>(destination: T, options?: PipeOptions): T;
     }
@@ -75,10 +77,12 @@ Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStr
   source.on("data", ondata);
 
   function ondrain() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(ondrain)) return;
     if (source.readable && source.resume) {
       source.resume();
     }
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(ondrain);
 
   dest.on("drain", ondrain);
 

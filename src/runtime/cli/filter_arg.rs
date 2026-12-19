@@ -143,6 +143,7 @@ pub(crate) struct SelectedPackages {
 }
 
 /// Discovers the workspace packages under `cwd` and returns the ones `--filter` / `--workspaces` select, in discovery order.
+#[optimize(size)]
 pub(crate) fn select_packages(
     ctx: &Command::ContextData,
     resolver: &mut bun_resolver::Resolver<'_>,

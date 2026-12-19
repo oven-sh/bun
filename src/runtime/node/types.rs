@@ -130,6 +130,7 @@ impl BlobOrStringOrBuffer {
                     return Ok(Some(Self::Blob(Box::new(blob.dupe()))));
                 }
                 if allow_request_response {
+                    crate::webcore::body::refuse_if_of_another_thread(global, value)?;
                     if let Some(request) = value.as_class_ref::<Request>() {
                         let body_value = request.get_body_value();
                         body_value.to_blob_if_possible();
@@ -856,14 +857,15 @@ impl PathLikeExt for PathLike<'_> {
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
                 // The path is read after this call returns. By then a later argument's getter can
                 // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
-                let is_ok =
-                    if cfg!(windows) && will_be_async && buffer.slice().len() < MAX_PATH_BYTES {
-                        buffer.snapshot(ctx)
-                    } else if will_be_async {
-                        buffer.copy_if_freeable_while_pinned(ctx)
-                    } else {
-                        buffer.copy_for_call_if_freeable_while_pinned()
-                    };
+                let can_change =
+                    (cfg!(windows) && will_be_async) || bun_core::js_threads::enabled();
+                let is_ok = if can_change && buffer.slice().len() < MAX_PATH_BYTES {
+                    buffer.snapshot(ctx)
+                } else if will_be_async {
+                    buffer.copy_if_freeable_while_pinned(ctx)
+                } else {
+                    buffer.copy_for_call_if_freeable_while_pinned()
+                };
                 if !is_ok {
                     return Err(ctx.throw_out_of_memory());
                 }
@@ -1044,16 +1046,20 @@ pub(crate) struct Valid;
 
 impl Valid {
     /// The ENAMETOOLONG the syscall would return: no `PathBuffer` fits this path plus its NUL.
+    #[inline]
     pub(crate) fn path_too_long(path: &[u8]) -> Option<bun_sys::SystemError> {
-        if path.len() < MAX_PATH_BYTES {
-            return None;
-        }
+        (path.len() >= MAX_PATH_BYTES).then(|| Self::name_too_long_error(path))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn name_too_long_error(path: &[u8]) -> bun_sys::SystemError {
         let mut system_error =
             bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open)
                 .with_path(path)
                 .to_system_error();
         system_error.syscall = bun_core::String::DEAD;
-        Some(system_error)
+        system_error
     }
 
     /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.

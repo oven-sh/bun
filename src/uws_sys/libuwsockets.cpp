@@ -70,12 +70,12 @@ extern "C"
     ((uWS::Loop *) loop)->flushPendingWrites();
   }
 
-  void uws_loop_add_tick_handler(const void *key, void (*handler)(const void *key)) {
-    uWS::Loop::get()->addTickHandler(key, handler);
+  void uws_loop_add_tick_handler(us_loop_t *loop, const void *key, void (*handler)(const void *key)) {
+    ((uWS::Loop *) loop)->addTickHandler(key, handler);
   }
 
-  void uws_loop_remove_tick_handler(const void *key) {
-    uWS::Loop::get()->removeTickHandler(key);
+  void uws_loop_remove_tick_handler(us_loop_t *loop, const void *key) {
+    ((uWS::Loop *) loop)->removeTickHandler(key);
   }
 
   const void *uws_loop_shared_deflate() {
@@ -552,6 +552,16 @@ extern "C"
     });
   }
 
+  struct us_loop_t *uws_create_unopened_loop()
+  {
+    return (struct us_loop_t *)uWS::Loop::createUnopened();
+  }
+
+  void uws_set_loop(struct us_loop_t *loop)
+  {
+    uWS::Loop::set((uWS::Loop *)loop);
+  }
+
   struct us_loop_t *uws_get_loop()
   {
     return (struct us_loop_t *)uWS::Loop::get();
@@ -561,7 +571,36 @@ extern "C"
   {
     return (struct us_loop_t *)uWS::Loop::tryGet();
   }
+
+  void Bun__JSThreads__releasePages(void *start, size_t length);
+
+  void uws_loop_free_buffers(struct us_loop_t *loop)
+  {
+    us_loop_free_buffers(loop);
+    uWS::Loop::data(loop)->freeCorkBuffers();
+    Bun__JSThreads__releasePages(loop->ready_polls, sizeof(loop->ready_polls));
+  }
+
+  void uws_loop_allocate_buffers(struct us_loop_t *loop)
+  {
+    us_loop_allocate_buffers(loop);
+    uWS::Loop::data(loop)->allocateCorkBuffers();
+  }
 #endif
+
+  /* The buffers of this thread's loop, which must not be running, whose contents are not needed. */
+  void uws_for_each_unused_buffer(void (*callback)(void *start, size_t length))
+  {
+    auto *loop = (struct us_loop_t *)uWS::Loop::get();
+    callback(loop->data.recv_buf, LIBUS_RECV_BUFFER_LENGTH);
+    callback(loop->data.send_buf, LIBUS_SEND_BUFFER_LENGTH);
+    for (int index : {0, 1})
+    {
+      auto *slot = ((uWS::LoopData *)us_loop_ext(loop))->getCorkSlot(index);
+      if (!slot->socket)
+        callback(slot->buffer.get(), uWS::LoopData::CORK_BUFFER_SIZE);
+    }
+  }
 
   void uws_res_uncork(uws_http1_res_r res)
   {

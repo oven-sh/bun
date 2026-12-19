@@ -7,6 +7,10 @@ use super::program_reach::{
     find_left_out_code_seeding_last, find_root_folders_spelled,
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
+use super::thread_use::{
+    ThreadUse, kept_code_can_observe_threads, warn_if_class_needs_threads,
+    warn_if_dependency_turns_threads_off,
+};
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
@@ -217,7 +221,7 @@ fn hands_module_cache_to_code_out_of_sight(
     })
 }
 
-fn lies_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, span: Span) -> bool {
+pub(super) fn lies_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, span: Span) -> bool {
     let (file, hir) = (span.file, files.hir(span.file));
     let is_left_out = |function| left_out.functions.contains(&FunctionRef { file, function });
     let holds = |node| {
@@ -1739,6 +1743,7 @@ impl Build<'_> {
         let mut known_helpers = KnownHelpers::compute_below_added_names(
             view.files(),
             &contents.names_added_to_builtins,
+            self.uses_js_threads(),
             &in_parallel,
         );
         known_helpers.keep_private_states_in_collections(&contents.replaced_builtins);
@@ -1785,6 +1790,8 @@ impl Build<'_> {
                 && !self.stays_in_compiled_files,
             helpers_of_tests_name_files: self.options.load.runs_tests()
                 && !self.stays_in_compiled_files,
+            may_use_threads: self.uses_js_threads(),
+            asks_for_threads: self.options.aot.asks_for_js_threads,
             run: match project {
                 ProjectId::Application => &contents.run,
                 ProjectId::Runtime => &run_of_library,
@@ -2025,6 +2032,10 @@ impl Build<'_> {
                     );
                 }
                 steps.end_with(|| format!("{project_name}: root folders that paths spell"));
+                if self.thread_use == ThreadUse::None {
+                    warn_if_dependency_turns_threads_off(&mut self.diagnostics, view, &left_out);
+                    warn_if_class_needs_threads(&mut self.diagnostics, view, &left_out);
+                }
                 warn_where_modules_are_reset(&mut self.diagnostics, view, &left_out);
                 let without_file = std::mem::take(&mut self.missing_node_workers);
                 let resolves = std::mem::take(&mut self.resolves_that_miss);
@@ -2076,6 +2087,12 @@ impl Build<'_> {
                     &left_out.files,
                 );
                 steps.end_with(|| format!("{project_name}: warnings"));
+                if self.thread_use == ThreadUse::Found
+                    && !kept_code_can_observe_threads(view.files(), &left_out)
+                {
+                    self.thread_use = ThreadUse::None;
+                    graph.forget_threads();
+                }
                 graph.leave_out_files(&left_out.files, &in_parallel);
                 for &(_, _, entry_point) in &starts_of_workers {
                     if left_out.files.binary_search(&entry_point).is_ok() {

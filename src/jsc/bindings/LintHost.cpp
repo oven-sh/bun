@@ -18,6 +18,7 @@ Structure* LintHost::createStructure(VM& vm, JSGlobalObject* globalObject)
 
 LintHost* LintHost::create(VM& vm, JSGlobalObject* globalObject)
 {
+    RELEASE_ASSERT(!threadsEnabled());
     // Before allocateCell(): nothing may be allocated between that and finishCreation().
     Structure* structure = createStructure(vm, globalObject);
     LintHost* host = new (NotNull, allocateCell<LintHost>(vm)) LintHost(vm, structure);

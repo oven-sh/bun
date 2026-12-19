@@ -1,5 +1,6 @@
 #include "root.h"
 #include "StrongRef.h"
+#include "Bindgen/OwningThread.h"
 #include "StrongRootBlock.h"
 #include "BunClientData.h"
 
@@ -67,10 +68,12 @@ extern "C" void Bun__StrongRef__set(StrongRefImpl* _Nonnull ref, JSC::JSGlobalOb
 // live here: destructOnExit / WebWorker__teardownJSCVM set that flag before
 // their final collectNow, which is the only point the block can go dead while
 // handles still exist.
-extern "C" void Bun__StrongRef__delete(StrongRefImpl* _Nonnull ref)
+extern "C" NEVER_INLINE void Bun__StrongRef__delete(StrongRefImpl* _Nonnull ref)
 {
     auto* block = decodeStrongRefBlock(ref);
-    auto& vm = block->vm();
+    if (Bun::Bindgen::isInHeapOfAnotherVM(block)) [[unlikely]]
+        return block->abandon(decodeStrongRefIndex(ref));
+    auto& vm = block->owningVM();
     auto* clientData = clientDataFast(vm);
     bool empty = block->clear(decodeStrongRefIndex(ref));
     // Mid-sweep (a JSCell destructor) only the slot may change; acquire() reclaims empties later.

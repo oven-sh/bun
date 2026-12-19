@@ -10,7 +10,7 @@
 // source of truth, so the two never need to coordinate.
 
 #include "root.h"
-#include <JavaScriptCore/WeakGCMap.h>
+#include <JavaScriptCore/WeakGCMapInlines.h>
 
 namespace Bun {
 

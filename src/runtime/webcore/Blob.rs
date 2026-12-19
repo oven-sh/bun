@@ -189,7 +189,7 @@ pub(crate) trait BlobExt {
     /// Returns the error instead of throwing it if a file-backed entry can't be read.
     fn from_dom_form_data(
         global_this: &JSGlobalObject,
-        form_data: &DOMFormData,
+        form_data: jsc::WrapperGuard<'_, DOMFormData>,
     ) -> bun_sys::Result<Blob>
     where
         Self: Sized;
@@ -589,8 +589,18 @@ impl BlobExt for Blob {
 
     fn from_dom_form_data(
         global_this: &JSGlobalObject,
-        form_data: &DOMFormData,
+        form_data: jsc::WrapperGuard<'_, DOMFormData>,
     ) -> bun_sys::Result<Blob> {
+        // Other threads do not wait for the lock while this reads files.
+        let snapshot;
+        let form_data = if jsc::js_threads::enabled() {
+            snapshot = form_data.snapshot();
+            drop(form_data);
+            &snapshot
+        } else {
+            &*form_data
+        };
+
         // "----WebKitFormBoundary" (22 bytes) + 32 lowercase-hex chars of a fresh UUID.
         const BOUNDARY_PREFIX: &[u8; 22] = b"----WebKitFormBoundary";
         let mut boundary_buf = [0u8; BOUNDARY_PREFIX.len() + 32];
@@ -871,6 +881,19 @@ impl BlobExt for Blob {
                     // readable streams. in every other case we want `.stream()` to be its
                     // own stream.
                     set_cached(this_value, global_this, stream);
+                    unsafe extern "C" {
+                        safe fn Bun__opensStreamUnrefed(
+                            global: &JSGlobalObject,
+                            blob: JSValue,
+                        ) -> bool;
+                    }
+                    if jsc::js_threads::enabled()
+                        && Bun__opensStreamUnrefed(global_this, this_value)
+                        && let Some(opened) = ReadableStream::from_js_direct(stream)
+                        && let webcore::readable_stream::Source::File(file) = opened.source().get()
+                    {
+                        file.update_ref(false);
+                    }
                 }
             }
         }
@@ -878,33 +901,23 @@ impl BlobExt for Blob {
         Ok(stream)
     }
     fn text(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone(); // hold a ref across the call
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_string(&cx, Lifetime::Clone))
+        read_as_promise(self, cx, |it, cx| it.to_string(cx, Lifetime::Clone))
     }
 
     fn json(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_json(&cx))
+        read_as_promise(self, cx, |it, cx| it.to_json(cx))
     }
 
     fn array_buffer(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_array_buffer(&cx, Lifetime::Clone))
+        read_as_promise(self, cx, |it, cx| it.to_array_buffer(cx, Lifetime::Clone))
     }
 
     fn bytes(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_uint8_array(&cx, Lifetime::Clone))
+        read_as_promise(self, cx, |it, cx| it.to_uint8_array(cx, Lifetime::Clone))
     }
 
     fn form_data(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_form_data(&cx))
+        read_as_promise(self, cx, |it, cx| it.to_form_data(cx))
     }
 
     fn get_exists_sync(&self) -> JSValue {
@@ -1384,8 +1397,9 @@ impl BlobExt for Blob {
         if let Some(filename) = self.get_file_name() {
             let current_path = bun_resolver::fs::Path::init(&filename);
             return Some(
-                current_path
-                    .loader(&jsc_vm.transpiler.get().options.loaders)
+                jsc_vm
+                    .transpiler
+                    .with_loaders(|loaders| current_path.loader(loaders))
                     .unwrap_or(bun_ast::Loader::Tsx),
             );
         } else if let Some(mime_type) = self.get_mime_type_or_content_type() {
@@ -1730,8 +1744,8 @@ impl BlobExt for Blob {
             return Ok(JSValue::js_empty_string(cx.global()));
         }
         let global = cx.global();
-        // SAFETY: `self` owns a ref on the store during `decode_text`. The `Ascii` arm, which still uses the bytes
-        // afterwards, first clones or moves that ref.
+        // SAFETY: `self` owns a ref on the store during `decode_text`. The `Ascii` arms, which still use the bytes
+        // afterwards, copy them before they let go of that ref, or first clone or move it.
         match decode_text::<true>(self, global, unsafe { &*view_ptr })? {
             Text::Decoded(value) => Ok(value),
             Text::Latin1(external) => {
@@ -1745,6 +1759,13 @@ impl BlobExt for Blob {
                     self.detach();
                 }
                 bun_string_jsc::owned_utf16_into_js(global, external)
+            }
+            Text::Ascii(buf) if buf.len() <= MAX_COPIED_TEXT => {
+                let text = BunString::clone_latin1(buf);
+                if lifetime == Lifetime::Transfer {
+                    self.detach();
+                }
+                text.into_js(global)
             }
             Text::Ascii(buf) => {
                 let store = match lifetime {
@@ -1968,14 +1989,12 @@ impl BlobExt for Blob {
         let mut fail_if_top_value_is_not_typed_array_like = false;
         match current.js_type_loose() {
             jsc::JSType::Array | jsc::JSType::DerivedArray => {
-                let mut top_iter = jsc::JSArrayIterator::init(current, global)?;
-                might_only_be_one_thing = top_iter.len == 1;
-                if top_iter.len <= 1 {
-                    let Some(only) = top_iter.next()? else {
-                        return Ok(Blob::default());
-                    };
-                    top_value = only;
+                let (len, only) = jsc::JSArrayIterator::sole_element(current, global)?;
+                if len == 0 {
+                    return Ok(Blob::default());
                 }
+                might_only_be_one_thing = only.is_some();
+                top_value = only.unwrap_or(current);
             }
             _ => {
                 might_only_be_one_thing = true;
@@ -2012,7 +2031,8 @@ impl BlobExt for Blob {
                 jsc::JSType::DOMWrapper => {
                     if !fail_if_top_value_is_not_typed_array_like {
                         if let Some(blob) = top_value.as_class_ref::<Blob>() {
-                            if source == JsSource::Move {
+                            // Other threads borrow the bytes of a wrapper without its lock.
+                            if source == JsSource::Move && !jsc::js_threads::enabled() {
                                 // Move the store without bumping its refcount, but take
                                 // independent ownership of name/content_type so the
                                 // source's eventual finalize() doesn't double-free them.
@@ -2077,6 +2097,7 @@ impl BlobExt for Blob {
         // JS object graph, so a heap `Vec<JSValue>` is GC-safe with
         // unbounded capacity (a prior `BoundedArray<_, 128>` panicked on overflow).
         let mut stack: Vec<JSValue> = Vec::new();
+        let mut _keep_copy = None;
         let mut joiner = bun_core::string_joiner::StringJoiner::default();
         let mut could_have_non_ascii = false;
 
@@ -2103,9 +2124,10 @@ impl BlobExt for Blob {
                     // instead of cloned, which would double peak memory for
                     // `new Blob(largeChunks)`. Non-fast arrays are conservatively
                     // treated as able to run user JS.
-                    let mut parts_can_run_js = !iter.is_fast() || !stack.is_empty();
-                    if !parts_can_run_js {
-                        let mut prescan = jsc::JSArrayIterator::init(current, global)?;
+                    let stable = iter.stable_array().filter(|_| stack.is_empty());
+                    let mut parts_can_run_js = stable.is_none();
+                    if let Some(stable) = stable {
+                        let mut prescan = jsc::JSArrayIterator::init(stable, global)?;
                         while let Some(item) = prescan.next()? {
                             if item.is_undefined_or_null() {
                                 continue;
@@ -2119,6 +2141,10 @@ impl BlobExt for Blob {
                                     break;
                                 }
                             }
+                        }
+                        if !parts_can_run_js && stable != current {
+                            _keep_copy = Some(jsc::EnsureStillAlive(stable));
+                            iter = jsc::JSArrayIterator::init(stable, global)?;
                         }
                     }
 
@@ -3601,6 +3627,7 @@ pub(crate) fn write_file_internal(
             }
         };
 
+        crate::webcore::body::refuse_if_of_another_thread(cx.global(), data)?;
         if let Some(response) = data.as_class_ref::<Response>() {
             let bv = std::ptr::from_mut(response.get_body_value());
             match body_dispatch(bv, &mut || response.get_body_readable_stream())? {
@@ -3628,6 +3655,13 @@ pub(crate) fn write_file_internal(
         }
 
         if let Some(readable) = ReadableStream::from_js_direct(data) {
+            if data.belongs_to_another_thread()
+                && let Err(err) = data.throw_belongs_to_another_thread(cx.global())
+            {
+                return Ok(
+                    JSPromise::rejected_promise_with_caught_exception(cx.global(), err)?.to_js(),
+                );
+            }
             if readable.is_locked(cx.global()) || readable.is_disturbed(cx.global()) {
                 return Ok(body_used_rejection(cx.global()));
             }
@@ -3777,6 +3811,28 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
 }
 
 #[cfg(not(windows))]
+fn write_short<const IS_NONBLOCKING: bool>(
+    file: &bun_sys::File,
+    bytes: &[u8],
+) -> bun_sys::Result<usize> {
+    if !IS_NONBLOCKING && jsc::js_threads::shares_vm() {
+        let write = || bun_sys::write(file.fd(), bytes);
+        #[cfg(target_os = "linux")]
+        if node::node_fs_binding::is_short_and_local(file.fd(), Some(bytes.len() as u64)) {
+            return jsc::js_threads::blocking(write);
+        }
+        // Only a hint: another writer can take the room, and the reader can be a Thread of this VM.
+        // Even RWF_NOWAIT waits for the mutex of a pipe, which splice() holds while it blocks.
+        let has_room = bytes.len() <= libc::PIPE_BUF
+            && bun_core::is_writable(file.fd()) == bun_core::Pollable::Ready;
+        // SAFETY: it only makes a system call. `bytes` is a copy, or of a string that the caller holds.
+        return unsafe { jsc::js_threads::blocking_elsewhere_with_hint(has_room, write) };
+    }
+    let _blocking = (!IS_NONBLOCKING).then(bun_core::js_threads::Blocking::enter);
+    bun_sys::write(file.fd(), bytes)
+}
+
+#[cfg(not(windows))]
 fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
@@ -3833,7 +3889,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
         let decoded = str.to_utf8();
         let mut remain = decoded.slice();
         while !remain.is_empty() {
-            match bun_sys::write(file.fd(), remain) {
+            match write_short::<NEEDS_OPEN>(file, remain) {
                 bun_sys::Result::Ok(res) => {
                     written.set(written.get() + res);
                     remain = &remain[res..];
@@ -3903,9 +3959,11 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     let truncate = NEEDS_OPEN;
     let mut written: usize = 0;
 
-    let mut remain = bytes;
+    // Another thread can detach them during `write_short`.
+    let copy = (!NEEDS_OPEN && bun_core::js_threads::enabled()).then(|| bytes.to_vec());
+    let mut remain = copy.as_deref().unwrap_or(bytes);
     while !remain.is_empty() {
-        match bun_sys::write(file.fd(), remain) {
+        match write_short::<NEEDS_OPEN>(file, remain) {
             bun_sys::Result::Ok(res) => {
                 written += res;
                 remain = &remain[res..];
@@ -4688,6 +4746,24 @@ fn could_be_all_ascii(blob: &Blob) -> Option<bool> {
         .or_else(|| blob.store().and_then(|s| s.is_all_ascii.get()))
 }
 
+#[inline]
+fn read_as_promise(
+    blob: &Blob,
+    cx: &mut JsScope<'_>,
+    read: impl FnOnce(&Blob, &bun_jsc::JsThread<'_>) -> JsResult<JSValue>,
+) -> JsResult<JSValue> {
+    let _store = blob.store.get().clone(); // hold a ref across the call
+    let cx = cx.js_thread();
+    // Threads that read one blob do not wait for each other.
+    let own = jsc::js_threads::enabled().then(|| blob.dupe());
+    jsc::bindgen::threads::without_locks(|| {
+        JSPromise::wrap(cx.global(), |_| read(own.as_ref().unwrap_or(blob), &cx))
+    })
+}
+
+/// In bytes. A copy of ASCII text of at most this length costs less than an external string, and does not keep the store.
+const MAX_COPIED_TEXT: usize = 128;
+
 /// The synthetic allocation limit does not apply to `ArrayBuffer`.
 fn is_over_allocation_limit<const TYPED_ARRAY_VIEW: jsc::JSType>(len: usize) -> bool {
     TYPED_ARRAY_VIEW != jsc::JSType::ArrayBuffer
@@ -4760,6 +4836,9 @@ impl read_file::ReadFileToJs for ToStringWithBytesFn {
             Text::Decoded(value) => Ok(value),
             Text::Latin1(external) => bun_string_jsc::owned_latin1_into_js(g, external),
             Text::Utf16(external) => bun_string_jsc::owned_utf16_into_js(g, external),
+            Text::Ascii(buf) if buf.len() <= MAX_COPIED_TEXT => {
+                BunString::clone_latin1(buf).into_js(g)
+            }
             // SAFETY: `buf` is a subslice of the bytes that `store` owns, which are moved or written only at refcount one.
             Text::Ascii(buf) => unsafe { EncodedSlice::latin1(buf).external(g, store.clone()) },
         }

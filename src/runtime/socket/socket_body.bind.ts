@@ -172,6 +172,7 @@ export const upgradeDuplexToTLS = b.fn({
     options: upgradeOptions,
   },
 });
+export const wasUnrefed = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const releaseHeldFlight = b.fn({ args: { socket: SocketHandle } });
 export const checkServerIdentityInHandshake = b.fn({ args: { socket: SocketHandle, inHandshake: b.bool } });
 export const firstFlightBeforeFin = b.fn({ args: { socket: SocketHandle } });

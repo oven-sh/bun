@@ -295,6 +295,7 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
 
     // A request to an origin the environment proxies never dials it.
     let vm = VirtualMachine::get();
+    vm.take_realm_settings();
     if vm.env_loader().get_http_proxy_for(&url).is_some() {
         return Ok(());
     }
@@ -397,6 +398,7 @@ fn fetch_impl(
     let global_this = ctx;
     bun_core::analytics::Features::FETCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let vm = VirtualMachine::get();
+    vm.take_realm_settings();
 
     let mut upgraded_connection = false;
 
@@ -431,6 +433,7 @@ fn fetch_impl(
         break 'brk None;
     };
 
+    crate::webcore::body::refuse_if_of_another_thread(global_this, first_arg)?;
     let request = first_arg.as_direct::<Request>();
     let request = request.as_deref();
 
@@ -1067,8 +1070,7 @@ fn fetch_impl(
     // after body/header extraction so Request-constructor errors (GET+body,
     // already-used body) win and `request.bodyUsed` is set, matching Node.
     if let Some(sig) = &signal {
-        if sig.aborted() {
-            let reason = sig.js_reason(global_this);
+        if let Some(reason) = sig.js_reason_if_aborted(global_this) {
             return reject_before_send(global_this, &body, reason);
         }
     }

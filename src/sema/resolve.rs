@@ -128,6 +128,8 @@ pub trait Host: Sync {
     fn take_unreadable(&self) -> Vec<Vec<u8>> {
         Vec::new()
     }
+    /// A search has passed over the `"threads"` condition of a package.
+    fn note_threads_condition(&self) {}
     /// `None`: the host can't tell whether `read_source` would return the same text later.
     fn file_stamp(&self, _path: &[u8]) -> Option<FileStamp> {
         None
@@ -5050,6 +5052,9 @@ impl<'h> Resolver<'h> {
                             look.trace(6403, &[Arg::Bytes(field), Arg::Bytes(next)]);
                             *condition = next.as_slice();
                             return Some(target);
+                        }
+                        if next == bun_core::js_threads::CONDITION {
+                            self.host.note_threads_condition();
                         }
                         look.trace(6405, &[Arg::Bytes(next)]);
                     }

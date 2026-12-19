@@ -128,7 +128,8 @@ export function runOnEndCallbacks(
     const errors = $isJSArray(result.errors) ? result.errors : [];
     const warnings = $isJSArray(result.warnings) ? result.warnings : [];
     for (const message of $bindgen("bundler_plugin.bind.ts", "toBuildMessages")({ errors, warnings }) as unknown[]) {
-      $arrayPush(logs, message);
+      if (USES_THREADS) require("internal/threads").pushAtomically(logs, message);
+      else $arrayPush(logs, message);
     }
     if (errors.length > 0) {
       hasNewErrors = true;
@@ -298,6 +299,12 @@ export function runSetupFunction(
   const self = this;
   function collectMessages(result: $Node.BundlerPlugin.Messages, messages: Required<$Node.BundlerPlugin.Messages>) {
     const { errors, warnings } = result;
+    if (USES_THREADS && messages === self.startMessages) {
+      const { pushAtomically } = require("internal/threads");
+      if ($isJSArray(errors)) for (const error of errors) pushAtomically(messages.errors, error);
+      if ($isJSArray(warnings)) for (const warning of warnings) pushAtomically(messages.warnings, warning);
+      return;
+    }
     if ($isJSArray(errors)) for (const error of errors) $arrayPush(messages.errors, error);
     if ($isJSArray(warnings)) for (const warning of warnings) $arrayPush(messages.warnings, warning);
   }
@@ -349,10 +356,14 @@ export function runSetupFunction(
     self.dispose = (running = self.promises ?? []) => {
       disposeEarlier?.(running);
       // Each one has its own call stack, so one that throws does not stop the others.
-      Promise.allSettled(running).$then(() => setTimeout(() => callback(), 0));
+      const settled = Promise.allSettled(running);
+      (USES_THREADS ? require("internal/threads").here(settled) : settled).$then(() => setTimeout(() => callback(), 0));
     };
     return this;
   }
+
+  // Threads that settle the promises of onStart() would race to make this.
+  if (USES_THREADS) this.startMessages ??= { errors: [], warnings: [] };
 
   // Every request calls these, and evaluating a binding makes a new function.
   const bindings = (this.bindings ??= {
@@ -370,22 +381,31 @@ export function runSetupFunction(
     if (values && isLastUse) values[index] = undefined;
     return value;
   };
+  function pluginDataOf(buildId: number): unknown[] {
+    const builds = (self.pluginData ??= new $Map());
+    let values = builds.$get(buildId);
+    if (!values) builds.$set(buildId, (values = []));
+    return values;
+  }
   this.storePluginData ??= (id, value) => {
     const buildId = bindings.buildId(self, id);
     if ($isUndefinedOrNull(buildId)) return;
-    const builds = (self.pluginData ??= new Map());
-    let values = builds.$get(buildId);
-    if (!values) builds.$set(buildId, (values = []));
-    $putByValDirect(values, bindings.placePluginData(self, id, values.length), value);
+    const values = USES_THREADS
+      ? require("internal/threads").exclusively(() => pluginDataOf(buildId))
+      : pluginDataOf(buildId);
+    // The bindings wait for the file I/O of another thread's resolve(), so they must not run under the lock.
+    const end = USES_THREADS
+      ? require("internal/threads").exclusively(() => ($arrayPush(values, undefined), values.length - 1))
+      : values.length;
+    $putByValDirect(values, bindings.placePluginData(self, id, end), value);
   };
   this.pendingRequests ??= [new Map(), new Map(), new Map()];
   this.requestsByFile ??= [undefined, undefined, undefined];
   $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1)(true);
   this.runRequest ??= (id, graph, file, answer) => {
     const { pendingRequests } = self;
-    if (pendingRequests[graph].$size === 0) self.requestsByFile[graph] = undefined;
-    else if (self.requestsByFile[graph]) indexRequest(graph, id, file);
-    pendingRequests[graph].$set(id, file);
+    if (USES_THREADS) require("internal/threads").exclusively(() => addRequest(graph, id, file));
+    else addRequest(graph, id, file);
 
     // As AsyncLocalStorage.run(), without the time that node:async_hooks takes to load and compile.
     const prev = $getInternalField($asyncContext, 0);
@@ -515,11 +535,27 @@ export function runSetupFunction(
   }
 
   function indexRequest(graph: number, id: number, file: string) {
-    const byFile = (self.requestsByFile[graph] ??= new Map());
+    const byFile = (self.requestsByFile[graph] ??= new $Map());
     const list = byFile.$get(file);
     if (list) $arrayPush(list, id);
     else byFile.$set(file, [id]);
     if (file) indexRequest(graph, id, "");
+  }
+
+  function addRequest(graph: number, id: number, file: string) {
+    const { pendingRequests } = self;
+    if (pendingRequests[graph].$size === 0) self.requestsByFile[graph] = undefined;
+    else if (self.requestsByFile[graph]) indexRequest(graph, id, file);
+    pendingRequests[graph].$set(id, file);
+  }
+
+  function pushNewestRequest(ids: number[], graph: number, importer: string) {
+    const requests = self.pendingRequests[graph];
+    if (!self.requestsByFile[graph]) requests.$forEach((file, id) => indexRequest(graph, id, file));
+    const list = self.requestsByFile[graph]?.$get(importer) ?? [];
+    while (list.length > 0 && !requests.$has(list[list.length - 1])) list.length--;
+    const { length } = list;
+    if (length > 0) $arrayPush(ids, list[length - 1]);
   }
 
   /** The build resolves for the target of a request, and lasts until that is answered. */
@@ -532,14 +568,11 @@ export function runSetupFunction(
 
     // Called from a queue or an event listener: one request of each graph that the call can be for.
     const ids: number[] = [];
-    for (let graph = 0; graph < pendingRequests.length; graph++) {
-      const requests = pendingRequests[graph];
-      if (!self.requestsByFile[graph]) requests.$forEach((file, id) => indexRequest(graph, id, file));
-      const list = self.requestsByFile[graph]?.$get(importer) ?? [];
-      while (list.length > 0 && !requests.$has(list[list.length - 1])) list.length--;
-      const { length } = list;
-      if (length > 0) $arrayPush(ids, list[length - 1]);
-    }
+    const scan = () => {
+      for (let graph = 0; graph < pendingRequests.length; graph++) pushNewestRequest(ids, graph, importer);
+    };
+    if (USES_THREADS) require("internal/threads").exclusively(scan);
+    else scan();
     if (ids.length > 0) return ids;
     if (importer) return requestsToResolveFor("");
     throw $ERR_INVALID_STATE("resolve() can only be called while an onResolve() or onLoad() callback is running");
@@ -581,18 +614,26 @@ export function runSetupFunction(
 
     if (!resolved && messages.errors.length === 0) {
       const resolveFor = $bindgen("bundler_plugin.bind.ts", "resolve");
-      for (let i = 0; i < ids.length; i++) {
-        if (!isPending(ids[i])) ids = requestsToResolveFor(importer);
-      }
-      let result = resolveFor(self, ids[0], path, resolveDir, kindId);
-      for (let i = 1; i < ids.length; i++) {
-        const first = result.resolved;
-        const other = resolveFor(self, ids[i], path, resolveDir, kindId).resolved;
-        if (first?.path === other?.path && first?.namespace === other?.namespace) continue;
-        const error = `resolve() cannot tell which callback it was called for, and "${path}" resolves differently for their targets. In the callback, wrap the function that calls resolve() in AsyncResource.bind() from "node:async_hooks".`;
-        result = { resolved: undefined, errors: [error], warnings: [] };
-        break;
-      }
+      let result: Omit<ReturnType<typeof resolveFor>, "wasAnswered">;
+      let isStale: boolean;
+      // Another thread can answer a request between the check and its use.
+      do {
+        for (let i = 0; i < ids.length; i++) {
+          if (!isPending(ids[i])) ids = requestsToResolveFor(importer);
+        }
+        const ofFirst = resolveFor(self, ids[0], path, resolveDir, kindId);
+        result = ofFirst;
+        isStale = USES_THREADS && ofFirst.wasAnswered && !isPending(ids[0]);
+        for (let i = 1; i < ids.length && !isStale; i++) {
+          const first = ofFirst.resolved;
+          const { resolved: other, wasAnswered } = resolveFor(self, ids[i], path, resolveDir, kindId);
+          isStale = USES_THREADS && wasAnswered && !isPending(ids[i]);
+          if (first?.path === other?.path && first?.namespace === other?.namespace) continue;
+          const error = `resolve() cannot tell which callback it was called for, and "${path}" resolves differently for their targets. In the callback, wrap the function that calls resolve() in AsyncResource.bind() from "node:async_hooks".`;
+          result = { resolved: undefined, errors: [error], warnings: [] };
+          break;
+        }
+      } while (isStale);
       collectMessages(result, messages);
       resolved = result.resolved;
     }
@@ -713,11 +754,11 @@ export function runSetupFunction(
     if ($peekPromiseStatus(setupResult) === 1) {
       setupResult = $peekPromiseSettledValue(setupResult);
     } else {
-      return setupResult.$then(() => {
+      return (USES_THREADS ? require("internal/threads").here(setupResult.$then(() => {})) : setupResult).$then(() => {
         let selfPromises;
         if (is_last && (selfPromises = self.promises) !== undefined && selfPromises.length > 0) {
           const awaitAll = Promise.all(selfPromises);
-          return awaitAll.$then(processSetupResult);
+          return (USES_THREADS ? require("internal/threads").here(awaitAll) : awaitAll).$then(processSetupResult);
         }
         return processSetupResult();
       });
@@ -727,7 +768,7 @@ export function runSetupFunction(
   let pendingPromises;
   if (is_last && (pendingPromises = this.promises) !== undefined && pendingPromises.length > 0) {
     const awaitAll = Promise.all(pendingPromises);
-    return awaitAll.$then(processSetupResult);
+    return (USES_THREADS ? require("internal/threads").here(awaitAll) : awaitAll).$then(processSetupResult);
   }
 
   return processSetupResult();
@@ -778,7 +819,9 @@ export function runOnResolvePlugins(
       }
       if (pluginData !== undefined) {
         this.storePluginData(internalID, pluginData);
-        (this.dataForOnLoad ??= new Map()).$set(
+        if (USES_THREADS && !this.dataForOnLoad)
+          require("internal/threads").exclusively(() => (this.dataForOnLoad ??= new $Map()));
+        (this.dataForOnLoad ??= new $Map()).$set(
           `${namespace}:${path}${suffix}${JSON.stringify(request.with ?? {})}`,
           pluginData,
         );

@@ -349,7 +349,13 @@ async function* createBlobReaderIterable(reader: QuicStreamReader, options: Blob
 
 const kNilDatagramId = 0n;
 
-const endpointRegistry: Set<QuicEndpoint> = new SafeSet();
+const endpointRegistry = newEndpointRegistry();
+function newEndpointRegistry(): Set<QuicEndpoint> {
+  return new SafeSet();
+}
+function endpoints() {
+  return USES_THREADS ? require("internal/threads").ofThread(newEndpointRegistry) : endpointRegistry;
+}
 
 // Each [kInspect] below inspects a fresh wrapper object, so util.inspect's own cycle check never sees the back-references.
 const beingInspected = new SafeSet();
@@ -364,7 +370,7 @@ function inspectOnce(self, fields, options) {
 
 let releaseEndpointSocket: (endpoint: QuicEndpoint) => void;
 process.on("exit", () => {
-  for (const endpoint of endpointRegistry) {
+  for (const endpoint of endpoints()) {
     releaseEndpointSocket(endpoint);
   }
 });
@@ -802,7 +808,7 @@ process.on("exit", () => {
  * @returns {void}
  */
 
-setCallbacks({
+const nativeCallbacks = {
   /**
    * Called when the QuicEndpoint C++ handle has closed and we need to finish
    * cleaning up the JS side.
@@ -1073,7 +1079,8 @@ setCallbacks({
     debug("stream want trailers callback", this[kOwner]);
     this[kOwner]![kTrailers]();
   },
-});
+};
+setCallbacks(nativeCallbacks);
 
 function assertPrivateSymbol(privateSymbol) {
   if (privateSymbol !== kPrivateConstructor) {
@@ -1233,7 +1240,7 @@ function safeCallbackInvoke(
   try {
     const result = fn!(...args, owner);
     if (isPromise(result)) {
-      PromisePrototypeThen(result, undefined, err => {
+      PromisePrototypeThen(USES_THREADS ? require("internal/threads").here(result) : result, undefined, err => {
         owner.destroy(err);
       });
     }
@@ -1398,7 +1405,7 @@ function configureOutbound(handle: StreamHandle, stream: QuicStream, body) {
       }
     };
     PromisePrototypeThen(
-      body,
+      USES_THREADS ? require("internal/threads").here(body) : body,
       resolved => {
         try {
           configureOutbound(handle, stream, resolved);
@@ -1511,7 +1518,7 @@ async function consumeAsyncSource(handle: StreamHandle, stream: QuicStream, sour
     handle.initStreamingSource();
     initStreamingBackpressure(stream);
     const normalized = streamFrom(source);
-    for await (const batch of normalized) {
+    for await (const batch of USES_THREADS ? require("internal/threads").iterateHere(normalized) : normalized) {
       if (stream.destroyed) return;
       if (await writeBatchWithDrain(handle, stream, batch)) return;
     }
@@ -3539,7 +3546,7 @@ class QuicSession {
     if (maxDatagramSize === 0) return kNilDatagramId;
 
     if (isPromise(datagram)) {
-      datagram = await datagram;
+      datagram = await (USES_THREADS ? require("internal/threads").here(datagram) : datagram);
       if (this.#isClosedOrClosing) return kNilDatagramId;
     }
 
@@ -4586,6 +4593,8 @@ class QuicEndpoint {
    */
   constructor(config: EndpointOptions = kEmptyObject) {
     const options = this.#processEndpointOptions(config);
+    // The native side keeps them for each thread.
+    if (USES_THREADS) setCallbacks(nativeCallbacks);
     this.#handle = new Endpoint_(options);
     this.#handle![kOwner] = this;
     const inner = this.#inner;
@@ -4602,7 +4611,7 @@ class QuicEndpoint {
     inner.idleTimeout =
       typeof options.idleTimeout === "bigint" ? Number(options.idleTimeout) : (options.idleTimeout ?? 0);
 
-    endpointRegistry.add(this);
+    endpoints().add(this);
 
     if (hasObserver("quic")) {
       startPerf(this, kPerfEntry, { type: "quic", name: "QuicEndpoint" });
@@ -4922,7 +4931,7 @@ class QuicEndpoint {
   [kFinishClose](context, status) {
     if (this.#handle === undefined) return;
     debug("endpoint is finishing close", context, status);
-    endpointRegistry.delete(this);
+    endpoints().delete(this);
     this.#handle = undefined;
     const inner = this.#inner;
     inner.stats[kFinishClose]();
@@ -5051,7 +5060,7 @@ class QuicEndpoint {
 }
 
 function findSuitableEndpoint() {
-  for (const endpoint of endpointRegistry) {
+  for (const endpoint of endpoints()) {
     if (!endpoint.destroyed && !endpoint.closing && !endpoint.busy && !endpoint.listening) {
       return endpoint;
     }

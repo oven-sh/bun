@@ -689,6 +689,11 @@ impl SharedConnection {
         true
     }
 
+    /// Its poll and its timer belong to one event loop, and each Thread of a VM has its own.
+    pub(crate) fn swap(other: &Cell<Option<AliasableBox<Self>>>) {
+        SHARED.with(|shared| shared.swap(other));
+    }
+
     /// VM teardown: fail in-flight requests (like the client's EDESTRUCTION) and release the fd/FilePoll.
     pub(crate) fn close_for_terminate() {
         let Some(mut conn) = Self::take() else {

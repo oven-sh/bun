@@ -112,12 +112,13 @@ impl KnownHelpers {
 
     #[cfg(test)]
     pub(crate) fn compute(files: &Files<'_>, in_parallel: InParallel<'_>) -> KnownHelpers {
-        KnownHelpers::compute_below_added_names(files, &[], in_parallel)
+        KnownHelpers::compute_below_added_names(files, &[], false, in_parallel)
     }
 
     pub fn compute_below_added_names(
         files: &Files<'_>,
         names_added_to_builtins: &[(BuiltinId, Atom)],
+        may_use_threads: bool,
         in_parallel: InParallel<'_>,
     ) -> KnownHelpers {
         let file_count = files.modules.len();
@@ -141,7 +142,7 @@ impl KnownHelpers {
         for_each_mut(&mut found, in_parallel, &|(file, candidates, helpers)| {
             let is_held_early = || {
                 load_order
-                    .get_or_init(|| find_load_order(files))
+                    .get_or_init(|| find_load_order(files, may_use_threads))
                     .is_held_early(*file)
             };
             *helpers = find::find_in_file(
@@ -171,14 +172,14 @@ impl KnownHelpers {
             .map(|&file| (file, Box::default()))
             .collect();
         for_each_mut(&mut imports, in_parallel, &|(file, imports)| {
-            let find_order = || load_order.get_or_init(|| find_load_order(files));
+            let find_order = || load_order.get_or_init(|| find_load_order(files, may_use_threads));
             *imports = find::find_imported_helpers(files, *file, &known.files, &find_order);
         });
         for (file, imports) in imports {
             if imports.is_empty() {
                 continue;
             }
-            let order = load_order.get_or_init(|| find_load_order(files));
+            let order = load_order.get_or_init(|| find_load_order(files, may_use_threads));
             let (hir, bound) = (files.hir(file), files.bound(file));
             let functions_may_run_early =
                 order.is_held_early(file) && find::exports_function_declaration(hir, bound);

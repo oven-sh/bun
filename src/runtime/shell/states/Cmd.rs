@@ -593,7 +593,7 @@ impl<'a> Cmd<'a> {
                 let cwd_fd = shell.cwd_fd.fd();
                 let refused = refuse_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
                 let opened = refused.and_then(|()| {
-                    crate::shell::interpreter::shell_openat(cwd_fd, path, flags.to_flags(), 0o666)
+                    crate::shell::interpreter::open_stream(cwd_fd, path, flags.to_flags(), 0o666)
                 });
                 let opened = opened.inspect(|_| {
                     note_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
@@ -661,6 +661,7 @@ impl<'a> Cmd<'a> {
             }
         } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
             let blob = blob_ref.dupe();
+            drop(blob_ref);
             if flags.stdin() && crate::webcore::blob::is_slice_of_its_own(&blob) {
                 let mut body = crate::webcore::body::Value::Blob(blob);
                 return StdinPipe::open(interp, global, &mut body, true);

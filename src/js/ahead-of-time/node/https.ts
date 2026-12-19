@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 65116180c1a302a0da287cecd10e831f07991c8b4b2a7b74aca12224a676611a.
+// Written against that file with the SHA-256 6239a40b44210388881b935fcff9c81120c8033c47664a10439adfaff34b3fb8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -414,6 +414,12 @@ function Agent(options): void {
     map: {},
     list: [],
   };
+  if (USES_THREADS)
+    Object.$defineProperty(
+      this,
+      "_sessionCache",
+      require("internal/threads").perThread(() => ({ map: {}, list: [] })),
+    );
 }
 $toClass(Agent, "Agent", http.Agent);
 Agent.prototype.createConnection = createConnection;
@@ -438,7 +444,12 @@ function poolKeyPart(value: unknown): unknown {
 
 function poolKeyOfIdentity(value: object) {
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
-  if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
+  if (id === undefined)
+    WeakMapPrototypeSet.$call(
+      poolKeyObjectIds,
+      value,
+      (id = USES_THREADS ? require("internal/threads").exclusively(() => ++poolKeyObjectCount) : ++poolKeyObjectCount),
+    );
   return `[object #${id}]`;
 }
 
@@ -615,7 +626,7 @@ const { shouldUseEnvProxy } = require("node:_http_agent");
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L82-L97
 function Server(options, requestListener): void {
   if (!(this instanceof Server)) return new Server(options, requestListener) as any;
-  if (!serverClassLinked) linkServerClass();
+  if (USES_THREADS || !serverClassLinked) linkServerClass();
   if (typeof options === "function") {
     requestListener = options;
     options = {};
@@ -654,10 +665,13 @@ Server.prototype[isTlsSymbol] = true;
 
 let serverClassLinked = false;
 function linkServerClass() {
+  // A plain flag does not publish the links to another thread.
+  if (USES_THREADS && require("internal/threads").exclusively(() => serverClassLinked)) return;
   const TLSServer = require("node:tls").Server;
   ObjectSetPrototypeOf(Server.prototype, TLSServer.prototype);
   ObjectSetPrototypeOf(Server, TLSServer);
-  serverClassLinked = true;
+  if (USES_THREADS) require("internal/threads").exclusively(() => (serverClassLinked = true));
+  else serverClassLinked = true;
 }
 
 // Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
@@ -668,6 +682,12 @@ function materializeServerExport(value) {
 
 Server.prototype.addContext = function addContext(hostname, context) {
   const tlsServer = this[tlsSymbol];
+  // What addServerName() refuses must not be kept for the next listen().
+  if (USES_THREADS && this[serverSymbol]) {
+    require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
+    if (context instanceof require("node:tls").SecureContext)
+      require("internal/threads").checkSecureContext(context.context);
+  }
   tlsServer.addContext(hostname, context);
   const handle = this[serverSymbol];
   if (handle) addServerName(handle, hostname, tlsServer[kSNIContexts].$get(hostname).context);
@@ -703,7 +723,7 @@ var https = {
     proxyEnv: shouldUseEnvProxy() ? process.env : undefined,
   }),
   get Server() {
-    if (!serverClassLinked) linkServerClass();
+    if (USES_THREADS || !serverClassLinked) linkServerClass();
     return materializeServerExport(Server);
   },
   set Server(value) {

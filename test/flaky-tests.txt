@@ -2,6 +2,8 @@
 # retries every failing file up to --retries times either way; this list only
 # changes how a pass-on-retry is reported. A listed file is annotated as
 # "flaky", an unlisted one as "flaky-new" so a new flake stands out.
+# The exception is a wrong result or a crash in test/js/bun/threads, which is
+# never retried (scripts/ci-retries.ts).
 #
 # One path per line, relative to the repository root, with the reason after
 # `#`. Keep the failing test and its symptom next to the entry so the owner

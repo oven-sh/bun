@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 5f1762ef22729be91c2efecac65f511b67a02876b494b9ca4593e2d09dd6ecd7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -743,6 +743,7 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
       options = { ...options, allowHalfOpen: wrapped.allowHalfOpen, onread: null };
     }
   }
+  if (USES_THREADS && isNetSocketOrDuplex && options.isServer) require("internal/threads").checkDestination(socket);
 
   this._rejectUnauthorized = !!options.rejectUnauthorized;
 
@@ -1547,6 +1548,10 @@ function convertALPNProtocols(protocols, out) {
 
 let bundledRootCertificates: string[] | undefined;
 function cacheBundledRootCertificates(): string[] {
+  if (USES_THREADS && !bundledRootCertificates) {
+    const made = getBundledRootCertificates() as string[];
+    require("internal/threads").exclusively(() => (bundledRootCertificates ??= made));
+  }
   bundledRootCertificates ||= getBundledRootCertificates() as string[];
   return bundledRootCertificates;
 }
@@ -1554,37 +1559,47 @@ function cacheBundledRootCertificates(): string[] {
 let defaultCACertificates: string[] | undefined;
 function cacheDefaultCACertificates() {
   if (defaultCACertificates) return defaultCACertificates;
-  defaultCACertificates = [];
+  const certificates: string[] = [];
 
   const types = getDefaultCACertificateTypes();
   for (let i = 0; i < types.length; ++i) {
     const certs = getCACertificates(types[i]);
     for (let j = 0; j < certs.length; ++j) {
-      ArrayPrototypePush.$call(defaultCACertificates, certs[j]);
+      ArrayPrototypePush.$call(certificates, certs[j]);
     }
   }
   // Node trusts these only with --use-openssl-ca, and then doesn't list them. Here they also come with the bundled roots.
   if (ArrayPrototypeIncludes.$call(types, "bundled")) {
     const certs = getOpenSSLDefaultCertificates();
     for (let i = 0; i < certs.length; ++i) {
-      if (!ArrayPrototypeIncludes.$call(defaultCACertificates, certs[i])) {
-        ArrayPrototypePush.$call(defaultCACertificates, certs[i]);
+      if (!ArrayPrototypeIncludes.$call(certificates, certs[i])) {
+        ArrayPrototypePush.$call(certificates, certs[i]);
       }
     }
   }
 
-  ObjectFreeze(defaultCACertificates);
+  ObjectFreeze(certificates);
+  if (USES_THREADS) return require("internal/threads").exclusively(() => (defaultCACertificates ??= certificates));
+  defaultCACertificates = certificates;
   return defaultCACertificates;
 }
 
 let systemCACertificates: string[] | undefined;
 function cacheSystemCACertificates(): string[] {
+  if (USES_THREADS && !systemCACertificates) {
+    const made = getSystemCACertificates() as string[];
+    require("internal/threads").exclusively(() => (systemCACertificates ??= made));
+  }
   systemCACertificates ||= getSystemCACertificates() as string[];
   return systemCACertificates;
 }
 
 let extraCACertificates: string[] | undefined;
 function cacheExtraCACertificates(): string[] {
+  if (USES_THREADS && !extraCACertificates) {
+    const made = getExtraCACertificates() as string[];
+    require("internal/threads").exclusively(() => (extraCACertificates ??= made));
+  }
   extraCACertificates ||= getExtraCACertificates() as string[];
   return extraCACertificates;
 }

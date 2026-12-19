@@ -10,7 +10,8 @@
 // links the unmodified libicudata.a.
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, libcPathForDlopen } from "harness";
+import { readFileSync } from "node:fs";
 
 // Snapshots are CLDR-version-specific. Only check them where Bun bundles the
 // ICU they were generated against; macOS uses Apple's libicucore, so snapshot
@@ -231,6 +232,22 @@ describe.skipIf(isWindows).concurrent("locale variables in the environment", () 
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
   });
+});
+
+const linksSharedICU = isLinux && readFileSync("/proc/self/maps", "latin1").includes("libicudata.so");
+
+test.skipIf(!linksSharedICU || isASAN || isDebug)("starting does not copy ICU's data", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-p", `require("fs").readFileSync("/proc/self/smaps", "latin1")`],
+    env: bunEnv,
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toContain("Rss:");
+  // The data is 30 MB.
+  const resident = Array.from(stdout.matchAll(/libicudata\.so.*?Rss: +(\d+) kB/gs), match => Number(match[1]));
+  expect(resident).not.toBeEmpty();
+  expect(Math.max(...resident)).toBeLessThan(16 * 1024);
+  expect(exitCode).toBe(0);
 });
 
 // ---------------------------------------------------------------------------

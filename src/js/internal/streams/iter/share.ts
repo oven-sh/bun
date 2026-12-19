@@ -87,6 +87,7 @@ class ShareImpl {
   #cachedMinCursorConsumers = 0;
 
   constructor(source, options: ResolvedShareOptions) {
+    if (USES_THREADS) require("internal/threads").keepToThisThread(this);
     this.#source = source;
     this.#options = options;
   }
@@ -100,6 +101,7 @@ class ShareImpl {
   }
 
   pull(...args) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this, "A share");
     const { transforms, options } = parsePullArgs(args);
     const rawConsumer = this.#createRawConsumer();
 
@@ -194,12 +196,14 @@ class ShareImpl {
         return {
           __proto__: null,
           next() {
+            if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(self, "A share");
             const next = state.pendingNext.then(getNext, getNext);
             state.pendingNext = next.then(undefined, () => {});
             return next;
           },
 
           async return() {
+            if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(self, "A share");
             state.detached = true;
             state.resolve = null;
             state.reject = null;
@@ -210,6 +214,7 @@ class ShareImpl {
           },
 
           async throw() {
+            if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(self, "A share");
             state.detached = true;
             state.resolve = null;
             state.reject = null;
@@ -224,6 +229,7 @@ class ShareImpl {
   }
 
   cancel(reason?) {
+    if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this, "A share");
     if (this.#cancelled) return;
     this.#cancelled = true;
 
@@ -328,7 +334,9 @@ class ShareImpl {
           }
         }
 
-        const result = await this.#sourceIterator.next();
+        const result = await (USES_THREADS
+          ? require("internal/threads").here(this.#sourceIterator.next())
+          : this.#sourceIterator.next());
 
         if (result.done) {
           this.#sourceExhausted = true;

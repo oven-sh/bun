@@ -271,6 +271,8 @@ async function postMessageToThread(
   transferList?: object[] | number,
   timeout?: number,
 ) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("postMessageToThread()");
+
   if (typeof transferList === "number" && typeof timeout === "undefined") {
     timeout = transferList;
     transferList = [];

@@ -357,7 +357,10 @@ impl BinaryExpressionVisitor {
 
                     // "(x + 'abc') + 'xyz'" => "'abcxyz'"
                     if let Some(left) = e_.left.data.e_binary() {
-                        if left.op == Op::Code::BinAdd {
+                        // The right side would be evaluated before "x" is converted.
+                        let reorders_reads = p.options.features.keeps_read_order
+                            && !e_.right.unwrap_inlined().is_primitive_literal();
+                        if left.op == Op::Code::BinAdd && !reorders_reads {
                             if let Some(result) = fold_string_addition(
                                 left.right,
                                 e_.right,

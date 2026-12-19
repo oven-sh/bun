@@ -1119,7 +1119,7 @@ mod _async_tasks {
     // ──────────────────────────────────────────────────────────────────────────
 
     /// One `fs.*` operation's parsed arguments.
-    pub(crate) trait FsArgument: Sized + ThreadIsolatedArg {
+    pub(crate) trait FsArgument: Sized + ThreadIsolatedArg + 'static {
         const HAVE_ABORT_SIGNAL: bool = false;
         /// `Arguments.fromJS(ctx, &slice)` — parse this argument set from a JS
         /// call frame. Every `args::*` struct already exposes an inherent
@@ -6410,7 +6410,8 @@ impl NodeFS {
             return match args.encoding {
                 Encoding::Buffer => {
                     if flavor == Flavor::Sync && string_type == ReadFileStringType::Default {
-                        if let Some(vm) = self.vm {
+                        // With threads this runs without access to the heap.
+                        if let Some(vm) = self.vm.filter(|_| !bun_core::js_threads::enabled()) {
                             // Attempt to create the buffer in JSC's heap.
                             // This avoids creating a WastefulTypedArray.
                             let global = vm.global();
@@ -7218,7 +7219,7 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn watch(&mut self, args: args::Watch<'_>, _: Flavor) -> Maybe<ret::Watch> {
+    pub(crate) fn watch(args: args::Watch<'_>) -> Maybe<ret::Watch> {
         args.create_fs_watcher()
     }
 

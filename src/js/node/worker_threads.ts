@@ -914,7 +914,9 @@ class Worker extends EventEmitter {
       this.#publicPort = publicChannel.port1;
       const parentPortForWorker = publicChannel.port2;
       const workerDataWrapper: any = {
-        [BUN_WORKER_MESSAGING_KEY]: portToWorker,
+        // The hub's ports are the main thread's: postMessageToThread() does not reach the Worker of a Thread.
+        [BUN_WORKER_MESSAGING_KEY]:
+          USES_THREADS && require("internal/threads").onSpawnedThread() ? undefined : portToWorker,
         [BUN_WORKER_PARENT_PORT_KEY]: parentPortForWorker,
         data: options.workerData,
       };
@@ -962,8 +964,10 @@ class Worker extends EventEmitter {
     }
     // threadId is only assigned once the WebWorker exists; register the hub-side
     // control port with the messaging hub now.
-    this.#messagingThreadId = this.#worker.threadId;
-    messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    if (!(USES_THREADS && require("internal/threads").onSpawnedThread())) {
+      this.#messagingThreadId = this.#worker.threadId;
+      messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    }
     // The transfer is committed - release fds that were transferred but are
     // not referenced from workerData (nothing will deserialize them).
     options[kFinalizeJSTransferables]?.();
@@ -996,6 +1000,10 @@ class Worker extends EventEmitter {
     this.#worker.addEventListener("messageerror", this.#onMessageError.bind(this));
 
     if (this.#urlToRevoke) {
+      if (USES_THREADS && !urlRevokeRegistry) {
+        const made = new FinalizationRegistry<string>(url => URL.revokeObjectURL(url));
+        require("internal/threads").exclusively(() => (urlRevokeRegistry ??= made));
+      }
       if (!urlRevokeRegistry) {
         urlRevokeRegistry = new FinalizationRegistry<string>(url => {
           URL.revokeObjectURL(url);

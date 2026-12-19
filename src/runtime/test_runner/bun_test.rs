@@ -1,6 +1,7 @@
 use core::cell::{Cell, OnceCell};
 use core::fmt;
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
@@ -419,6 +420,9 @@ pub(crate) struct BunTestRoot {
     pub(crate) file_generation: Cell<u32>,
 }
 
+/// A copy of `BunTestRoot::file_generation` for the main thread's `Thread`s, which cannot reach its runner.
+pub(crate) static FILE_GENERATION_FOR_THREADS: AtomicU32 = AtomicU32::new(0);
+
 impl BunTestRoot {
     pub(crate) fn init() -> BunTestRoot {
         BunTestRoot {
@@ -473,6 +477,9 @@ impl BunTestRoot {
 
         debug_assert!(!self.has_active_file());
         self.file_generation.update(|generation| generation.wrapping_add(1));
+        if jsc::js_threads::enabled() {
+            FILE_GENERATION_FOR_THREADS.store(self.file_generation.get(), Ordering::Release);
+        }
 
         self.active_file.set(Some(Rc::new(BunTest::init(
             self.preload(),
@@ -589,6 +596,8 @@ impl<'a> Iterator for ScopeChain<'a> {
 pub(crate) struct FirstLast {
     pub(crate) first: bool,
     pub(crate) last: bool,
+    /// Unlike `last`, not for each isolated file.
+    pub(crate) may_end_run: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, strum::IntoStaticStr)]
@@ -924,6 +933,55 @@ impl BunTest {
         Self::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
     }
 
+    pub(crate) fn mark_before_all_hooks(&self, hooks: &Hooks) {
+        if jsc::js_threads::enabled() {
+            for &hook in hooks.before_all.iter() {
+                self.entry(hook).is_before_all.set(true);
+            }
+        }
+    }
+
+    /// A timer that only fires because of `waits_for_threads` can call `process.exit(0)`.
+    pub(crate) fn keep_failure_while_waiting(&self, global_this: &JSGlobalObject, sequence: &Execution::ExecutionSequence) {
+        global_this.bun_vm().set_failure_of_test_run(self.reporter.has_failures() || sequence.has_failed_for_good(self));
+    }
+
+    /// A Thread that has let an entry end can fail later in the same turn. If true, this adds the result again after that.
+    pub(crate) fn waits_for_threads(this: &BunTestPtr, global_this: &JSGlobalObject, sequence: &Execution::ExecutionSequence, data: RefDataValue) -> bool {
+        extern "C" fn add_result(global_this: &JSGlobalObject, key: *const core::ffi::c_void) {
+            if let Some(refdata) = Jest::runner().and_then(|runner| runner.bun_test_root.take_pending_then_ref(key.cast()))
+                && let Some(this) = refdata.buntest_weak.upgrade()
+                && let Some((sequence, _)) = this.execution.get_current_and_valid_execution_sequence(&refdata.phase)
+            {
+                sequence.wait_for_threads.set(Some(Execution::WaitForThreads::Over));
+                this.add_result(refdata.phase);
+                BunTest::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
+            }
+        }
+        if !jsc::js_threads::enabled() {
+            return false;
+        }
+        // What follows can be about to handle an error or to clear a timer that this entry has left.
+        if sequence.is_active_entry_followed(this) {
+            if sequence.active_entry.get() == sequence.test_entry {
+                jsc::js_threads::runner::Bun__JSThreads__keepTurnsOfSenders(global_this.vm());
+            }
+            return false;
+        }
+        let refdata = Self::ref_(this, data);
+        let waits = jsc::js_threads::runner::Bun__JSThreads__tryCallWhenErrorsAreJudged(global_this, add_result, refdata.as_ptr().cast());
+        if waits {
+            sequence.wait_for_threads.set(Some(Execution::WaitForThreads::Begun));
+            sequence.start_of_wait.set(Timespec::now_force_real_time());
+            this.keep_failure_while_waiting(global_this, sequence);
+            this.reporter.jest.bun_test_root.pending_then_refs.with_taken(|pending| pending.push(refdata));
+        } else {
+            // A Thread can have judged one since the last look.
+            jsc::js_threads::runner::report_errors_to_test_runner(global_this);
+        }
+        waits
+    }
+
     pub(crate) fn bun_test_then(
         cx: &mut JsScope<'_>,
         value: JsLocal<'_>,
@@ -966,14 +1024,23 @@ impl BunTest {
         this_value: JsLocal<'_>,
         error: JsLocal<'_>,
     ) -> JsResult<()> {
+        let global = cx.global();
+        if !global.bun_vm().is_js_thread() {
+            return Self::on_done(global, this_value.to_js(), error.to_js());
+        }
+        let call = JSValue::create_array_from_slice(global, &[this_value.to_js(), error.to_js()])?;
+        bun_jsc::js_threads::post_to_root(global, call, |global, call| {
+            Self::on_done(global, call.get_index(global, 0)?, call.get_index(global, 1)?)
+        });
+        Ok(())
+    }
+
+    fn on_done(global_this: &JSGlobalObject, this_value: JSValue, value: JSValue) -> JsResult<()> {
         let _g = group_begin!();
 
-        let global_this = cx.global();
         let Some(this) = this_value.as_class_ref::<DoneCallback>() else {
             return Err(global_this.throw(format_args!("Expected callee to be DoneCallback")));
         };
-
-        let value = error.to_js();
 
         let was_error = !value.is_empty_or_undefined_or_null();
         if this.called.get() {
@@ -1091,6 +1158,9 @@ impl BunTest {
 
         while let Some(result) = this.result_queue.with_taken(VecDeque::pop_front) {
             global_this.clear_termination_exception();
+            if jsc::js_threads::enabled() {
+                jsc::js_threads::runner::report_errors_to_test_runner(global_this);
+            }
             let step_result: StepResult = match this.phase.get() {
                 Phase::Collection => Collection::step(this, global_this, &result),
                 Phase::Execution => Execution::Execution::step(this, global_this, &result)?,
@@ -1174,6 +1244,7 @@ impl BunTest {
                 });
 
                 let preload = self.preload.scope.hooks.take();
+                self.mark_before_all_hooks(&preload);
                 if preload.before_all.iter().chain(&preload.after_all).chain(&preload.around_all).any(|&hook| self.entry(hook).fixtures.is_some()) {
                     self.expect_file_scoped_fixtures();
                 }
@@ -1282,6 +1353,10 @@ impl BunTest {
         };
 
         done_callback.ensure_still_alive();
+
+        if jsc::js_threads::enabled() {
+            jsc::js_threads::runner::report_errors_to_test_runner(global_this);
+        }
 
         // Drain unhandled promise rejections.
         loop {
@@ -1470,6 +1545,11 @@ impl BunTest {
                 | HandleUncaughtExceptionResult::ShowUnhandledErrorInDescribe
         ) {
             self.reporter.jest.unhandled_errors_between_tests.update(|errors| errors + 1);
+            if let Some(group) = self.execution.active_group()
+                && group.sequences(&self.execution).iter().any(|it| it.wait_for_threads.get().is_some())
+            {
+                global_this.bun_vm().set_failure_of_test_run(true);
+            }
             bun_core::pretty_errorln!(
                 "<r>\n<b><d>#<r> <red><b>Unhandled error<r><d> between tests<r>\n<d>-------------------------------<r>\n",
             );
@@ -2052,6 +2132,8 @@ pub(crate) struct ExecutionEntry {
     pub(crate) repeat_count: u32,
     /// An entry with no callback until this Vitest `beforeAll` returns a function, or this `aroundAll` calls `runSuite()`.
     teardown: Option<EntryId>,
+    /// Set when the tests are ordered.
+    pub(crate) is_before_all: Cell<bool>,
 }
 
 impl ExecutionEntry {
@@ -2084,6 +2166,7 @@ impl ExecutionEntry {
             retry_count: cfg.retry_count,
             repeat_count: cfg.repeat_count,
             teardown: None,
+            is_before_all: Cell::new(false),
         }
     }
 

@@ -38,6 +38,8 @@ bun bd test test/aot/engine
 
 `run-parallel.ts` tests the Bun that runs it. It prints one line of JSON per program, with `"state":"pass"` or `"state":"fail"`, and exits with 1 if a program failed. It builds each program four times: as written, with `--aot-erase-types`, with `--aot-testing=FailSpeculations:<n>` and with `--aot-harden=proof-checks`. `--no-erased` makes only the first build.
 
+With `BUN_DEBUG_TEST_AOT_THREADS=1` around `run-parallel.ts` or `bun bd test`, every program is compiled as if it used `Thread`. `--aot-testing=Threads` does that to one build. `run-parallel.ts` then makes only the first build, and does not ask what it counts.
+
 `engine/*.test.ts` look for `testaot` in `$TESTAOT`, beside the Bun under test, in `build/release-local` and in `build/release`. `bun run build:local --target=engine-test-programs` builds it.
 
 ## Add a test

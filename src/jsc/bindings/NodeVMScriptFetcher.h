@@ -9,7 +9,6 @@
 #include <JavaScriptCore/WeakHandleOwner.h>
 #include <JavaScriptCore/WeakInlines.h>
 #include <wtf/NeverDestroyed.h>
-#include <wtf/Scope.h>
 
 namespace Bun {
 
@@ -35,15 +34,6 @@ public:
         return JSC::jsUndefined();
     }
     void owner(JSC::VM&, JSC::JSValue value) { m_owner = makeOwnerWeak(value); }
-
-    bool isUsingDefaultLoader() const { return m_isUsingDefaultLoader; }
-    auto temporarilyUseDefaultLoader()
-    {
-        m_isUsingDefaultLoader = true;
-        return makeScopeExit([this] {
-            m_isUsingDefaultLoader = false;
-        });
-    }
 
     template<typename Visitor>
     static void visitSource(Visitor& visitor, const JSC::SourceCode& source)
@@ -93,7 +83,6 @@ private:
     // as a GC root). Use Weak instead: when the owner is collected its
     // SourceCode chain drops the last RefPtr to this fetcher.
     JSC::Weak<JSC::JSCell> m_owner;
-    bool m_isUsingDefaultLoader = false;
 
     NodeVMScriptFetcher(JSC::VM& vm, JSC::JSValue dynamicImportCallback, JSC::JSValue owner)
 #if ENABLE(AOT)

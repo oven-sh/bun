@@ -295,6 +295,7 @@ const kPerRequestCheckServerIdentity = Symbol("kPerRequestCheckServerIdentity");
 let utcCache;
 let utcCacheSecond = -1;
 function utcDate() {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) return new Date(Date.now()).toUTCString();
   const now = Date.now();
   const second = Math.floor(now / 1000);
   if (second !== utcCacheSecond) {

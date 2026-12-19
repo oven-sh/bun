@@ -30,6 +30,7 @@ ALWAYS_INLINE JSC::JSValue getIfPropertyExistsPrototypePollutionMitigation(JSC::
 // Does [[DefineOwnProperty]] for a non-index data property and throws if the object rejects it. Plain objects use a direct store.
 ALWAYS_INLINE bool defineOwnDataProperty(JSC::JSGlobalObject* globalObject, JSC::JSObject* object, JSC::PropertyName propertyName, JSC::JSValue value, unsigned attributes)
 {
+    JSC::CellLocker locker { object };
     auto& vm = JSC::getVM(globalObject);
     JSC::Structure* structure = object->structure();
     if (object->type() == JSC::FinalObjectType && structure->isStructureExtensible() && !JSC::isValidOffset(structure->get(vm, propertyName))) [[likely]] {
@@ -70,7 +71,7 @@ enum class IteratorDoneValue : uint8_t {
 // `{ done, value }` of an iterator result: the inline slots when `result` has the realm's iteratorResultObjectStructure, else `get(done)` then `get(value)` (both empty if either throws).
 ALWAYS_INLINE std::pair<JSC::JSValue, JSC::JSValue> getIteratorResult(JSC::JSGlobalObject* globalObject, JSC::JSObject* result, IteratorDoneValue doneValue = IteratorDoneValue::Read)
 {
-    if (result->structureID() == globalObject->iteratorResultObjectStructure()->id()) [[likely]]
+    if (result->structureID() == globalObject->iteratorResultObjectStructure()->id() && !JSC::threadsEnabled()) [[likely]]
         return { result->getDirect(JSC::iteratorResultObjectDonePropertyOffset), result->getDirect(JSC::iteratorResultObjectValuePropertyOffset) };
 
     auto& vm = JSC::getVM(globalObject);

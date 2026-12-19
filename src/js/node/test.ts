@@ -389,7 +389,10 @@ async function runFiles(opts: ReturnType<typeof validateRunOptions>, reporter: T
   await Promise.resolve();
 
   try {
-    if (typeof opts.setup === "function") await (opts.setup as (reporter: TestsStream) => unknown)(reporter);
+    if (typeof opts.setup === "function")
+      await (USES_THREADS
+        ? require("internal/threads").here((opts.setup as (reporter: TestsStream) => unknown)(reporter))
+        : (opts.setup as (reporter: TestsStream) => unknown)(reporter));
 
     const files = opts.files ?? [];
     let i = 0;
@@ -1524,6 +1527,10 @@ let asyncLocalStorage: { getStore(): TestNode | undefined; run<T>(store: TestNod
 function getAsyncLocalStorage() {
   if (asyncLocalStorage === undefined) {
     const { AsyncLocalStorage } = require("node:async_hooks");
+    if (USES_THREADS) {
+      const made = new AsyncLocalStorage();
+      return require("internal/threads").exclusively(() => (asyncLocalStorage ??= made));
+    }
     asyncLocalStorage = new AsyncLocalStorage();
   }
   return asyncLocalStorage;
@@ -2726,7 +2733,7 @@ function createTopLevelTestRunner(node: TestNode, fn: TestFn, declaredTodo = fal
     // the flag was only inherited; under a run() child the suite registers as a
     // plain describe so bun:test has no todo scope to consult.
     const todoBefore = node.todoFlag;
-    executeTestNode(node, fn).then(
+    (USES_THREADS ? require("internal/threads").here(executeTestNode(node, fn)) : executeTestNode(node, fn)).then(
       failure => {
         // A runtime t.skip()/t.todo() overrides bun:test's pass/fail accounting
         // (Node counts these as skip/todo even when the body threw); a declared

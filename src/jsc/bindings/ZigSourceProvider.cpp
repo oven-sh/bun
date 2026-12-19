@@ -78,7 +78,7 @@ void addCodeCoverageSourceID(JSC::VM& vm, JSC::SourceProvider& provider)
 }
 
 extern "C" bool BunTest__shouldGenerateCodeCoverage(const BunString* sourceURL);
-extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
+extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier, const BunString* text);
 extern "C" void Bun__removeSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 
 extern "C" void Bun__storeWaitingSourceMap(void* bun_vm, const BunString* path);
@@ -138,11 +138,13 @@ Ref<SourceProvider> SourceProvider::create(
         return toSourceOrigin(sourceURLString, isBuiltin);
     };
 
+    // The provider can outlive the thread that loads it.
+    void* rootBunVM = WebCore::clientData(globalObject->vm().rootVM())->bunVM;
     const auto getProvider = [&]() -> Ref<SourceProvider> {
         auto origin = getSourceOrigin();
         if (auto bytecode = resolvedSource.bytecode_cache.take()) {
             auto provider = adoptRef(*new SourceProvider(
-                globalObject->bunVM(),
+                rootBunVM,
                 resolvedSource,
                 string.isNull() ? Ref { *StringImpl::empty() } : Ref { *string.impl() },
                 JSC::SourceTaintedOrigin::Untainted,
@@ -155,7 +157,7 @@ Ref<SourceProvider> SourceProvider::create(
         }
 
         return adoptRef(*new SourceProvider(
-            globalObject->bunVM(),
+            rootBunVM,
             resolvedSource,
             string.isNull() ? Ref { *StringImpl::empty() } : Ref { *string.impl() },
             JSC::SourceTaintedOrigin::Untainted,
@@ -172,7 +174,9 @@ Ref<SourceProvider> SourceProvider::create(
 
     if (provider->m_alreadyBundled) {
         BunString str = Bun::toString(provider->sourceURL());
-        Bun__addSourceProviderSourceMap(globalObject->bunVM(), provider.ptr(), &str);
+        WTF::String source { provider->m_source.copyRef() };
+        BunString text = Bun::toString(source);
+        Bun__addSourceProviderSourceMap(globalObject->bunVM(), provider.ptr(), &str, &text);
     }
 
     return provider;
@@ -435,11 +439,6 @@ unsigned SourceProvider::hash() const
     return m_source->hash();
 }
 
-extern "C" BunString ZigSourceProvider__getSourceSlice(SourceProvider* provider)
-{
-    return Bun::toStringView(provider->source());
-}
-
 }; // namespace Zig
 
 namespace Bun {
@@ -453,11 +452,7 @@ bool hasStringTooLongForBytecodeCache(JSC::VM& vm, const JSC::SourceCode& source
     if (provider.sourceURLDirective().length() >= limit || provider.sourceMappingURLDirective().length() >= limit)
         return true;
     // Every other string in the unlinked code is a parser identifier, so it's in the atom table.
-    for (auto& atom : vm.atomStringTable()->table()) {
-        if (atom->length() >= limit)
-            return true;
-    }
-    return false;
+    return vm.atomStringTable()->lengthOfLongestAtom() >= limit;
 }
 
 // bun:internal-for-testing: whether the source of a function knows where its lines start. Before anything asked for a

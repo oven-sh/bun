@@ -1,4 +1,4 @@
-use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, SysErrorJsc as _};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, SysErrorJsc as _, js_threads};
 use bun_sys::{self as sys, Fd};
 
 use crate::node::types::Flavor;
@@ -463,9 +463,26 @@ impl Stdio {
             return Ok(());
         }
 
+        webcore::body::refuse_if_of_another_thread(cx.global(), value)?;
         Err(cx.global().throw_invalid_arguments(format_args!(
             "stdio must be an array of 'inherit', 'ignore', or null"
         )))
+    }
+
+    /// A synchronous call can wait for a pipe, whose writer may be another thread.
+    fn part_for_child(slice: &webcore::Blob, flavor: Flavor) -> Option<sys::Result<PartForChild>> {
+        let read = || webcore::blob::part_for_child(slice, flavor);
+        if !js_threads::enabled() || flavor != Flavor::Sync || !slice.is_file_slice.get() {
+            return read();
+        }
+        jsc::bindgen::threads::without_locks(|| {
+            if js_threads::shares_vm() {
+                // SAFETY: it uses no VM, and only reads this call's own Blob and its store's path, which any thread may clone.
+                unsafe { js_threads::blocking_elsewhere(read) }
+            } else {
+                js_threads::blocking(read)
+            }
+        })
     }
 
     fn extract_blob_or_slice(
@@ -480,7 +497,7 @@ impl Stdio {
             return self.extract_blob(global, blob, i);
         };
         let Some(part) = (i == 0)
-            .then(|| webcore::blob::part_for_child(slice, flavor))
+            .then(|| Self::part_for_child(slice, flavor))
             .flatten()
         else {
             return self.extract_blob(global, blob, i);

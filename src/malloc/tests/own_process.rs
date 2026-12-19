@@ -562,3 +562,159 @@ fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
         assert!((0..64).map(block).any(|it| it == blocks[0]));
     });
 }
+
+#[cfg(not(any(bun_hardened, bun_hardened_malloc)))]
+#[test]
+fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
+    in_own_process(|| {
+        const THREADS: usize = 64;
+        const SIZES: [usize; 8] = [16, 32, 48, 64, 96, 160, 256, 640];
+        let blocks = std::sync::Mutex::new(Vec::new());
+        let all_have_allocated = std::sync::Barrier::new(THREADS);
+        let body = || {
+            mi_thread_share_slabs();
+            let each_size = SIZES.iter().flat_map(|&size| allocate(1, size));
+            blocks.lock().unwrap().extend(each_size);
+            all_have_allocated.wait();
+        };
+        thread::scope(|scope| (0..THREADS).for_each(|_| _ = scope.spawn(body)));
+
+        let mut blocks = blocks.into_inner().unwrap();
+        assert!(blocks.iter().all(|it| it % 64 == 0));
+        free(&blocks);
+        blocks.sort_unstable();
+        blocks.dedup_by_key(|it| *it / (4 * KIB));
+        assert!(blocks.len() < THREADS, "{}", blocks.len());
+    });
+}
+
+#[cfg(any(bun_hardened, bun_hardened_malloc))]
+#[test]
+fn threads_of_a_hardened_build_share_no_slab() {
+    in_own_process(|| {
+        let slab = || {
+            mi_thread_share_slabs();
+            allocate(1, 48)[0] / SLICE
+        };
+        assert_ne!(slab(), on_another_thread(slab));
+    });
+}
+
+#[test]
+fn shared_slabs_are_given_back() {
+    in_own_process(|| {
+        let use_and_free = || {
+            mi_thread_share_slabs();
+            let blocks = allocate(4, 8 * KIB);
+            free(&blocks);
+            blocks
+        };
+        let blocks = use_and_free();
+        mi_collect(true);
+        assert_eq!(count_resident(&blocks), 0);
+        // A second thread starts the scavenger.
+        assert!(is_given_back_soon(&on_another_thread(use_and_free)));
+    });
+}
+
+#[test]
+fn a_child_shares_slabs_whatever_other_threads_were_doing() {
+    in_own_process(|| {
+        let is_over = AtomicBool::new(false);
+        let share = || {
+            mi_thread_share_slabs();
+            (0..100).for_each(|_| free(&[mi_malloc(8).expose_provenance()]));
+        };
+        // SAFETY: the child only uses the allocator, and `status` is valid.
+        let child_passes = |_| unsafe {
+            let (child, mut status) = (libc::fork(), 0);
+            if child == 0 {
+                libc::alarm(20);
+                share();
+                libc::_exit(0);
+            }
+            child > 0 && libc::waitpid(child, &raw mut status, 0) == child && status == 0
+        };
+        share();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Relaxed) {
+                    share();
+                }
+            });
+            let all_pass = (0..50).all(child_passes);
+            is_over.store(true, Relaxed);
+            assert!(all_pass);
+        });
+    });
+}
+
+#[test]
+fn a_thread_stops_sharing_slabs_when_it_says_so() {
+    in_own_process(|| {
+        mi_thread_share_slabs();
+        mi_thread_stop_sharing_slabs();
+        assert!(allocate(16, 16).iter().any(|it| it % 64 != 0));
+    });
+}
+
+#[test]
+fn a_thread_that_allocates_much_stops_sharing_slabs() {
+    in_own_process(|| {
+        mi_thread_share_slabs();
+        let mut blocks = allocate(4000, 16);
+        blocks.sort_unstable();
+        blocks.dedup_by_key(|it| *it / 64);
+        assert!(blocks.len() < 1300, "{}", blocks.len());
+    });
+}
+
+#[test]
+fn memory_is_ready_in_front_of_an_exclusive_arena_only_while_it_grows() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+        return;
+    }
+    in_own_process(|| {
+        Opt::HugePagesFrom.set(4096);
+        let (size, mut arena) = (64 * MIB, None);
+        // SAFETY: the mapping is new and is never unmapped.
+        let start = unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+            let start = libc::mmap(
+                at(0),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            );
+            libc::madvise(start, size, libc::MADV_NOHUGEPAGE);
+            mi_manage_os_memory_ex(start, size, true, false, true, -1, true, &mut arena);
+            start
+        };
+        let heap = mi_heap_new_in_arena(arena).unwrap();
+        let resident = || {
+            let mut pages = vec![0u8; size / 4096];
+            // SAFETY: there is a byte for each page.
+            unsafe { libc::mincore(start, size, pages.as_mut_ptr()) };
+            pages.iter().filter(|&it| it & 1 != 0).count() * 4096
+        };
+        let becomes = |is_so: &dyn Fn() -> bool| {
+            (0..10_000).any(|_| {
+                thread::sleep(Duration::from_millis(1));
+                is_so()
+            })
+        };
+        // A second thread starts the scavenger.
+        on_another_thread(|| free(&allocate(1, 64)));
+
+        // Nothing touches this block, so what is resident is in front of it.
+        assert!(!mi_heap_malloc(heap, 8 * MIB).is_null());
+        assert!(becomes(&|| resident() >= 4 * MIB), "{}", resident());
+        assert!(resident() <= 7 * MIB, "{}", resident());
+        assert!(becomes(&|| resident() < MIB), "{}", resident());
+        let mappings = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        assert!(!mappings.contains(" hg "));
+    });
+}

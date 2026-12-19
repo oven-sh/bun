@@ -371,6 +371,9 @@ pub struct Resolver<'a> {
     /// Fill in what package.json and tsconfig.json say of the resolved file? The runtime only reads the path.
     pub care_about_path_attributes: bool,
 
+    /// Whether a lookup has passed over the `"threads"` condition. `None`: it does not look.
+    pub has_seen_threads_condition: Option<bool>,
+
     /// Read the "browser" field in package.json files?
     /// For Bun's runtime, we don't.
     pub(crate) care_about_browser_field: bool,
@@ -567,6 +570,7 @@ impl<'a> Resolver<'a> {
             care_about_bin_folder: from.care_about_bin_folder,
             care_about_scripts: from.care_about_scripts,
             care_about_path_attributes: from.care_about_path_attributes,
+            has_seen_threads_condition: None,
             care_about_browser_field: from.care_about_browser_field,
             // `DebugLogs` owns Vecs — per-worker fresh.
             debug_logs: None,
@@ -773,6 +777,7 @@ impl<'a> Resolver<'a> {
             care_about_bin_folder: false,
             care_about_scripts: false,
             care_about_path_attributes: true,
+            has_seen_threads_condition: None,
             debug_logs: None,
             elapsed: 0,
             watcher: None,
@@ -2494,6 +2499,11 @@ impl<'a> Resolver<'a> {
             | is_outdated
     }
 
+    /// Whether it was cached. Another thread can have busted it first.
+    fn bust_known_folder(&mut self, folder: &[u8]) -> bool {
+        self.bust_dir_cache(folder) || bun_core::js_threads::enabled()
+    }
+
     /// For a file that was not found at `path`: whether the folders that lead there from `source_dir` can have changed since they were
     /// read. Then they are busted. Both paths are absolute and normalized.
     pub fn bust_dir_cache_of_new_file(&mut self, source_dir: &[u8], path: &[u8]) -> bool {
@@ -2504,7 +2514,7 @@ impl<'a> Resolver<'a> {
             && self.note_versions_of_folder_and_config(path)
             && self.bust_dir_cache(path);
         for folder in bun_paths::ancestors(path).skip(1) {
-            if !self.note_versions_of_folder_and_config(folder) || !self.bust_dir_cache(folder) {
+            if !self.note_versions_of_folder_and_config(folder) || !self.bust_known_folder(folder) {
                 break;
             }
             busted = true;
@@ -2521,7 +2531,10 @@ impl<'a> Resolver<'a> {
         let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
         let mut busted = is_folder.unwrap_or(false) && self.bust_dir_cache_if_changed(path);
         for folder in bun_paths::ancestors(path).skip(1) {
-            if folder.len() < package.len() || !self.bust_dir_cache_if_changed(folder) {
+            if folder.len() < package.len()
+                || !self.note_folder_version(bun_paths::without_trailing_sep(folder))
+                || !self.bust_known_folder(bun_paths::without_trailing_sep(folder))
+            {
                 break;
             }
             busted = true;
@@ -2531,7 +2544,13 @@ impl<'a> Resolver<'a> {
 
     /// The same for the file that "main" in the package.json of `folder` names.
     fn bust_dir_cache_of_new_main_file(&mut self, folder: &[u8]) -> bool {
-        let Some(main) = (self.dir_cache.get(folder))
+        let info = if bun_core::js_threads::enabled() {
+            // Another thread can have busted it.
+            self.read_dir_info_ignore_error(folder)
+        } else {
+            self.dir_cache.get(folder)
+        };
+        let Some(main) = info
             .and_then(|info| info.package_json)
             .and_then(|package_json| package_json.main_fields.get(&b"main"[..]))
         else {
@@ -3427,6 +3446,7 @@ impl<'a> Resolver<'a> {
             let esm_resolution = ESModule {
                 conditions: this.opts.conditions.of_exports(kind),
                 debug_logs: this.debug_logs.as_mut(),
+                has_seen_threads_condition: this.has_seen_threads_condition.as_mut(),
                 stack_check: StackCheck::init(),
             }
             .resolve(b"/", subpath, &exports_map.root);
@@ -4609,6 +4629,7 @@ impl<'a> Resolver<'a> {
                 _ => &this.opts.conditions.import,
             },
             debug_logs: this.debug_logs.as_mut(),
+            has_seen_threads_condition: this.has_seen_threads_condition.as_mut(),
             stack_check: StackCheck::init(),
         }
         .resolve_imports(import_path, &imports_map.root);

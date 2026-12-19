@@ -41,6 +41,13 @@ pub(crate) use dom_form_data::{DOMFormData, FormDataIterator};
 pub(crate) use s3_client::S3Client;
 pub(crate) use text_encoder::TextEncoder;
 
+// SAFETY: its data has a `SharedRefCount` and its own lock.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for Cookie {}
+// SAFETY: as above, and so has each of its cookies.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for CookieMap {}
+// SAFETY: nothing else has a ref on one of its files.
+unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for DOMFormData {}
+
 #[path = "webcore/ObjectURLRegistry.rs"]
 pub(crate) mod object_url_registry;
 pub(crate) use object_url_registry::ObjectURLRegistry;
@@ -171,6 +178,10 @@ impl HasAutoFlusher for file_sink::FileSink {
     /// # Safety
     /// See [`HasAutoFlusher::on_auto_flush`].
     unsafe fn on_auto_flush(this: *mut Self) -> bool {
+        if bun_jsc::js_threads::enabled() {
+            // SAFETY: fn contract.
+            return unsafe { (*this).ref_guard() }.on_auto_flush_with_threads();
+        }
         // SAFETY: fn contract.
         unsafe { !(*this).end_unneeded_auto_flush() && (*this).ref_guard().on_auto_flush() }
     }

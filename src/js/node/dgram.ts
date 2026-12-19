@@ -546,6 +546,7 @@ const udpSocketChannel = builtinChannel("udp.socket");
 
 function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?: MessageListener) {
   EventEmitter.$call(this);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   let lookup;
   let recvBufferSize;
   let sendBufferSize;
@@ -675,6 +676,7 @@ function bufferSize(self: $Node.DgramSocket, size: number, buffer: boolean) {
 }
 
 Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , callback */) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   // bind(cb): a function first argument is the callback, not a port.
   let port = typeof port_ === "function" ? null : port_;
   let address = port !== null && typeof port === "object" ? port.address : address_;
@@ -954,6 +956,7 @@ function startBunSocket(
 }
 
 Socket.prototype.connect = function (this: $Node.DgramSocket, port, address, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   port = validatePort(port, "Port", false);
   if (typeof address === "function") {
     callback = address;
@@ -1144,6 +1147,7 @@ function clearQueue(this: $Node.DgramSocket) {
 // send(bufferOrList, callback)
 // send(bufferOrList)
 Socket.prototype.send = function (this: $Node.DgramSocket, buffer, offset, length, port, address, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   let list: SendData[] | null;
   const state = this[kStateSymbol];
   const connected = state.connectState === CONNECT_STATE_CONNECTED;
@@ -1307,6 +1311,7 @@ function decorateSendError(err, address: string | undefined, port: number | unde
 }
 
 Socket.prototype.close = function (this: $Node.DgramSocket, callback?: () => void) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   const state = this[kStateSymbol];
   const queue = state.queue;
 

@@ -249,7 +249,7 @@ static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_s
     long long skipped = since_first / LIBUS_TIMEOUT_GRANULARITY_NS + 1;
     if (skipped > idle_sweeps) skipped = idle_sweeps;
     long long last_ns = data->sweep_next_tick_ns + (skipped - 1) * LIBUS_TIMEOUT_GRANULARITY_NS;
-    /* A second late: the process was stopped in the poll, and gets a period to catch up before a timeout fires.
+    /* A second late: the process was stopped in the poll, or a Thread has waited for its turn. It gets a period to catch up before a timeout fires.
      * A stop that ends sooner can't be told from sleep. */
     if (skipped == idle_sweeps && now - wait_end_ns > 1000000000LL) last_ns = now;
     data->sweep_tick += (uint32_t) skipped;
@@ -320,6 +320,22 @@ void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns)
     if (cur < 0 || ns < cur) loop->data.connect_next_tick_ns = ns;
 }
 
+void us_loop_allocate_buffers(struct us_loop_t *loop) {
+    loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+    loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
+    /* Every read on this loop writes into recv_buf; a NULL here makes each one
+     * fail with EFAULT for the life of the process. */
+    if (!loop->data.recv_buf || !loop->data.send_buf) Bun__outOfMemory();
+}
+
+void us_loop_free_buffers(struct us_loop_t *loop) {
+    if (loop->data.ssl_data) us_internal_free_loop_ssl_data(loop);
+
+    us_free(loop->data.recv_buf);
+    us_free(loop->data.send_buf);
+    loop->data.recv_buf = loop->data.send_buf = NULL;
+}
+
 /* -1 if the wakeup async cannot be created; nothing is left allocated in loop->data. */
 int us_internal_loop_data_init(struct us_loop_t *loop,
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
@@ -328,18 +344,13 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
     loop->data.sweep_due_tick = LIBUS_NO_TIMEOUT;
-    loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
-    loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
-    /* Every read on this loop writes into recv_buf; a NULL here makes each one
-     * fail with EFAULT for the life of the process. */
-    if (!loop->data.recv_buf || !loop->data.send_buf) Bun__outOfMemory();
+    us_loop_allocate_buffers(loop);
     loop->data.pre_cb = pre_cb;
     loop->data.post_cb = post_cb;
     loop->data.wakeup_async = us_internal_create_async(loop);
     if (!loop->data.wakeup_async) {
         int err = errno;
-        us_free(loop->data.recv_buf);
-        us_free(loop->data.send_buf);
+        us_loop_free_buffers(loop);
         errno = err;
         return -1;
     }
@@ -352,17 +363,15 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
 }
 
 void us_internal_loop_data_free(struct us_loop_t *loop) {
-    if (loop->data.ssl_data) us_internal_free_loop_ssl_data(loop);
-
-    us_free(loop->data.recv_buf);
-    us_free(loop->data.send_buf);
+    us_loop_free_buffers(loop);
     us_free(loop->data.unresumable_sockets);
 
     us_internal_async_close(loop->data.wakeup_async);
 }
 
 __attribute__((always_inline)) void us_wakeup_loop(struct us_loop_t *loop) {
-    __atomic_fetch_add(&loop->pending_wakeups, 1, __ATOMIC_RELEASE);
+    /* Either this sees what us_loop_try_open has opened, or that sees the reason for the wakeup. */
+    __atomic_fetch_add(&loop->pending_wakeups, 1, __ATOMIC_ACQ_REL);
     us_internal_async_wakeup(loop->data.wakeup_async);
 }
 
@@ -681,6 +690,9 @@ void us_internal_loop_pre(struct us_loop_t *loop) {
 }
 
 void us_internal_loop_post(struct us_loop_t *loop) {
+#ifdef LIBUS_USE_EPOLL
+    us_internal_accept_turns_open_inbox(loop);
+#endif
     us_internal_handle_dns_results(loop);
 #ifdef LIBUS_USE_QUIC
     if (loop->data.quic_head) us_quic_loop_process(loop, US_QUIC_AFTER_POLL);
@@ -690,8 +702,34 @@ void us_internal_loop_post(struct us_loop_t *loop) {
     loop->data.post_cb(loop);
 }
 
-extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
+extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access, struct us_loop_t * _Nonnull loop, long long wait_ns, bool * _Nonnull has_waited);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
+extern _Bool Bun__JSThreads__areEnabled(void);
+
+struct us_internal_wait_t {
+    long long ns;
+    uint32_t idle_sweeps;
+};
+
+/* Bun__JSC_onBeforeWait in a program with threads, where a Thread can also wait for its turn. `had_wakeups` does not matter:
+ * it also counts the wakeup that ended the last wait, so this one can still block. */
+static __attribute__((noinline)) struct us_internal_wait_t us_internal_before_wait_with_js_threads(struct us_loop_t *loop, const struct timespec *timeout, long long wait_ns, long long *wait_start_ns, int *released_heap_access) {
+    static const struct timespec no_wait = {0, 0};
+    uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
+    bool has_waited = false;
+    const bool queued_task = Bun__JSC_onBeforeWait(loop->data.jsc_vm, released_heap_access, loop, wait_ns, &has_waited);
+    const uint32_t idle_sweeps_now = us_internal_idle_sweeps(loop);
+    if (!has_waited || idle_sweeps_now < idle_sweeps)
+        idle_sweeps = idle_sweeps_now;
+    if (has_waited) {
+        /* It only polls now, but the sweeps that it slept through still count: the end of the wait stays where it was. */
+        *wait_start_ns += wait_ns;
+        wait_ns = 0;
+    } else {
+        wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, wait_start_ns);
+    }
+    return (struct us_internal_wait_t) {wait_ns, idle_sweeps};
+}
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
@@ -709,13 +747,21 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
      * if it had none to share. */
     int released_heap_access = 0;
-    if (will_idle_inside_event_loop && loop->data.jsc_vm) {
-        static const struct timespec no_wait = {0, 0};
-        const bool queued_task = Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
-        /* A finalizer can have queued a task, closed a socket or set a timeout. */
-        wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, &wait_start_ns);
+    uint32_t idle_sweeps;
+    if (wait_ns != 0 && loop->data.jsc_vm && UNLIKELY(Bun__JSThreads__areEnabled())) {
+        const struct us_internal_wait_t wait = us_internal_before_wait_with_js_threads(loop, timeout, wait_ns, &wait_start_ns, &released_heap_access);
+        wait_ns = wait.ns;
+        idle_sweeps = wait.idle_sweeps;
+    } else {
+        if (will_idle_inside_event_loop && loop->data.jsc_vm) {
+            static const struct timespec no_wait = {0, 0};
+            bool has_waited = false;
+            const bool queued_task = Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access, loop, wait_ns, &has_waited);
+            /* A finalizer can have queued a task, closed a socket or set a timeout. */
+            wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, &wait_start_ns);
+        }
+        idle_sweeps = us_internal_idle_sweeps(loop);
     }
-    const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
 
     /* Must come after everything that can change a poll. */
     if (us_internal_loop_prepare_wait(loop) || wait_ns == 0)
@@ -768,6 +814,56 @@ static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) 
     return 1;
 }
 
+struct us_socket_t *us_internal_open_accepted_socket(struct us_listen_socket_t *listen_socket, LIBUS_SOCKET_DESCRIPTOR client_fd, struct bsd_addr_t *addr) {
+    struct us_socket_group_t *accept_group = listen_socket->accept_group;
+    struct us_loop_t *loop = accept_group->loop;
+    struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
+    us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
+    if (us_poll_start_rc(accepted_p, loop, listen_socket->accept_paused ? 0 : LIBUS_SOCKET_READABLE) != 0) {
+        /* EPOLL_CTL_ADD failed (e.g. ENOSPC). Close the fd so the
+         * peer sees a RST instead of a connection that silently
+         * never answers. */
+        bsd_close_socket(client_fd);
+        us_poll_free(accepted_p, loop);
+        return NULL;
+    }
+
+    struct us_socket_t *s = (struct us_socket_t *) accepted_p;
+
+    us_internal_socket_init(s, accept_group, listen_socket->accept_kind, listen_socket->s.flags.allow_half_open);
+    s->flags.is_paused = listen_socket->accept_paused;
+
+    /* We always use nodelay */
+    bsd_socket_nodelay(client_fd, 1);
+
+    us_internal_socket_group_link_socket(accept_group, s);
+
+    int handshake_budget_spent = 0;
+    if (listen_socket->ssl_ctx) {
+        us_internal_ssl_attach(s, listen_socket->ssl_ctx, /*is_client*/ 0, NULL, listen_socket);
+        us_internal_ssl_on_open(s, 0, bsd_addr_get_ip(addr), bsd_addr_get_ip_length(addr));
+        handshake_budget_spent = loop->data.low_prio_budget <= 0;
+    } else {
+        us_dispatch_open(s, 0, bsd_addr_get_ip(addr), bsd_addr_get_ip_length(addr));
+    }
+    /* After socket adoption, track the new socket; the old one becomes invalid */
+    s = us_internal_socket_follow_adopted(s);
+
+    /* When the kernel deferred the accept until data arrived (TCP_DEFER_ACCEPT
+     * on Linux, SO_ACCEPTFILTER on FreeBSD), the request/ClientHello is already
+     * in the buffer. Dispatch readable now instead of returning to epoll just to
+     * learn what we already know. The POLL_TYPE_SOCKET handler tolerates
+     * EWOULDBLOCK for the rare case where the defer timed out with no data.
+     * Once the handshake budget is spent that dispatch parks the socket, and only
+     * a socket with input may be parked, so check for input first. */
+    if (listen_socket->deferred_accept && s && !us_socket_is_closed(s) && !s->flags.is_paused &&
+        (!handshake_budget_spent || us_socket_queued_input(s) == LIBUS_QUEUED_INPUT_DATA)) {
+        us_internal_dispatch_ready_poll((struct us_poll_t *) s, 0, 0, LIBUS_SOCKET_READABLE);
+    }
+
+    return s;
+}
+
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
     switch (us_internal_poll_type(p)) {
     case POLL_TYPE_CALLBACK:
@@ -797,8 +893,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 us_internal_socket_after_open((struct us_socket_t *) p, connect_error);
             } else {
                 struct us_listen_socket_t *listen_socket = (struct us_listen_socket_t *) p;
-                struct us_socket_group_t *accept_group = listen_socket->accept_group;
-                struct us_loop_t *loop = accept_group->loop;
+                struct us_loop_t *loop = listen_socket->accept_group->loop;
                 struct bsd_addr_t addr;
 
 #ifdef LIBUS_USE_EPOLL
@@ -823,49 +918,12 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 } else {
                     int64_t accepted = 0, lingering = 0, last = INT64_MAX;
                     do {
-                        struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
-                        us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
-                        if (us_poll_start_rc(accepted_p, loop, listen_socket->accept_paused ? 0 : LIBUS_SOCKET_READABLE) != 0) {
-                            /* EPOLL_CTL_ADD failed (e.g. ENOSPC). Close the fd so the
-                             * peer sees a RST instead of a connection that silently
-                             * never answers. */
-                            bsd_close_socket(client_fd);
-                            us_poll_free(accepted_p, loop);
+#ifdef LIBUS_USE_EPOLL
+                        if (UNLIKELY(listen_socket->turns) && us_internal_accept_turns_pass_on(listen_socket->turns, client_fd, &addr, us_internal_monotonic_ns())) {
                             continue;
                         }
-
-                        struct us_socket_t *s = (struct us_socket_t *) accepted_p;
-
-                        us_internal_socket_init(s, accept_group, listen_socket->accept_kind, listen_socket->s.flags.allow_half_open);
-                        s->flags.is_paused = listen_socket->accept_paused;
-
-                        /* We always use nodelay */
-                        bsd_socket_nodelay(client_fd, 1);
-
-                        us_internal_socket_group_link_socket(accept_group, s);
-
-                        int handshake_budget_spent = 0;
-                        if (listen_socket->ssl_ctx) {
-                            us_internal_ssl_attach(s, listen_socket->ssl_ctx, /*is_client*/ 0, NULL, listen_socket);
-                            us_internal_ssl_on_open(s, 0, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
-                            handshake_budget_spent = loop->data.low_prio_budget <= 0;
-                        } else {
-                            us_dispatch_open(s, 0, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
-                        }
-                        /* After socket adoption, track the new socket; the old one becomes invalid */
-                        s = us_internal_socket_follow_adopted(s);
-
-                        /* When the kernel deferred the accept until data arrived (TCP_DEFER_ACCEPT
-                         * on Linux, SO_ACCEPTFILTER on FreeBSD), the request/ClientHello is already
-                         * in the buffer. Dispatch readable now instead of returning to epoll just to
-                         * learn what we already know. The POLL_TYPE_SOCKET handler tolerates
-                         * EWOULDBLOCK for the rare case where the defer timed out with no data.
-                         * Once the handshake budget is spent that dispatch parks the socket, and only
-                         * a socket with input may be parked, so check for input first. */
-                        if (listen_socket->deferred_accept && s && !us_socket_is_closed(s) && !s->flags.is_paused &&
-                            (!handshake_budget_spent || us_socket_queued_input(s) == LIBUS_QUEUED_INPUT_DATA)) {
-                            us_internal_dispatch_ready_poll((struct us_poll_t *) s, 0, 0, LIBUS_SOCKET_READABLE);
-                        }
+#endif
+                        struct us_socket_t *s = us_internal_open_accepted_socket(listen_socket, client_fd, &addr);
 
                         /* Exit accept loop if listen socket was closed in on_open or the request handler */
                         if (us_socket_is_closed(&listen_socket->s)) {

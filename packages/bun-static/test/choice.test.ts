@@ -209,6 +209,19 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
     expect(await compare(name, source, "--without", "inference,system")).toMatchObject({ startsEngine });
   });
 
+  test.each([
+    [
+      "the jobs of a CommonJS entry come before its error",
+      "main.cjs",
+      `process.on("uncaughtException", error => console.log(error.message));
+      Promise.resolve().then(() => console.log("job"));
+      process.nextTick(() => console.log("tick"));
+      throw new Error((exports.text = "thrown"));`,
+    ],
+  ])("with the system library, %s", async (_, name, source) => {
+    await compare(name, source, "--without", "inference");
+  });
+
   test.each(["inference", "inference,system"])("fake timers, without %s", async without => {
     const source = `const { jest } = Bun.jest();
       jest.useFakeTimers();

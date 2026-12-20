@@ -227,8 +227,8 @@ function runTopLevel() {
   try {
     runParts();
   } catch (error) {
-    // What a module has queued runs before anything looks at its promise.
-    if (!__mentions.commonJSEntry) (finishTopLevel(), finishTurn(true));
+    // What the entry has queued runs before anything looks at its promise.
+    (finishTopLevel(), finishTurn(true));
     rejectModule(undefined, error);
   }
 }

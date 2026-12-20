@@ -11143,6 +11143,20 @@ describe.concurrent("RST_STREAM from the peer while the readable side is open", 
       expect(code).toBe(http2.constants.NGHTTP2_INTERNAL_ERROR);
     });
 
+    it.each([
+      ["destroys it", req => req.destroy(new Error("enough"))],
+      ["aborts its signal", (_, controller) => controller.abort()],
+    ])("stays NO_ERROR if its 'end' listener calls close() and then %s", async (_, destroy) => {
+      const code = await rstCodeAfter((req, controller) => {
+        req.resume();
+        req.on("end", () => {
+          req.close();
+          destroy(req, controller);
+        });
+      });
+      expect(code).toBe(NGHTTP2_NO_ERROR);
+    });
+
     it("is CANCEL if its 'end' listener aborts its signal", async () => {
       const code = await rstCodeAfter((req, controller) => {
         req.resume();

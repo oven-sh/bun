@@ -2676,6 +2676,8 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     );
   }
   close(code?, callback?) {
+    // Closed by the program before 'end' is over, so a destroy(error) that follows keeps the code.
+    this[bunHTTP2StreamStatus] &= ~StreamState.EndsAtClose;
     if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
       const session = this[bunHTTP2Session];
       assertSession(session);

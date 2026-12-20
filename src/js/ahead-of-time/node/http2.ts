@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c0ce0869ca4f21e4ed3d95d973f9afa28f578e2323a548867de9e58a1d50709e.
+// Written against that file with the SHA-256 a5465ffb017a6c0fcf44267ea8edd9229cd3ce33e0b881fcace58ec8c1641629.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2753,6 +2753,8 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     );
   }
   close(code?: number, callback?: () => void) {
+    // Closed by the program before 'end' is over, so a destroy(error) that follows keeps the code.
+    this[bunHTTP2StreamStatus] &= ~StreamState.EndsAtClose;
     if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
       const session = this[bunHTTP2Session];
       assertSession(session);

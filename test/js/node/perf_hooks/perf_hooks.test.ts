@@ -12,6 +12,24 @@ test("stubs", () => {
   expect(perf.performance.eventLoopUtilization()).toBeObject();
 });
 
+describe.concurrent("eventLoopUtilization() counts the time before node:perf_hooks was loaded", () => {
+  // Several timers, since on a slow machine one can be due before the loop waits.
+  const source = `(async () => {
+    for (let i = 0; i < 5; i++) await Bun.sleep(10);
+    const { idle, utilization } = require("node:perf_hooks").eventLoopUtilization();
+    console.log(idle > 0, utilization < 1);
+  })()`;
+  test.each([
+    ["on the main thread", source],
+    ["in a top-level await", `await ${source}`],
+    ["in a Web Worker", `new Worker(URL.createObjectURL(new Blob([${JSON.stringify(source)}])))`],
+  ])("%s", async (_, program) => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", program], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
+  });
+});
+
 test("markResourceTiming() needs no receiver", () => {
   const { markResourceTiming } = performance as any;
   const url = "http://localhost/no-receiver";

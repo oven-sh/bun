@@ -60,11 +60,14 @@ pub struct NodeTiming {
 }
 
 impl NodeTiming {
-    pub(crate) fn new(shared_with_parent: Option<Arc<LoopUtilization>>) -> Self {
+    pub(crate) fn new(
+        wants_metrics: bool,
+        shared_with_parent: Option<Arc<LoopUtilization>>,
+    ) -> Self {
         Self {
             milestones: [const { Cell::new(NOT_REACHED) }; 6],
             loop_count: Cell::new(0),
-            wants_metrics: Cell::new(shared_with_parent.is_some()),
+            wants_metrics: Cell::new(wants_metrics),
             is_observed: Cell::new(false),
             utilization: shared_with_parent.unwrap_or_default(),
         }

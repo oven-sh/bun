@@ -4084,6 +4084,40 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
               jest.unmock("./barrel");
               expect(impl.a).toBe("real");
             }
+            // Without the other name, the variable takes the original.
+            mock.module("./barrel", () => ({ a: "A", b: "B" }));
+            await mock.module("./barrel", async importOriginal => ({ b: (await importOriginal()).b }));
+            expect([impl.a, barrel.a, barrel.b]).toEqual(["real", "real", "real"]);
+            jest.unmock("./barrel");
+            expect(impl.a).toBe("real");
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test("a patch through a mock that reads the namespace object of a module, and a later mock of that module, end in either order", async () => {
+    await expectFixturesToPass(
+      {
+        "impl.ts": `export const a = "real";`,
+        "wrapper.ts": `export * from "./impl";`,
+        "barrel.ts": `export { a as b } from "./wrapper";`,
+        "order.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          test("and the variable of the module has its value back", async () => {
+            const impl = await import("./impl");
+            await mock.module("./wrapper", () => impl);
+            const barrel = await import("./barrel");
+            for (const [first, second] of [["./barrel", "./impl"], ["./impl", "./barrel"]]) {
+              mock.module("./barrel", () => ({ b: "B" }));
+              expect(impl.a).toBe("B");
+              mock.module("./impl", () => ({ a: "C" }));
+              expect([impl.a, barrel.b]).toEqual(["C", "C"]);
+              jest.unmock(first);
+              jest.unmock(second);
+              expect([impl.a, barrel.b]).toEqual(["real", "real"]);
+            }
           });
         `,
       },

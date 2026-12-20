@@ -113,6 +113,7 @@ test/js/bun/test/mock/mock-module.test.ts: a module that is linked, but not eval
 # for such a name, and Bun cannot ask where the name is read: the engine hands it no record of a compiled file by its ModuleID that a mock call may ask for.
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a default import that a Jest mock answers with its object
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a name that has no value yet, of the module whose namespace object the factory returned
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a patch through a mock that reads the namespace object of a module, and a later mock of that module, end in either order
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a source that is mocked again keeps its new values when the patch ends
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a spy that was laid before the patch and ends before it is not put back by the end of the patch
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > importOriginal() has the values of the mock, before and after a patch

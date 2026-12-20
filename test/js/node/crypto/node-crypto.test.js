@@ -2558,3 +2558,13 @@ describe.each([
     }
   });
 });
+
+it.each([
+  ["aes-128-ccm", "id-aes128-ccm"],
+  ["aes-192-cbc-cts", "aes-192-cbc-cts"],
+  ["aes256-wrap", "id-aes256-wrap"],
+  ["chacha20-poly1305", "chacha20-poly1305"],
+])("getCipherInfo() finds %s by its whole name, in either case", (name, found) => {
+  const names = [name, name.toUpperCase(), name.slice(0, -1), name.slice(0, -1) + "x", name + "x"];
+  expect(names.map(it => crypto.getCipherInfo(it)?.name)).toEqual([found, found, undefined, undefined, undefined]);
+});

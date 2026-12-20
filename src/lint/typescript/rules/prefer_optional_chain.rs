@@ -2119,10 +2119,11 @@ impl PreferOptionalChain {
                 && !(end == ChainEnd::LastChainOperand
                     && (compares_with_effect(*last_operand) || compares_with_tested_variable(chain)))
         };
+        let keeps_behavior = || is_safe() && keeps_result(node, operator, chain);
         match fix_or_suggest {
             FixOrSuggest::None => report,
-            FixOrSuggest::Fix => report.fix_where_safe(|| is_safe() && keeps_result(node, operator, chain), fix),
-            FixOrSuggest::Suggest if is_safe() => report.suggest(OPTIONAL_CHAIN_SUGGEST, fix),
+            FixOrSuggest::Fix => report.fix_where_safe(keeps_behavior, fix),
+            FixOrSuggest::Suggest if keeps_behavior() => report.suggest(OPTIONAL_CHAIN_SUGGEST, fix),
             FixOrSuggest::Suggest => report.suggest_behavior_change(OPTIONAL_CHAIN_SUGGEST, &[], fix),
         };
     }

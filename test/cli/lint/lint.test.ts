@@ -12197,6 +12197,34 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
         expect(eslint.files["a.ts"]).toBe(all);
       });
 
+      // Without a `row`, `row !== null && row.size` is `false` and `row && row.size` is `null`, but `row?.size` is `undefined`.
+      test("without a config, --fix-suggestions leaves a chain that can give another value as it is", async () => {
+        const declarations = `type Row = { size: number };\ndeclare const row: Row | null;\n`;
+        // The line, what it becomes, and whether that's the same program.
+        const lines: [string, string, boolean][] = [
+          ["export const a = row !== null && row.size;", "export const a = row?.size;", false],
+          ["export const b = row != null && row.size;", "export const b = row?.size;", false],
+          ["export const c = row && row.size;", "export const c = row?.size;", false],
+          ["export const d = row !== null && row.size === 1;", "export const d = row?.size === 1;", true],
+          ["if (row !== null && row.size) console.log();", "if (row?.size) console.log();", true],
+          ["export const e = row && row.size ? 1 : 2;", "export const e = row?.size ? 1 : 2;", true],
+        ];
+        const code = (isRewritten: (keepsValue: boolean) => boolean) =>
+          declarations + lines.map(([from, to, keepsValue]) => `${isRewritten(keepsValue) ? to : from}\n`).join("");
+        const run = (config: Record<string, string>, flag: string) =>
+          lint({ "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(() => false) }, [flag], {
+            reads: ["a.ts"],
+          });
+        const [suggestions, dangerously, eslint] = await Promise.all([
+          run({ "bunfig.toml": bunfig }, "--fix-suggestions"),
+          run({ "bunfig.toml": bunfig }, "--fix-dangerously"),
+          run({ "eslint.config.js": eslintConfig }, "--fix-suggestions"),
+        ]);
+        expect(suggestions.files["a.ts"]).toBe(code(keepsValue => keepsValue));
+        expect(dangerously.files["a.ts"]).toBe(code(() => true));
+        expect(eslint.files["a.ts"]).toBe(code(() => true));
+      });
+
       // The chain ends inside parentheses that are closed after it, or a comparison has a parenthesized side.
       test.each([
         ["an ESLint config", { "eslint.config.js": eslintConfig }, "row?.size === area(row)"],

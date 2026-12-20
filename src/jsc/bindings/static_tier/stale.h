@@ -23,7 +23,7 @@ struct LiveWords {
   }
 };
 
-// The outer frames are those that last.
+// The outer frames are those that last. A larger heap pays for more.
 constexpr u32 MOST_FRAMES = 256;
 
 // Each takes only as many of its "halves" as it needs.
@@ -54,7 +54,7 @@ template<typename Visit> OUTLINE UNSANITIZED i64 each_stale_word(Visit visit) {
   auto has_caller = [](u64* fp) { return has_own_caller(fp) && *fp > (u64)fp && *fp < state.stack_top; };
   u64* fp = (u64*)__builtin_frame_address(0);
   u32 depth = 0;
-  for (u64* ahead = fp; has_caller(ahead); ahead = (u64*)*ahead) if (++depth > MOST_FRAMES) fp = (u64*)*fp;
+  for (u64* ahead = fp; has_caller(ahead); ahead = (u64*)*ahead) if (++depth > MOST_FRAMES + state.used_pages / 4) fp = (u64*)*fp;
 
   if (!program.live_words) return 0;
   i64 work = 0;
@@ -86,6 +86,19 @@ template<typename Visit> OUTLINE UNSANITIZED i64 each_stale_word(Visit visit) {
   // The code is not final yet.
   if (is_prebuilding) known_calls.forget();
   return work;
+}
+
+// Later frames have holes, and those of the runtime have no table. This keeps what shows through them from being older than the last collection.
+// It ends at a long run of zeros, so it takes no longer than it has taken to write those frames.
+OUTLINE UNSANITIZED void wipe_ended_frames(void) {
+  constexpr u64 RED_ZONE = 256, STEP = 4 * sizeof(Chunk), LONG_RUN = 4096;
+  u64 at = ((u64)currentStackPointer() - RED_ZONE) & -STEP;
+  for (u64 end = at - LONG_RUN; at > end && at > STACK_BOTTOM + STACK_GUARD;) {
+    auto* chunks = (volatile Chunk*)(at -= STEP);
+    if (!hits_of((chunks[0] | chunks[1] | chunks[2] | chunks[3]) != 0)) continue;
+    for (u32 n = 0; n < 4; n++) chunks[n] = Chunk {};
+    end = at - LONG_RUN;
+  }
 }
 
 // This tests the table. A zero stays, since "is_stray" looks at the upper half of an address.

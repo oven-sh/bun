@@ -56,6 +56,31 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     },
     600_000,
   );
+
+  test.skipIf(isASAN)(
+    "do not show through what a frame has not written",
+    async () => {
+      using cwd = tempDir("bun-static-stale", {});
+      const run = async (...cmd: string[]) => (await runIn(`${cwd}`, ...cmd))[0];
+      const source = join(import.meta.dir, "stale/holes.mjs");
+      await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference");
+      const leaking = [];
+      for (const name of (await run("./main")).split(",")) {
+        const peaks = await Promise.all([1, 2, 3].map(() => run("./main", name)));
+        if (!peaks.some(peak => +peak < 80)) leaking.push(name);
+      }
+      expect(leaking).toEqual([]);
+    },
+    600_000,
+  );
+
+  test("are not those of a list or a closure that a callee still reads", async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/lent.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference", "--check");
+    expect(await run("./main")).toEqual(await run(bunExe(), source));
+  }, 600_000);
 });
 
 describe.concurrent.skipIf(!hasTier).each([

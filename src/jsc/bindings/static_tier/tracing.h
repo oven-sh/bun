@@ -1082,6 +1082,7 @@ OUTLINE void collect(u32 reason) {
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (program.piece_count && !has_finished) clear_dead_pieces();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
+  if (state.used_pages > (4 << 20) / PAGE || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;
 }

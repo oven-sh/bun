@@ -460,6 +460,8 @@ export class PartEmitter {
   /** No run has repeated any of it, or so it is guessed. With a profile, only such a function has leads: what a busy one has not done yet, it may do very often for another input. */
   #runsSeldom = false;
   #scratch = 0;
+  /** Its address has been stored for a call. That has to get it as an operand too, or the back end may take the arguments for dead. */
+  #announcesScratch = false;
   #framedBytes = 0;
   /** How many lines are worth optimizing. Hot ones count for more. */
   #warmLines = 0;
@@ -521,6 +523,7 @@ export class PartEmitter {
     this.#census?.write();
     if (check >= 0 && !this.#mayRecurse)
       for (let n = check; !this.lines[n].startsWith("Branch"); n++) this.lines[n] = "Const w 0";
+    this.#checkScratch();
     // As `listSlot` of lir.ts.
     if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch} 1`;
     if (!flow.lowering.part.sealed) markFalseTailCalls(this.lines, this.frames);
@@ -1057,6 +1060,7 @@ export class PartEmitter {
     return this.#op("Equal", this.#op("BitAnd", flags, this.#word(IRREGULAR)), this.#word(0));
   }
   #store(value: Line, base: Line, offset: number, heap = 0) {
+    this.#announcesScratch ||= value === 2;
     this.#line(`Store ${value} ${base} ${offset} ${heap}`);
   }
   #state(name: string) {
@@ -1198,6 +1202,7 @@ export class PartEmitter {
       : own;
   }
   #invoke(id: number, args: Operand[], throws = true): Line {
+    if (args.at(-1) === 2) this.#announcesScratch = false;
     let operands = args.length ? "" : " ";
     for (const a of args) operands += " " + (typeof a === "object" ? this.#as(a, "V") : a);
     this.#census?.calls(id);
@@ -1248,9 +1253,13 @@ export class PartEmitter {
       for (const word of words) if (typeof word === "string") this.#link(word);
       return this.#address(`v${JSON.stringify(words)}`);
     }
+    this.#checkScratch();
     this.#scratch = Math.max(this.#scratch, values.length);
     values.forEach((v, n) => this.#store(this.#as(v, "V"), 2, 8 * n));
     return 2;
+  }
+  #checkScratch() {
+    if (this.#announcesScratch) throw new Error("a call lacks the list of its arguments");
   }
 
   // Values
@@ -3073,9 +3082,12 @@ export class PartEmitter {
         ? { ...made, closes: i.x }
         : made;
     }
-    const slot = this.#line(`Slot ${CAPTURES + 8 * captures.length}`);
+    // To the back end it is a list, so that it is no root before it is filled or after its last call.
+    const slot = this.#line(`Slot ${CAPTURES + 8 * captures.length} 1`);
     const fill = () => {
       this.#store(this.#word((1 << 31) | TAG.function), slot, 0);
+      // Nothing but the collector reads its Body.
+      for (const offset of [4, 12]) this.#store(this.#int(0), slot, offset);
       this.#store(this.#op("Trunc", this.#address(`i${i.x}`)), slot, 20);
       captures.forEach((v, n) => this.#store(this.#as(v, "V"), slot, CAPTURES + 8 * n));
     };
@@ -3310,15 +3322,19 @@ export class PartEmitter {
     this.#line(`Block ${call.done}`);
     return { type, rep: call.rep, line: this.#line(`Get ${KINDS[call.rep]} ${call.result}`) };
   }
-  #announce(args: Value[], target?: Value) {
-    if (args.length > 4) this.#store(this.#list(args), this.#state("arguments"), 0, CONTENTS);
+  /** Returns the operands for the arguments. The callee ignores a fifth one, which tells the back end that the list is still needed. */
+  #announce(args: Value[], target?: Value): Operand[] {
+    const list = args.length > 4 ? this.#list(args) : undefined;
+    if (list !== undefined) this.#store(list, this.#state("arguments"), 0, CONTENTS);
     const count = this.#int(args.length);
     const call = target ? this.#op("Add", this.#op("Shl", this.#as(target, "V"), this.#word(32)), count) : count;
     this.#store(call, this.#state("call"), 0, CONTENTS);
+    return list === 2 ? [...padded(args), list] : padded(args);
   }
   /** For a call, `second` is "this". For "new", it is the target. */
   #callAny(op: string, f: Value, second: Value, args: Value[]) {
-    return this.#stub(args.length > 4 ? (this.#announce(args), op) : op + args.length, f, second, ...args.slice(0, 4));
+    if (args.length > 4) return this.#stub(op, f, second, ...this.#announce(args));
+    return this.#stub(op + args.length, f, second, ...args);
   }
   /**
    * As any cycle, a ring of tail calls has one of a function that is no earlier in the source.
@@ -3342,7 +3358,7 @@ export class PartEmitter {
   #enterDirectly(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
     if (id >= FIRST_FUNCTION && this.#isWarm) known ??= this.around.sourceOf(id)?.callee;
     const address = id ? [] : [this.#field(this.#field(this.#as(f, "V"), 20), INFO.direct)];
-    const given = known && known.params >= 0 ? padded(args, known.params) : (this.#announce(args), padded(args));
+    const given = known && known.params >= 0 ? padded(args, known.params) : this.#announce(args);
     return this.#invoke(id >= FIRST_FUNCTION ? this.#variantOf(id) : id, [
       ...address,
       known && f.line === undefined ? "-" : f,
@@ -3391,10 +3407,7 @@ export class PartEmitter {
     ) {
       if (callee!.may !== MAY.function) this.#refuse(this.#not(this.#isReference(f)), i.op + 0, f);
       if (i.op === "new")
-        return (
-          this.#announce(args, second),
-          this.#made(this.#invoke(this.#variantOf(only), [f, UNDEFINED, ...padded(args)]))
-        );
+        return this.#made(this.#invoke(this.#variantOf(only), [f, UNDEFINED, ...this.#announce(args, second)]));
       const flow = this.#inlinable(only);
       return flow
         ? this.#inline(flow, [f, self, ...args])
@@ -3428,7 +3441,7 @@ export class PartEmitter {
       return { type: BOOL, rep: "B", line: this.#isWarm ? this.#either("w", quickly, otherwise) : otherwise() };
     }
     if (this.#isWarm && i.op === "new" && second === f && helper?.endsWith("_new") && args.length < 2) {
-      return (this.#announce(args, f), this.#made(this.#make(helper, f, UNDEFINED, ...padded(args))));
+      return this.#made(this.#make(helper, f, UNDEFINED, ...this.#announce(args, f)));
     }
     if (this.around.records && !code) this.#stub("noting_callee", f, this.#int(CALLEE));
     const facts = code ? undefined : this.#factsOf(i, CALLEE);
@@ -3439,10 +3452,7 @@ export class PartEmitter {
       const quickly = (need: Need) => {
         this.#needCallee(f, facts!, need);
         this.claims?.guesses.push([this.lines.length, this.#as(f, "V"), facts!.callee!]);
-        return (
-          this.#announce(args, second),
-          this.#invoke(this.#variantOf(facts!.callee!), [f, UNDEFINED, ...padded(args)])
-        );
+        return this.#invoke(this.#variantOf(facts!.callee!), [f, UNDEFINED, ...this.#announce(args, second)]);
       };
       return this.#made(this.#either("i", quickly, slowly));
     }

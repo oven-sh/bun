@@ -907,6 +907,23 @@ A recording notes for the shape of each finished literal or instance the types o
 - **The profile orders the blocks of the prelude too** (`leanings.ts`, `--without leanings`). A branch that the processor has forgotten is expected to fall through. The prelude's calls to the runtime have to stay indirect: a sealed build shuts out the world through that table.
 - **Only some functions check the stack** (`--without recursion`). Each cycle of calls has one that goes forward in the source or through the runtime, and only those need it. The back end can then leave out the frame.
 
+### Predictions
+
+Without a profile, `src/parts/predict` guesses what one would show (`--without predictions`): the kinds of values, the objects that an access meets, the functions that a call goes to, and roughly how often a function runs. It is a flow analysis of the whole program that leaves out what it cannot follow. So a prediction is never a proof, and code that relies on one has to check.
+
+1. **Each function is summarized** as the steps by which values flow through it (`summarize.ts`, `steps.ts`). The helpers do that in parallel.
+2. **The solver follows the calls from the modules** (`solve.ts`, `objects.ts`), and keeps a set of things for each local and field. The callers of a function share its sets, unless it is generic, like `map` or `inherits`. Built-ins have models (`builtins.txt`). The solver has a thread of its own, which ends before code is emitted.
+3. **Lost values are guessed** (`recover.ts`) by the keys that are read from them. Then the functions that nothing has called are followed too.
+4. **The sets become shares** when a function is asked about (`results.ts`, `weigh.ts`). The things that the same code makes are an _origin_. It is weighed by how many of it are likely made, and by whether it has the keys that the function reads.
+
+Everything has a limit:
+
+- **A set is small**, and only its first members flow on. One with more mostly mixes values that have nothing to do with each other.
+- **The solver's room and work are in proportion to the summaries.** They are counted and not timed, so every build has the same predictions. If they run out, what was found is kept, and the other functions have none.
+- **What could starve the rest has its own limit**: the fields that are copied, and the calls that built-ins such as `bind` and `apply` pass on.
+
+Frequencies (`frequency.ts`) are only good for a rough order, and a function that is only reached by a guess may well be hot. `BUN_STATIC_PREDICTIONS=<regexp>` prints the predictions for the functions with such names.
+
 ### Forecasts
 
 Without a profile, `src/parts/forecast` says what one would probably have recorded, by what is predicted of the values. The emitter asks

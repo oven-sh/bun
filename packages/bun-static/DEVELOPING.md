@@ -186,6 +186,7 @@ Half of that code also tests each proven type, and that no exception is left pen
 `BUN_STATIC_SCRAMBLE=<seed>:<n>` during a build without a profile falsifies one in `n` predictions (`src/parts/forecast/scramble.ts`). It works with any test or fuzzer.
 
 `BUN_STATIC_FREQUENT_LEAD=0` gives each call that may have a lead its longest one, and `2` makes them vary, also in a small program.
+`BUN_STATIC_HEAT_BUDGET=2000` gives fast paths to at most so many operations without a profile, so that a small program has the mix of a large one.
 `SURPRISES=1 bun test/fuzzers/proofs/run.ts 2 1` puts each kind of effect in front of each kind of check, and then changes the input. With `ESCAPES=1`, an object only escapes on a way that the profile has hardly seen.
 
 ### Doubts

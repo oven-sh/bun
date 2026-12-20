@@ -1,10 +1,11 @@
 // Projects for mock-laid-over*.test.ts: a mock laid over a module whose body has run. A project is the module's kind x the call x the factory x the realm. Inside it every
 // kind of export is read by every kind of reader at six moments, and each reading is a line `KEY <moment> | <reader> | <export> = <value>`.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "../supported";
+import { limitWithASAN } from "./commands";
 import { afterAll } from "./default-timeout";
 import { run } from "./run";
 import { runsWholeGrids } from "./ways";
@@ -353,35 +354,117 @@ const known = readFileSync(list, "utf8").split("\n");
 const found: string[] = [];
 const asked = new Set<string>();
 
-async function keysOf(dir: string, flags: string[]) {
-  const { stdout } = await run([bunExe(), "test", ...flags], dir, { ...bunEnv, NO_COLOR: "1" });
+// How a run ends is read like a key, at a seventh moment: how each test ended, what the runner counted, and the exit code.
+const ofTheRun = "6 over | the run | ";
+
+/** What a run wrote, without the warnings of a build and the places of errors: both ends of it, and of a long one only what failed between them. A run that stops on its way says why there, and nowhere else. */
+function lastWordsOf(stderr: string) {
+  const lines = stderr.split("\n").filter(line => line && !/^(warn: |\d+ \| | +\^\s*$| +at )/.test(line));
+  const between = lines.slice(6, -6);
+  const failures = between.filter(line => /^(error\b|\(fail\) |==\d+==ERROR: |SUMMARY: )/.test(line)).slice(0, 12);
+  const kept = between.length > 12 ? ["...", ...failures, ...(failures.length ? ["..."] : [])] : between;
+  return [...lines.slice(0, 6), ...kept, ...lines.slice(6).slice(-6)].map(line => line.slice(0, 200));
+}
+
+/** What a run says: its keys, and how it ends. `testFiles`: how many its command names. `endedAt`: the limit of the run, where it was ended at it. */
+function readingsOf({ stdout, stderr, exitCode }: { stdout: string; stderr: string; exitCode: number }, testFiles: number, endedAt?: number) {
+  // A file that runs twice reads twice, and the later reading would stand in the place of the first.
+  const read = (into: Map<string, string>, key: string, value: string) =>
+    into.set(key, into.has(key) ? `${into.get(key)}, and again ${value}` : value);
   const keys = new Map<string, string>();
   for (const line of stdout.split("\n")) {
     const at = line.indexOf(" = ");
-    if (line.startsWith("KEY ") && at > 0) keys.set(line.slice(4, at), line.slice(at + 3));
+    if (line.startsWith("KEY ") && at > 0) read(keys, line.slice(4, at), line.slice(at + 3));
   }
-  return keys;
+  // The runner writes the name of a test file, and under it how each of its tests ended. A packed run has a folder for each column.
+  const atItsEnd = new Map<string, string>();
+  let column = "";
+  for (const line of stderr.split("\n")) {
+    // Behind more than twenty passes it says once more which tests failed, under no file.
+    if (/^\d+ tests (skipped|todo|failed):$/.test(line)) break;
+    const file = /^(?:c\/(.+)\/)?test\/\w+\.test\.ts:$/.exec(line);
+    if (file) column = file[1] ? `${file[1]} | ` : "";
+    const [, how, title] = /^\((pass|fail|skip|todo)\) (.*?)(?: \[[\d.]+m?s\])?$/.exec(line) ?? [];
+    if (how) read(atItsEnd, `${column}${ofTheRun}${title}`, how);
+  }
+  const saidOfATest = atItsEnd.size > 0;
+  const counted = [...stderr.matchAll(/^ *(\d+ (?:pass|skip|todo|fail|errors?))$/gm)].map(([, count]) => count);
+  const ran = /^Ran (\d+ tests? across (\d+) files?)\. /m.exec(stderr);
+  const ends = [...counted, ran?.[1] ?? "no summary", endedAt ? `ended at its limit of ${endedAt / 1000} s` : `exit code ${exitCode}`].join(", ");
+  atItsEnd.set(`${ofTheRun}ends`, ends);
+  return {
+    keys,
+    atItsEnd,
+    // `bun test` says what it counted, and exits with 0 or with 1.
+    hasEnded: !!ran && exitCode <= 1,
+    // It counted every test file that the command names, it said how a test ended, and it exits with 1 where it counts a failure or an error, else with 0.
+    isWhole:
+      Number(ran?.[2]) === testFiles &&
+      saidOfATest &&
+      exitCode === Number(counted.some(count => /^[1-9]\d* (fail|errors?)$/.test(count))),
+    /** For a failure: how the run ended, and under it what it wrote. */
+    wrote: (flag: string) => [`bun test${flag}: ${ends}`, ...lastWordsOf(stderr).map(line => `  ${line}`)].join("\n"),
+  };
 }
+type Readings = ReturnType<typeof readingsOf>;
 
-async function judge(name: string, { files, flags }: Project, fewestKeys: number) {
-  using plainDir = tempDir("aot-mock-laid-over", files);
-  using compiledDir = tempDir("aot-mock-laid-over", files);
-  const [plain, compiled] = await Promise.all([keysOf(String(plainDir), flags), keysOf(String(compiledDir), ["--aot", ...flags])]);
-  // A run in which plain printed little would pass for the wrong reason.
-  expect(plain.size).toBeGreaterThan(fewestKeys);
+/** The lines of the list for what the compiled run says otherwise than `bun test`, and what a failure shows beside them. */
+function differencesOf(name: string, plain: Readings, compiled: Readings) {
+  const [expectedOf, gotOf] = [plain, compiled].map(({ keys, atItsEnd }) => new Map([...atItsEnd, ...keys]));
   const moments = new Map<string, string[]>();
-  for (const [key, expected] of plain) {
-    const got = compiled.get(key) ?? "nothing";
+  const both: string[] = [];
+  let endsOtherwise = false;
+  // What one run alone prints differs too: the other printed nothing there.
+  for (const key of new Set([...expectedOf.keys(), ...gotOf.keys()])) {
+    const [expected, got] = [expectedOf.get(key) ?? "nothing", gotOf.get(key) ?? "nothing"];
     if (got === expected) continue;
     const parts = key.split(" | ");
     const [moment] = parts.splice(-3, 1);
-    const line = `${name} | ${parts.join(" | ")}: ${/^(threw |nothing$)/.test(got) ? "loud" : "SILENT"} | ${got}`;
+    // The runner says out loud how a run ends.
+    const isOfTheRun = key.includes(ofTheRun);
+    endsOtherwise ||= isOfTheRun;
+    const line = `${name} | ${parts.join(" | ")}: ${isOfTheRun || /^(threw |nothing$)/.test(got) ? "loud" : "SILENT"} | ${got}`;
     moments.set(line, [...(moments.get(line) ?? []), moment[0]]);
+    both.push(`${key}: bun test ${expected} | --aot ${got}`);
   }
-  const differing = [...moments].map(([line, at]) => `${line} | at ${at.sort().join(" ")}`).sort();
+  return {
+    differing: [...moments].map(([line, at]) => `${line} | at ${at.sort().join(" ")}`).sort(),
+    // What each run printed for the first keys that differ, and what both wrote where they end otherwise.
+    shown: [...both.slice(0, 12), ...(endsOtherwise ? [plain.wrote(""), compiled.wrote(" --aot")] : [])].join("\n"),
+  };
+}
+
+// A run that hangs is ended at its limit, half a minute or more before its test is, and its project then says which run it was and what it wrote. With a sanitizer the
+// tests of a file run beside one another, and a run would outlast its test: `bun test` ends the children of a test that timed out only where the tests run one by one.
+const limitOfATest = 180_000;
+const limitOfAPackedTest = 300_000;
+const limitOfAProjectRun = isASAN || isDebug ? limitWithASAN : limitOfATest - 30_000;
+const limitOfAPackedRun = Math.max(limitOfAPackedTest - 30_000, limitOfAProjectRun);
+
+async function ranIn(dir: string, flags: string[], limit: number) {
+  // A Bun with assertions on a busy machine took half of the five seconds of bun:test for a test that loads a module of Bun's library, and a test that takes longer in
+  // one run alone fails the project. So there a test of the run has an eighth of the limit of the run: one that hangs is still failed and named by the run itself.
+  const patience = isASAN || isDebug ? [`--timeout=${Math.round(limit / 8)}`] : [];
+  const started = performance.now();
+  const ran = await run([bunExe(), "test", ...patience, ...flags], dir, { ...bunEnv, NO_COLOR: "1" }, limit);
+  // `run()` ends it with SIGKILL.
+  const wasEnded = ran.exitCode === 137 && performance.now() - started >= limit;
+  return readingsOf(ran, flags.filter(flag => flag.endsWith(".test.ts")).length, wasEnded ? limit : undefined);
+}
+
+async function judge(name: string, { files, flags }: Project, fewestKeys: number, limit: number) {
+  using plainDir = tempDir("aot-mock-laid-over", files);
+  using compiledDir = tempDir("aot-mock-laid-over", files);
+  const [plain, compiled] = await Promise.all([ranIn(String(plainDir), flags, limit), ranIn(String(compiledDir), ["--aot", ...flags], limit)]);
+  // A run of plain that stopped on its way would pass for the wrong reason: a compiled run that stops there says the same. So would one that printed little.
+  expect(plain.isWhole, plain.wrote("")).toBe(true);
+  expect(plain.keys.size).toBeGreaterThan(fewestKeys);
+  // The list holds what a compiled run says otherwise, never that it came to no end.
+  expect(compiled.hasEnded, compiled.wrote(" --aot")).toBe(true);
+  const { differing, shown } = differencesOf(name, plain, compiled);
   asked.add(name);
   found.push(...differing);
-  if (!rewrite) expect(differing).toEqual(known.filter(line => line.startsWith(name + " | ")));
+  if (!rewrite) expect(differing, shown).toEqual(known.filter(line => line.startsWith(name + " | ")));
 }
 
 // In front of a merge: the columns in which real programs were counted, and a witness for each fault that the grid has found.
@@ -427,30 +510,80 @@ export function packed(all: Map<string, Project>, columns: string[]): Project {
   return { files: { ...files, "preload.ts": preload }, flags: ["--isolate", "--preload", "./preload.ts", ...order] };
 }
 
+const packedRuns = ["packed", "packed beside preloads that mock"];
+
+/** Two packed runs that nobody ran, and the line for each way in which the compiled one says otherwise. */
+function linesOfTwoMadeUpRuns() {
+  const counts = (pass: number, fail: number) => ["", ` ${pass} pass`, ` ${fail} fail`, `Ran ${pass + fail} tests across 2 files. [7.00ms]`, ""];
+  const plain = readingsOf(
+    {
+      stdout: ["KEY one | 1 mocked | before | fn = mock fn", "KEY one | 1 mocked | before | kept = real kept", "KEY two | 4 next test | before | fn = real fn", ""].join("\n"),
+      stderr: ["", "c/one/test/a.test.ts:", "(pass) mocked [1.20ms]", "", "c/two/test/a.test.ts:", "(pass) mocked [0.10ms]", ...counts(2, 0)].join("\n"),
+      exitCode: 0,
+    },
+    2,
+  );
+  const compiled = readingsOf(
+    {
+      // It reads `fn` otherwise, prints `kept` twice and `added` alone, and leaves out the key of `two`.
+      stdout: ["fn = real fn", "kept = real kept", "kept = real kept", "added = mock added"].map(read => `KEY one | 1 mocked | before | ${read}\n`).join(""),
+      // Behind more than twenty passes the runner names a failed test once more, under no file.
+      stderr: ["", "c/one/test/a.test.ts:", "error: the module ran again", "(fail) mocked [0.50ms]", "", "c/two/test/a.test.ts:", "(pass) mocked", "", "1 tests failed:", "(fail) mocked [0.50ms]", ...counts(1, 1)].join("\n"),
+      exitCode: 1,
+    },
+    2,
+  );
+  expect({ plainIsWhole: plain.isWhole, compiledHasEnded: compiled.hasEnded }).toEqual({ plainIsWhole: true, compiledHasEnded: true });
+  expect(differencesOf("packed", plain, compiled).differing).toEqual([
+    "packed | one | before | added: SILENT | mock added | at 1",
+    "packed | one | before | fn: SILENT | real fn | at 1",
+    "packed | one | before | kept: SILENT | real kept, and again real kept | at 1",
+    "packed | one | the run | mocked: loud | fail | at 6",
+    "packed | the run | ends: loud | 1 pass, 1 fail, 2 tests across 2 files, exit code 1 | at 6",
+    "packed | two | before | fn: loud | nothing | at 4",
+  ]);
+  // A run that stopped on its way has no such lines: its project fails by what it wrote.
+  const ended = readingsOf({ stdout: "", stderr: "\nc/one/test/a.test.ts:\n(pass) mocked [0.50ms]\n", exitCode: 137 }, 2, 150_000);
+  expect({ hasEnded: ended.hasEnded, isWhole: ended.isWhole, wrote: ended.wrote(" --aot") }).toEqual({
+    hasEnded: false,
+    isWhole: false,
+    wrote: "bun test --aot: no summary, ended at its limit of 150 s\n  c/one/test/a.test.ts:\n  (pass) mocked [0.50ms]",
+  });
+}
+
 /**
- * The cell in which real programs live: the module has run, then a mock is laid over it. What `bun test` prints is the specification, key by key.
+ * The cell in which real programs live: the module has run, then a mock is laid over it. What `bun test` prints is the specification, key by key, and so is how its run
+ * ends: how each test ended, what the runner counted and the exit code are readings of a seventh moment, by the reader `the run`.
  * In front of a merge: the columns as one project, twice: without a preload that lays a mock, and with, as large programs run. Four runs. A mock call in any preload
- * changes how the whole run answers: a fault of another column went out of sight beside one. AOT_WHOLE=1, on a bench: all 696 projects, each alone.
+ * changes how the whole run answers: a fault of another column went out of sight beside one. So all 696 projects run too, each alone.
  * mock-laid-over.known.txt holds every key that differs, a line `<project> | <reader> | <export>: <loud | SILENT> | <what is printed> | at <the moments>`: a line that is
- * cured, one that changes and a new one all fail. BUN_AOT_REWRITE_MOCK_LAID_OVER=1 writes the lines of what ran anew.
+ * cured, one that changes and a new one all fail. A key that one run alone prints differs from nothing. BUN_AOT_REWRITE_MOCK_LAID_OVER=1 writes the lines of what ran anew.
  * One file took five minutes, and CI's runner tries a file that fails four times. So `parts` files share the projects, each a stretch of the sorted names, and the packed
  * runs go with the first.
  */
 export function mockLaidOver(part: number, parts: number) {
   const all = new Map([...modules(), ...builtinModules()]);
+  const namesAProject = (line: string) => all.has(line.split(" | ")[0]) || packedRuns.includes(line.split(" | ")[0]);
   if (part === 1) {
+    // A project holds the lines that begin with its name, so a line that begins otherwise is held by nothing. Where the list is written anew, such a line goes out.
+    if (!rewrite)
+      test("every line of the list names a project", () => {
+        expect(known.filter(line => line && !line.startsWith("#") && !namesAProject(line))).toEqual([]);
+      });
+    test("a compiled run that reads, prints or ends otherwise has a line for each", linesOfTwoMadeUpRuns);
     const withoutMockingPreload = witnesses.filter(column => !column.includes(".laid-by-preload."));
-    test("the columns of real programs and a witness for each fault", () => judge("packed", packed(all, withoutMockingPreload), 5000), 300_000);
-    test("the same beside preloads that lay mocks", () => judge("packed beside preloads that mock", packed(all, witnesses), 5000), 300_000);
+    const judgePacked = (name: string, columns: string[]) => () => judge(name, packed(all, columns), 5000, limitOfAPackedRun);
+    test("the columns of real programs and a witness for each fault", judgePacked(packedRuns[0], withoutMockingPreload), limitOfAPackedTest);
+    test("the same beside preloads that lay mocks", judgePacked(packedRuns[1], witnesses), limitOfAPackedTest);
   }
   const names = [...all.keys()].sort();
   const stretch = Math.ceil(names.length / parts);
   const mine = names.slice((part - 1) * stretch, part * stretch);
-  if (runsWholeGrids) for (const name of mine) test(name, () => judge(name, all.get(name)!, 10), 180_000);
+  if (runsWholeGrids) for (const name of mine) test(name, () => judge(name, all.get(name)!, 10, limitOfAProjectRun), limitOfATest);
   afterAll(() => {
     if (!rewrite) return;
     const now = readFileSync(list, "utf8").split("\n");
-    const kept = now.filter(line => line && !line.startsWith("#") && !asked.has(line.split(" | ")[0]));
+    const kept = now.filter(line => line && !line.startsWith("#") && namesAProject(line) && !asked.has(line.split(" | ")[0]));
     writeFileSync(list, [...now.filter(line => line.startsWith("#")), ...[...kept, ...found].sort(), ""].join("\n"));
   });
 }

@@ -1241,7 +1241,7 @@ pub(crate) mod tests {
             }),
             // A second, shorter path: patchelf fills what the first one left, and nothing names that.
             ("bytes that nothing names", &|elf| {
-                write_bytes(elf, BEHIND_PATH, b"XXXXXXXX")
+                write_bytes(elf, BEHIND_PATH, b"ZZZZZZZZ")
             }),
             ("no section headers", &|elf| {
                 edit_header(elf, |ehdr| (ehdr.e_shoff, ehdr.e_shnum) = (0, 0))

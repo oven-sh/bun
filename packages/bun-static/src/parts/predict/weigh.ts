@@ -120,6 +120,8 @@ export class Weigher {
       const origins = this.#originsOf(operands[0]);
       prediction.manyReceivers = likely.length > MAX_RECEIVERS || origins.includes(Type.Many);
       prediction.unknownReceivers = origins.includes(Type.Data) || origins.includes(Type.Unknown);
+      prediction.parsedReceivers =
+        origins.includes(Type.Data) && !origins.includes(Type.Unknown) && !prediction.manyReceivers;
       if (key !== undefined && shares.length) prediction.where = this.#whereIs(shares[0][0], site);
       if (instr.op !== "get") return prediction;
       prediction.targets =

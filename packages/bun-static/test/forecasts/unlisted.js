@@ -74,4 +74,15 @@ for (const key of Object.getOwnPropertyNames(Account.prototype).slice(1)) {
 }
 trial("decorated", count => useAccount(new Account(), count));
 
+class Point {
+  x = 1;
+  y = 2;
+}
+function usePoint(point, count) {
+  for (let n = 0; n < count; n++) point.x += point.y;
+  return point.x;
+}
+trial("instance", count => usePoint(new Point(), count));
+trial("parsed", count => usePoint(JSON.parse('{"y":2,"x":1}'), count));
+
 export {};

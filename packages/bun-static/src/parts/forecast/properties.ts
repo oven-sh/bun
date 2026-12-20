@@ -113,8 +113,8 @@ export function ofProperty(
   method?: Target,
 ): Partial<Facts> | undefined {
   const layouts = layoutsAt(flow.code.id, i.index, prediction);
-  // Beside unknown objects, a literal is often only a default.
-  const isKnown = !prediction.unknownReceivers || !!layouts[0]?.family.instance;
+  // Beside unknown objects, a literal is often only a default. So is an instance beside JSON.
+  const isKnown = !(layouts[0]?.family.instance ? prediction.parsedReceivers : prediction.unknownReceivers);
   const isPlain = isKnown && (i.op === "get" || (i.op === "set" && !i.x));
   const own = layouts[0] && (byShape(i, key, prediction, layouts[0]) ?? (isPlain && bySlot(flow, i, key, layouts)));
   if (own) return own;

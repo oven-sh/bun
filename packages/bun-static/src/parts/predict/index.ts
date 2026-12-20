@@ -25,6 +25,8 @@ export interface Prediction {
   manyReceivers?: boolean;
   /** Others come from data such as JSON, or from somewhere that is not followed. They may be the most. */
   unknownReceivers?: boolean;
+  /** They all come from such data. Where not every origin is followed, data often only seems to arrive. */
+  parsedReceivers?: boolean;
   /**
    * What is called, or the getter or the function that is read: its id, or the name of a built-in such as "Array.prototype.push".
    * For f.call() and f.apply() it is f.

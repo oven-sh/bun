@@ -57,4 +57,17 @@ describe.skipIf(!hasTier)("room", () => {
     },
     300_000,
   );
+
+  test.skipIf(isASAN || isDebug)(
+    "large buffers get the pages of the last ones",
+    async () => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/refilled.mjs"), "-o", "main", "--without=inference"]);
+      const [total, faults, left] = (await run(cwd, ["./main", "1000000", "300"]))[0].split(" ").map(Number);
+      expect(total).toBe(44850);
+      expect(faults).toBeLessThan(60_000);
+      expect(left).toBeLessThan(22);
+    },
+    300_000,
+  );
 });

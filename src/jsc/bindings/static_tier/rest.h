@@ -65,8 +65,7 @@ static enum OwedRest { NO_REST, QUIET_REST, URGENT_REST } owed_rest;
 static MonotonicTime rest_deadline;
 static Seconds quiet_for_rest(void);
 static void begin_nap(void), end_nap(void);
-// The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
-static f64 sys_until_rest(f64 now) {
+static f64 until_rest(f64 now) {
   static f64 heard_at;
   trim_allocator(now);
   if (!program.tours) return until_rest_is_due(now);
@@ -82,6 +81,14 @@ static f64 sys_until_rest(f64 now) {
   return delay ? std::min(delay, until_quiet) : (begin_nap(), 1);
 }
 KEPT_VARIABLES
+// The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
+static f64 sys_until_rest(f64 now) {
+  f64 delay = until_rest(now);
+  if (LIKELY(!refilled_pages)) return delay;
+  // These do not wait for a rest.
+  f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
+  return left < 0 ? (stop_refilling(), delay) : std::min(delay, left + 1);
+}
 static void sys_pause(void) { loop_turns++, pause_between_jobs(allowance * 5 / 16); }
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.

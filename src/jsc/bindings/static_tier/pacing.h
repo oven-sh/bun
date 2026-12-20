@@ -98,6 +98,17 @@ static void purge_unneeded(MonotonicTime now, u32 reason) {
   if (rounds < 16 || !(reason & FULLY) || now < since + 500_us * least) return;
   if (rounds = 0; least > (768 << 10) / PAGE + state.used_pages / 32) purge(least);
 }
+// After each collection, with the pages that were in use before it. A few large buffers die together, and the next few would fault all of their pages in again.
+// So those stay for as long as the heap keeps coming back at once.
+static void purge_surplus(u64 used, u32 reason) {
+  static u64 trough, surplus;
+  constexpr u64 most = (48 << 20) / PAGE;
+  // After that, the faults would take under 5% of the time.
+  auto wait = [] { refill_deadline = MonotonicTime::now() + 50_us * i64_min(surplus, most); };
+  if (surplus && (reason & (ON_REQUEST | TIGHTLY) || MonotonicTime::now() > refill_deadline)) surplus = 0, stop_refilling();
+  if (surplus && used > trough + surplus * 3 / 4) refilled_pages = i64_min(surplus, most), wait();
+  if (is_purge_due()) trough = state.used_pages, surplus = dirty_pages, refilled_pages = 0, wait(), purge();
+}
 // See "grace".
 static void sys_hurry(B is_awaited) {
   if (is_awaited && typed_at) sys_note_keys();

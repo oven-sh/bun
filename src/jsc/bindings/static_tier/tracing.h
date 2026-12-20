@@ -1085,6 +1085,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (is_prebuilding || has_finished) frames_of_build.length -= std::ranges::remove_if(frames, [&](R frame) { return m.is_dead(frame); }).size();
   else for (R frame : frames) note_store(R_P(frame));
   if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
+  u64 used_before = state.used_pages;
   Usage usage = sweep_pages(m);
   usage.used -= windows, usage.live -= windows;
   if (is_touring) prune_tour();
@@ -1096,7 +1097,8 @@ OUTLINE void mark_and_sweep(u32 reason) {
   is_collecting = false, was_full = !m.is_young(), collected_at = start, loop_turns = 0;
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release();
-  if (has_many_dirty_pages()) purge();
+  if (HAS_PARTS && !is_prebuilding && !has_finished) purge_surplus(used_before, reason);
+  else if (is_purge_due()) purge();
 }
 OUTLINE void collect(u32 reason) {
   // The frames on the engine's stack are not searched.

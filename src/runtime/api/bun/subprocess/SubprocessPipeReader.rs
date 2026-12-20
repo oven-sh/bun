@@ -76,6 +76,7 @@ impl PipeReader {
 
     /// `read_all` for a reader that may be paused.
     pub(crate) fn resume(self: &RefPtr<Self>) {
+        self.spawn_turn.set(None);
         if !self.reader.is_done() {
             self.on_read_result(self.reader.unpause());
             self.read_all();

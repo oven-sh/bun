@@ -693,7 +693,7 @@ fn spawn_maybe_sync(
                 }
             }
 
-            if cfg!(windows) || flavor == Flavor::Sync {
+            if cfg!(windows) || flavor == Flavor::Sync || lazy {
                 is_node_child_process = args
                     .fast_get(cx.global(), bun_jsc::BuiltinName::internal)?
                     .is_some();

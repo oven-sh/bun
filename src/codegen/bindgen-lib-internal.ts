@@ -3682,6 +3682,8 @@ export interface ClassOptions extends ClassTableColumns {
   own?: Record<string, GetterField>;
   /** Functions that are own properties of each instance, and that optimized code calls directly: `fn() -> f64`, which is as a `pure` getter but for its result, and does not return NaN. With `extends`, a `rustPath` and `construct: "illegal"`. */
   ownClocks?: readonly string[];
+  /** With `webIDL`: a header that declares `Bun::finishNamePrototype(vm, prototype)`, which adds what `proto` cannot describe. */
+  prototypeFinishedIn?: string;
   /** Properties of the constructor. */
   static?: Record<string, StaticField>;
   /** What C++ calls in Rust and is not a property: `thisObject->x(..)` calls `Name::x(&self, ..)`. */
@@ -4106,6 +4108,7 @@ export class ClassType extends NamedType {
   readonly getters: readonly Getter[];
   readonly ownGetters: readonly Getter[];
   readonly ownClocks: readonly Method[];
+  readonly prototypeFinishedIn: string | undefined;
   readonly internalFieldAccessors: readonly InternalFieldAccessor[];
   readonly staticFunctions: readonly FunctionDefinition[];
   readonly staticGetters: readonly Getter[];
@@ -4168,6 +4171,7 @@ export class ClassType extends NamedType {
       "proto",
       "own",
       "ownClocks",
+      "prototypeFinishedIn",
       "static",
       "calledFromCpp",
       "calledFromRust",
@@ -4434,6 +4438,8 @@ export class ClassType extends NamedType {
       this.ownClocks.length === 0 || (this.base && this.hasOwnStruct && this.illegalConstructor),
       'ownClocks: with extends, a rustPath and construct: "illegal"',
     );
+    this.prototypeFinishedIn = options.prototypeFinishedIn;
+    assert(!this.prototypeFinishedIn || this.webIDL, "prototypeFinishedIn: with webIDL");
     this.getters = [...this.protoMembers.filter(member => member instanceof Getter), ...this.ownGetters];
     for (const { name, invalidThis, privateMember } of this.getters) {
       assert(!(this.forBind && invalidThis), `${name}: a getter of a forBind class has no invalidThis`);

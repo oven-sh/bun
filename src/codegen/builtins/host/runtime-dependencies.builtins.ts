@@ -67,6 +67,12 @@ const standardStreamModulesThatTestsCanWatch = standardStreamModules.map(load =>
 }));
 
 const loadedModulesByPath: Readonly<Record<b.BuiltinPath, readonly b.ModuleLoadSpec[]>> = {
+  ...Object.fromEntries(
+    ["eventLoopUtilization", "nodeTiming", "timerify"].map(name => {
+      const path = `Performance.prototype.${name}`;
+      return [path, [{ module: "internal/perf/performance", exports: [b.exportRead(name, b.isValueOf(path))] }]];
+    }),
+  ),
   "node:fs/promises": evaluates("internal/fifo"),
   "node:repl": standardStreamModules,
   "node:worker_threads": evaluates("internal/worker/stdio"),

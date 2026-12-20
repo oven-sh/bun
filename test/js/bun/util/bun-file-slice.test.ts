@@ -1531,7 +1531,6 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     }
   });
 
-  // All of a page that one read takes is in memory while the handler waits: 256 KB, or 64 KB on Windows.
   it.each([1, 255, 257])("leaves the destination as it was if a handler of a page of %d KB fails later", async size => {
     using dir = tempDir("stream-onto-its-file", {});
     const path = join(String(dir), "page.html");
@@ -1539,41 +1538,68 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     const page = pageOf(size);
     writeFileSync(path, page);
     writeFileSync(other, "other");
-    const failing = () =>
-      new HTMLRewriter().on("p", {
-        async element() {
-          await Bun.sleep(1);
-          throw new Error("too late");
+    const fail = async () => {
+      await Bun.sleep(1);
+      throw new Error("too late");
+    };
+    const first = () => new HTMLRewriter().on("p", { element: fail });
+    const last = () => new HTMLRewriter().onDocument({ end: fail });
+    const file = () => new Response(Bun.file(path));
+    const responses: Record<string, () => Response> = {
+      "a file": () => first().transform(file()),
+      "a file, and the end fails": () => last().transform(file()),
+      "a rewritten file": () => first().transform(longer().transform(file())),
+      "a rewritten file, and the end fails": () => last().transform(longer().transform(file())),
+      "a file rewritten twice": () => first().transform(longer().transform(longer().transform(file()))),
+      "the clone of a rewritten file": () => first().transform(longer().transform(file()).clone()),
+      "a file, and rewritten again": () => longer().transform(first().transform(file())),
+      "text": () => first().transform(new Response(page)),
+      "text, and the end fails": () => last().transform(new Response("<p>short</p>")),
+    };
+    const writes: [string, () => Promise<number>][] = Object.entries(responses).flatMap(([name, response]) => [
+      [name, () => Bun.write(path, response())],
+      [`${name}, as a stream`, () => Bun.write(path, response().body!)],
+      [`${name}, to another file`, () => Bun.write(other, response())],
+    ]);
+    writes.push(
+      [
+        "a stream that waited",
+        async () => {
+          const { body } = responses["a file"]();
+          await Bun.sleep(5);
+          return Bun.write(path, body!);
         },
-      });
-    const response = () => failing().transform(new Response(Bun.file(path)));
-    const writes = [
-      () => Bun.write(path, response()),
-      () => Bun.write(path, response().body!),
-      () => Bun.write(path, longer().transform(response())),
-      async () => {
-        const { body } = response();
-        await Bun.sleep(5);
-        return Bun.write(path, body!);
-      },
-      () => Bun.write(path, new ReadableStream({ start: controller => controller.error(new Error("too late")) })),
-    ];
-    // A larger page is streamed to another file.
-    if (size === 1) {
-      writes.push(
-        () => Bun.write(other, response()),
-        () => Bun.write(other, longer().transform(response())),
+      ],
+      [
+        "a stream that has failed",
+        () => Bun.write(path, new ReadableStream({ start: controller => controller.error(new Error("too late")) })),
+      ],
+    );
+    const actual: Record<string, string> = {};
+    for (const [name, write] of writes) {
+      const error = await write().then(
+        () => "written",
+        error => error.message,
       );
+      const isKept = readFileSync(path, "utf8") === page && readFileSync(other, "utf8") === "other";
+      actual[name] = isKept ? error : `${error}, but the file has changed`;
+      writeFileSync(path, page);
+      writeFileSync(other, "other");
     }
-    for (const write of writes) {
-      expect(
-        await write().then(
-          () => "written",
-          error => error.message,
-        ),
-      ).toBe("too late");
-      expect(readFileSync(path, "utf8") === page).toBe(true);
-      expect(readFileSync(other, "utf8")).toBe("other");
+    expect(actual).toEqual(Object.fromEntries(Object.keys(actual).map(name => [name, "too late"])));
+  });
+
+  it("what is rewritten replaces a longer file", async () => {
+    using dir = tempDir("stream-onto-a-longer-file", {});
+    const path = join(String(dir), "page.html");
+    for (const size of [0, 1, 255, 600]) {
+      const page = size ? pageOf(size) : "";
+      for (const response of [() => new Response(page), () => longer().transform(new Response(page))]) {
+        const expected = await longer().transform(response()).text();
+        writeFileSync(path, Buffer.alloc(2 * 1024 * 1024, "old"));
+        expect(await Bun.write(path, longer().transform(response()))).toBe(expected.length);
+        expect(readFileSync(path, "utf8") === expected).toBe(true);
+      }
     }
   });
 

@@ -383,8 +383,6 @@ pub struct RewriterPipe {
     state: JsCell<State>,
 
     input_source: Cell<SourceHandle>,
-    /// Whether `input_source` is, or was, a file, maybe behind other rewrites.
-    input_is_file: Cell<bool>,
     input_end: Cell<InputEnd>,
     /// Bytes accepted from the input that lol-html has not been given yet.
     pending_input: Cell<Vec<u8>>,
@@ -571,7 +569,6 @@ impl RewriterPipe {
             sync_return_type,
             state: JsCell::new(State::Done),
             input_source: Cell::new(SourceHandle::None),
-            input_is_file: Cell::new(false),
             input_end: Cell::new(InputEnd::Open),
             pending_input: Cell::new(Vec::new()),
             background_pull_root: Cell::new(None),
@@ -681,7 +678,6 @@ impl RewriterPipe {
 
         let sink_handle = SinkHandle::HTMLRewriter(this);
         match stream.wire_native_sink(cx.global(), sink_handle, cell, |src| {
-            this.input_is_file.set(src.is_file());
             this.input_source.set(src)
         }) {
             webcore::readable_stream::NativeWireResult::Wired => return Ok(()),
@@ -742,10 +738,6 @@ impl RewriterPipe {
     /// `None` once the input has ended.
     pub(crate) fn input_source(&self) -> SourceHandle {
         self.input_source.get()
-    }
-
-    pub(crate) fn input_is_file(&self) -> bool {
-        self.input_is_file.get()
     }
 
     pub(crate) fn on_start_buffering(&self) {

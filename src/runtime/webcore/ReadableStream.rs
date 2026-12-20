@@ -242,12 +242,13 @@ impl ReadableStream {
         }
     }
 
-    /// All of a file has been read for this output of an `HTMLRewriter`, but a handler can still fail.
-    pub(crate) fn waits_for_handler_only(&self) -> bool {
+    /// Whether an `HTMLRewriter` still makes this stream. Its handlers can fail at any time.
+    pub(crate) fn is_being_rewritten(&self) -> bool {
+        use streams::SourceHandle;
         let source = self.source();
         source
             .bytes()
-            .is_some_and(|bytes| bytes.producer.get().waits_for_handler_only())
+            .is_some_and(|bytes| matches!(bytes.producer.get(), SourceHandle::HTMLRewriter(_)))
     }
 
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).

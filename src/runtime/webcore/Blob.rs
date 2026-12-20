@@ -1091,13 +1091,11 @@ impl BlobExt for Blob {
         let reads_the_destination = readable_stream
             .stat_file()
             .is_some_and(|source| is_same_regular_file(&source, stat_file(file)));
-        if (reads_the_destination || (is_path && readable_stream.waits_for_handler_only()))
-            && has_content_to_lose(&file.pathlike)
-        {
+        if reads_the_destination && has_content_to_lose(&file.pathlike) {
             if let Some(promise) = write_whole_stream(self, cx, readable_stream, options)? {
                 return Ok(promise);
             }
-            if reads_the_destination && is_path {
+            if is_path {
                 return Ok(cx
                     .global()
                     .err(
@@ -1112,7 +1110,8 @@ impl BlobExt for Blob {
 
         let file = &file.pathlike;
         let options = streams::FileSinkOptions {
-            truncate: matches!(file, PathOrFileDescriptor::Path(_)),
+            truncate: is_path,
+            hold: is_path && readable_stream.is_being_rewritten() && has_content_to_lose(file),
             mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
             mode: options.mode.unwrap_or(WRITE_PERMISSIONS),
             ..Default::default()
@@ -2887,6 +2886,7 @@ fn start_file_sink(
     let streams::FileSinkOptions {
         mode,
         truncate,
+        hold,
         mkdirp,
         ..
     } = options;
@@ -2907,6 +2907,9 @@ fn start_file_sink(
     };
     node::fs::note_opened_for_write(path.slice(), truncate);
     let sink = webcore::FileSink::init(file.fd(), event_loop);
+    if hold {
+        sink.hold_for(file.fd());
+    }
     sink.start_writer(file.into())?;
     sink.close_with_graph(cx.context());
     Ok(sink)

@@ -75,6 +75,18 @@ pub(crate) struct FileSink {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// It is a test file's: closed once the file's realm is retired, unless something is still unwritten.
     closes_with_test_file: Cell<bool>,
+    held: Cell<Option<Held>>,
+}
+
+/// What a source that can still fail has given, while the file keeps its old content.
+struct Held {
+    file: Fd,
+    bytes: Vec<u8>,
+}
+
+impl Held {
+    /// With more than this the file is replaced, although the source can still fail.
+    const MAX_LENGTH: usize = 1024 * 1024;
 }
 
 // `bun.ptr.RefCount(FileSink, "ref_count", deinit, .{})` — intrusive single-thread
@@ -113,6 +125,8 @@ pub struct Options {
     pub(crate) mode: bun_sys::Mode,
     /// `Bun.write(path, stream)`: replace the file's contents.
     pub(crate) truncate: bool,
+    /// Replace them only once the stream is over, or has given more than `Held::MAX_LENGTH`.
+    pub(crate) hold: bool,
     /// `Bun.write(path, stream)`: create missing parent directories.
     pub(crate) mkdirp: bool,
 }
@@ -123,6 +137,7 @@ impl Default for Options {
             input_path: PathOrFileDescriptor::Fd(Fd::INVALID),
             mode: 0o664,
             truncate: false,
+            hold: false,
             mkdirp: false,
         }
     }
@@ -132,7 +147,7 @@ impl Options {
     pub(crate) fn flags(&self) -> i32 {
         let flags =
             bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY;
-        if self.truncate {
+        if self.truncate && !self.hold {
             flags | bun_sys::O::TRUNC
         } else {
             flags
@@ -585,8 +600,10 @@ impl FileSink {
         let opened = result?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
-            let is_whole = options.flags() & sys::O::TRUNC != 0;
-            crate::node::fs::note_opened_for_write(path.slice(), is_whole);
+            crate::node::fs::note_opened_for_write(path.slice(), options.truncate);
+        }
+        if options.hold {
+            self.hold_for(opened.file.fd());
         }
         match options.input_path {
             PathOrFileDescriptor::Path(_) => self.close_with_graph(context),
@@ -852,9 +869,46 @@ impl FileSink {
         this
     }
 
+    pub(crate) fn hold_for(&self, file: Fd) {
+        self.held.set(Some(Held {
+            file,
+            bytes: Vec::new(),
+        }));
+    }
+
+    fn hold(&self, mut held: Held, data: &[u8]) -> streams::Writable<'_> {
+        held.bytes.extend_from_slice(data);
+        let is_full = held.bytes.len() > Held::MAX_LENGTH;
+        self.held.set(Some(held));
+        let rc = match is_full {
+            true => self.replace_content(),
+            false => WriteResult::Wrote(data.len()),
+        };
+        match &rc {
+            WriteResult::Err(err) => self.record_write_error(err),
+            _ => (self.stream_bytes).set(self.stream_bytes.get().map(|n| n + data.len() as u64)),
+        }
+        self.to_result(rc, data.len() as u64)
+    }
+
+    /// Writes what was held in place of the old content of the file.
+    fn replace_content(&self) -> WriteResult {
+        let Some(Held { file, bytes }) = self.held.take() else {
+            return WriteResult::Wrote(0);
+        };
+        match sys::ftruncate(file, 0) {
+            Err(err) => WriteResult::Err(err),
+            Ok(()) if bytes.is_empty() => WriteResult::Wrote(0),
+            Ok(()) => self.writer.write(self, &bytes),
+        }
+    }
+
     pub(crate) fn write(&self, data: &streams::Result<'_>) -> streams::Writable<'_> {
         if self.done.get() {
             return streams::Writable::Done;
+        }
+        if let Some(held) = self.held.take() {
+            return self.hold(held, data.slice());
         }
         let buffered_before = self.writer.buffered_len();
         let rc = self.writer.write(self, data.slice());
@@ -955,6 +1009,7 @@ impl FileSink {
             _ => None,
         };
         if let Some(err) = err {
+            self.held.set(None);
             self.record_stream_error(err);
         }
         if !errored || !is_byte_stream {
@@ -988,7 +1043,11 @@ impl FileSink {
         // the outcome is delivered via `run_pending` and the call returns `Ok`.
         let has_pending = self.pending.is_pending();
 
-        match self.writer.flush(self) {
+        let replaced = match self.replace_content() {
+            WriteResult::Err(err) => WriteResult::Err(err),
+            _ => self.writer.flush(self),
+        };
+        match replaced {
             WriteResult::Done(written) | WriteResult::Wrote(written) => {
                 self.written.set(self.written.get() + written as usize); // @truncate
                 if has_pending {
@@ -1287,6 +1346,7 @@ impl FileSink {
             js_sink_ref: bun_jsc::strong::Optional::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FileSink>(),
             closes_with_test_file: Cell::new(false),
+            held: Cell::new(None),
         }
     }
 }

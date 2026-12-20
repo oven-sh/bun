@@ -144,10 +144,15 @@ describe("an answer after the client's end()", () => {
     });
   });
 
-  it("does not keep the process after destroy()", async () => {
+  // Without reading it: "end" says nothing more, and "write" could.
+  it.each([
+    ["node:tls", "end"],
+    ["node:tls", "write"],
+    ["node:net", "write"],
+  ] as const)("does not keep a %s server after destroy() (the client has called %s())", async (module, method) => {
     using dir = tempDir("tls-pipe-destroy", {
       "server.js": `
-        const { createServer } = require("node:tls");
+        const { createServer } = require("${module}");
         const server = createServer(JSON.parse(process.env.TLS), socket => {
           socket.on("close", () => console.log("closed"));
           socket.on("data", () => {
@@ -168,10 +173,10 @@ describe("an answer after the client's end()", () => {
     const output = proc.stdout.getReader();
     const { value: first } = await output.read();
     expect(new TextDecoder().decode(first)).toBe("listening\n");
-    // It never reads.
-    const client = connect({ path, ca: tls.cert }, () => {
+    const open = module === "node:tls" ? connect : net.connect;
+    const client = open({ path, ca: tls.cert }, () => {
       client.pause();
-      client.end("question");
+      client[method]("question");
     });
     client.on("error", () => {});
     try {
@@ -181,6 +186,51 @@ describe("an answer after the client's end()", () => {
     } finally {
       client.destroy();
     }
+  });
+
+  it.each(["node:tls", "node:net"] as const)("is written before 'finish' (%s)", async module => {
+    using dir = tempDir("tls-pipe-finish", {});
+    const path = newPath(String(dir));
+    const { promise: failed, reject } = Promise.withResolvers<never>();
+    const answered = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const onConnection = (socket: net.Socket) => {
+      socket.on("error", reject);
+      socket.on("finish", () => events.push("finish"));
+      socket.on("close", () => {
+        events.push("close");
+        closed.resolve();
+      });
+      socket.once("data", () => {
+        socket.write(answer, () => events.push("written"));
+        // As node:http ends a connection.
+        socket.destroySoon();
+        answered.resolve();
+      });
+    };
+    await using server = module === "node:tls" ? createServer(tls, onConnection) : net.createServer(onConnection);
+    await once(server.listen(path), "listening");
+
+    const chunks: Buffer[] = [];
+    const open = module === "node:tls" ? connect : net.connect;
+    const client = open({ path, ca: tls.cert }, () => {
+      client.pause();
+      client.write("question");
+    });
+    client.on("error", reject);
+    client.on("data", chunk => chunks.push(chunk));
+    await Promise.race([answered.promise, failed]);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(events).toEqual([]);
+    client.resume();
+    await Promise.race([Promise.all([once(client, "close"), closed.promise]), failed]);
+    const received = Buffer.concat(chunks);
+    expect({ events, length: received.length, isSame: received.equals(answer) }).toEqual({
+      events: ["written", "finish", "close"],
+      length: answer.length,
+      isSame: true,
+    });
   });
 });
 

@@ -134,8 +134,6 @@ bitflags::bitflags! {
         /// `shutdown()` ran on a plain pipe. The write side ends once queued data drains, and reads continue.
         const SHUTDOWN_REQUESTED = 1 << 2;
         const SHUTDOWN_SENT = 1 << 3;
-        /// After a forceful close. What is not written yet is dropped once the peer has ended the connection.
-        const DROPS_WRITES = 1 << 4;
     }
 }
 
@@ -306,18 +304,18 @@ impl ssl_wrapper::Handler for &WindowsNamedPipe {
 
 impl WindowsNamedPipe {
     fn call_write_or_end(&self, data: Option<&[u8]>, msg_more: bool) {
-        if let Some(bytes) = data {
-            if !bytes.is_empty() {
-                // ref because we have pending data
-                self.writer.update_ref(true);
-                if self.flags.get().disconnected() {
-                    // enqueue to be sent after connecting
-                    self.writer.enqueue(bytes);
-                } else {
-                    // write will enqueue the data if it cannot be sent
-                    let _ = self.writer.write(self, bytes);
-                }
+        if let Some(bytes) = data.filter(|bytes| !bytes.is_empty()) {
+            if self.flags.get().disconnected() {
+                // enqueue to be sent after connecting
+                self.writer.enqueue(bytes);
+            } else if self.writer.has_pending_data() || self.writer.is_done() {
+                // write will enqueue the data if it cannot be sent
+                let _ = self.writer.write(self, bytes);
+            } else {
+                let _ = self.writer.try_write(self, &[bytes]);
             }
+            // ref while we have pending data
+            self.writer.update_ref(self.writer.has_pending_data());
         }
 
         if !msg_more {
@@ -505,10 +503,7 @@ impl WindowsNamedPipe {
     fn is_waiting_for_writes(&self) -> bool {
         self.wrapper_ref()
             .is_some_and(|wrapper| wrapper.is_closed())
-            && !self
-                .flags
-                .get()
-                .intersects(Flags::IS_CLOSED | Flags::DROPS_WRITES)
+            && !self.flags.get().is_closed()
     }
 
     fn close_pipe(&self) {
@@ -576,10 +571,8 @@ impl WindowsNamedPipe {
 
 impl Transport for WindowsNamedPipe {
     fn is_closed(&self) -> bool {
-        if let Some(wrapper) = self.wrapper_ref() {
-            return wrapper.is_closed() && !self.writer.has_pending_data();
-        }
-        self.flags.get().disconnected()
+        let flags = self.flags.get();
+        flags.is_closed() || (flags.disconnected() && self.wrapper_ref().is_none())
     }
 
     fn is_established(&self) -> bool {
@@ -610,6 +603,10 @@ impl Transport for WindowsNamedPipe {
         i32::try_from(encoded_data.len()).expect("int cast")
     }
 
+    fn unwritten_len(&self) -> u32 {
+        u32::try_from(self.writer.buffered_len()).unwrap_or(u32::MAX)
+    }
+
     /// A failed write reports its error, and TLS dispatches reads, before it returns.
     fn write_runs_js(&self) -> bool {
         true
@@ -631,13 +628,16 @@ impl Transport for WindowsNamedPipe {
     /// Cancels a pending connect, which `on_connect` reports as `ECANCELED`, or else closes the pipe.
     fn close(&self, code: CloseCode) {
         let Some(pending_connect) = self.pending_connect.take() else {
-            if code != CloseCode::Normal {
-                if self.is_waiting_for_writes() {
-                    return self.writer.close(self);
-                }
-                self.update_flags(|f| f.insert(Flags::DROPS_WRITES));
+            if code == CloseCode::Normal {
+                return self.close_pipe();
             }
-            return self.close_pipe();
+            // What is not written yet is dropped, and a close_notify behind it would say that the stream is whole.
+            if !self.writer.has_pending_data()
+                && let Some(w) = self.wrapper_ref()
+            {
+                let _ = w.shutdown(&mut &*self, false);
+            }
+            return self.writer.close(self);
         };
         let _keep_alive = self.keep_alive();
         drop(pending_connect);
@@ -725,6 +725,8 @@ impl WriteHandler for WindowsNamedPipe {
                 self.send_shutdown_if_drained();
             }
             WriteStatus::EndOfFile => {
+                // The owner of a socket that only the peer has ended still waits for this.
+                self.dispatch_writable();
                 // we send FIN so we close after this
                 self.writer.close(self);
             }

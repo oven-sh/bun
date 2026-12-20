@@ -1126,7 +1126,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
         let global = handlers.global_object;
         if self.buffered_data_for_node_net.get().completion() == Completion::Owed {
-            if !self.holds_unsent_tls_records() {
+            if !self.holds_unsent_output() {
                 self.buffered_data_for_node_net.with_mut(|b| b.take());
                 handlers.call_write_complete(self.get_this_value(&global), 0);
             }
@@ -1211,7 +1211,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if SSL
             && self.waits_to_send_tail()
             && self.buffered_data_for_node_net.get().len() == 0
-            && !self.holds_unsent_tls_records()
+            && !self.holds_unsent_output()
         {
             self.update_flags(|f| f.remove(Flags::QUEUED_TAIL));
         }
@@ -2741,7 +2741,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
             WriteResult::Success { wrote, total } => (wrote, total),
         };
-        if wrote.max(0).unsigned_abs() == total && !self.holds_unsent_tls_records() {
+        if wrote.max(0).unsigned_abs() == total && !self.holds_unsent_output() {
             return Ok(JSValue::TRUE);
         }
         if self.socket.get().is_detached() {
@@ -2756,10 +2756,12 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     /// The write stays pending until the writable event that follows. The raw twin of an `upgradeTLS` pair gets none.
-    fn holds_unsent_tls_records(&self) -> bool {
-        let uws_buffers = matches!(self.socket.get().socket, uws::InternalSocket::UwsHttp(_));
-        (uws_buffers || (SSL && !self.flags.get().contains(Flags::BYPASS_TLS)))
-            && self.socket.get().ssl_spill_pending()
+    fn holds_unsent_output(&self) -> bool {
+        use uws::InternalSocket::{Transport, UwsHttp};
+        let socket = self.socket.get();
+        (matches!(socket.socket, UwsHttp(_) | Transport(_))
+            || (SSL && !self.flags.get().contains(Flags::BYPASS_TLS)))
+            && socket.ssl_spill_pending()
     }
 
     /// `$write` while earlier bytes are still queued.
@@ -3148,9 +3150,17 @@ impl<const SSL: bool> NewSocket<SSL> {
         // SO_LINGER{1,0} → RST and drops data still in the kernel send buffer,
         // which `destroy()` after `write()` must not do. The SSL layer may still
         // defer behind its ciphertext write spill (`ssl_close_after_spill`).
-        let code = self.settle_queue_for_close(uws::CloseCode::FastShutdown);
+        let mut code = self.settle_queue_for_close(uws::CloseCode::FastShutdown);
         if self.closes_behind_output(code) {
             return self.close_behind_output();
+        }
+        // `write()` said that a pipe has taken all of it. node:net waits for the write instead.
+        if code == uws::CloseCode::FastShutdown
+            && matches!(socket.socket, uws::InternalSocket::Transport(_))
+            && !self.flags.get().contains(Flags::BELONGS_TO_NODE_NET)
+            && self.holds_unsent_output()
+        {
+            code = uws::CloseCode::Normal;
         }
         socket.close(code);
         self.socket.detach();
@@ -3196,7 +3206,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
             WriteResult::Success { wrote, total } => {
                 if usize::try_from(wrote) == Ok(total) {
-                    if total > 0 && self.holds_unsent_tls_records() {
+                    if total > 0 && self.holds_unsent_output() {
                         self.update_flags(|f| f.insert(Flags::QUEUED_TAIL));
                     }
                     let _ = self.internal_flush();

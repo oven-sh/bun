@@ -27,8 +27,10 @@ A `static_assert` in `bun_icu_decompress.cpp` fails.
 
 1. If the new ICU has a later version of Unicode, first update `Source/JavaScriptCore/ucd` in oven-sh/WebKit to that version
    (`Tools/Scripts/update-ucd`, then `Tools/Scripts/check-yarr-canonicalize-ucs2.ts --write`). A regular expression takes its
-   properties and its case folding from tables made of those files, not from ICU. A second `static_assert` fails while ICU is
-   ahead of them. The tables may be ahead of ICU. On macOS and with `bun_system_icu` ICU is the system's and nothing is checked.
+   properties and its case folding from tables made of those files, not from ICU. WebKit's lanes and a second `static_assert`
+   here fail while ICU is ahead of them. The tables may be ahead of ICU. On macOS and with `bun_system_icu` ICU is the system's
+   and nothing is checked. Two tables of Bun have their own version of Unicode, and nothing ties them to ICU:
+   `scripts/generate-stringwidth-tables.mjs` (`Bun.stringWidth`) and `RECENT_ID_START` in `src/bun_core/string/mod.rs`.
 2. Record `test/js/web/intl/intl-golden` with the new ICU4C, and set `version` in its `observe.ts`. To get such a Bun, link
    ICU's `code` libraries (`scripts/build/deps/webkit.ts`) and set `--cfg=bun_system_icu` (`scripts/build/rust.ts`).
 3. Port the changes of the files named in the `ICU4C:` comments, tables included, and copy `data/`.

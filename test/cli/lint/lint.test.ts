@@ -8764,6 +8764,18 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         ]);
       });
 
+      // ESLint's and oxlint's fixes compare something else.
+      test("yoda with always, for a comparison of a comparison", async () => {
+        const config = { "bunfig.toml": `[lint.rules]\nyoda = ["error", "always"]\n` };
+        await fix(config, [
+          ["f(a > b > 1)", "f(1 < (a > b))"],
+          ["f(a == b === true)", "f(true === (a == b))"],
+          ["f((a > b) > 1)", "f(1 < (a > b))"],
+          ["f(a + b > 1)", "f(1 < a + b)"],
+          ["f(a > b == true)", "f(true == a > b)"],
+        ]);
+      });
+
       // typescript-eslint's and oxlint's fixes put the arguments into the comment.
       test.each(configs("typescript/consistent-generic-constructors"))(
         "consistent-generic-constructors, with %s",
@@ -8862,6 +8874,7 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           ["  b()"],
           ["}"],
         ]);
+        await holds("typescript/ban-tslint-comment", false, "a.ts", [["/* tslint:disable */a()", "a()"]]);
       });
 
       test("with an .oxlintrc.json, where oxlint 1.87 fixes it", async () => {
@@ -8874,6 +8887,11 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           ["const c = b * 1", "const c = Number(b)"],
           ['const d = "" + b'],
           ["const e = - -b"],
+          ["const f = !!(b, c)", "const f = Boolean((b, c))"],
+        ]);
+        await holds("no-regex-spaces", true, "a.js", [
+          ["const a = /b   c/", "const a = /b {3}c/"],
+          ['const d = new RegExp("[[a]    ]", "v")'],
         ]);
         await holds("no-var", true, "a.js", [
           ["for (var a = 0; a < 3; a++) b(a)", "for (let a = 0; a < 3; a++) b(a)"],
@@ -8883,6 +8901,20 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         await holds("react/exhaustive-deps", true, "a.jsx", [
           ['import { useCallback } from "react"'],
           ["export function A({ b }) { return useCallback(() => b) }"],
+        ]);
+      });
+
+      test("typescript/consistent-type-imports: the import of the function that JSX calls", async () => {
+        const jsx = "export const a = (): h.JSX.Element => <b />";
+        await holds("typescript/consistent-type-imports", false, "a.tsx", [['import { h } from "preact"'], [jsx]]);
+        await holds("typescript/consistent-type-imports", false, "a.tsx", [
+          ["/** @jsx create */"],
+          ['import { create } from "./jsx"'],
+          ["export const a = (): create.JSX.Element => <b />"],
+        ]);
+        await holds("typescript/consistent-type-imports", false, "a.tsx", [
+          ['import { h } from "preact"', 'import type { h } from "preact"'],
+          ["export type A = h.JSX.Element"],
         ]);
       });
 

@@ -90,9 +90,12 @@ impl Rule for BanTslintComment {
                     column: start.column.saturating_sub(1),
                 });
                 // Also remove the character after the comment. The range ends one past the comment even at the end of
-                // the text.
+                // the text. Upstream removes that character even if it's code.
                 let range_end = file.offset(end);
-                let after = strings::wtf8_codepoint_at(file.text(), range_end as usize).1.max(1);
+                let after = match file.token_after(comment) {
+                    Some(next) if next.start() == comment.end() => 0,
+                    _ => strings::wtf8_codepoint_at(file.text(), range_end as usize).1.max(1),
+                };
                 fixer.remove(Span::new(range_start, range_end + after as u32))
             });
         }

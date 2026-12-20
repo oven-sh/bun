@@ -125,10 +125,10 @@ fn is_empty_string(e: Expr) -> bool {
 }
 
 /// Returns `callee(operand)`. ESLint's `getOperandText` wraps a sequence, whose commas would otherwise separate
-/// arguments. oxlint doesn't.
+/// arguments. oxlint 1.87 doesn't.
 fn call_of(callee: &str, operand: Expr) -> Vec<u8> {
     let (open, close) = match operand.kind() {
-        ExprKind::Binary { op: BinOp::Comma, .. } if !operand.file().language().is_oxlint() => ("((", "))"),
+        ExprKind::Binary { op: BinOp::Comma, .. } => ("((", "))"),
         _ => ("(", ")"),
     };
     [callee.as_bytes(), open.as_bytes(), operand.text(), close.as_bytes()].concat()

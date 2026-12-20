@@ -167,10 +167,16 @@ fn check_as_oxlint<'a>(e: Expr<'a>, cx: &Cx<'a, NoRegexSpaces>) {
     let Some((spaces, length)) = found.map(|it| (it, it.end - it.start)).filter(|it| it.1 > 1) else {
         return;
     };
+    // With a `v` the spaces can be in a nested character class, which the pattern was parsed without.
+    let has_nested_classes = || match e.kind() {
+        ExprKind::Call(call) | ExprKind::New(call) => (call.args().get(1).and_then(Expr::as_string))
+            .is_some_and(|flags| strings::contains_char(flags.bytes(), b'v')),
+        _ => false,
+    };
     cx.report(spaces, MULTIPLE_SPACES)
         .data("length", length)
         .data("{length", format!("{{{length}"))
-        .fix(|fixer| fixer.replace(spaces, format!(" {{{length}}}")));
+        .fix_where_safe(|| !has_nested_classes(), |fixer| fixer.replace(spaces, format!(" {{{length}}}")));
 }
 
 impl Rule for NoRegexSpaces {

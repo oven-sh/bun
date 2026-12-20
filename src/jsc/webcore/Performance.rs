@@ -442,10 +442,6 @@ impl Performance {
         js::create(heap, EventTarget::in_realm(heap), Self::default())
     }
 
-    pub(crate) fn has_loaded_perf_hooks() -> bool {
-        VirtualMachine::get().node_timing.is_observed()
-    }
-
     pub(crate) fn memory_cost(&self) -> usize {
         [&self.marks, &self.measures, &self.resources.buffer]
             .into_iter()

@@ -60,14 +60,11 @@ pub struct NodeTiming {
 }
 
 impl NodeTiming {
-    pub(crate) fn new(
-        wants_metrics: bool,
-        shared_with_parent: Option<Arc<LoopUtilization>>,
-    ) -> Self {
+    pub(crate) fn new(shared_with_parent: Option<Arc<LoopUtilization>>) -> Self {
         Self {
             milestones: [const { Cell::new(NOT_REACHED) }; 6],
             loop_count: Cell::new(0),
-            wants_metrics: Cell::new(wants_metrics),
+            wants_metrics: Cell::new(shared_with_parent.is_some()),
             is_observed: Cell::new(false),
             utilization: shared_with_parent.unwrap_or_default(),
         }
@@ -157,10 +154,11 @@ impl VirtualMachine {
 
     pub fn did_load_perf_hooks(&self) {
         self.node_timing.is_observed.set(true);
+        self.enable_loop_metrics();
     }
 
     /// From now on, or from the start of the loop if that is later.
-    pub fn enable_loop_metrics(&self) {
+    fn enable_loop_metrics(&self) {
         let timing = &self.node_timing;
         let was_wanted_before_start = timing.wants_metrics.replace(true);
         let since = &timing.utilization.measured_since_ns;

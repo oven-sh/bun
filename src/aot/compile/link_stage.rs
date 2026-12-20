@@ -213,7 +213,6 @@ impl Build<'_> {
                             keeps_code_without_names: loaded.keeps_library_code_without_names,
                             stays_in_compiled_files: self.stays_in_compiled_files,
                             may_ask_module_loader: loaded.may_ask_module_loader,
-                            names_node_performance: self.names_node_performance,
                         };
                         let used_at_start =
                             builtins_used_at_start(self.options.aot, start).into_iter();

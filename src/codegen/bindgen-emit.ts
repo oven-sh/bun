@@ -1854,7 +1854,7 @@ ${
     auto* prototype = this;
     [[maybe_unused]] auto* globalObject = this->globalObject();
     Bun::reifyStaticPropertyTable(vm, ${type.cpp}::info(), JS${name}PrototypeTableValues, *prototype);
-${finishPrototype}${clocksOfPrototype}${type.prototypeFinishedIn ? `\n    Bun::finish${name}Prototype(vm, prototype);` : ""}
+${finishPrototype}${clocksOfPrototype}
 }
 
 void Bun::Bindgen::Generated::setup${name}ClassStructure(JSC::LazyClassStructure::Initializer& init)
@@ -2191,7 +2191,6 @@ export function cppSource(file: SchemaFile, guards: Guards): string {
     for (const used of type.signatureTypes) used.getHeaders(headers);
     if (type.builtins.length > 0) headers.add("WebCoreJSBuiltins.h");
     if (type.ownClocks.length > 0) headers.add("ErrorCode.h").add("NodeCommandLine.h");
-    if (type.prototypeFinishedIn) headers.add(type.prototypeFinishedIn);
     for (const { definition } of type.importedFunctions) headers.add(`Generated${definition.origin!.namespace}.h`);
     if (type.webIDL) for (const header of webIDLHeaders) headers.add(header);
     for (const cell of type.internalFieldClasses.values()) headers.add(cell.header);

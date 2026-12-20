@@ -133,7 +133,7 @@ Number : EPSILON/- MAX_SAFE_INTEGER/- MAX_VALUE/- MIN_SAFE_INTEGER/- MIN_VALUE/-
 Number.prototype : constructor/wc toExponential/wc toFixed/wc toLocaleString/wc toPrecision/wc toString/wc valueOf/wc
 Object : assign/wc create/wc defineProperties/wc defineProperty/wc entries/wc freeze/wc fromEntries/wc getOwnPropertyDescriptor/wc getOwnPropertyDescriptors/wc getOwnPropertyNames/wc getOwnPropertySymbols/wc getPrototypeOf/wc groupBy/wc hasOwn/wc is/wc isExtensible/wc isFrozen/wc isSealed/wc keys/wc length/? name/? preventExtensions/wc prototype/- seal/wc setPrototypeOf/wc values/wc
 Object.prototype : __defineGetter__/wc __defineSetter__/wc __lookupGetter__/wc __lookupSetter__/wc __proto__/ac constructor/wc hasOwnProperty/wc isPrototypeOf/wc propertyIsEnumerable/wc toLocaleString/wc toString/wc valueOf/wc
-Performance.prototype : @@toStringTag/c clearMarks/wc clearMeasures/wc clearResourceTimings/wc constructor/wc eventLoopUtilization/wc getEntries/wc getEntriesByName/wc getEntriesByType/wc mark/wc markResourceTiming/wc measure/wc nodeTiming/wc onresourcetimingbufferfull/ac setResourceTimingBufferSize/wc timeOrigin/ac timerify/wc timing/ac toJSON/wc
+Performance.prototype : @@toStringTag/c clearMarks/wc clearMeasures/wc clearResourceTimings/wc constructor/wc getEntries/wc getEntriesByName/wc getEntriesByType/wc mark/wc markResourceTiming/wc measure/wc onresourcetimingbufferfull/ac setResourceTimingBufferSize/wc timeOrigin/ac timing/ac toJSON/wc
 PerformanceEntry.prototype : @@@nodejs.util.inspect.custom/wc @@toStringTag/c constructor/wc duration/ac entryType/ac name/ac startTime/ac toJSON/wc
 PerformanceMark.prototype : @@toStringTag/c constructor/wc detail/ac toJSON/wc
 PerformanceMeasure.prototype : @@toStringTag/c constructor/wc detail/ac toJSON/wc

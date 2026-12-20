@@ -121,7 +121,7 @@ function runInOwnContext(job) {
   try {
     ($c_dyn_enter(undefined), (runningJob = job), job());
   } catch (error) {
-    report(error);
+    ($c_dyn_enter(undefined), report(error));
   } finally {
     runningJob = undefined;
     $c_dyn_enter(outer);
@@ -247,7 +247,7 @@ function runSomeJobs() {
   try {
     ((runningJob = undefined), $c_dyn_run_jobs(hasTicked ? 0 : 1));
   } catch (error) {
-    (report(error), $c_dyn_enter(undefined));
+    ($c_dyn_enter(undefined), report(error), $c_dyn_enter(undefined));
   }
 }
 function runUnannouncedJobs() {

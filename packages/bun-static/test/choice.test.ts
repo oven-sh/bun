@@ -218,6 +218,15 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       process.nextTick(() => console.log("tick"));
       throw new Error((exports.text = "thrown"));`,
     ],
+    [
+      "the error of a job has no context",
+      "main.mjs",
+      `import { AsyncLocalStorage } from "node:async_hooks";
+      const storage = new AsyncLocalStorage();
+      process.on("uncaughtException", error => console.log(error.message, storage.getStore()));
+      const fail = name => storage.run(name, () => queueMicrotask(() => { throw new Error(name); }));
+      fail("first"), setTimeout(fail, 1, "second");`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

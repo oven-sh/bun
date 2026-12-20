@@ -1,0 +1,35 @@
+log(1 + "2", "3" * "4", 7 % -3, -7 % 7, 2 ** -1, 1 << 33, -1 >>> 0, 1n << 70n, null == 0, "" == 0, converted(1) < converted(2), 1_0.5e1, 0o17)
+let a = 1; log(a + (a = 2) + a++ + a, [a, a = 5, a], a ||= 1, a &&= 0, a ??= 3)
+const o = watched(); o[converted("a")]++; o.b ??= 1; o.c ||= 2; delete o.a; log(o?.d?.e.f, o.d?.(log(1)), delete o.d?.e)
+const fs = []; for (let n = 0, f = () => n; n < 3; n++) fs.push(() => n, f); for (const n of "ab") fs.push(() => n); log(fs.map(f => f()))
+const o = { __proto__: { z: 1 }, a: 1, b: 2, 0: 3 }; for (var key in o) { log(key); delete o.b; }
+A: for (const a of steps(2)) for (const b of steps(2)) try { if (a > 1) continue A; break A; } finally { log(a, b); }
+for (const fault of [1, 2, 3]) try { for (const a of steps(2, fault)) throw a; } catch (e) { log(e); }
+let a = 1; try { try { return a; } finally { a = 2; try { throw 3; } catch {} } } finally { log(a); }
+for (const n of [0, 1, 2]) try { switch (n) { case 0: let a = 1; default: log(n); case 1: log(a); } } catch (e) { log(e); }
+const { a, b: [c, , d = a, ...e], [converted("f")]: g = () => {}, ...h } = { a: 1, b: steps(5), i: 2 }; log(a, c, d, e, g, h)
+let a = 1, b = 2; const o = watched(); [a, b] = [b, a]; [o.a, { length: o.b }, ...o.c] = "abc"; [] = steps(1); log(a, b)
+function f(a, b = () => a, { c } = { c: b }, ...d) { var e = a++; return [e, c(), d, arguments.length]; } log(f, f(1), f(1, undefined, undefined, 4))
+function f(a, b) { (() => a = 3)(); b = 4; return [...arguments]; } log(f(1), f(1, 2))
+log(typeof f); { log(f()); function f() { return 1; } } log(typeof f, (function g() { g = 1; return typeof g; })())
+function f() { return typeof this; } function g() { "use strict"; return typeof this; } log(f(), f.call(1), g(), g.call(1))
+function F() { log(new.target, (() => new.target)()); } F(); new F; Reflect.construct(F, [], Base)
+var a = 0, c = 0; const o = { a: 1, c: 2, m() { return this; }, [Symbol.unscopables]: { c: true } }; with (o) { var a = c++; log(m(), (() => a++)()); } log(a, c)
+const key = Symbol("s"); probe({ get a() { return 1; }, set a(x) { log(x); }, [key]() {}, ["b"]: class {}, m() { return super.m(1); }, __proto__: record(), ...[1] })
+log(`a${converted(1)}\u{62}${`${2}`}`, String.raw`\n${1}`, /[/]\//giu.flags, "a\x41\0"); log`a${1}\t`
+class A extends Base { a = this.b; ["c" + 1] = () => {}; static d = this.name; static { log(A.d); } constructor() { (() => super(1))(); super.b = 2; } } log(A, probe(new A))
+class A { #a = 1; static #b() { return 2; } get #c() { return this.#a; } set #c(x) { this.#a = x; } m(x) { return [this.#c++, this?.#a, A.#b(), #a in this, #c in A]; } } probe(new A)
+class A extends Returner { #a = 1; b = 2; static has = o => #a in o; } const o = {}; log(A.has(o), new A(o), A.has(o)); new A(o)
+function* g(a = log(1)) { try { log(yield a, yield* steps(1)); } catch (e) { yield e; } finally { yield 3; } return 4; } for (const modes of ["nnnnn", "rn", "tn", "ntnn", "nnrn"]) drive(g(), modes)
+async function f(a) { try { return log(1) + await a; } finally { await log(2); } } for (const a of [1, thenable(2), Promise.reject(3)]) settle(f(a)); settle((async ({ a }) => {})())
+return (async () => { for await (const a of steps(2)) log(a); for await (const a of asyncSteps(2)) break; for await (const a of asyncSteps(2, 2)) throw a; })()
+async function* g() { try { log(yield thenable(1)); yield* asyncSteps(2); } finally { await log(2); } return 3; } for (const modes of ["nnnnn", "rn", "nt", "nnr", "nnt"]) drive(g(), modes)
+const get = o => o.unspelled, set = o => o.unspelled = 9; for (const o of [{ unspelled: 1 }, { unheard: 2, unspelled: 3 }, { unheard: 4 }, JSON.parse('{"unspelled":5}'), { __proto__: { unspelled: 6 } }, Object.freeze({ unspelled: 7 }), { get unspelled() { return 8; }, set unspelled(x) { log(x); } }, watched(), { __proto__: watched() }, [], () => {}, "a"]) log(get(o), set(o), get(o), delete o.unspelled, get(o))
+log("v\x61lue", { value: 1 }.value, { get "n\x65xt"() { return 2; } }.next, { name: 3 }["n\x61me"])
+const [, a] = new Proxy([1, 2], { get: (o, key) => (log(key), o[key]) }), [, b] = Array.prototype.values.call({ length: 2, get 0() { log(0); } }); log(a, b)
+for (const key of ["caller", "arguments"]) log(function () {}[key], Function()[key])
+for (const x of [-1, -0, 1, 2, "2", 2.5, 15, 16, 17, 2n, NaN, true, null, converted(1)]) switch (x) { case -1: log("a"); case 0: log("b"); break; default: log("c"); case 1: case 2: log("d"); continue; case 2: log("e"); case 2.5: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 15: log("f"); case "2": log("g"); case (log(x), 16): log("h"); case 17: log("i"); }
+for (const x of ["a", "1", 1, "", "__proto__", "toString", "un" + "heard", ["a"], "p"]) switch (x) { case "a": log(1); case "1": log(2); case "": log(3); case "__proto__": log(4); case "unheard": log(5); case "f": case "g": case "h": case "i": case "j": case "k": case "l": case "m": case "n": case "o": case "p": log(6); }
+const make = () => /a/g, first = make(); first.test("a"); log(first === make(), first.lastIndex, make().lastIndex, make().source, make().flags)
+var async = 1, of = 2, get = 3, static = 4, await = 5, yield = 6, größe = 7, 名前 = 8; log({ async, of, get, static, await, yield, größe, 名前 })
+for (const text of ["1; let a", "1; if (0);", "do { 2; continue; } while (0)", "try { 3 } finally { 4 }", "switch (1) { case 1: 5; break; }", "'use strict'; var a = 6; a"]) log(globalThis.eval(text))

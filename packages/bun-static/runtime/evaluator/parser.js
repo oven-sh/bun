@@ -1,640 +1,904 @@
-// Parses code from a string. Whatever it does not know, or is not sure to be valid, it leaves to the engine.
+// Makes a tree of a text, and refuses all that has an early error. The types of nodes, and what each has in its fields:
+//
+// constant    value                             statements  list
+// name        text, variable, use               block       a, scope
+// hidden      variable                          expression  a
+// member      a[b], text "super" or "#"         declaration text, list of declarators
+// optional    a?.                               declarator  a = b
+// chain       a, which has optional nodes       hoist       var a = b, for a function in a block
+// call, new   a(list)                           if          if (a) b else c, or a ? b : c
+// super       super(list), a this, b new.target for         for (d; a; c) b, scope
+// unary       text a, also await and yield      do          do b while (a), scope
+// prefix      text a                            each        for (a text b) c, text "in", "of" or "await", scope
+// postfix     a text                            switch      switch (a) list of cases and statements, scope
+// binary      a text b, as is logical           case        case a:
+// brand       #a in b                           try         try a catch (b) c, scope
+// assign      a text= b, as is assignIf         finally     try a finally b
+// destructure a = b                             with        with (a) b, scope
+// sequence    a, b                              label       text: a
+// template    list of strings and expressions   break       text, as has continue
+// regexp      /text/value                       return      a, as has throw
+// array       list, with empty for a hole       field       this[a] = b
+// object      list of properties, scope         initializer a, a static block
+// spread      ...a                              empty
+// key         [a]
+// function    text(list) a, scope, and for an initializer the variable with the brand that it adds
+// class       text extends b {list}, a its constructor, c and d what initializes an instance and the class, scope
+// property    a: b, text "method", "get", "set", "prototype", or "key" with the variable for the key of a field
 
-function refuseText() {
-  "use single";
-  throw null;
+class Syntax {
+  constructor(type, from, a, b, c) {
+    this.type = type;
+    this.from = from;
+    this.to = previousEnd;
+    this.a = a;
+    this.b = b;
+    this.c = c;
+    this.d = this.list = this.variable = this.value = undefined;
+    this.text = "";
+    /** Of a name: "declared", "assigned", or "read" if nothing can change the object that it stands for. Of a call: "returned". */
+    this.use = "";
+    this.scope = scope;
+    /** Whether evaluating it may change a variable. */
+    this.assigns = lastAssignment >= from;
+    this.isGrouped = false;
+  }
 }
-/** If it is set, it gets the names that the text does not declare. */
-let undeclaredInText;
-const parseText = (() => {
-  "use single";
-  class Syntax {
-    constructor(type, from, a, b, c) {
-      this.type = type;
-      this.from = from;
-      this.to = previousEnd;
-      this.a = a;
-      this.b = b;
-      this.c = c;
-      this.d = this.list = this.variable = this.value = undefined;
-      this.text = "";
-      this.scope = scope;
-      /** Whether evaluating it may change a variable. */
-      this.assigns = lastAssignment >= from;
-      this.isGrouped = false;
-    }
-  }
-  class Variable {
-    constructor(name, kind, scope) {
-      this.name = name;
-      this.kind = kind;
-      this.scope = scope;
-      this.ready = this.register = 0;
-      this.isWritten = false;
-      // A jump may pass over its declaration, which only a cell can tell.
-      this.hasCell = scope.kind === "switch";
-    }
-  }
-  class Scope {
-    constructor(kind) {
-      this.kind = kind;
-      this.parent = scope;
-      this.fn = fn;
-      this.positions = undefined;
-      this.variables = [];
-      this.functions = [];
-    }
-  }
-  class Routine {
-    constructor(kind, isStrict) {
-      this.kind = kind;
-      this.parent = fn;
-      this.isStrict = isStrict;
-      this.captures = [];
-    }
-  }
-  const table = entries => Object.assign(Object.create(null), Object.fromEntries(entries));
-  const RESERVED = table(
-    `async await break case catch class const continue debugger default delete do else enum eval export extends false finally for
-    function if implements import in instanceof interface let new null package private protected public return static super switch
-    this throw true try typeof var void while with yield`
-      .split(/\s+/)
-      .map(word => [word, true]),
-  );
-  // prettier-ignore
-  const PRECEDENCE = table(
-    ["??", "||", "&&", "|", "^", "&", "== != === !==", "< > <= >= in instanceof", "<< >> >>>", "+ -", "* / %", "**"]
-      .flatMap((row, n) => row.split(" ").map(operator => [operator, n + 1])),
-  );
-  const [END, WORD, MARK, LITERAL] = Array(4).keys();
+let lastAssignment = -1;
+/** How much has been read that is only valid if it turns out to be a pattern or parameters. */
+let doubts = 0;
+/** Whether the tree has objects that each evaluation of the text has to make anew. */
+let hasOwnObjects = false;
 
-  let [source, token] = ["", ""];
-  let [at, start, previousEnd, kind, lastAssignment] = [0, 0, 0, END, -1];
-  let [followsNewline, hasArrows] = [false, false];
-  let literal, scope, fn;
-  const references = [];
-  const hoisted = [];
+/** Most functions of such a text never run, and the engine only compiles those that do. */
+const [LARGE_TEXT, MANY_FUNCTIONS] = [2 ** 18, 1000];
+let functionCount = 0;
+/** What `isBetterInEngine` goes by. */
+let [hasClass, hasCoroutine, hasLoop, hasUnknownMembers, sharesGlobals] = Array(5).fill(false);
+function noteMember(name) {
+  hasUnknownMembers ||= !$c_dyn_is_atom(name);
+}
 
-  // Tokens
+const node = (type, from, a, b, c) => new Syntax(type, from, a, b, c);
+const nodes = () => [];
+function withText(text, n) {
+  n.text = text;
+  return n;
+}
+function withList(list, n) {
+  n.list = list;
+  return n;
+}
+function withVariable(variable, n) {
+  n.variable = variable;
+  return n;
+}
+function constantNode(value, from) {
+  const n = node("constant", from);
+  n.value = value;
+  return n;
+}
+const isDestructuring = n => (n.type === "array" || n.type === "object") && !n.isGrouped;
+const isAnonymous = n => (n.type === "function" || n.type === "class") && !n.text;
+const named = (n, name) => (isAnonymous(n) ? withText(name, n) : n);
+/** Forgets what has been read since, to read it in another way. */
+function rewind(position, referenceCount, hoistedCount, doubtCount) {
+  $truncate(references, referenceCount);
+  $truncate(hoisted, hoistedCount);
+  doubts = doubtCount;
+  readFrom(position);
+}
 
-  const need = condition => void (condition || refuseText());
-  const codeAt = n => source.charCodeAt(n) | 0;
-  const isDigit = c => c >= 48 && c <= 57;
-  const isOfWord = c => ((c | 32) >= 97 && (c | 32) <= 122) || isDigit(c) || c === 36 || c === 95;
-  const isNewline = c => c === 10 || c === 13 || c >> 1 === 0x1014;
-  function skipSpace() {
-    for (followsNewline = false; ; at++) {
-      const c = codeAt(at);
-      if (c === 47 && codeAt(at + 1) === 47) while (at + 1 < source.length && !isNewline(codeAt(at + 1))) at++;
-      else if (c === 47 && codeAt(at + 1) === 42) {
-        const end = source.indexOf("*/", at + 2);
-        for (need(end > 0); at <= end; at++) followsNewline ||= isNewline(codeAt(at));
-      } else if (isNewline(c)) followsNewline = true;
-      else if (c !== 32 && c !== 9) return;
-    }
+// Patterns
+
+function parseIdentifier() {
+  const from = start;
+  need(kind === WORD && !isReserved(token));
+  return reference(next(), from);
+}
+/** Of an assignment or a `delete`. */
+function asTarget(n) {
+  if (n.type === "name") {
+    need(!isImplicit(n.text) && n.text !== "eval");
+    lastAssignment = $max(lastAssignment, n.from);
+    n.use ||= "assigned";
+  } else {
+    need(n.type === "member" && !isLocked(builtinOf(n.a), n.b.value));
+    n.a.use = "";
+    sharesGlobals ||= n.a.text === "globalThis";
   }
-  function escape() {
-    const c = source.charAt(at++);
-    if (c === "x" || c === "u") {
-      let code = 0;
-      for (let n = c === "x" ? 2 : 4; n--; at++) {
-        need(digitValue(codeAt(at)) < 16);
-        code = ((code << 4) | digitValue(codeAt(at))) & 65535;
+  return n;
+}
+const hasOwnGetter = name =>
+  $max($c_dyn_flags(globalThis, name), 0) & ACCESSOR && !$c_dyn_own(globalThis, name)[0]?.$$isStub;
+/** What `A` or `A.prototype` is, if that is a global variable. */
+function builtinOf(n) {
+  if (n.type === "name" && n.text < "a" && isBuiltinName(n.text) && !hasOwnGetter(n.text)) return globalThis[n.text];
+  const o = n.type === "name" ? globalThis : n.type === "member" && n.b.value === "prototype" && builtinOf(n.a);
+  return $is(o, "object") && !isExotic(o) ? $c_dyn_own(o, n.type === "name" ? n.text : "prototype") : undefined;
+}
+function parseKey() {
+  const from = start;
+  if (eat("[")) {
+    const n = parseAssignment(true);
+    expect("]");
+    return node("key", from, n);
+  }
+  need(kind === WORD || kind === LITERAL);
+  const name = kind === WORD ? token : `${literal}`;
+  next();
+  return constantNode(name, from);
+}
+/** `how` is the kind of the variables that it declares, or empty in an assignment. */
+function parsePattern(how) {
+  const [from, list] = [start, nodes()];
+  if (!how) {
+    const [before, referenced, lifted, doubted] = [previousEnd, references.length, hoisted.length, doubts];
+    const n = parseAccesses(true);
+    if (!isDestructuring(n)) return asTarget(n);
+    rewind(before, referenced, lifted, doubted);
+  }
+  const end = eat("[") ? "]" : eat("{") ? "}" : "";
+  if (!end) return declare(parseIdentifier(), how);
+  while (listGoesOn(end, list.length))
+    if (eat("...")) {
+      const rest = parsePattern(how);
+      need(token === end && (end === "]" || !isDestructuring(rest)));
+      $push(list, node("spread", from, rest));
+    } else if (end === "]") $push(list, token === "," ? node("empty", start) : parseDeclarator(how, true));
+    else {
+      const [before, key] = [previousEnd, parseKey()];
+      if (!eat(":")) {
+        need(token === "," || token === "}" || token === "=");
+        readFrom(before);
+        need(kind === WORD);
       }
-      return $c_str_unit(code);
+      $push(list, node("property", from, key, parseDeclarator(how, true)));
     }
-    need(c !== "" && c !== "\r" && !isDigit(codeAt(c === "0" ? at : at - 1)));
-    return isNewline(codeAt(at - 1)) ? "" : "\0\b\t\n\v\f\r".charAt("0btnvfr".indexOf(c)) || c;
-  }
-  /** Goes past the quote, or in a template past the dollar sign of a substitution. */
-  function quoted(quote) {
-    for (let text = "", from = at; ;) {
-      const c = codeAt(at++);
-      if (c === quote || (quote === 96 && c === 36 && codeAt(at) === 123))
-        return text + $c_key_slice(source, from, at - 1);
-      need(at <= source.length && c !== 13 && (c !== 10 || quote === 96));
-      if (c === 92) ((text += source.slice(from, at - 1) + escape()), (from = at));
-    }
-  }
-  function number() {
-    const digits = () => {
-      while (isDigit(codeAt(at))) at++;
-    };
-    need(codeAt(at) !== 48 || !isDigit(codeAt(at + 1)));
-    digits();
-    if (codeAt(at) === 46) (at++, digits());
-    if ((codeAt(at) | 32) === 101 && (codeAt(at + 1) === 43 || codeAt(at + 1) === 45)) at += 2;
-    while (isOfWord(codeAt(at))) at++;
-    const value = +source.slice(start, at);
-    return (need(value === value), value);
-  }
-  function mark(c) {
-    const [second, third] = [codeAt(++at), codeAt(at + 1)];
-    if (c === 46) at += second === c && third === c ? 2 : 0;
-    else if (c === 63 && second !== c) at += +(second === 46 && !isDigit(third));
-    else if ((c === 61 && second === 62) || ((c === 43 || c === 45) && second === c)) at++;
-    else if (c === 61 || c === 33) at += second !== 61 ? 0 : third === 61 ? 2 : 1;
-    else if ("+-*/%&|^<>?".includes(source.charAt(start))) {
-      if (second === c && c !== 37 && c !== 94) at += c === 62 && third === c ? 2 : 1;
-      if (codeAt(at) === 61) at++;
-    }
-    // The comments of HTML.
-    need(!(c === 60 && second === 33 && third === 45) && c < 127 && c !== 92);
-  }
-  function next() {
-    const taken = token;
-    previousEnd = at;
-    skipSpace();
-    const c = codeAt((start = at));
-    kind = LITERAL;
-    if (at >= source.length) kind = END;
-    else if (c === 34 || c === 39) (at++, (literal = quoted(c)));
-    else if (isDigit(c) || (c === 46 && isDigit(codeAt(at + 1)))) literal = number();
-    else if (isOfWord(c)) for (kind = WORD; isOfWord(codeAt(at));) at++;
-    else ((kind = MARK), mark(c));
-    token = kind === LITERAL ? "" : $c_key_slice(source, start, at);
-    return taken;
-  }
-  const eat = text => token === text && (next(), true);
-  const expect = text => need(eat(text));
-  /** For a list with commas. */
-  const goesOn = (end, count) => !eat(end) && !(count && (expect(","), eat(end)));
-  const endsStatement = () => token === ";" || token === "}" || followsNewline || kind === END;
-  const semicolon = n => (need(endsStatement()), eat(";"), n);
-  function startsArrow() {
-    if (!hasArrows || (kind !== WORD && token !== "(")) return false;
-    const before = previousEnd;
-    if (token === "(")
-      do next();
-      while (kind === WORD || kind === LITERAL || (kind === MARK && ",{}[]:=-...".includes(token)));
-    const found = (kind === WORD || token === ")") && (skipSpace(), source.startsWith("=>", at));
-    return ((at = before), next(), found);
-  }
+  return withList(list, node(end === "]" ? "array" : "object", from));
+}
+function parseDeclarator(how, allowsIn) {
+  const [from, first, target] = [start, scope.variables.length, parsePattern(how)];
+  const value = eat("=") ? parseAssignment(allowsIn) : undefined;
+  if (value && target.type === "name" && !target.isGrouped) named(value, target.text);
+  if (how) markReady(first);
+  return node("declarator", from, target, value);
+}
 
-  // Names
+// Functions
 
-  const node = (type, from, a, b, c) => new Syntax(type, from, a, b, c);
-  const withText = (text, n) => ((n.text = text), n);
-  const withList = (list, n) => ((n.list = list), n);
-  const nodes = () => [];
-  function constant(value, from) {
-    const n = node("constant", from);
-    return ((n.value = value), n);
+/** The outer one of its two scopes has the name of a function expression. */
+function enterFunction(routine) {
+  need(++functionCount < MANY_FUNCTIONS || source.length < LARGE_TEXT);
+  hasCoroutine ||= routine.isAsync || routine.yields;
+  fn = routine;
+  enterScope("block");
+  enterScope("function");
+}
+function leaveFunction(from, parameters, body) {
+  const n = withList(parameters, node("function", from, body));
+  fn = fn.parent;
+  return leaveScope(leaveScope(n));
+}
+function parseParameters() {
+  const list = nodes();
+  if (fn.kind === "arrow" && kind === WORD) $push(list, node("declarator", start, parsePattern("parameter")));
+  else if (fn.kind === "get" || fn.kind === "set") {
+    expect("(");
+    if (fn.kind === "set") $push(list, parseDeclarator("parameter", true));
+    expect(")");
+  } else
+    for (expect("("); listGoesOn(")", list.length);)
+      if (eat("...")) {
+        const first = scope.variables.length;
+        $push(list, node("spread", start, parsePattern("parameter")));
+        need(token === ")");
+        markReady(first);
+      } else $push(list, parseDeclarator("parameter", true));
+  return list;
+}
+/** Up to a closing brace, or for a script to the end. */
+function parseBody(from) {
+  const list = nodes();
+  for (let isPrologue = true; fn.kind === "script" ? kind !== END : !eat("}");) {
+    const isString = kind === LITERAL && typeof literal === "string";
+    const makesStrict = isString && literal === "use strict" && at - start === "'use strict'".length;
+    const n = parseItem();
+    $push(list, n);
+    isPrologue &&= isString && n.a.type === "constant";
+    if (!isPrologue || !makesStrict) continue;
+    fn.isStrict = true;
+    need(fn.hasSimpleParameters);
+    for (const v of scope.variables) need(v.kind !== "parameter" || !isReserved(v.name));
   }
-  const enter = kind => (scope = new Scope(kind));
-  const leave = n => ((scope = scope.parent), n);
-  function find(s, name) {
-    const n = s.positions?.get(name);
-    return typeof n === "number" ? s.variables[n] : undefined;
+  return withList(list, node("statements", from));
+}
+/** From its parameters on. */
+function parseRoutine(routine, from, allowsIn) {
+  enterFunction(routine);
+  fn.isInParameters = true;
+  const parameters = parseParameters();
+  fn.isInParameters = false;
+  if (fn.kind === "derived") hiddenVariable(scope, "this");
+  fn.hasSimpleParameters = parameters.every(p => p.type !== "spread" && p.a.type === "name" && !p.b);
+  if (!fn.hasSimpleParameters) enterScope("body");
+  if (fn.kind === "arrow") need(!followsNewline && eat("=>"));
+  const opening = start;
+  need(fn.kind === "arrow" || token === "{");
+  const body = eat("{") ? parseBody(opening) : node("return", opening, parseAssignment(allowsIn));
+  if (!fn.hasSimpleParameters) leaveScope();
+  return leaveFunction(from, parameters, body);
+}
+const startsFunction = () => token === "function" || (token === "async" && peek() === "function");
+function parseFunction() {
+  const [from, isAsync] = [start, eat("async")];
+  expect("function");
+  const routine = new Routine("function", isAsync, eat("*"));
+  const name = kind === WORD ? next() : "";
+  const n = withText(name, parseRoutine(routine, from, true));
+  // The name is subject to the rules of the body.
+  fn = routine;
+  need(mayBeDeclared(name));
+  fn = routine.parent;
+  return n;
+}
+function parseArrow(allowsIn) {
+  const from = start;
+  const isAsync = token === "async" && peek() !== "=>";
+  if (isAsync) need(eat("async") && !followsNewline);
+  return parseRoutine(new Routine("arrow", isAsync, false), from, allowsIn);
+}
+
+// Members and classes
+
+/** Takes a word in front of a key, unless it is the key itself. */
+function eatModifier(word) {
+  if (token !== word) return false;
+  const before = previousEnd;
+  next();
+  const isModifier =
+    kind !== MARK ||
+    token === "[" ||
+    (token === "*" && (word === "async" || word === "static")) ||
+    (token === "{" && word === "static");
+  if (isModifier && !(word === "async" && followsNewline)) return true;
+  readFrom(before);
+  return false;
+}
+function memberRoutine(kind, isAsync, yields, home, isStatic) {
+  const routine = new Routine(kind, isAsync, yields);
+  [routine.home, routine.isStatic] = [home, isStatic];
+  return routine;
+}
+/** What a function under this key is called, if that is known. */
+const nameOfKey = key => (key.type === "constant" ? textOnly(key.value) : key.text);
+/** Unless it is a method or an accessor, only its key is read. `classKind` is "base" or "derived", or empty in a literal. */
+function parseMember(classKind, isStatic) {
+  const [from, isAsync, yields] = [start, eatModifier("async"), eat("*")];
+  const form = isAsync || yields ? "method" : eatModifier("get") ? "get" : eatModifier("set") ? "set" : "";
+  const keyFrom = start;
+  const key = classKind && kind === PRIVATE_NAME ? reference(next(), keyFrom) : parseKey();
+  if (!isStatic) noteMember(nameOfKey(key));
+  if (!form && token !== "(") return node("property", from, key);
+  const constructs = classKind !== "" && !isStatic && key.value === "constructor";
+  need(!constructs || !form);
+  const routine = memberRoutine(constructs ? classKind : form || "method", isAsync, yields, scope, isStatic);
+  const f = parseRoutine(routine, from, true);
+  if (key.type !== "key") f.text = form === "get" || form === "set" ? `${form} ${nameOfKey(key)}` : nameOfKey(key);
+  return withText(routine.kind, node("property", from, key, f));
+}
+function parseProperty() {
+  const [from, word] = [start, kind === WORD ? token : ""];
+  if (eat("...")) return node("spread", from, parseAssignment(true));
+  const p = parseMember("", false);
+  if (p.b) return p;
+  if (eat(":")) {
+    p.b = parseAssignment(true);
+    if (p.a.value === "__proto__") p.text = "prototype";
+    else named(p.b, nameOfKey(p.a));
+  } else {
+    need(word !== "" && !isReserved(word));
+    p.b = reference(word, from);
+    if (eat("=")) (doubts++, parseAssignment(true));
   }
-  function add(s, name, how) {
-    const old = find(s, name);
-    if (old) return (need(how === "var" && (old.kind === "var" || old.kind === "parameter")), old);
-    const made = new Variable(name, how, s);
-    (s.positions ??= new Map()).set(name, s.variables.length);
-    return ($push(s.variables, made), made);
+  return p;
+}
+function parseObject(from) {
+  const list = nodes();
+  enterScope("block");
+  for (let prototypes = 0; listGoesOn("}", list.length);) {
+    const p = parseProperty();
+    if (p.text === "prototype" && prototypes++) doubts++;
+    $push(list, p);
   }
-  function reference(name, from) {
-    const n = withText(name, node("name", from));
-    return ($push(references, n), n);
+  return leaveScope(withList(list, node("object", from)));
+}
+
+/** The variable with the key that marks the objects that have the private methods of a class. */
+const brandName = isStatic => (isStatic ? "static brand" : "instance brand");
+/** The variable of a field has its key, and that of a method the function. A getter and a setter each have another. */
+function declarePrivate(name, form, isStatic) {
+  const member = form === "get" || form === "set" ? "accessor" : form || "field";
+  const old = findVariable(scope, name);
+  need(name !== "#constructor");
+  need(!old || (member === "accessor" && old.member === member && old.isStatic === isStatic));
+  const v = hiddenVariable(scope, name);
+  [v.member, v.isStatic] = [member, isStatic];
+  if (member === "accessor") addVariable(scope, `${form} ${name}`, "let").isInRecord = true;
+}
+/** One that is not in the text. It starts without statements. */
+function impliedFunction(kind, isStatic) {
+  enterFunction(memberRoutine(kind, false, false, scope, isStatic));
+  return leaveFunction(start, nodes(), withList(nodes(), node("statements", start)));
+}
+/** Reads something as a part of such a function. */
+function inside(f, read) {
+  const outer = scope;
+  [scope, fn] = [f.scope, f.scope.fn];
+  const n = read();
+  [scope, fn] = [outer, outer.fn];
+  return n;
+}
+function impliedConstructor(classKind) {
+  const f = impliedFunction(classKind, false);
+  if (classKind === "base") return f;
+  hiddenVariable(f.scope, "this");
+  f.scope.fn.listsArguments = true;
+  const call = inside(f, () => superCall(start, undefined));
+  $push(f.a.list, node("expression", start, call));
+  return f;
+}
+/** Without a list, it passes on the arguments of the constructor. */
+function superCall(from, list) {
+  hiddenVariable(ownerOfThis(fn).home, "the class");
+  return withList(list, node("super", from, reference("this", from), reference("new.target", from)));
+}
+const initializerOf = (n, isStatic) =>
+  isStatic ? (n.d ??= impliedFunction("initializer", true)) : (n.c ??= impliedFunction("initializer", false));
+/** Behind its key. */
+function parseField(n, m, isStatic) {
+  let key = m.a;
+  need(key.value !== "constructor");
+  const initializer = initializerOf(n, isStatic);
+  const value = eat("=") ? inside(initializer, () => parseAssignment(true)) : constantNode(undefined, start);
+  named(value, nameOfKey(key));
+  if (key.type === "key") {
+    m.variable = hiddenVariable(scope, `key ${m.from}`);
+    $push(n.list, withText("key", m));
+    key = withVariable(m.variable, node("hidden", m.from));
   }
-  function identifier() {
+  $push(initializer.a.list, node("field", m.from, key, value));
+  endStatement();
+}
+function parseClassMember(n, classKind) {
+  const isStatic = eatModifier("static");
+  if (isStatic && eat("{")) {
+    const [initializer, home] = [initializerOf(n, true), scope];
+    const block = inside(initializer, () => {
+      enterFunction(memberRoutine("initializer", false, false, home, true));
+      return leaveFunction(start, nodes(), parseBody(start));
+    });
+    return void $push(initializer.a.list, node("initializer", start, block));
+  }
+  const m = parseMember(classKind, isStatic);
+  need(!isStatic || m.a.value !== "prototype");
+  if (m.a.type === "name") {
+    declarePrivate(m.a.text, m.text, isStatic);
+    if (m.b && !findVariable(scope, brandName(isStatic)))
+      initializerOf(n, isStatic).variable = hiddenVariable(scope, brandName(isStatic));
+  }
+  if (!m.b) parseField(n, m, isStatic);
+  else if (m.text !== classKind) $push(n.list, m);
+  else {
+    need(!n.a);
+    n.a = m.b;
+  }
+}
+/** The outer one of its two scopes has its name, and the inner one its private names. */
+function parseClass() {
+  const [from, wasStrict] = [start, fn.isStrict];
+  fn.isStrict = true;
+  expect("class");
+  const name = kind === WORD && token !== "extends" ? next() : "";
+  need(mayBeDeclared(name));
+  const variable = addVariable(enterScope("block"), name, "const");
+  const parent = eat("extends") ? parseAccesses(true) : undefined;
+  const classKind = parent ? "derived" : "base";
+  enterScope("block");
+  const n = withText(name, withList(nodes(), node("class", from, undefined, parent)));
+  hasClass = true;
+  for (expect("{"); !eat("}");) if (!eat(";")) parseClassMember(n, classKind);
+  n.a ??= impliedConstructor(classKind);
+  n.a.from = from;
+  n.to = n.a.to = variable.readyFrom = previousEnd;
+  n.assigns = lastAssignment >= from;
+  fn.isStrict = wasStrict;
+  return leaveScope(leaveScope(n));
+}
+
+// Expressions
+
+/** The elements of an array, or the arguments of a call. */
+function parseItems(end) {
+  const list = nodes();
+  while (listGoesOn(end, list.length)) {
     const from = start;
-    need(kind === WORD && !RESERVED[token]);
-    return reference(next(), from);
+    if (eat("...")) $push(list, node("spread", from, onlyRead(parseAssignment(true))));
+    else $push(list, token === "," && end === "]" ? node("empty", from) : parseAssignment(true));
   }
-  function declare(n, how) {
-    need(n.text !== "arguments");
-    let s = scope;
-    while (how === "var" && s.kind !== "function" && s.kind !== "body") s = s.parent;
-    need(!(s.kind === "body" || s.parent?.kind === "catch") || !find(s.parent, n.text));
-    const variable = add(s, n.text, how);
-    if (how === "var") ((variable.isWritten = true), $push(hoisted, n));
-    else n.variable = variable;
+  return list;
+}
+function onlyRead(n) {
+  if (n?.type === "name") n.use = "read";
+  return n;
+}
+function parseRegularExpression() {
+  const [from, end] = [start, skipRegularExpression()];
+  const [text, flags] = [source.slice(from + 1, end), source.slice(end + 1, at)];
+  need($c_re_is_valid(text, flags));
+  next();
+  const n = withText(text, node("regexp", from));
+  n.value = flags;
+  return n;
+}
+/** The text of each string is how it is written. */
+function parseTemplate() {
+  const [from, list] = [start, nodes()];
+  for (;;) {
+    const [first, piece] = [at, constantNode(readQuoted(BACKTICK), from)];
+    $push(list, withText(source.slice(first, at - 1), piece));
+    if (codeAt(at - 1) === BACKTICK) break;
+    readFrom(at + 1);
+    $push(list, parseExpression(true));
+    need(token === "}");
+  }
+  next();
+  return withList(list, node("template", from));
+}
+/** The arguments for the tag of a template. */
+function parseTagged() {
+  const { list, from } = parseTemplate();
+  const cooked = [];
+  const raw = [];
+  const args = nodes();
+  for (let n = 0; n < list.length; n += 2) {
+    need(!list[n].text.includes("\r"));
+    $push(cooked, list[n].value);
+    $push(raw, list[n].text);
+  }
+  hasOwnObjects = true;
+  $push(args, constantNode(templateObject(cooked, raw), from));
+  for (let n = 1; n < list.length; n += 2) $push(args, list[n]);
+  return args;
+}
+/** Or the parameters of an arrow function, which are read again once that is known. */
+function parseGroup(from) {
+  let n;
+  do {
+    if (token === ")" || eat("...")) doubts++;
+    const item = token === ")" ? node("empty", from) : parseAssignment(true);
+    n = n ? node("sequence", from + 1, n, item) : item;
+  } while (eat(","));
+  expect(")");
+  n.isGrouped = true;
+  return n;
+}
+function parseSuper(from, allowsCalls) {
+  const owner = ownerOfThis(fn);
+  if (allowsCalls && owner.kind === "derived" && eat("(")) return superCall(from, parseItems(")"));
+  need(owner.home !== undefined);
+  const [self, isComputed] = [reference("this", from), eat("[")];
+  need(isComputed || (eat(".") && kind === WORD));
+  const key = isComputed ? parseExpression(true) : parseKey();
+  if (isComputed) expect("]");
+  const home = hiddenVariable(owner.home, owner.isStatic ? "the class" : "the home");
+  return withVariable(home, withText("super", node("member", from, self, key)));
+}
+function parseNew(from) {
+  if (eat(".")) {
+    need(eat("target") && ownerOfThis(fn).kind !== "script");
+    return reference("new.target", from);
+  }
+  const callee = parseAccesses(false);
+  return withList(eat("(") ? parseItems(")") : nodes(), node("new", from, callee));
+}
+function parsePrimary(allowsCalls) {
+  const [from, value] = [start, literal];
+  if (kind === LITERAL) return (next(), constantNode(value, from));
+  if (startsFunction()) {
+    const n = parseFunction();
+    if (n.text) addVariable(n.scope.parent, n.text, "callee");
     return n;
   }
-  function target(n) {
-    need(n.type === "member" || (n.type === "name" && n.text !== "this" && n.text !== "arguments"));
-    if (n.type === "name") ((n.value = true), (lastAssignment = n.from));
-    else need(n.a.text !== "arguments" && !isLocked(builtinOf(n.a), n.b.value));
-    return n;
+  if (kind === WORD && !isReserved(token)) return reference(next(), from);
+  if (token === "/" || token === "/=") return parseRegularExpression();
+  if (token === "`") return parseTemplate();
+  if (token === "class") return parseClass();
+  switch (next()) {
+    case "(":
+      return parseGroup(from);
+    case "[":
+      return withList(parseItems("]"), node("array", from));
+    case "{":
+      return parseObject(from);
+    case "this":
+      return reference("this", from);
+    case "null":
+      return constantNode(null, from);
+    case "true":
+      return constantNode(true, from);
+    case "false":
+      return constantNode(false, from);
+    case "new":
+      return parseNew(from);
+    case "super":
+      return parseSuper(from, allowsCalls);
   }
-  /** What `A` or `A.prototype` is, if that is a global variable. */
-  function builtinOf(n) {
-    if (n.type === "name" && n.text < "a" && isNamedGlobal(n.text)) return globalThis[n.text];
-    const o = n.type === "name" ? globalThis : n.type === "member" && n.b.value === "prototype" && builtinOf(n.a);
-    return $is(o, "object") && !isExotic(o) ? $c_dyn_own(o, n.text || "prototype") : undefined;
+  return giveUp();
+}
+function callNode(from, n, list) {
+  const callee = n.type === "optional" ? n.a : n;
+  need(callee.type !== "chain" && !(callee.type === "name" && callee.text === "eval"));
+  if (callee.type === "member") {
+    const { a: object, b: key } = callee;
+    // The method gets the object.
+    (object.type === "optional" ? object.a : object).use = "";
+    if (key.value === "apply") onlyRead(list[object.text === "Reflect" ? 2 : 1]);
+    if (key.value === "from" && object.type === "name" && object.text === "Array") onlyRead(list[0]);
+    if (key.value === "call" && (object.type === "member" ? object.b.value : object.text) === "slice")
+      onlyRead(list[0]);
   }
-  function capture(variable, user) {
-    for (; user !== variable.scope.fn; user = user.parent) {
-      variable.hasCell = true;
-      if (!user.captures.includes(variable)) $push(user.captures, variable);
+  return withList(list, node("call", from, n));
+}
+function parseAccesses(allowsCalls) {
+  const from = start;
+  for (let n = parsePrimary(allowsCalls), isChain = false; ;) {
+    const isOptional = eat("?.");
+    if (isOptional) {
+      need(allowsCalls);
+      isChain = true;
+      n = node("optional", from, n);
     }
-  }
-  function resolve(n) {
-    const isImplicit = n.text === "this" || n.text === "arguments";
-    for (let s = n.scope; s && !n.variable; s = s.parent) {
-      if (s.kind === "with" && n.text !== "this") capture(s.variables[0], n.scope.fn);
-      n.variable = find(s, n.text);
-      if (!n.variable && isImplicit && s.kind === "function" && s.fn.kind !== "arrow")
-        n.variable = add(s, n.text, "implicit");
-    }
-    const { variable } = n;
-    if (!variable) return void (undeclaredInText && $push(undeclaredInText, n.text));
-    if (n.value) (need(variable.kind !== "const" && variable.kind !== "self"), (variable.isWritten = true));
-    if (n.from < variable.ready) variable.hasCell = true;
-    capture(variable, n.scope.fn);
-  }
-  /** In sloppy code it follows the parameters, which may not show. A method does not know its `callee`. */
-  function checkArguments(n) {
-    const { fn, variables } = n.variable.scope;
-    need(fn.kind !== "script");
-    if (fn.isStrict) return;
-    need(fn.kind === "function" || !source.includes("callee"));
-    const isRead = codeAt(n.to) === 91 || source.startsWith(".length", n.to) || n.a !== undefined;
-    for (const v of variables) need(v.kind !== "parameter" || (isRead && !v.isWritten));
-  }
-
-  // Functions and patterns
-
-  function key() {
-    const [from, value] = [start, kind === LITERAL ? literal : token];
-    if (!eat("[")) return (need(kind === WORD || kind === LITERAL), next(), constant(value, from));
-    const n = assignment(true);
-    return (expect("]"), node("key", from, n));
-  }
-  function pattern(how) {
-    const [from, list] = [start, nodes()];
     if (eat("[")) {
-      while (goesOn("]", list.length)) $push(list, token === "," ? node("empty", start) : declare(identifier(), how));
-      return withList(list, node("array", from));
-    }
-    if (!eat("{")) return declare(identifier(), how);
-    while (goesOn("}", list.length)) {
-      const before = previousEnd;
-      const name = key();
-      if (!eat(":")) ((at = before), next(), need(kind === WORD));
-      $push(list, node("property", from, name, declarator(how, true)));
-    }
-    return withList(list, node("object", from));
+      const key = parseExpression(true);
+      expect("]");
+      n = node("member", from, onlyRead(n), key);
+    } else if (allowsCalls && eat("(")) n = callNode(from, n, parseItems(")"));
+    else if (isOptional || eat(".")) {
+      const keyFrom = start;
+      need(kind === WORD || kind === PRIVATE_NAME);
+      // Only the engine knows which function has called another, and with what.
+      if (token === "caller" || token === "arguments")
+        need(!source.includes(n.type === "name" ? `function ${n.text}` : `callee.${token}`));
+      if (n.text === "this") noteMember(token);
+      if (kind === WORD) n = node("member", from, onlyRead(n), parseKey());
+      else n = withText("#", node("member", from, n, reference(next(), keyFrom)));
+    } else if (token === "`") {
+      need(!isChain);
+      n = callNode(from, n, parseTagged());
+    } else return isChain ? node("chain", from, n) : n;
   }
-  function markReady(n) {
-    if (n.variable) n.variable.ready = n.variable.kind === "parameter" ? 0 : previousEnd;
-    else if (n.list) for (const part of n.list) markReady(part.type === "property" ? part.b.a : part);
-  }
-  function named(n, name) {
-    if (n.type === "function" && !n.text) n.text = name;
-    return n;
-  }
-  function declarator(how, allowsIn) {
-    const left = pattern(how);
-    const value = eat("=") ? named(assignment(allowsIn), left.text) : undefined;
-    return (markReady(left), node("declarator", left.from, left, value));
-  }
-  function directives(isSimple) {
-    const before = previousEnd;
-    while (kind === LITERAL && typeof literal === "string") {
-      const isStrict = at - start === 12 && literal === "use strict";
-      next();
-      if (!eat(";") && kind !== END && token !== "}" && !(followsNewline && kind !== MARK && !PRECEDENCE[token])) {
-        need(!followsNewline);
-        break;
-      }
-      if (isStrict) (need(isSimple), (fn.isStrict = true));
-    }
-    ((at = before), next());
-  }
-  function routine(form, from, ownName, allowsIn) {
-    fn = new Routine(form, fn.isStrict);
-    enter("block");
-    if (ownName) add(scope, ownName, "self");
-    enter("function");
-    const list = nodes();
-    if (form === "arrow" && kind === WORD) $push(list, declarator("parameter", true));
-    else
-      for (expect("("); goesOn(")", list.length);)
-        if (!eat("...")) $push(list, declarator("parameter", true));
-        else ($push(list, node("spread", start, pattern("parameter"))), need(token === ")"));
-    const isSimple = list.every(p => p.type !== "spread" && p.a.type === "name" && !p.b);
-    if (!isSimple) {
-      need(fn.isStrict || !source.includes("arguments"));
-      for (const v of scope.variables) ((v.kind = "let"), (v.ready = previousEnd));
-      enter("body");
-    }
-    if (form === "arrow") (need(!followsNewline), expect("=>"));
-    const opening = start;
-    const body =
-      form === "arrow" && token !== "{"
-        ? node("return", opening, assignment(allowsIn))
-        : (expect("{"), directives(isSimple), statements(opening, "}"));
-    if (!isSimple) leave();
-    const n = withText(ownName, withList(list, node("function", from, body)));
-    fn = fn.parent;
-    return leave(leave(n));
-  }
-
-  // Expressions
-
-  function items(end) {
-    const list = nodes();
-    while (goesOn(end, list.length))
-      $push(list, eat("...") ? node("spread", start, assignment(true)) : assignment(true));
-    return list;
-  }
-  function property() {
-    const [from, word] = [start, kind === WORD ? token : ""];
-    if (eat("...")) return node("spread", from, assignment(true));
-    const name = key();
-    const value = eat(":")
-      ? assignment(true)
-      : token === "("
-        ? routine("method", from, "", true)
-        : (need(word !== "" && !RESERVED[word]), reference(word, from));
-    need(name.value !== "__proto__");
-    if (value.type === "function") (need(name.type === "constant"), named(value, `${name.value}`));
-    return node("property", from, name, value);
-  }
-  function regularExpression(from) {
-    let isInClass = false;
-    for (at = from + 1; isInClass || codeAt(at) !== 47; at++) {
-      const c = codeAt(at);
-      if (c === 92) at++;
-      need(at < source.length && !isNewline(codeAt(at)));
-      isInClass = c === 91 || (isInClass && c !== 93);
-    }
-    const end = at++;
-    while (isOfWord(codeAt(at))) at++;
-    const [text, flags] = [source.slice(from + 1, end), source.slice(end + 1, at)];
-    need($c_re_is_valid(text, flags));
-    return (next(), node("pattern", from, constant(text, from), constant(flags, from)));
-  }
-  function template(from) {
-    const list = nodes();
-    while (($push(list, constant(quoted(96), from)), codeAt(at - 1) !== 96)) {
-      (at++, next());
-      $push(list, expression(true));
-      need(token === "}");
-    }
-    return (next(), withList(list, node("template", from)));
-  }
-  function primary() {
-    const [from, value] = [start, literal];
-    if (kind === LITERAL) return (next(), constant(value, from));
-    if (kind === WORD && !RESERVED[token]) return reference(next(), from);
-    if (token === "/" || token === "/=") return regularExpression(from);
-    if (token === "`") return template(from);
-    switch (next()) {
-      case "this":
-        return reference("this", from);
-      case "null":
-        return constant(null, from);
-      case "true":
-        return constant(true, from);
-      case "false":
-        return constant(false, from);
-      case "[":
-        return withList(items("]"), node("array", from));
-      case "(": {
-        const n = expression(true);
-        return (expect(")"), (n.isGrouped = true), n);
-      }
-      case "{": {
-        const list = nodes();
-        while (goesOn("}", list.length)) $push(list, property());
-        return withList(list, node("object", from));
-      }
-      case "function":
-        need(!RESERVED[token] && token !== "arguments");
-        return routine("function", from, kind === WORD ? next() : "", true);
-      case "new": {
-        const callee = accesses(false);
-        return withList(eat("(") ? items(")") : nodes(), node("new", from, callee));
-      }
-    }
-    return refuseText();
-  }
-  function accesses(allowsCalls) {
-    const from = start;
-    for (let n = primary(), isChain = false; ;) {
-      const isOptional = eat("?.");
-      if (isOptional) (need(allowsCalls), (isChain = true), (n = node("optional", from, n)));
-      if (eat("[")) {
-        const name = expression(true);
-        n = (expect("]"), node("member", from, n, name));
-      } else if (allowsCalls && eat("(")) {
-        const callee = isOptional ? n.a : n;
-        need(callee.type !== "chain");
-        n = withList(items(")"), node("call", from, n));
-        // This tells `checkArguments` that the list is only read.
-        if (callee.type === "member" && callee.b.value === "apply" && n.list[1]?.type === "name") n.list[1].a = callee;
-      } else if (isOptional || eat(".")) n = (need(kind === WORD), node("member", from, n, key()));
-      else return (need(token !== "`"), isChain ? node("chain", from, n) : n);
-    }
-  }
-  function unary() {
-    const from = start;
-    switch (token) {
-      case "++":
-      case "--":
-        return withText(next(), node("prefix", from, target(unary())));
-      case "!":
-      case "-":
-      case "+":
-      case "~":
-      case "typeof":
-      case "void":
-      case "delete": {
-        const n = withText(next(), node("unary", from, unary()));
-        if (n.text === "delete") (need(n.a.type === "member"), target(n.a));
-        return (need(token !== "**"), n);
-      }
-    }
-    const n = accesses(true);
-    return (token === "++" || token === "--") && !followsNewline
-      ? withText(next(), node("postfix", from, target(n)))
-      : n;
-  }
-  function binary(lowest, allowsIn) {
-    const from = start;
-    for (let n = unary(); ;) {
-      const level = +(PRECEDENCE[token] ?? 0) | 0;
-      if (level < lowest || (token === "in" && !allowsIn)) return n;
+}
+function parseDelete(from) {
+  const operand = parseUnary();
+  const member = operand.type === "chain" ? operand.a : operand;
+  need(member.type === "member" && !member.text);
+  const n = withText("delete", node("unary", from, asTarget(member)));
+  return member === operand ? n : node("chain", from, n);
+}
+function parseUnary() {
+  const from = start;
+  switch (token) {
+    case "++":
+    case "--":
+      return withText(next(), node("prefix", from, asTarget(parseUnary())));
+    case "await":
+      if (!fn.isAsync || fn.isInParameters) break;
+    case "!":
+    case "-":
+    case "+":
+    case "~":
+    case "typeof":
+    case "void":
+    case "delete": {
       const operator = next();
-      n = withText(
-        operator,
-        node(level > 3 ? "binary" : "logical", from, n, binary(operator === "**" ? level : level + 1, allowsIn)),
-      );
-      const mixes = side => side.type === "logical" && !side.isGrouped && side.text !== "??";
-      need(level > 1 || !(mixes(n.a) || mixes(n.b)));
+      const n = operator === "delete" ? parseDelete(from) : withText(operator, node("unary", from, parseUnary()));
+      need(token !== "**");
+      return n;
     }
   }
-  function assignment(allowsIn) {
-    const from = start;
-    if (startsArrow()) return routine("arrow", from, "", allowsIn);
-    const n = binary(1, allowsIn);
-    if (eat("?")) return node("if", from, n, assignment(true), (expect(":"), assignment(allowsIn)));
-    if (kind !== MARK || codeAt(at - 1) !== 61) return n;
-    const operator = next().slice(0, -1);
-    const isLogical = operator === "&&" || operator === "||" || operator === "??";
-    const made = withText(operator, node(isLogical ? "assignIf" : "assign", from, target(n), assignment(allowsIn)));
-    if ((isLogical || !operator) && n.type === "name") (need(!n.isGrouped), named(made.b, n.text));
-    return made;
+  const n = parseAccesses(true);
+  if ((token !== "++" && token !== "--") || followsNewline) return n;
+  return withText(next(), node("postfix", from, asTarget(n)));
+}
+function parseBrandCheck() {
+  const from = start;
+  const name = reference(next(), from);
+  expect("in");
+  return node("brand", from, name, parseBinary(RELATIONAL + 1, true));
+}
+/** With operators whose precedence is at least `lowest`. */
+function parseBinary(lowest, allowsIn) {
+  const from = start;
+  let n = kind === PRIVATE_NAME && allowsIn && lowest <= RELATIONAL ? parseBrandCheck() : parseUnary();
+  for (;;) {
+    const level = numberOnly(PRECEDENCE[token] ?? 0) | 0;
+    if (level < lowest || (token === "in" && !allowsIn)) return n;
+    const operator = next();
+    const right = parseBinary(operator === "**" ? level : level + 1, allowsIn);
+    if (operator === "??") need(!isAndOr(n) && !isAndOr(right));
+    n = withText(operator, node(level > HIGHEST_LOGICAL ? "binary" : "logical", from, n, right));
   }
-  function expression(allowsIn) {
-    const from = start;
-    let n = assignment(allowsIn);
-    while (eat(",")) n = node("sequence", from, n, assignment(allowsIn));
-    return n;
+}
+const isAndOr = n => n.type === "logical" && !n.isGrouped && n.text !== "??";
+function parseYield(from, allowsIn) {
+  if (!followsNewline && eat("*")) return withText("yield*", node("unary", from, parseAssignment(allowsIn)));
+  const isBare = endsStatement() || token === ")" || token === "]" || token === "," || token === ":";
+  return withText("yield", node("unary", from, isBare ? constantNode(undefined, from) : parseAssignment(allowsIn)));
+}
+function parseAssignment(allowsIn) {
+  const from = start;
+  if (fn.yields && !fn.isInParameters && eat("yield")) return parseYield(from, allowsIn);
+  const [before, referenced, lifted, doubted] = [previousEnd, references.length, hoisted.length, doubts];
+  const n = parseBinary(1, allowsIn);
+  const isArrow =
+    token === "=>" || (kind === WORD && n.type === "name" && n.text === "async" && !followsNewline && peek() === "=>");
+  if (isArrow || (token === "=" && isDestructuring(n))) {
+    rewind(before, referenced, lifted, doubted);
+    if (isArrow) return parseArrow(allowsIn);
+    const target = parsePattern("");
+    expect("=");
+    return node("destructure", from, target, parseAssignment(allowsIn));
   }
+  if (eat("?")) {
+    const then = parseAssignment(true);
+    expect(":");
+    return node("if", from, n, then, parseAssignment(allowsIn));
+  }
+  // No comparison is left that could end like this.
+  if (kind !== MARK || codeAt(at - 1) !== EQUALS) return n;
+  const operator = $c_key_slice(source, start, at - 1);
+  const isLogical = operator === "&&" || operator === "||" || operator === "??";
+  next();
+  const made = node(isLogical ? "assignIf" : "assign", from, asTarget(n), parseAssignment(allowsIn));
+  if ((isLogical || !operator) && n.type === "name" && !n.isGrouped) named(made.b, n.text);
+  return withText(operator, made);
+}
+function parseExpression(allowsIn) {
+  const from = start;
+  let n = parseAssignment(allowsIn);
+  while (eat(",")) n = node("sequence", from, n, parseAssignment(allowsIn));
+  return n;
+}
 
-  // Statements
+// Statements
 
-  function condition() {
-    const n = (expect("("), expression(true));
-    return (expect(")"), n);
-  }
-  const declares = () => token === "var" || token === "let" || token === "const";
-  function declaration(allowsIn) {
-    const [from, how, list] = [start, next(), nodes()];
-    do $push(list, declarator(how, allowsIn));
-    while (eat(","));
-    if (allowsIn || token === ";")
-      for (const d of list) need(d.b !== undefined || (how !== "const" && d.a.type === "name"));
-    return withText(how, withList(list, node("declaration", from)));
-  }
-  function item() {
-    const from = start;
-    if (declares()) return semicolon(declaration(true));
-    if (!eat("function")) return statement();
-    const isOutermost = scope.kind === "function" || scope.kind === "body";
-    need(isOutermost || fn.isStrict);
-    const name = declare(identifier(), isOutermost ? "var" : "let");
-    $push(scope.functions, node("declarator", from, name, withText(name.text, routine("function", from, "", true))));
-    return node("empty", from);
-  }
-  function statements(from, end) {
-    const list = nodes();
-    while (end ? !eat(end) : kind !== END) $push(list, item());
-    return withList(list, node("statements", from));
-  }
-  const block = () => (expect("{"), enter("block"), leave(node("block", start, statements(start, "}"))));
-  function loop(from) {
-    (expect("("), enter("block"));
-    const first =
-      token === ";" ? undefined : declares() ? declaration(false) : node("expression", from, expression(false));
-    if (!eat(";")) {
-      need((token === "in" || token === "of") && (!first.list || (first.list.length === 1 && !first.list[0].b)));
-      const [left, how] = [first.list ? first.list[0].a : target(first.a), next()];
-      const right = how === "in" ? expression(true) : assignment(true);
-      if (first.list) markReady(left);
-      return leave(withText(how, node("each", from, left, right, (expect(")"), statement()))));
+/** Passes on a statement that a semicolon ends. */
+function ended(n) {
+  endStatement();
+  return n;
+}
+function parseCondition() {
+  expect("(");
+  const n = parseExpression(true);
+  expect(")");
+  return n;
+}
+const startsDeclaration = () => token === "var" || token === "let" || token === "const";
+/** Without `allowsIn`, it is in the head of a loop. */
+function parseDeclaration(allowsIn) {
+  const [from, how, list] = [start, next(), nodes()];
+  do $push(list, parseDeclarator(how, allowsIn));
+  while (eat(","));
+  if (allowsIn || token === ";")
+    for (const d of list) need(d.b !== undefined || (how !== "const" && d.a.type === "name"));
+  return withText(how, withList(list, node("declaration", from)));
+}
+function parseClassDeclaration() {
+  const [first, n] = [scope.variables.length, parseClass()];
+  need(n.text !== "");
+  const name = declare(reference(n.text, n.from), "let");
+  markReady(first);
+  return node("declarator", n.from, name, n);
+}
+function parseFunctionDeclaration() {
+  const f = parseFunction();
+  const { from, text } = f;
+  need(text !== "");
+  const name = declare(reference(text, from), holdsVars(scope) ? "var" : "let");
+  $push(scope.functions, node("declarator", from, name, f));
+  if (holdsVars(scope) || fn.isStrict) return node("empty", from);
+  // In sloppy code, one in a block is also a variable of the function around it.
+  need(!f.scope.fn.isAsync && !f.scope.fn.yields);
+  const outer = declare(reference(text, from), "var");
+  outer.scope = scope.parent;
+  return node("hoist", from, outer, reference(text, from));
+}
+/** A statement or a declaration. */
+function parseItem() {
+  if (startsDeclaration()) return ended(parseDeclaration(true));
+  if (token === "class") return parseClassDeclaration();
+  return startsFunction() ? parseFunctionDeclaration() : parseStatement();
+}
+function parseBlock() {
+  const [from, list] = [start, nodes()];
+  enterScope("block");
+  for (expect("{"); !eat("}");) $push(list, parseItem());
+  return leaveScope(node("block", from, withList(list, node("statements", from))));
+}
+/** From `in` or `of` on. */
+function parseEach(from, target, awaits) {
+  const how = next();
+  need(how === "of" || (how === "in" && !awaits));
+  const subject = onlyRead(how === "in" ? parseExpression(true) : parseAssignment(true));
+  const n = withText(awaits ? "await" : how, node("each", from, target, subject));
+  markReady(0);
+  expect(")");
+  n.c = parseStatement();
+  return leaveScope(n);
+}
+function parseFor() {
+  hasLoop = true;
+  const awaits = fn.isAsync && eat("await");
+  expect("(");
+  enterScope("block");
+  const from = start;
+  let first;
+  if (startsDeclaration()) {
+    first = parseDeclaration(false);
+    if (token !== ";") {
+      const { a: target, b: value } = first.list[0];
+      need(first.list.length === 1 && !value);
+      return parseEach(target.type === "name" ? target.from : from, target, awaits);
     }
-    const test = token === ";" ? undefined : expression(true);
-    const step = (expect(";"), token === ")") ? undefined : expression(true);
-    const n = node("for", from, test, (expect(")"), statement()), step);
-    return ((n.d = first), leave(n));
-  }
-  function cases(from, subject) {
-    const list = nodes();
-    for (expect("{"), enter("switch"); !eat("}");)
-      if (eat("case")) ($push(list, node("case", from, expression(true))), expect(":"));
-      else if (!eat("default")) (need(list.length > 0), $push(list, item()));
-      else
-        (need(list.every(n => n.type !== "case" || n.a !== undefined)), $push(list, node("case", from)), expect(":"));
-    return leave(withList(list, node("switch", from, subject)));
-  }
-  function handler(from) {
-    enter("catch");
-    const name = eat("(") ? declare(identifier(), "let") : undefined;
-    if (name) expect(")");
-    return leave(node("catch", from, name, block()));
-  }
-  function statement() {
-    const from = start;
-    switch (token) {
-      case "{":
-        return block();
-      case ";":
-        return (next(), node("empty", from));
-      case "var":
-        return item();
-      case "function":
-        return refuseText();
-      case "if":
-        return (next(), node("if", from, condition(), statement(), eat("else") ? statement() : undefined));
-      case "for":
-        return (next(), loop(from));
-      case "while":
-        return (next(), enter("block"), leave(node("for", from, condition(), statement())));
-      case "do": {
-        const body = (next(), enter("block"), statement());
-        const n = node("do", from, (expect("while"), condition()), body);
-        return (eat(";"), leave(n));
-      }
-      case "switch":
-        return (next(), cases(from, condition()));
-      case "break":
-      case "continue": {
-        const n = node(next() === "break" ? "break" : "continue", from);
-        return semicolon(withText(kind === WORD && !followsNewline ? next() : "", n));
-      }
-      case "return":
-        (need(fn.kind !== "script"), next());
-        return semicolon(node("return", from, endsStatement() ? undefined : expression(true)));
-      case "throw":
-        return (next(), need(!followsNewline), semicolon(node("throw", from, expression(true))));
-      case "try": {
-        const body = (next(), block());
-        const n = eat("catch") ? node("try", from, body, handler(from)) : body;
-        return eat("finally") ? node("finally", from, n, block()) : (need(n !== body), n);
-      }
-      case "with": {
-        const subject = (need(!fn.isStrict), next(), condition());
-        add(enter("with"), "", "let");
-        return leave(node("with", from, subject, statement()));
-      }
+  } else if (token !== ";") {
+    need(token !== "async");
+    const [before, referenced, lifted, doubted] = [previousEnd, references.length, hoisted.length, doubts];
+    first = node("expression", from, parseExpression(false));
+    if (token !== ";") {
+      rewind(before, referenced, lifted, doubted);
+      return parseEach(from, parsePattern(""), awaits);
     }
-    const n = expression(true);
-    if (n.type !== "name" || n.isGrouped || n.text === "this" || !eat(":"))
-      return semicolon(node("expression", from, n));
-    return withText(n.text, node("label", from, statement()));
   }
+  need(!awaits && eat(";"));
+  const test = token === ";" ? undefined : parseExpression(true);
+  expect(";");
+  const step = token === ")" ? undefined : parseExpression(true);
+  expect(")");
+  const n = node("for", from, test, parseStatement(), step);
+  n.d = first;
+  return leaveScope(n);
+}
+function parseDo(from) {
+  hasLoop = true;
+  enterScope("block");
+  const body = parseStatement();
+  expect("while");
+  const n = node("do", from, parseCondition(), body);
+  eat(";");
+  return leaveScope(n);
+}
+function parseSwitch(from) {
+  const [subject, list] = [parseCondition(), nodes()];
+  const { variables } = enterScope("block");
+  let [hasDefault, earlier] = [false, 0];
+  for (expect("{"); !eat("}");)
+    if (token === "case" || token === "default") {
+      // A jump to this place passes over the declarations so far.
+      while (earlier < variables.length) variables[earlier++].readyTo = start;
+      const isDefault = next() === "default";
+      need(!(isDefault && hasDefault));
+      hasDefault ||= isDefault;
+      $push(list, node("case", from, isDefault ? undefined : parseExpression(true)));
+      expect(":");
+    } else {
+      need(list.length > 0);
+      $push(list, parseItem());
+    }
+  return leaveScope(withList(list, node("switch", from, subject)));
+}
+function parseTry(from) {
+  let n = parseBlock();
+  need(token === "catch" || token === "finally");
+  if (eat("catch")) {
+    enterScope("catch");
+    const target = eat("(") ? parsePattern("let") : undefined;
+    markReady(0);
+    if (target) expect(")");
+    n = leaveScope(node("try", from, n, target, parseBlock()));
+  }
+  return eat("finally") ? node("finally", from, n, parseBlock()) : n;
+}
+function parseWith(from) {
+  need(!fn.isStrict);
+  const subject = parseCondition();
+  addVariable(enterScope("with"), "", "let");
+  return leaveScope(node("with", from, subject, parseStatement()));
+}
+function parseStatement() {
+  const from = start;
+  switch (token) {
+    case "{":
+      return parseBlock();
+    case ";":
+      next();
+      return node("empty", from);
+    case "var":
+      return parseItem();
+    case "if":
+      next();
+      return node("if", from, parseCondition(), parseStatement(), eat("else") ? parseStatement() : undefined);
+    case "return":
+      need(fn.kind !== "script" && fn.kind !== "initializer");
+      next();
+      return ended(node("return", from, endsStatement() ? undefined : parseExpression(true)));
+    case "for":
+      next();
+      return parseFor();
+    case "while":
+      next();
+      hasLoop = true;
+      enterScope("block");
+      return leaveScope(node("for", from, parseCondition(), parseStatement()));
+    case "do":
+      next();
+      return parseDo(from);
+    case "switch":
+      next();
+      return parseSwitch(from);
+    case "break":
+    case "continue": {
+      const n = node(next() === "break" ? "break" : "continue", from);
+      return ended(withText(kind === WORD && !followsNewline ? next() : "", n));
+    }
+    case "throw":
+      next();
+      need(!followsNewline);
+      return ended(node("throw", from, parseExpression(true)));
+    case "try":
+      next();
+      return parseTry(from);
+    case "with":
+      next();
+      return parseWith(from);
+    case "debugger":
+      next();
+      return ended(node("empty", from));
+  }
+  need(token !== "class" && !startsFunction());
+  const n = parseExpression(true);
+  if (n.type !== "name" || n.isGrouped || isUnspellable(n.text) || !eat(":")) return ended(node("expression", from, n));
+  $pop(references);
+  return withText(n.text, node("label", from, parseStatement()));
+}
 
-  /** The result is a function whose parameter has the variables around the text, if there are any. */
-  function script(text, isStrict, hasScope, opening) {
-    ((source = text), (at = 0), (lastAssignment = -1), (hasArrows = text.includes("=>")));
-    fn = new Routine("script", isStrict);
-    add(enter(hasScope ? "with" : "block"), "", "around");
-    (enter("function"), next(), directives(true));
-    const made = opening ? (next(), next(), withText("anonymous", routine("function", 0, "", true))) : undefined;
-    need(!made || (made.a.from === opening && kind === END));
-    const body = made ? node("return", 0, made) : statements(0, "");
-    const last = body.list?.findLast(n => n.type !== "empty" && n.type !== "declaration");
-    if (last) {
-      (need(last.type === "expression"), (last.type = "return"));
-      // Declarations may follow the value.
-      const all = body.list;
-      // Not `indexOf`, which would make the trees dynamic, and so open to the program's changes of built-ins.
-      let at = all.length - 1;
-      while (all[at] !== last) at--;
-      if (at + 1 < all.length) {
-        (withList(nodes(), body), (last.b = withList(nodes(), node("statements", last.from))));
-        for (let n = 0; n < all.length; n++) $push(n > at ? last.b.list : body.list, all[n]);
-      }
-    }
-    need(fn.isStrict || scope.variables.every(v => v.kind !== "var"));
-    for (const n of references) if (!n.variable) resolve(n);
-    for (const n of references) if (n.text === "arguments") checkArguments(n);
-    for (const n of hoisted) need(n.variable.kind === "var" || n.variable.kind === "parameter");
-    return withList(nodes(), node("function", 0, body));
-  }
-  return (text, isStrict, hasScope, opening) => {
-    try {
-      return script(text, isStrict, hasScope, opening);
-    } finally {
-      scope = fn = literal = undefined;
-      source = token = "";
-      ($truncate(references, 0), $truncate(hoisted, 0));
-    }
-  };
-})();
+/** What `Function` has put together. The parameters must not reach past the brace at `opening`, nor the body end early. */
+function parseMadeFunction(opening) {
+  const f = parseFunction();
+  need(f.a.from === opening && kind === END);
+  return node("expression", 0, f);
+}
+/** The result is a function, whose parameter has the variables around the text if it `isDirect`. */
+function parseScript(text, isStrict, isDirect, opening, undeclared) {
+  [lastAssignment, doubts, hasOwnObjects] = [-1, 0, false];
+  functionCount = 0;
+  hasClass = hasCoroutine = hasLoop = hasUnknownMembers = sharesGlobals = false;
+  startTokens(text);
+  fn = new Routine("script", false, false);
+  fn.isStrict = isStrict;
+  enterScope(isDirect ? "around" : "block");
+  if (isDirect) addVariable(scope, "", "let");
+  enterScope("function");
+  const body = opening ? parseMadeFunction(opening) : parseBody(0);
+  need(!doubts);
+  // These would belong to the function around the text, or be global.
+  need(fn.isStrict || scope.variables.every(v => v.kind !== "var"));
+  resolveAll(undeclared);
+  return leaveFunction(0, nodes(), body);
+}
+function forgetText() {
+  scope = fn = literal = undefined;
+  source = token = "";
+  $truncate(references, 0);
+  $truncate(hoisted, 0);
+}

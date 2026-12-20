@@ -635,7 +635,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
   In a sealed program, both also answer for a key that a plain object lacks.
 - **A class declares a struct** (`structs.h`, `--without structs`), with no annotation, and with ordinary slots. Its instances start from a shape of their own, which also fixes the prototype and keeps the slots inside the object. So does the shape of a literal.
   One comparison then gives the offsets, the methods, the getters and the missing keys, and a run of stores in a constructor has one check. What code expects is checked once, when the shape is made.
-  An object that stops fitting gets a plain shape. Changing a key of a prototype that code relies on _revokes_ the struct by a walk of the cells of the heap, and the eighth walk ends all structs.
+  An object that stops fitting gets a plain shape. Changing a key of a prototype that code relies on _revokes_ the struct by a walk of the cells of the heap, and once eight or more walks add up to 128 MB, all structs end.
   The facts of a struct hold only behind the comparison, and a declared shape may be given to another object only if `may_have_shape` says so.
 - **An object is made only on the ways that use it** (`delay.ts`, `--without delays`). A closure, a cell, a short literal or an empty table moves down to the last block that all its uses come after, but not into a loop or a `try`, nor past a suspension.
 - **A variable needs no cell if nothing assigns to it once a closure has it** (`settled.ts`, `--without settling`). That goes by positions in the source.

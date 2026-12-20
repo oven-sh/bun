@@ -8,6 +8,64 @@ function trial(name, run) {
   console.log(name, JSON.stringify(results.slice(-3)), misses < 300 ? "hits" : "misses");
 }
 
+// Each of these loses its struct. The classes below keep theirs.
+for (const call of [
+  (
+    o = new (class {
+      m0() {}
+    })(),
+  ) => (o.m0(), o),
+  (
+    o = new (class {
+      m1() {}
+    })(),
+  ) => (o.m1(), o),
+  (
+    o = new (class {
+      m2() {}
+    })(),
+  ) => (o.m2(), o),
+  (
+    o = new (class {
+      m3() {}
+    })(),
+  ) => (o.m3(), o),
+  (
+    o = new (class {
+      m4() {}
+    })(),
+  ) => (o.m4(), o),
+  (
+    o = new (class {
+      m5() {}
+    })(),
+  ) => (o.m5(), o),
+  (
+    o = new (class {
+      m6() {}
+    })(),
+  ) => (o.m6(), o),
+  (
+    o = new (class {
+      m7() {}
+    })(),
+  ) => (o.m7(), o),
+  (
+    o = new (class {
+      m8() {}
+    })(),
+  ) => (o.m8(), o),
+  (
+    o = new (class {
+      m9() {}
+    })(),
+  ) => (o.m9(), o),
+]) {
+  const prototype = Object.getPrototypeOf(call());
+  for (let n = 0; n < 200; n++) call(new prototype.constructor());
+  for (const key of Object.getOwnPropertyNames(prototype)) prototype[key] = () => {};
+}
+
 function useLiteral(o) {
   o.count = o.count + o.step;
   return o.count;

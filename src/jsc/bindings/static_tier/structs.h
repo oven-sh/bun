@@ -133,10 +133,11 @@ INLINE R filled_shape(const Shape* s, R fields) {
   return s->count || !is_of_struct(s) ? 0 : LIKELY(structs[s->declared].fields == fields) ? structs[s->declared].filled : fill_struct(s->declared, fields);
 }
 
-// Gives their instances plain shapes. That takes a walk of the heap, so after a few times it is done for all structs and for good.
+// Gives their instances plain shapes. That takes a walk of the heap, so once those add up it is done for all structs and for good.
+constexpr u64 MIN_WALKS = 8, MAX_WALKED_BYTES = 128 << 20;
 static UNSANITIZED void revoke(std::bitset<MAX_STRUCTS> revoked) {
   static u32 walks;
-  if (++walks == 8) revoked.set(), struct_count = MAX_STRUCTS;
+  if (++walks >= MIN_WALKS && (STRESSING || (u64)walks * state.used_pages * PAGE > MAX_WALKED_BYTES)) revoked.set(), struct_count = MAX_STRUCTS;
   forget_molds();
   HashMap<u64, R> plain;
   for (u64 n = 0; n < struct_shapes.length; n++)

@@ -2354,9 +2354,9 @@ describe("default Accept-Language", () => {
       env: { ...bunEnv, BUN_FEATURE_FLAG_DISABLE_FETCH_ACCEPT_LANGUAGE: "1" },
       stderr: "pipe",
     });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-    expect(stderr).toBe("");
+    expect({ stdout, stderr }).toEqual({ stdout: "", stderr: "" });
     expect(heads.map(acceptLanguage)).toEqual([[], ["Accept-Language: bzh"]]);
     expect(exitCode).toBe(0);
   });

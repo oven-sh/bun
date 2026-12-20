@@ -4,8 +4,9 @@
     clippy::disallowed_types,
     clippy::disallowed_macros
 )]
-//! Checks `default-trusted-dependencies.txt`: not too many names, and no name
-//! twice. `lockfile.rs` embeds the file itself with `include_bytes!`.
+//! Checks `default-trusted-dependencies.txt`: not too many names, no name
+//! twice, and in a debug build no byte that a package name cannot have.
+//! `lockfile.rs` embeds the file itself with `include_bytes!`.
 
 use std::env;
 use std::fs;
@@ -40,6 +41,14 @@ fn main() {
     )]
     for w in names.windows(2) {
         assert!(w[0] != w[1], "Duplicate trusted dependency: {}", w[0]);
+    }
+    for name in &names {
+        // No npm package name has a byte outside ASCII, a quote or a backslash.
+        debug_assert!(
+            name.bytes()
+                .all(|b| b.is_ascii() && b != b'"' && b != b'\\'),
+            "Invalid trusted dependency name: {name}"
+        );
     }
 
     // ── Windows .bin/ shim PE ───────────────────────────────────────────────

@@ -77,6 +77,6 @@ for (const change of [
   (change(), await askAll());
 
 // Either side may change the directory.
-const inEngine = name => (0, eval)("name => process.chdir(name)")(name);
-for (const move of [process.chdir, ...(+process.env.ENGINE_AT ? [inEngine, process.chdir] : [])])
+const evaluated = ["", "/* bun:jsc */"].map(mark => name => (0, eval)(mark + "name => process.chdir(name)")(name));
+for (const move of [process.chdir, ...(+process.env.ENGINE_AT ? [...evaluated, process.chdir] : [])])
   for (const name of ["z", "c", root]) (move(name), log([0, 1].map(() => process.cwd().replace(root, "~"))));

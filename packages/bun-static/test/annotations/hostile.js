@@ -127,8 +127,9 @@ class Redefine extends class {
 } {
   count = "three";
 }
-const inEngine = new Function("o", "key", "v", "'use strict'; o[key] = v");
-const sloppily = new Function("o", "key", "v", "o[key] = v");
+/** By the evaluator, and by the engine. */
+const evaluated = code => [code, "/* bun:jsc */" + code].map(text => new Function("o", "key", "v", text));
+const strictly = evaluated("'use strict'; o[key] = v");
 const stores = [
   (o, key, v) => (o[key] = v),
   (o, key, v) => (o instanceof Packed ? writePacked(o, key, v) : void (o[key] = v)),
@@ -152,8 +153,8 @@ const stores = [
   (o, key, v) => (new Proxy(o, {})[key] = v),
   (o, key, v) => Object.keys(Object.assign(Object.create(o), { [key]: v })),
   (o, key, v) => ([o[key]] = [v]).length,
-  inEngine,
-  sloppily,
+  ...strictly,
+  ...evaluated("o[key] = v"),
 ];
 const withKey = [
   (o, key) => typeof o[key],
@@ -166,7 +167,7 @@ const withKey = [
   (o, key) => typeof Object.create(o)[key],
   (o, key) => typeof Reflect.get(o, key, 1),
   (o, key) => Reflect.defineProperty(o, key, { enumerable: false }),
-  (o, key) => typeof new Function("o", "key", "return o[key]")(o, key),
+  ...evaluated("return o[key]").map(f => (o, key) => typeof f(o, key)),
 ];
 /** None of these may be refused. */
 const reads = [
@@ -245,7 +246,7 @@ const reads = [
   o => [o.twice, o.constructor === Object.getPrototypeOf(o).constructor, o instanceof o.constructor],
   o => ((all = new FinalizationRegistry(() => {})) => (all.register(o, 1, o), all.unregister(o)))(),
   o => runInNewContext("[new WeakMap([[o, 1]]).get(o), new WeakRef(o).deref() === o].join()", { o }),
-  o => new Function("o", "return [new WeakMap([[o, 1]]).get(o), new WeakRef(o).deref() === o]")(o),
+  ...evaluated("return [new WeakMap([[o, 1]]).get(o), new WeakRef(o).deref() === o]"),
 ];
 /** An instance of a class allows these, and a struct does not. */
 const marks = [
@@ -400,7 +401,7 @@ for (const act of [
   Object.values,
   structuredClone,
   o => delete o.items,
-  o => inEngine(o, "size", 1),
+  ...strictly.map(f => o => f(o, "size", 1)),
 ])
   mustRefuse(() => act(vault), act);
 mustRefuse(() => new Vault().size);

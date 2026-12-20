@@ -18,7 +18,8 @@ const unhandled = change =>
       setTimeout(resolve);
     }),
   );
-const inEngine = (code, o) => (0, eval)(`o => { ${code} }` + process.argv.slice(9))(o);
+const mark = process.env.ENGINE ? "/* bun:jsc */" : "";
+const evaluate = (code, o) => (0, eval)(`${mark} o => { ${code} }` + process.argv.slice(9))(o);
 const text = () => "x".repeat(process.argv.length + 40);
 const doors = {
   setAsList() {
@@ -153,7 +154,7 @@ const doors = {
   },
   frozenAndSent() {
     const o = Object.freeze({ b: 1, a: text() });
-    inEngine("globalThis.sent = o; Bun.inspect(o); structuredClone(o)", o);
+    evaluate("globalThis.sent = o; Bun.inspect(o); structuredClone(o)", o);
     Bun.inspect(o);
     structuredClone(o);
     Bun.gc(true);
@@ -175,7 +176,7 @@ const doors = {
   frozenAndThrown() {
     const o = Object.freeze({ b: 1, a: text() });
     try {
-      inEngine("o()", () => {
+      evaluate("o()", () => {
         throw o;
       });
     } catch {}
@@ -191,7 +192,7 @@ const doors = {
   },
   frozenList() {
     const o = Object.freeze([text()]);
-    inEngine("try { o.length = 0 } catch {} Bun.inspect(o)", o);
+    evaluate("try { o.length = 0 } catch {} Bun.inspect(o)", o);
     return o.at(0);
   },
   weaklyHeld() {
@@ -222,7 +223,7 @@ const doors = {
   },
   sent() {
     const all = [[1], new Map(), new Set(), /a/, { a: 1 }];
-    inEngine("for (const x of o) Object.setPrototypeOf(x, Date.prototype), Bun.inspect(x)", [
+    evaluate("for (const x of o) Object.setPrototypeOf(x, Date.prototype), Bun.inspect(x)", [
       all[0],
       all[1],
       all[2],
@@ -277,7 +278,7 @@ const doors = {
   drained() {
     const o = { a: 1 },
       steps = [o].values().map(() => 1);
-    inEngine("for (const k of Reflect.ownKeys(o)) throw k; o.next()", steps);
+    evaluate("for (const k of Reflect.ownKeys(o)) throw k; o.next()", steps);
     return o.a;
   },
   receiver() {
@@ -497,7 +498,7 @@ const doors = {
     return o.a;
   },
 };
-if (process.env.ENGINE) (0, eval)("setTimeout(() => {}, 50)");
+if (process.env.ENGINE === "early") (0, eval)("/* bun:jsc */ setTimeout(() => {}, 50)");
 (async () => {
   for (const name of process.argv[2] ? [process.argv[2]] : Object.keys(doors)) {
     try {

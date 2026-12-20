@@ -45,13 +45,13 @@ test.concurrent.skipIf(!hasTier)("values that only the runtime hands out", async
   ]) {
     const command = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, "--sealed"];
     expect(await run([...command, "--without", without], { BUN_STATIC_DOUBT }, 600)).toMatchObject({ code: 0 });
-    for (const ENGINE of ["", "1"]) {
+    for (const ENGINE of ["", "early", "late"]) {
       const result = await run([exe], { ENGINE });
       expect(result).toMatchObject({ out: expect.stringContaining("suppressed string"), errors: "", code: 0 });
       outs.add(ENGINE + result.out);
     }
   }
-  expect(outs.size).toBe(2);
+  expect(outs.size).toBe(3);
 });
 
 test.concurrent.skipIf(!hasTier)("an import from CommonJS in a program that is bundled here", async () => {

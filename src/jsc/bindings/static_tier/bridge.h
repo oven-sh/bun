@@ -18,7 +18,7 @@ enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Targe
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
 constexpr u64 SPARE_PAGES = (64 << 20) / PAGE;
-// In place of the address of an object that only the tables hold, and that no edge starts or ends at.
+// In place of the node of an object that only the tables hold, and that no edge starts or ends at.
 constexpr i32 ISOLATED = 1;
 constexpr u32 UNMARKED = 256;
 
@@ -926,52 +926,6 @@ static i64 host_collected(void) {
       return BRIDGE.weight -= found->value.weight, BRIDGE.wrappers.remove(found), (i32)(key - 1);
   }
   return 0;
-}
-// Takes the words of dyn_trace. Most objects of the tables lead to a few more, but to no other one of the tables, so the engine needs none of those edges.
-static void prune_edges(Vector& words, u64 count) {
-  struct Edge { R from, to; };
-  struct Node { R address; i32 header; u32 first, search : 30, is_listed : 1, is_kept : 1; };
-  std::span listed(words.items + 1, count);
-  std::span edges((Edge*)(words.items + 1 + count), (words.length - 1 - count) / 2);
-  // It is put off this often, once it has found few.
-  static u32 pauses;
-  u64 loose = count - std::ranges::count(listed, 0);
-  if (!loose || edges.size() > 32 * loose || (pauses && pauses--)) return;
-  // The first is for all that is held. For now, the header of an object has the position of its node.
-  WTF::Vector<Node> nodes { Node {} };
-  WTF::Vector<u32> next(edges.size()), pending;
-  auto find = [&](R p) -> u32 { u32 at = HEADER(R_P(p)); return at < nodes.size() && nodes[at].address == p ? at : 0; };
-  auto node_of = [&](R p) -> Node& {
-    if (u32 at = p ? find(p) : 0; at || !p) return nodes[at];
-    return nodes.append(Node { p, std::exchange(HEADER(R_P(p)), nodes.size()) }), nodes.last();
-  };
-  nodes.reserveCapacity(1 + loose);
-  for (R p : listed) if (p) node_of(p).is_listed = true;
-  u32 starts = nodes.size();
-  for (u32 n = 0; n < edges.size(); n++) next[n] = std::exchange(node_of(edges[n].from).first, n + 1);
-  // What is large stays, since its size in the engine puts off the next trace.
-  auto is_dead_end = [&](u32 start) {
-    u32 stack[64], depth = 0, steps = 0;
-    for (nodes[start].search = stack[depth++] = start; depth;)
-      for (u32 n = nodes[stack[--depth]].first; n; n = next[n - 1]) {
-        u32 at = find(edges[n - 1].to);
-        if (++steps == std::size(stack)) return false;
-        if (!at || nodes[at].search == start) continue;
-        if (nodes[at].is_listed || nodes[at].is_kept) return false;
-        nodes[at].search = start, stack[depth++] = at;
-      }
-    return true;
-  };
-  for (u32 start = 0; start < starts; start++) {
-    if (nodes[start].is_kept || (start && is_dead_end(start))) continue;
-    for (nodes[start].is_kept = true, pending.append(start); pending.size();)
-      for (u32 n = nodes[pending.takeLast()].first; n; n = next[n - 1])
-        if (u32 at = find(edges[n - 1].to); !nodes[at].is_kept) nodes[at].is_kept = true, pending.append(at);
-  }
-  words.length -= 2 * std::ranges::remove_if(edges, [&](Edge edge) { return !node_of(edge.from).is_kept; }).size();
-  for (R& p : listed) if (!node_of(p).is_kept) p = ISOLATED;
-  if (4ul * std::ranges::count(listed, ISOLATED) < loose) pauses = 16;
-  for (Node& node : nodes) if (node.address) HEADER(R_P(node.address)) = node.header;
 }
 // A form may have got files since it arrived.
 static void measure_again(JSObject* o, u64 id) {

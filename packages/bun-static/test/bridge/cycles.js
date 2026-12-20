@@ -16,13 +16,15 @@ const newClass = new Function(`
 
 async function mostAlive() {
   const Box = newClass();
-  let most = 0;
-  for (let round = 0; round < 200; round++) {
+  let [most, last, collections] = [0, 0, 0];
+  // Later collections depend on how long these have taken.
+  for (let round = 0; round < 200 && collections < 2; round++) {
     for (let i = 0; i < 40; i++) {
       const o = {};
       o.box = new Box(o);
     }
-    most = Math.max(most, Box.count());
+    if (Box.count() < last) collections++;
+    most = Math.max(most, (last = Box.count()));
     // Early collections only get a share of the time.
     await new Promise(resolve => setTimeout(resolve, 5));
   }

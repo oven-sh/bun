@@ -82,6 +82,7 @@ function holdOwned() {
   "use shared";
   "use rare";
   const pairs = [];
+  $reserve(pairs, 2 * exposed.size);
   for (const [id, o] of exposed) ($push(pairs, id), $push(pairs, o));
   (noteTables(), $c_dyn_hold_owned(pairs));
 }
@@ -89,6 +90,8 @@ function holdOwned() {
 function traceTables() {
   "use shared";
   const [held, ids] = [[], []];
+  // If it grew, a word left on the stack could make a root of its former elements.
+  $reserve(held, exposed.size + handleCount + exposedIds.size);
   for (const [id, o] of exposed) ($push(ids, id), $push(held, o));
   for (let id = 0; id < handles.length; id++) if (handles[id] !== undefined) ($push(ids, id), $push(held, handles[id]));
   for (const o of exposedIds.keys()) $push(held, o);

@@ -166,7 +166,8 @@ static void each_reference(P o, auto visit) {
   auto each = [&](P at, u64 count) { for (u64 n = 0; n < count; n++) visit(UNTYPED(V, at + 8 * n)); };
   if (TAG(o) == STRING_TAG) return;
   if (TAG(o) == CELL_TAG) return each(o + 8, LEN(o));
-  if (is_indexed(o) && (!is_dynamic(o) || is_list(o))) for (u32 n = 0; n < LEN(o); n++) Elements(o).each(n, visit);
+  if (is_indexed(o) && is_dynamic(o) && is_list(o)) each(DATA(o), LEN(o));
+  if (is_indexed(o) && !is_dynamic(o) && !has_only_numbers(o)) for (u32 n = 0; n < LEN(o); n++) Elements(o).each(n, visit);
   if (const Outline& outline = OUTLINE_OF(o); !is_dynamic(o)) {
     for (auto step : std::span((Outline::Step*)R_P(outline.steps), outline.fields)) visit(follow(o, step));
     if (outline.tables[0]) EACH_ENTRY(e, TABLE((TableRef*)(o + outline.tables[0]))) visit(+e->value);
@@ -176,27 +177,126 @@ static void each_reference(P o, auto visit) {
   for (const Field& f : fields_of(o)) visit(value_in(o, f));
   if (is_function(P_V(o))) each(o + 24, INFO(o)->captures);
 }
-// For cycles through both heaps. The result has about the number of objects that stay alive, then for each of "held" its address
-// if only the tables keep it alive or else 0, then the edges among all such objects.
+// The objects that only the tables keep alive. They may be most of the program's state, but the engine only has to know which of those in the tables
+// lead to which. So it gets a graph with the same paths among these, and hardly any other nodes.
+struct LooseGraph {
+  struct Edge { u32 from, to; };
+  // Objects that all lead to each other. It is only made if one is in the tables, if it is large, or if it leads to several groups, which have lower numbers.
+  // "size" includes what the search has first found from there and has no group. "owner" is the group that all paths to it come through, or itself.
+  struct Group { u32 size, owner, seen_from, node; };
+  static constexpr u32 LARGE_GROUP = 64;
+  // The first object of what may become a group, by the sizes that the stacks had when it was entered.
+  struct Start { u32 open, found, pending, listed, size; };
+  // The state of an object is one of these, its group, or OPEN with its position in "open".
+  enum : u32 { UNVISITED, LISTED, DEAD_END, FIRST_GROUP, OPEN = 1u << 31 };
+
+  Marker& m;
+  u64* seen = m.new_bits();
+  // For each word of "seen", how many bits the earlier ones have. That gives each object its place in "states".
+  u32 *ranks = nullptr, *states = nullptr;
+  // The first are from the keys of weak entries to their values, by address. The others are among groups.
+  List<Edge> entries {}, edges {};
+  List<Group> groups {};
+  List<Start> starts {};
+  List<u32> pending {}, open {}, found {};
+  u32 closings = 0;
+
+  B is_loose(V v) { return m.is_dead(v) && TAG(v) != STRING_TAG; }
+  u32 rank(R p) { return ranks[p / GRANULE / 64] + std::popcount(seen[p / GRANULE / 64] & ((1ul << p / GRANULE % 64) - 1)); }
+  void each_successor(R p, auto visit) {
+    each_reference(R_P(p), [&](V v) __attribute__((always_inline)) { if (v - HEAP < HEAP_END - HEAP) visit(v); });
+    if (UNLIKELY(entries.size())) for (Edge entry : std::ranges::equal_range(entries, p, {}, &Edge::from)) visit(entry.to);
+  }
+  void find_objects(std::span<V> listed) {
+    u64 references = 0;
+    auto reach = [&](V v) { if (is_loose(v) && (references++, !has_bit(seen, v))) put_bit(seen, v, true), pending.append(v); };
+    std::ranges::sort(entries, {}, &Edge::from);
+    for (V v : listed) for (reach(v); pending.size();) each_successor(pending.takeLast(), reach);
+    u64 first = m.low / GRANULE / 64, end = page_top * PAGE / GRANULE / 64, count = 0;
+    ranks = (u32*)Scratch::malloc(4 * (end - first)) - first;
+    auto count_bits = [&](u64 from, u64 to) { for (u64 n = from; n < to; n++) ranks[n] = count, count += std::popcount(seen[n]); };
+    // Those of the gap have not been cleared.
+    if (m.low < first_own()) count_bits(first, (HEAP + program.heap_size) / GRANULE / 64);
+    count_bits(first_own() / GRANULE / 64, end);
+    states = (u32*)Scratch::calloc(4 * count);
+    for (V v : listed) if (is_loose(v)) states[rank(v)] = LISTED;
+    // What a list outgrows is not reused, and what it does not fill is not touched.
+    open.reserveCapacity(count), starts.reserveCapacity(count), groups.reserveCapacity(FIRST_GROUP + count);
+    edges.reserveCapacity(references), found.reserveCapacity(references);
+    while (groups.size() < FIRST_GROUP) groups.append(Group {});
+  }
+  void close_group(void) {
+    Start start = starts.takeLast();
+    u32 end = start.found;
+    closings++;
+    for (u32 to : found.subspan(start.found)) if (std::exchange(groups[to].seen_from, closings) != closings) found[end++] = to;
+    u32 group = end > start.found ? found[start.found] : DEAD_END;
+    if (start.listed || start.size >= LARGE_GROUP || end > start.found + 1) {
+      group = groups.size();
+      groups.append(Group { start.size, start.listed ? group : 0, 0, 0 });
+      for (u32 n = start.found; n < end; n++) edges.append(Edge { group, found[n] });
+      // Those in the tables lead to each other.
+      if (start.listed > 1) edges.append(Edge { group, group });
+    } else starts.last().size += start.size;
+    while (open.size() > start.open) states[open.takeLast()] = group;
+    found.shrink(start.found);
+    if (group != DEAD_END) found.append(group);
+  }
+  // The path-based search for strongly connected components.
+  void find_groups(R from) {
+    for (pending.append(from); pending.size();) {
+      R p = pending.takeLast();
+      u32 at = rank(p), was = states[at];
+      if (was <= LISTED) {
+        starts.append(Start { (u32)open.size(), (u32)found.size(), (u32)pending.size(), was == LISTED, 1 });
+        states[at] = OPEN | open.size(), open.append(at);
+        each_successor(p, [&](V v) { if (m.is_dead(v) && has_bit(seen, v)) pending.append(v); });
+        // A long list takes as much time as many objects.
+        starts.last().size += (pending.size() - starts.last().pending) / 8;
+      } else if (was & OPEN) {
+        while (starts.last().open > was - OPEN) {
+          Start inner = starts.takeLast();
+          starts.last().listed += inner.listed, starts.last().size += inner.size;
+        }
+      } else if (was != DEAD_END) found.append(was);
+      while (starts.size() && starts.last().pending == pending.size()) close_group();
+    }
+    found.shrink(0);
+  }
+  // A group that has an owner leaves its edges and its size to that.
+  void write_edges(Vector& words) {
+    for (u64 n = edges.size(); n--;) {
+      u32 from = groups[edges[n].from].owner, &owner = groups[edges[n].to].owner;
+      owner = !owner || owner == from ? from : edges[n].to;
+    }
+    for (Group& group : groups) group.seen_from = 0, groups[group.owner].size += std::exchange(group.size, 0);
+    u32 nodes = ISOLATED;
+    auto write_node = [&](Group& group) { vector_push(&words, group.node = group.node ?: ++nodes); };
+    for (Group& group : groups) if (group.size >= LARGE_GROUP) write_node(group), vector_push(&words, -group.size);
+    for (Edge edge : edges)
+      if (u32 from = groups[edge.from].owner; groups[edge.to].owner == edge.to && std::exchange(groups[edge.to].seen_from, from) != from)
+        write_node(groups[from]), write_node(groups[edge.to]);
+  }
+  u32 node_of(V v) { return !is_loose(v) ? 0 : groups[states[rank(v)]].node ?: ISOLATED; }
+};
+// For cycles through both heaps. The result has about the number of objects that stay alive, then for each of "held" its node
+// if only the tables keep it alive or else 0, then the edges among the nodes, which are numbered without gaps.
+// An edge to a negative number tells about how many objects its node stands for.
 static P dyn_trace(P held) {
   Vector words {};
   ask({ { { P_R(held) }, bridge_lists[0], bridge_lists[1], bridge_lists[2] }, [&](Marker& m, std::span<Waiting> waiting) {
-    List<R> loose;
-    u64* seen = m.new_bits();
-    auto reach = [&](V v) -> R {
-      if (!m.is_dead(v) || TAG(v) == STRING_TAG) return 0;
-      if (!has_bit(seen, v)) put_bit(seen, v, true), loose.append(v);
-      return v;
-    };
-    auto edge_from = [&](R from) { return [&, from](V to) { if (reach(to)) vector_push(&words, from), vector_push(&words, to); }; };
-    vector_push(&words, m.work / 48);
-    for (u32 n = 0; n < LEN(held); n++) vector_push(&words, reach(ELEMENT(held, n)));
+    LooseGraph graph { m };
+    std::span listed((V*)DATA(held), LEN(held));
     // The engine may still have the key of such an entry, or the collection.
-    for (Waiting w : waiting) w.each_value(edge_from(w.key));
+    for (Waiting w : waiting) w.each_value([&](V v) { if (graph.is_loose(v)) graph.entries.append({ w.key, (R)v }); });
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = h.length;
-    for (u64 n = 0; n < loose.size(); n++) each_reference(R_P(loose[n]), edge_from(loose[n]));
+    graph.find_objects(listed);
+    for (V v : listed) if (graph.is_loose(v)) graph.find_groups(v);
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = 0;
-    prune_edges(words, LEN(held));
+    vector_push(&words, m.work / 48);
+    for (u64 n = 0; n < listed.size(); n++) vector_push(&words, 0);
+    graph.write_edges(words);
+    for (u64 n = 0; n < listed.size(); n++) words.items[1 + n] = graph.node_of(listed[n]);
   } });
   P out = dyn_array(words.length);
   for (u64 n = 0; n < words.length; n++) ELEMENT(out, LEN(out)++) = f64_V(words.items[n]);

@@ -341,9 +341,11 @@ function bridge(roots, units, open) {
   function mirror(words, edges, linked) {
     const [exposed, handles] = words;
     const addresses = 3 + exposed + handles;
-    const nodes = new Map();
-    const nodeAt = at => nodes.get(words[at]) ?? nodes.set(words[at], []).get(words[at]);
-    for (let at = addresses + 2 * exposed + handles; at < words.length; at += 2) nodeAt(at).push(nodeAt(at + 1));
+    // The first is for all that static code holds itself.
+    const nodes = new Array(2 + words.length - addresses - 2 * exposed - handles);
+    const nodeAt = at => (nodes[words[at]] ??= []);
+    for (let at = addresses + 2 * exposed + handles; at < words.length; at += 2)
+      if (words[at + 1] > 0) nodeAt(at).push(nodeAt(at + 1));
     for (let n = 0; n < exposed + handles; n++) {
       const address = words[addresses + n];
       const id = words[2 + n];
@@ -360,21 +362,41 @@ function bridge(roots, units, open) {
       else if (!isHeld && node.length) edges.set(o, node);
       if (hasRealms || isAnchored || n >= exposed) node.push(o);
     }
-    (edges.set(edges, nodes.get(0)), nodes.clear());
+    (edges.set(edges, nodes[0]), nodes.fill(undefined));
     return 64 * words[addresses - 1];
+  }
+  /** After the collection: about how many bytes of static objects only the engine still holds. */
+  function survivingBytes(words) {
+    const [exposed, handles] = words;
+    const addresses = 3 + exposed + handles;
+    const isAlive = new Uint8Array(words.length);
+    for (let n = 0; n < exposed + handles; n++)
+      if (words[addresses + n] > ISOLATED && (n < exposed ? wrapperAt : hostAt)(words[2 + n]))
+        isAlive[words[addresses + n]] = 1;
+    let count = 0;
+    // The edges to a node are behind those from it.
+    for (let at = words.length - 2; at >= addresses + 2 * exposed + handles; at -= 2)
+      if (isAlive[words[at]]) words[at + 1] > 0 ? (isAlive[words[at + 1]] = 1) : (count -= words[at + 1]);
+    return 64 * count;
   }
   const { nanoseconds } = Bun;
   /** When the program will have run for long enough to pay for the last full collection. */
   let paidAt = 0;
+  /** How many early ones in a row have freed little. */
+  let misses = 0;
   /** In an open program, this also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
   function collectBoth(atOnce) {
     const [edges, linked] = [new WeakMap(), []];
-    const visited = (open ? mirror(request(Op.TRACE), edges, linked) : 0) + collect(true, edges);
+    // A copy, since the original has a weight.
+    const words = open && new Int32Array(request(Op.TRACE));
+    const visited = (open ? mirror(words, edges, linked) : 0) + collect(true, edges);
+    const loose = open ? survivingBytes(words) : 0;
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
     request(Op.SWEEP, atOnce);
-    fullLimit = (lastingWeight = weight()) + ALLOWANCE + visited / 2;
+    fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / 2;
     // A megabyte that stays takes about a millisecond. The more there are, the longer the pause, and the less some garbage matters.
-    const megabytes = 1 + (visited + lastingWeight) / 1e6;
+    // Loose objects are visited twice to find them, and twice to mark them.
+    const megabytes = 1 + (visited + 4 * loose + lastingWeight) / 1e6;
     paidAt = nanoseconds() + 1e6 * megabytes * (10 + megabytes);
   }
   /** Signs that the heap grows for other reasons: wrappers were dropped on the way, or collecting it has freed little. */
@@ -410,9 +432,13 @@ function bridge(roots, units, open) {
   function pace(hasHeapGrown, sizeOfHeaps) {
     const mayBeEarly = open && !hasRealms && sizeOfHeaps < SMALL_HEAPS;
     if (mayBeEarly && !hasHeapGrown && nanoseconds() > paidAt) {
-      // Tracing copies all that only the bridge holds, which may be most of the program's state. Without cycles, this is enough.
+      // Without cycles, this is enough.
       (collect(false), request(Op.SWEEP));
-      if (weight() > lastingWeight + EARLY_ALLOWANCE / 2) collectBoth(false);
+      const [before, growth] = [weight(), weight() - lastingWeight];
+      if (growth > (EARLY_ALLOWANCE / 2) * 2 ** misses || before > fullLimit) {
+        collectBoth(false);
+        misses = before - weight() < growth / 4 ? misses + 1 : 0;
+      }
       reliefLimit = 1.25 * weight() + ALLOWANCE;
       return weight() + EARLY_ALLOWANCE;
     }

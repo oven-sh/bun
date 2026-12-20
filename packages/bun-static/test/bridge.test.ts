@@ -61,4 +61,32 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(small).toBeLessThan(3000);
     expect(large).toBeGreaterThan(3000);
   });
+
+  async function resultOf(file: string, mode: "open" | "parts") {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "bridge", file), `${directory}/main`];
+    const { flags, note } = MODES[mode];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
+    const { stdout, ...rest } = await run(exe);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  test.each(["open", "parts"] as const)("tracing finds the paths of random graphs, %s", async mode => {
+    const { live, lost, dead, kept } = await resultOf("graphs.js", mode);
+    expect(lost).toBe(0);
+    expect(Math.min(live, dead)).toBeGreaterThan(1000);
+    expect(kept).toBeLessThan(dead / 100);
+  });
+
+  test("the lists that tracing makes keep no cycles alive", async () => {
+    expect(await resultOf("first.js", "open")).toBeLessThan(100);
+  });
+
+  test.each(["open", "parts"] as const)("tracing does not copy what only the engine holds, %s", async mode => {
+    const { cycles, megabytes } = await resultOf("held.js", mode);
+    expect(cycles).toBeLessThan(10);
+    expect(megabytes).toBeLessThan(65);
+  });
 });

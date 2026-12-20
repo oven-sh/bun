@@ -1079,8 +1079,8 @@ A global variable of the program is told to the engine at each store. One that i
 Each side keeps what it has sent in a table. An exposed object is released when its wrapper is collected, and the bridge forces a collection when the tables or the static heap have grown.
 A handle is released when only the table still has it. In a closed program, a cycle through both heaps is never freed.
 In an open one, the forced collection first asks which static objects only the tables hold (`dyn_trace`), and copies the edges among them into the engine's heap. Its collector then decides for both.
-Edges that lead to nothing else of the tables are left out (`prune_edges`).
-While the heaps are small, this happens much sooner, if a young collection leaves much in the tables. The size of what survives puts off the next time, so that tracing takes about a tenth of the elapsed time at most (`pace` in `runtime/engine.js`).
+Those objects may be most of the program's state, so the graph is first reduced to the paths among what is in the tables (`LooseGraph`): a cycle becomes one node, and so does all that only one node leads to, and dead ends are left out.
+While the heaps are small, this happens much sooner, if a young collection leaves much in the tables. The size of what survives puts off the next one, so that tracing takes about a tenth of the elapsed time at most. After one that has freed little, the tables have to grow twice as much (`pace` in `runtime/engine.js`).
 A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`), so a closed program frees neither.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
 

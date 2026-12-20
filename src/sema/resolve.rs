@@ -4596,19 +4596,30 @@ impl<'h> Resolver<'h> {
             let named = |path: Vec<u8>| self.is_file(&path).then_some(path);
             let extensions = look.outcome.require_extensions.iter();
             let mut extended = extensions.map(|it| [path, *it].concat());
+            let table = look.rules.extension_aliases();
             // `Path::extension`: a name that only starts with a `.` has none.
-            let name = basename(path);
-            let dot = strings::last_index_of_char(name, b'.').filter(|&at| at > 0);
-            let (stem, extension) = path.split_at(path.len() - dot.map_or(0, |at| name.len() - at));
-            let mut aliases = look.rules.extension_aliases().iter();
+            let extension_len = || {
+                let name = basename(path);
+                let dot = strings::last_index_of_char(name, b'.').filter(|&at| at > 0);
+                dot.map_or(0, |at| name.len() - at)
+            };
+            let (stem, extension) = match table {
+                [] => (path, &b""[..]),
+                _ => path.split_at(path.len() - extension_len()),
+            };
+            let mut aliases = table.iter();
             let aliases = aliases
                 .find(|it| it.0 == extension)
                 .map_or(&[][..], |it| it.1);
             let mut aliased = aliases.iter().map(|it| [stem, *it].concat());
-            // An alias comes before the name itself.
+            // The aliases of an extension come in place of the name itself, which is one of them.
+            let exact = || match aliases {
+                [] => named(path.to_vec()),
+                _ => None,
+            };
             return aliased
                 .find_map(named)
-                .or_else(|| named(path.to_vec()))
+                .or_else(exact)
                 .or_else(|| extended.find_map(named));
         }
         if let Some(found) = self.load_module_from_file_no_implicit_extensions(candidate, look) {

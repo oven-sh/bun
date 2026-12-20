@@ -1,0 +1,69 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(cmd: string[], variables = {}) {
+  const env = { ...bunEnv, ...variables };
+  await using proc = Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr: stderr.replace(/^collections.*\n/gm, ""), exitCode };
+}
+const sourceOf = (name: string) => join(import.meta.dir, "crypto", name);
+async function build(name: string, output: string, flags: string[]) {
+  const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), sourceOf(name), "-o", output, "--without", "inference"];
+  expect(await run([...cmd, ...flags])).toMatchObject({ exitCode: 0 });
+}
+async function compare(name: string, flags: string[], environments: object[]) {
+  using directory = tempDir("bun-static-crypto", {});
+  const output = `${directory}/main`;
+  const [expected] = await Promise.all([run([bunExe(), sourceOf(name)]), build(name, output, flags)]);
+  expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+  for (const variables of environments)
+    expect({ variables, ...(await run([output], variables)) }).toEqual({ variables, ...expected });
+}
+
+describe.concurrent.skipIf(!hasTier)("cryptography", () => {
+  const environments = [{ BUN_STATIC_STATS: "requests" }, ...["1", "2", "3", "4"].map(at => ({ ENGINE_AT: at }))];
+  test("needs no engine, and goes on when that starts", () => compare("alone.js", [], environments));
+  test("the same with checks", () => compare("alone.js", ["--check"], environments));
+  test("its objects are Bun's to the engine", () => compare("crossing.js", [], [{}]));
+  test("a hash goes on when it first needs the library", async () => {
+    using directory = tempDir("bun-static-crypto", {});
+    const [inBun, output] = [[bunExe(), sourceOf("first.js")], `${directory}/main`];
+    await build("first.js", output, ["--check"]);
+    for (const use of (await run(inBun)).stdout.match(/\w+/g)!)
+      for (const create of ["createHash", "createHmac"]) {
+        const args = [use, create];
+        expect(await run([output, ...args])).toEqual({ ...(await run([...inBun, ...args])), exitCode: 0 });
+      }
+  });
+  test("ignores what the program replaces", () => compare("replaced.js", [], [environments[0]]));
+  // With ASAN, the whole heap is smaller than that.
+  test.skipIf(isASAN)("encrypts 512 MB", () => compare("huge.js", [], [{}]));
+  // ASAN keeps what has been freed.
+  test.skipIf(isASAN)("takes no more memory than Bun", async () => {
+    using directory = tempDir("bun-static-crypto", {});
+    const output = `${directory}/main`;
+    await build("memory.js", output, []);
+    const growth = async (work: string) => parseFloat((await run([output, work], { UV_THREADPOOL_SIZE: "2" })).stdout);
+    // A password takes 64 MB, and a copy of the data 128.
+    expect(await growth("passwords")).toBeLessThan(4 * 64);
+    expect(await growth("digest")).toBeLessThan(64);
+    expect(await growth("sign")).toBeLessThan(128 + 64);
+  });
+  test("a sealed build keeps nothing random", async () => {
+    using directory = tempDir("bun-static-crypto", {});
+    const output = `${directory}/main`;
+    await build("sealed.js", output, ["--sealed"]);
+    const runs = await Promise.all([run([bunExe(), sourceOf("sealed.js")]), run([output]), run([output])]);
+    const [expected, first, second] = runs.map(({ stdout }) => JSON.parse(stdout));
+    expect(first.same).toEqual(expected.same);
+    expect(new Set([...first.random, ...second.random]).size).toBe(2 * expected.random.length);
+  });
+  test("accepts and refuses what Bun does", async () => {
+    const fuzzer = [bunExe(), join(import.meta.dir, "fuzzers/crypto/run.ts"), "0", "1", "3000"];
+    expect(await run(fuzzer)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+});

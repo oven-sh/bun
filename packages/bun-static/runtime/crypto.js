@@ -9,7 +9,7 @@ function sizeOfAnyDigest(given) {
 const digestSize = name => sizeOfDigest(name) ?? $fold(sizeOfAnyDigest, name) ?? sizeOfAnyDigest(name);
 const hashPrototype = name => __module("node:crypto")[name].prototype;
 function newContext(size, key, mask) {
-  const context = new Uint8Array(256);
+  const context = new Uint8Array(size > 32 ? 256 : 128);
   $c_bytes_hash(context, size, 0, context);
   if (!key) return context;
   const bytes = key.length > (size > 32 ? 128 : 64) ? digestOf(newContext(size), size, key) : key;
@@ -41,7 +41,7 @@ function contextOf(hash) {
   return hash.$$context ?? badReceiver();
 }
 const inEncoding = (bytes, encoding) =>
-  typeof encoding === "string" && Buffer.isEncoding(encoding) ? textOfBytes(bytes, 0, bytes.length, encoding) : bytes;
+  typeof encoding === "string" && encodingOf(encoding) >= 0 ? textOfBytes(bytes, 0, bytes.length, encoding) : bytes;
 for (const name of ["Hash", "Hmac"])
   HOST[`node:crypto.${name}.prototype`] = {
     update: function update(data, encoding) {
@@ -91,7 +91,26 @@ function getRandomValues(view) {
   else fallBack(crypto.getRandomValues, crypto, view);
   return view;
 }
-addMembers("Crypto.prototype", { getRandomValues, randomUUID: () => newUUID() });
+function checkOptionsOfUUID(options) {
+  "use shared";
+  "use rare";
+  const flag = typeof options === "object" && options && !Array.isArray(options) ? options.disableEntropyCache : null;
+  if (flag !== undefined && typeof flag !== "boolean") fallBack(ownRandomUUID, undefined, options);
+}
+function checkCallOfCrypto(method, self, count, view) {
+  "use rare";
+  count ? fallBack(method, self, view) : fallBack(method, self);
+}
+addMembers("Crypto.prototype", {
+  getRandomValues: function method(view) {
+    if (__inParts && (this !== crypto || !arguments.length)) checkCallOfCrypto(method, this, arguments.length, view);
+    return getRandomValues(view);
+  },
+  randomUUID: function method() {
+    if (__inParts && this !== crypto) checkCallOfCrypto(method, this, 0);
+    return newUUID();
+  },
+});
 /** spelled/keys.js sets it. */
 let secretOfKey = key => key;
 const HASH_NAMES = __data.hashes;
@@ -129,9 +148,12 @@ provide("node:crypto", {
   },
   getHashes: () => HASH_NAMES.split(","),
   getRandomValues: view => getRandomValues(view),
-  randomUUID: () => newUUID(),
-  randomBytes: function randomBytes(size, callback) {
-    if (typeof callback === "function" && isUpTo(size, 65536) && !engineLeads)
+  randomUUID: function randomUUID(options) {
+    if (options !== undefined) checkOptionsOfUUID(options);
+    return newUUID();
+  },
+  randomBytes: takesCallback(function randomBytes(size, callback) {
+    if (typeof callback === "function" && isUpTo(size, 2 ** 20) && !engineLeads)
       return void newTimer(() => void callback(null, randomized($typed("Buffer", size >>> 0))), -1, false);
     if (callback !== undefined) return fallBack(randomBytes, undefined, size, callback);
     if (typeof size === "number" && size > HUGE && size < 2 ** 31)
@@ -144,7 +166,7 @@ provide("node:crypto", {
           : refuse("node:crypto", "randomBytes", size),
       ),
     );
-  },
+  }),
   randomFillSync: function randomFillSync(view, ...range) {
     const [from = 0, count] = range;
     if ($is(view, "typed") && !range.length) randomized(bytesOf(view));
@@ -159,6 +181,7 @@ provide("node:crypto", {
     return view;
   },
 });
+const ownRandomUUID = HOST["node:crypto.randomUUID"];
 HOST["node:crypto"] = {
   get webcrypto() {
     return crypto;

@@ -1,132 +1,95 @@
-// X509Certificate and public keys, as far as checking a list of authorities needs them. The rest is inherited from the engine's classes.
+// X509Certificate, as in JSX509CertificatePrototype.cpp.
+// Spelled: X509Certificate
 
-const { ownBytes } = require("./contexts");
+const { DONE, nativeClass, viewOrText } = require("./cryptocommon");
+const { tag, withOwnProperties } = require("./interfaces");
+const { derOf, publicKeyOfDER, stateOf } = require("./keys");
 
-const crypto = require("node:crypto");
-const [Original, originalKey] = ["X509Certificate", "createPublicKey"].map(name =>
-  $prelude.original(`node:crypto.${name}`),
-);
-const ofReal = (o, key) => $prelude.engine("get", o, key);
-const onReal = (o, name, ...args) => ofReal(o, name).call(o, ...args);
-const CURVE_SIZES = { __proto__: null, "P-256": 32, "P-384": 48, "P-521": 66 };
+const KEY = "node:crypto.X509Certificate";
 
-let derOfKey;
-class PublicKeyObject {
-  #der;
-  constructor(der) {
-    this.#der = der;
-    $prelude.crossesAs(this, this.#makeReal);
-  }
-  static {
-    derOfKey = x => ($isObject(x) && #der in x ? x.#der : undefined);
-  }
-  #makeReal() {
-    return originalKey({ key: this.#der, format: "der", type: "spki" });
-  }
-  get type() {
-    return "public";
-  }
-  get asymmetricKeyType() {
-    return $sys.publicKeyParts(this.#der)?.[0] ?? ofReal(this, "asymmetricKeyType");
-  }
-  get asymmetricKeyDetails() {
-    const [type, modulusLength, , exponent, namedCurve] = $sys.publicKeyParts(this.#der) ?? [];
-    if (type === "ed25519") return {};
-    if (type === "rsa") return { modulusLength, publicExponent: BigInt(`0x${exponent.toString("hex")}`) };
-    return type ? { namedCurve } : ofReal(this, "asymmetricKeyDetails");
-  }
-  export(options) {
-    if (options?.format === "der" && options.type === "spki") return Buffer.from(this.#der);
-    const [type, , a, b, , crv] = (options?.format === "jwk" && $sys.publicKeyParts(this.#der)) || [];
-    if (type === "rsa") return { kty: "RSA", n: a.toString("base64url"), e: b.toString("base64url") };
-    return CURVE_SIZES[crv]
-      ? { kty: "EC", x: a.toString("base64url"), y: b.toString("base64url"), crv }
-      : onReal(this, "export", options);
-  }
+let bytesIn;
+const ask = (certificate, ...question) => $sys.certificateAsk(bytesIn(certificate), ...question);
+function checkName(certificate, method, name, options) {
+  if (typeof name !== "string" || !/^[ -~]+$/.test(name) || options !== undefined) return;
+  const matched = ask(certificate, method, Buffer.from(name));
+  return matched === false ? DONE : matched;
 }
-Object.setPrototypeOf(PublicKeyObject.prototype, crypto.KeyObject.prototype);
-Object.defineProperty(PublicKeyObject.prototype, Symbol.toStringTag, { value: "KeyObject", configurable: true });
-
-function derOfJWK({ kty, n, e, x, y, crv, d }) {
-  const texts = kty === "RSA" ? [n, e] : [x, y];
-  if (d !== undefined || !texts.every(text => typeof text === "string" && /^[\w-]+$/.test(text))) return;
-  const [a, b] = texts.map(text => Buffer.from(text, "base64url"));
-  if (kty === "RSA") return $sys.publicKeyOfParts(a, b);
-  if (kty === "EC" && typeof crv === "string" && a.length === CURVE_SIZES[crv] && b.length === a.length)
-    return $sys.publicKeyOfParts(a, b, crv);
-}
-/** The DER of a private key, and that of its public key. False if it needs a passphrase, and undefined for any other option or type. */
-function parseKey(given, isPrivate) {
-  const isBytes = x => typeof x === "string" || ArrayBuffer.isView(x);
-  if (!isBytes(given) && !($isObject(given) && Object.getPrototypeOf(given) === Object.prototype)) return;
-  const { key, format = "pem", type, passphrase, ...others } = isBytes(given) ? { key: given } : given;
-  const isUsual = format === "pem" ? type === undefined : format === "der" && type === (isPrivate ? "pkcs8" : "spki");
-  if (!isUsual || !isBytes(key) || Object.keys(others).length) return;
-  if (passphrase === undefined || (typeof passphrase === "string" && passphrase))
-    return $sys.keyParse(typeof key === "string" ? key : ownBytes(key), format === "pem", isPrivate, passphrase);
-}
-$provide("node:crypto.createPublicKey", function createPublicKey(given) {
-  const der =
-    given?.format === "jwk"
-      ? $isObject(given.key) && derOfJWK(given.key)
-      : (require("./keys").partsOf(given) ?? parseKey(given, false))?.[1];
-  return der ? new PublicKeyObject(der) : originalKey(given);
-});
 
 class X509Certificate {
   #der;
   #raw;
   #key;
+  static {
+    bytesIn = x => ($isObject(x) && #der in x ? x.#der : undefined);
+  }
   constructor(given) {
-    const bytes = typeof given === "string" ? Buffer.from(given) : ArrayBuffer.isView(given) && ownBytes(given);
-    this.#der = (bytes && $sys.certificateAsk(bytes, "raw")) || ownBytes(new Original(given).raw);
+    const bytes = viewOrText(given);
+    this.#der = (bytes && $sys.certificateAsk(bytes, "raw")) || $typedArrayOf(new ($inEngine(KEY))(...arguments).raw);
     $prelude.crossesAs(this, this.#makeReal);
   }
   #makeReal() {
-    return new Original(this.#der);
+    return withOwnProperties(new ($inEngine(KEY))(this.#der), this);
   }
-  static {
-    const questions = { fingerprint: "sha1", fingerprint256: "sha256", fingerprint512: "sha512" };
-    for (const name of [
-      ..."subject issuer subjectAltName validFrom validTo serialNumber keyUsage ca".split(" "),
-      ...Object.keys(questions),
-    ])
-      Object.defineProperty(this.prototype, name, {
-        get() {
-          return $sys.certificateAsk(this.#der, questions[name] ?? name);
-        },
-        configurable: true,
-      });
+  get issuerCertificate() {
+    return DONE;
+  }
+  get subjectAltName() {
+    return ask(this, "subjectAltName") ?? DONE;
+  }
+  get ca() {
+    return ask(this, "ca");
   }
   get raw() {
     return (this.#raw ??= Buffer.from(this.#der));
   }
   get publicKey() {
-    const der = !this.#key && $sys.certificateAsk(this.#der, "key");
-    return (this.#key ??= der ? new PublicKeyObject(der) : ofReal(this, "publicKey"));
+    const der = this.#key ? undefined : ask(this, "key");
+    return (this.#key ??= der && publicKeyOfDER(der));
+  }
+  get validFromDate() {
+    return new Date(ask(this, "validFromDate"));
+  }
+  get validToDate() {
+    return new Date(ask(this, "validToDate"));
+  }
+  checkEmail(email, options) {
+    return checkName(this, "checkEmail", email, options);
+  }
+  checkHost(name, options) {
+    return checkName(this, "checkHost", name, options);
+  }
+  checkIP(address, options) {
+    return checkName(this, "checkIP", address, options);
   }
   checkIssued(other) {
-    if (!($isObject(other) && #der in other)) return onReal(this, "checkIssued", other);
-    return $sys.certificateAsk(this.#der, "isIssuedBy", other.#der);
+    return bytesIn(other) && ask(this, "isIssuedBy", bytesIn(other));
   }
   checkPrivateKey(key) {
-    const parts = require("./keys").partsOf(key);
-    return parts ? $sys.certificateAsk(this.#der, "hasPrivateKey", parts[0]) : onReal(this, "checkPrivateKey", key);
+    if (stateOf(key)?.type === "private") return ask(this, "hasPrivateKey", derOf(stateOf(key)));
   }
   verify(key) {
-    return derOfKey(key) ? $sys.certificateAsk(this.#der, "isSignedBy", derOfKey(key)) : onReal(this, "verify", key);
+    if (stateOf(key)?.type === "public") return ask(this, "isSignedBy", derOf(stateOf(key)));
   }
   toString() {
-    return $sys.certificateAsk(this.#der, "pem");
+    return ask(this, "pem");
   }
   toJSON() {
-    return this.toString();
+    return ask(this, "pem");
   }
   toLegacyObject() {
     return require("./certificates").legacyObject(Buffer.from(this.#der));
   }
 }
-Object.setPrototypeOf(X509Certificate.prototype, Original.prototype);
-$provide("node:crypto.X509Certificate", $standsFor(X509Certificate, "node:crypto.X509Certificate"));
-
-module.exports = { PublicKeyObject, derOfKey, parseKey };
+const DIGESTS = { __proto__: null, fingerprint: "sha1", fingerprint256: "sha256", fingerprint512: "sha512" };
+const FACTS =
+  "infoAccess issuer keyUsage serialNumber signatureAlgorithm signatureAlgorithmOid subject validFrom validTo";
+for (const name of [...Object.keys(DIGESTS), ...FACTS.split(" ")])
+  Object.defineProperty(X509Certificate.prototype, name, {
+    get() {
+      return ask(this, DIGESTS[name] ?? name) || DONE;
+    },
+    configurable: true,
+  });
+nativeClass(X509Certificate, bytesIn, () => $inEngine(KEY).prototype, true);
+tag(X509Certificate.prototype, "X509Certificate");
+$provide("node:crypto.X509Certificate", $standsFor(X509Certificate, KEY));

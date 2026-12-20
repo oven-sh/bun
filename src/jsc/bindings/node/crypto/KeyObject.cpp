@@ -1689,6 +1689,33 @@ EVPKeyPointer::PrivateKeyEncodingConfig KeyObject::getPrivateKeyEncoding(
 }
 
 // KeyObjectHandle::init for public and private keys
+KeyObject::ParseResult KeyObject::parse(std::span<const uint8_t> keyData, CryptoKeyType keyType, const EVPKeyPointer::PrivateKeyEncodingConfig& config)
+{
+    static constexpr auto privateFailure = "Failed to read private key"_s;
+    static constexpr auto asymmetricFailure = "Failed to read asymmetric key"_s;
+
+    auto buf = ncrypto::Buffer<const uint8_t> {
+        .data = keyData.data(),
+        .len = keyData.size(),
+    };
+
+    if (keyType == CryptoKeyType::Private) {
+        return { EVPKeyPointer::TryParsePrivateKey(config, buf), privateFailure };
+    }
+
+    if (config.format == EVPKeyPointer::PKFormatType::PEM) {
+        auto publicRes = EVPKeyPointer::TryParsePublicKeyPEM(buf);
+        if (!publicRes && publicRes.error.value() == EVPKeyPointer::PKParseError::NOT_RECOGNIZED) {
+            return { EVPKeyPointer::TryParsePrivateKey(config, buf), privateFailure };
+        }
+        return { WTF::move(publicRes), asymmetricFailure };
+    }
+
+    bool isPublic = config.type == EVPKeyPointer::PKEncodingType::SPKI
+        || (config.type == EVPKeyPointer::PKEncodingType::PKCS1 && !EVPKeyPointer::IsRSAPrivateKey(buf));
+    return { isPublic ? EVPKeyPointer::TryParsePublicKey(config, buf) : EVPKeyPointer::TryParsePrivateKey(config, buf), asymmetricFailure };
+}
+
 KeyObject KeyObject::getPublicOrPrivateKey(
     JSGlobalObject* globalObject,
     ThrowScope& scope,
@@ -1699,40 +1726,11 @@ KeyObject KeyObject::getPublicOrPrivateKey(
     const EVP_CIPHER* cipher,
     std::optional<DataPointer> passphrase)
 {
-    auto buf = ncrypto::Buffer<const uint8_t> {
-        .data = reinterpret_cast<const uint8_t*>(keyData.data()),
-        .len = keyData.size(),
-    };
-
     // Isolate this parse from errors left on the queue by earlier operations;
     // the error we report below must come from this parse alone.
     ClearErrorOnReturn clearErrorOnReturn;
 
-    if (keyType == CryptoKeyType::Private) {
-        auto config = getPrivateKeyEncoding(
-            globalObject,
-            scope,
-            formatType,
-            encodingType,
-            cipher,
-            WTF::move(passphrase),
-            KeyEncodingContext::Input);
-        RETURN_IF_EXCEPTION(scope, {});
-
-        auto res = EVPKeyPointer::TryParsePrivateKey(config, buf);
-        if (res) {
-            return create(CryptoKeyType::Private, WTF::move(res.value));
-        }
-
-        if (res.error.value() == EVPKeyPointer::PKParseError::NEED_PASSPHRASE) {
-            ERR::MISSING_PASSPHRASE(scope, globalObject, "Passphrase required for encrypted key"_s);
-        } else {
-            throwCryptoError(globalObject, scope, res.openssl_error.value_or(0), "Failed to read private key"_s);
-        }
-        return {};
-    }
-
-    if (buf.len > INT_MAX) {
+    if (keyType != CryptoKeyType::Private && keyData.size() > INT_MAX) {
         ERR::OUT_OF_RANGE(scope, globalObject, "keyData is too big"_s);
         return {};
     }
@@ -1747,64 +1745,15 @@ KeyObject KeyObject::getPublicOrPrivateKey(
         KeyEncodingContext::Input);
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (config.format == EVPKeyPointer::PKFormatType::PEM) {
-        auto publicRes = EVPKeyPointer::TryParsePublicKeyPEM(buf);
-        if (publicRes) {
-            return create(CryptoKeyType::Public, WTF::move(publicRes.value));
-        }
-
-        if (publicRes.error.value() == EVPKeyPointer::PKParseError::NOT_RECOGNIZED) {
-            auto privateRes = EVPKeyPointer::TryParsePrivateKey(config, buf);
-            if (privateRes) {
-                return create(CryptoKeyType::Public, WTF::move(privateRes.value));
-            }
-
-            if (privateRes.error.value() == EVPKeyPointer::PKParseError::NEED_PASSPHRASE) {
-                ERR::MISSING_PASSPHRASE(scope, globalObject, "Passphrase required for encrypted key"_s);
-            } else {
-                throwCryptoError(globalObject, scope, privateRes.openssl_error.value_or(0), "Failed to read private key"_s);
-            }
-            return {};
-        }
-
-        throwCryptoError(globalObject, scope, publicRes.openssl_error.value_or(0), "Failed to read asymmetric key"_s);
-        return {};
-    }
-
-    static const auto isPublic = [](const auto& config, const auto& buffer) -> bool {
-        switch (config.type) {
-        case EVPKeyPointer::PKEncodingType::PKCS1:
-            return !EVPKeyPointer::IsRSAPrivateKey(buffer);
-        case EVPKeyPointer::PKEncodingType::SPKI:
-            return true;
-        case EVPKeyPointer::PKEncodingType::PKCS8:
-            return false;
-        case EVPKeyPointer::PKEncodingType::SEC1:
-            return false;
-        default:
-            return false;
-        }
-    };
-
-    if (isPublic(config, buf)) {
-        auto res = EVPKeyPointer::TryParsePublicKey(config, buf);
-        if (res) {
-            return create(CryptoKeyType::Public, WTF::move(res.value));
-        }
-
-        throwCryptoError(globalObject, scope, res.openssl_error.value_or(0), "Failed to read asymmetric key"_s);
-        return {};
-    }
-
-    auto res = EVPKeyPointer::TryParsePrivateKey(config, buf);
+    auto [res, failureMessage] = parse(keyData, keyType, config);
     if (res) {
-        return create(CryptoKeyType::Public, WTF::move(res.value));
+        return create(keyType == CryptoKeyType::Private ? CryptoKeyType::Private : CryptoKeyType::Public, WTF::move(res.value));
     }
 
     if (res.error.value() == EVPKeyPointer::PKParseError::NEED_PASSPHRASE) {
         ERR::MISSING_PASSPHRASE(scope, globalObject, "Passphrase required for encrypted key"_s);
     } else {
-        throwCryptoError(globalObject, scope, res.openssl_error.value_or(0), "Failed to read asymmetric key"_s);
+        throwCryptoError(globalObject, scope, res.openssl_error.value_or(0), failureMessage);
     }
     return {};
 }

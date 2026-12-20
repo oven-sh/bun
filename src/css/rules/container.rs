@@ -1,14 +1,12 @@
 use crate as css;
 use crate::css_rules::{CssRuleList, Location, StyleContext};
 use crate::css_values::ident::{CustomIdent, CustomIdentFns};
-use crate::generics::CssEql as _;
 use crate::media_query::{
     self, MediaFeatureType, Operator, QueryCondition, QueryFeature, ToCss, negation_to_css,
     operation_to_css,
 };
 use crate::properties::Property;
-use crate::properties::custom::{CustomProperty, CustomPropertyName, TokenList};
-use crate::values::color::ColorFallbackKind;
+use crate::properties::custom::{CustomProperty, CustomPropertyName, LightDarkColors};
 use crate::{PrintErr, Printer};
 
 /// A [`<container-name>`](https://drafts.csswg.org/css-contain-3/#typedef-container-name).
@@ -178,18 +176,35 @@ impl<'bump> StyleQuery<'bump> {
                 operator,
                 conditions,
             } => {
-                for index in 0..conditions.len() {
-                    match &conditions[index] {
+                let mut added = Vec::new();
+                for condition in conditions.iter_mut() {
+                    match condition {
                         Self::Feature(feature) if *operator == Operator::Or => {
-                            if let Some(widest) = Self::widest_fallback(feature, bump, targets)
-                                && !conditions
-                                    .iter()
-                                    .any(|other| other.is_printed(&widest, bump, targets))
-                            {
-                                conditions.push(Self::Feature(Box::new(Property::Custom(widest))));
-                            }
+                            added.extend(Self::widest_fallback(feature, bump, targets));
                         }
-                        _ => conditions[index].add_lowered_custom_colors(bump, targets),
+                        _ => condition.add_lowered_custom_colors(bump, targets),
+                    }
+                }
+                if added.is_empty() {
+                    return;
+                }
+                // Output that is minified again has the added features. A browser compares the
+                // text, and so does this: printing rounded the colors of those features.
+                let mut printed = bun_collections::StringSet::new();
+                for condition in conditions.iter() {
+                    if let Self::Feature(feature) = condition
+                        && let Property::Custom(custom) = &**feature
+                        && let Some(text) = Self::print(custom, bump)
+                    {
+                        printed.insert(&text);
+                    }
+                }
+                for widest in added {
+                    if let Some(text) = Self::print(&widest, bump)
+                        && !printed.contains(&text)
+                    {
+                        printed.insert(&text);
+                        conditions.push(Self::Feature(Box::new(Property::Custom(widest))));
                     }
                 }
                 return;
@@ -218,30 +233,30 @@ impl<'bump> StyleQuery<'bump> {
         else {
             return None;
         };
+        let light_dark = LightDarkColors::of_custom_property(targets);
         Some(CustomProperty {
             name: *name,
-            value: value.widest_fallback(bump, targets)?,
+            value: value.widest_fallback(bump, targets, light_dark)?,
         })
     }
 
-    /// Whether this is `fallback` from output that is minified again. Printing rounded its
-    /// colors, so the two are compared in sRGB.
-    fn is_printed(
-        &self,
-        fallback: &CustomProperty<'bump>,
-        bump: &'bump bun_alloc::Arena,
-        targets: &css::Targets,
-    ) -> bool {
-        let Self::Feature(feature) = self else {
-            return false;
-        };
-        let Property::Custom(custom) = &**feature else {
-            return false;
-        };
-        let rgb = |value: &TokenList<'bump>| value.get_fallback(bump, ColorFallbackKind::RGB);
-        custom.name.eql(&fallback.name)
-            && custom.value.widest_fallback(bump, targets).is_none()
-            && rgb(&custom.value).eql(&rgb(&fallback.value))
+    fn print(custom: &CustomProperty<'bump>, bump: &bun_alloc::Arena) -> Option<Vec<u8>> {
+        let symbols = bun_ast::symbol::Map::init_list(Default::default());
+        let options = css::PrinterOptions::default_with_minify(true);
+        let mut text = Vec::from(custom.name.as_str());
+        text.push(b':');
+        let mut printer = Printer::new(
+            bump,
+            bun_alloc::ArenaVec::new_in(bump),
+            &mut text,
+            &options,
+            None,
+            None,
+            &symbols,
+        );
+        custom.value.to_css(&mut printer).ok()?;
+        drop(printer);
+        Some(text)
     }
 }
 

@@ -10005,12 +10005,8 @@ describe("rules", () => {
           [".a{--c:C!important}", lowered("--c:C!important")],
           [".a{--c:var(--d,C)}", lowered("--c:var(--d,C)")],
           [".a{--f:drop-shadow(0 0 2px C)}", lowered("--f:drop-shadow(0 0 2px C)")],
-          [
-            ".a{--mix:color-mix(in oklch,red 40%,blue)}",
-            ".a{--mix:#9f00d2}" +
-              p3("--mix:color(display-p3 .579512 -.1015 .819713)") +
-              lab("--mix:lab(38.9937% 81.4698 -74.3675)"),
-          ],
+          // color-mix() of two known colors is computed first.
+          [".a{--mix:color-mix(in lab,lab(40% 20 30),lab(60% 20 30))}", lowered("--mix:L")],
           [".a{--c:color(display-p3 1 0 0)}", ".a{--c:#ff0f0e}" + p3("--c:color(display-p3 1 0 0)")],
           [".a{--c:light-dark(C,L)}", lowered("--c:var(--buncss-light,C)var(--buncss-dark,L)")],
           // A typed property and a custom property share the rule of a color space.
@@ -10061,6 +10057,16 @@ describe("rules", () => {
           [
             "@container style((--c:C) or (--d:1)){.a{top:0}}",
             `@container style((--c:oklch(60% .2 250)) or (--d:1) or (--c:${oklchAs.lab})){.a{top:0}}`,
+          ],
+          // The sRGB color is what a browser without lab() reads. It is not the lab() copy.
+          [
+            "@container style((--c:C) or (--c:#0081f1)){.a{top:0}}",
+            `@container style((--c:oklch(60% .2 250)) or (--c:#0081f1) or (--c:${oklchAs.lab})){.a{top:0}}`,
+          ],
+          [
+            "@container style((--c:C) or (--c:C) or (--d:C)){.a{top:0}}",
+            "@container style((--c:oklch(60% .2 250)) or (--c:oklch(60% .2 250)) or (--d:oklch(60% .2 250))" +
+              ` or (--c:${oklchAs.lab}) or (--d:${oklchAs.lab})){.a{top:0}}`,
           ],
           [
             "@container (width>1px) and style(--c:C){.a{top:0}}",

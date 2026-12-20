@@ -3,7 +3,8 @@ use crate::css_parser as css;
 use css::css_rules::media::MediaRule;
 
 use css::css_properties::custom::{
-    ColorFallbacks, CustomProperty, CustomPropertyName, TokenList, UnparsedProperty,
+    ColorFallbacks, CustomProperty, CustomPropertyName, LightDarkColors, TokenList,
+    UnparsedProperty,
 };
 use css::css_properties::longhands::Longhands;
 use css::css_values::color::ColorFallbackKind;
@@ -342,7 +343,7 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
         unparsed: &mut UnparsedProperty<'bump>,
         index: usize,
     ) {
-        self.add_token_list_fallbacks(bump, &mut unparsed.value, index);
+        self.add_token_list_fallbacks(bump, &mut unparsed.value, index, LightDarkColors::Lowered);
     }
 
     /// `index` is where the custom property with `value` goes in the list of declarations.
@@ -351,9 +352,8 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
         value: &mut TokenList<'bump>,
         index: usize,
     ) {
-        if !value.keeps_light_dark(&self.targets) {
-            self.add_token_list_fallbacks(self.arena, value, index);
-        }
+        let light_dark = LightDarkColors::of_custom_property(&self.targets);
+        self.add_token_list_fallbacks(self.arena, value, index, light_dark);
     }
 
     fn add_token_list_fallbacks(
@@ -361,6 +361,7 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
         bump: &'bump bun_alloc::Arena,
         value: &mut TokenList<'bump>,
         index: usize,
+        light_dark: LightDarkColors,
     ) {
         if self.context != DeclarationContext::StyleRule
             && self.context != DeclarationContext::StyleAttribute
@@ -368,7 +369,7 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
             return;
         }
 
-        let fallbacks = value.get_fallbacks(bump, &self.targets);
+        let fallbacks = value.get_fallbacks(bump, &self.targets, light_dark);
         if self.context == DeclarationContext::StyleRule && fallbacks.iter().any(Option::is_some) {
             let list = &mut self.color_fallbacks[usize::from(self.is_important)];
             list.resize_with(list.len().max(index + 1), Default::default);

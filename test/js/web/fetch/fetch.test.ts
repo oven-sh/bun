@@ -2339,6 +2339,27 @@ describe("default Accept-Language", () => {
 
     expect(heads.map(acceptLanguage)).toEqual([[], ["Accept-Language: *"]]);
   });
+
+  it("is not sent with BUN_FEATURE_FLAG_DISABLE_FETCH_ACCEPT_LANGUAGE=1, and a caller value still is", async () => {
+    const heads: string[][] = [];
+    await using server = await recordHeads(heads);
+
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `await fetch(process.argv[1]); await fetch(process.argv[1], { headers: { "accept-language": "bzh" } });`,
+        server.origin,
+      ],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_DISABLE_FETCH_ACCEPT_LANGUAGE: "1" },
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toBe("");
+    expect(heads.map(acceptLanguage)).toEqual([[], ["Accept-Language: bzh"]]);
+    expect(exitCode).toBe(0);
+  });
 });
 
 describe("should handle relative location in the redirect, issue#5635", () => {

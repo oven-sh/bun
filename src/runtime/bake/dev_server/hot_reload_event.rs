@@ -69,16 +69,15 @@ impl HotReloadEvent {
                         let source_file_path = dev.graphs.abs_path(dep.source_file);
                         it = dep.next;
 
-                        let resolved = dev
-                            .server_transpiler
-                            .resolver
-                            .resolve(
-                                bun_paths::dirname_or_root(source_file_path),
-                                &dep.specifier,
-                                // Like an import statement, but it takes a path.
-                                bun_ast::ImportKind::EntryPointBuild,
-                            )
-                            .is_ok();
+                        let resolver = match (dep.resolved_in, &mut dev.ssr_transpiler) {
+                            (Graph::Client, _) => &mut dev.client_transpiler.resolver,
+                            (Graph::Ssr, Some(ssr)) => &mut ssr.resolver,
+                            _ => &mut dev.server_transpiler.resolver,
+                        };
+                        let source_dir = bun_paths::dirname_or_root(source_file_path);
+                        let kind = dep.kind;
+                        resolver.bust_dir_cache_of_new_package(source_dir, &dep.specifier, kind);
+                        let resolved = resolver.resolve(source_dir, &dep.specifier, kind).is_ok();
 
                         if resolved {
                             // this resolution result is not preserved as passing it

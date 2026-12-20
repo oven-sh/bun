@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot } from "harness";
 import { join } from "node:path";
 import DecoratedClass from "./decorator-export-default-class-fixture";
@@ -120,6 +120,8 @@ test("decorator order of evaluation", () => {
     expect(target === BugReport.prototype).toBe(true);
     expect(propertyKey).toBe("move");
   }
+
+  expect(counter).toBe(12);
 });
 
 test("decorator factories order of evaluation", () => {
@@ -249,6 +251,8 @@ test("decorator factories order of evaluation", () => {
       expect(counter++).toBe(14);
     };
   }
+
+  expect(counter).toBe(24);
 });
 
 test("parameter decorators", () => {
@@ -340,22 +344,27 @@ test("parameter decorators", () => {
   }
 
   function m1(target, propertyKey, index) {
+    expect(counter++).toBe(10);
     expect(target === Maybe).toBe(true);
     expect(propertyKey).toBe(undefined);
     expect(index).toBe(0);
   }
 
   function m2(target, propertyKey, index) {
+    expect(counter++).toBe(9);
     expect(target === Maybe).toBe(true);
     expect(propertyKey).toBe(undefined);
     expect(index).toBe(1);
   }
 
   function m3(target, propertyKey, index) {
+    expect(counter++).toBe(8);
     expect(target === Maybe).toBe(true);
     expect(propertyKey).toBe(undefined);
     expect(index).toBe(2);
   }
+
+  expect(counter).toBe(11);
 });
 
 test("decorators random", () => {
@@ -669,6 +678,9 @@ test("class extending from another class", () => {
   function d1(target) {
     target.a = 100;
   }
+
+  expect(new F().a).toBe(60);
+  expect(F.prototype.a).toBe(100);
 });
 
 test("decorated fields moving to constructor", () => {
@@ -700,6 +712,15 @@ test("decorated fields moving to constructor", () => {
 });
 
 describe("members of a decorated class", () => {
+  // reflect-metadata, which another test file of the same run may load, converts some keys and refuses others.
+  const { decorate, metadata } = Reflect;
+  beforeAll(() => {
+    Object.assign(Reflect, { decorate: undefined, metadata: undefined });
+  });
+  afterAll(() => {
+    Object.assign(Reflect, { decorate, metadata });
+  });
+
   const dec = (...args) => {};
   const replace = Class =>
     class extends Class {
@@ -776,6 +797,30 @@ describe("members of a decorated class", () => {
     expect([new A(true).a, new A(false).a]).toEqual([1, 1]);
   });
 
+  test("a constructor whose only super() is dead can return another object", () => {
+    class Base {}
+    class A extends Base {
+      constructor(public a) {
+        if (false) super();
+        return { a: a + 1 };
+      }
+    }
+    expect(new A(1)).toEqual({ a: 2 });
+  });
+
+  test("a super() in dead code does not cost a closure", () => {
+    class Base {}
+    class A extends Base {
+      @dec a = 1;
+      constructor(public b) {
+        if (true) super();
+        else super(b);
+      }
+    }
+    expect({ ...new A(2) }).toEqual({ a: 1, b: 2 });
+    expect(String(A)).not.toContain("=>");
+  });
+
   test("the initializer of a declared field is dropped", () => {
     class A {
       @dec declare readonly a = 1;
@@ -816,6 +861,102 @@ describe("members of a decorated class", () => {
     }
     const [a, ...others] = new Function(`return [${[A, B, C, D]}]`)();
     expect([a.self(), ...others.map(Class => Class.name)]).toEqual([a, "B", "C", "D"]);
+  });
+
+  test("the computed key of a decorated method or accessor is evaluated once", () => {
+    const log = [];
+    const key = name => {
+      log.push(`key ${name}`);
+      return name;
+    };
+    const note = name => {
+      log.push(`decorator ${name}`);
+      return (_target, property, _descriptor?) => void log.push(`decorates ${property}`);
+    };
+    class A {
+      @note("a") [key("a")]() {}
+      @note("b") static [key("b")]() {}
+      @note("c") get [key("c")]() {
+        return 1;
+      }
+      @note("d") set [key("d")](value) {}
+      [key("e")]() {}
+      [key("f")](@note("parameter") value) {}
+    }
+    const names = ["a", "b", "c", "d", "e", "f"];
+    expect(log).toEqual([
+      ...names.map(name => `key ${name}`),
+      ...["a", "c", "d"].flatMap(name => [`decorator ${name}`, `decorates ${name}`]),
+      ...["decorator parameter", "decorates f", "decorator b", "decorates b"],
+    ]);
+    expect(Object.getOwnPropertyNames(A.prototype)).toEqual(["constructor", "a", "c", "d", "e", "f"]);
+    expect(Object.hasOwn(A, "b")).toBe(true);
+  });
+
+  test("the computed key of a decorated field is evaluated once", () => {
+    let count = 0;
+    const key = name => name + count++;
+    const keys = [];
+    const note = (_target, property) => void keys.push(property);
+    const classes = [];
+    for (const name of ["a", "b"]) {
+      class A {
+        @note static [key("static")] = 1;
+        static early = new A();
+        @note [key(name)] = 1;
+        @note [key("declared")]: number;
+      }
+      classes.push(A);
+    }
+    expect(count).toBe(6);
+    for (const A of classes) {
+      const names = [A.early, new A(), new A()].map(instance => Object.keys(instance).join());
+      expect(names).toEqual([names[0], names[0], names[0]]);
+      expect(keys).toContain(names[0]);
+      expect(keys).toContain(Object.keys(A)[0] === "early" ? Object.keys(A)[1] : Object.keys(A)[0]);
+    }
+    expect(classes.map(A => Object.keys(new A())[0][0])).toEqual(["a", "b"]);
+  });
+
+  test("the computed key of a decorated field is evaluated once if it is null or undefined", () => {
+    let count = 0;
+    const key = value => {
+      count++;
+      return value;
+    };
+    const keys = [];
+    const note = (_target, property) => void keys.push(property);
+    class A {
+      @note [key(undefined)] = 1;
+      @note [key(null)] = 2;
+    }
+    expect([new A(), new A()].map(instance => Object.entries(instance))).toEqual([
+      [
+        ["undefined", 1],
+        ["null", 2],
+      ],
+      [
+        ["undefined", 1],
+        ["null", 2],
+      ],
+    ]);
+    expect(keys.map(String)).toEqual(["undefined", "null"]);
+    expect(count).toBe(2);
+  });
+
+  test("the computed key of a decorated method can be a symbol or a number", () => {
+    const symbol = Symbol("key");
+    const two = 2;
+    const keys = [];
+    const note = (_target, property) => void keys.push(property);
+    class A {
+      @note [symbol]() {}
+      @note [Symbol.iterator]() {}
+      @note [two]() {}
+      @note ["text"]() {}
+    }
+    expect(keys).toEqual([symbol, Symbol.iterator, 2, "text"]);
+    expect(Reflect.ownKeys(A.prototype)).toEqual(["2", "constructor", "text", symbol, Symbol.iterator]);
   });
 
   test("in a decorated static field, the class name is the class that the decorators return", () => {

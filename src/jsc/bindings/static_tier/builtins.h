@@ -719,6 +719,7 @@ OUTLINE void plan_copy(CopyPlan* plan, R to, R from, R except) {
   if (!(plan->positions = (u8*)realloc(plan->positions, source->count + 1))) die("out of memory");
   Property added[MAX_SHARED_KEYS];
   u32 count = 0;
+  B has_symbol = false;
   for (u32 n = 0; n < source->count; n++) {
     auto [key, flags] = PROPERTIES(source)[n];
     plan->positions[n] = LEFT_OUT;
@@ -729,8 +730,13 @@ OUTLINE void plan_copy(CopyPlan* plan, R to, R from, R except) {
     if (at >= 0 ? PROPERTIES(result)[at].flags || is_hidden(key) || kept : result->count + count >= MAX_SHARED_KEYS) return;
     if (at < 0) at = result->count + count, added[count++] = { key, kept };
     plan->positions[n] = at;
-    plan->has_getters |= !!(flags & ~kept & ACCESSOR);
+    B is_getter = flags & ~kept & ACCESSOR;
+    // A symbol is read after any name.
+    if (is_getter && has_symbol) return;
+    plan->has_getters |= is_getter, has_symbol |= !is_text(key);
   }
+  // A large index is a string, but is read before any name.
+  if (plan->has_getters && summary_of(source) & WATCHED) return;
   B is_same = to == REALM->empty_shape && !source->flags && !is_of_struct(source) && count == source->count && !memcmp(added, PROPERTIES(source), 8 * count);
   if (!(result = is_same ? source : transition(result, { added, count }))) return;
   plan->result = P_R((P)result);

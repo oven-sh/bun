@@ -23,7 +23,7 @@ const MODES = {
 
 describe.concurrent.skipIf(!hasTier)("keys", () => {
   for (const [mode, flags] of Object.entries(MODES))
-    test.each(["objects", "loops", "tables", "names", "memos", "evaluated", "deletes", "instances"])(
+    test.each(["objects", "loops", "tables", "names", "memos", "evaluated", "deletes", "instances", "shared"])(
       `%s, ${mode}`,
       async name => {
         using directory = tempDir("bun-static-keys", {});

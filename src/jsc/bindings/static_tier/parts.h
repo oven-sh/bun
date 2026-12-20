@@ -4,7 +4,8 @@
 // Such code has nothing to clean up, and an exception unwinds it by tables. All other code tests the flag.
 
 enum { ADD, SUB, MUL, DIV, MOD, POW, AND, OR, XOR, SHL, SAR, SHR, LT, LE, GT, GE, INCREMENT, DECREMENT, NEGATE, INVERT, TO_NUMBER, TO_NUMERIC, TO_STRING,
-  LOOSE_EQUALS, COMPLAIN, SPREAD, APPEND, ITERATE, NEXT, CLOSE, ABANDON, TAKE, TAKEN, AWAIT, AWAITED, CONTEXT, PATTERN_AT, PREPARE_PATTERN, COPY_EXCEPT, REJECT, SUBSCRIBE, FOLLOW, HELPERS };
+  LOOSE_EQUALS, COMPLAIN, SPREAD, APPEND, ITERATE, NEXT, CLOSE, ABANDON, TAKE, TAKEN, AWAIT, AWAITED, CONTEXT, PATTERN_AT, PREPARE_PATTERN, COPY_EXCEPT, REJECT, SUBSCRIBE, FOLLOW,
+  STEPS_OF, CHECK_RESULT, TO_KEY, HELPERS };
 enum { IS_UNDEFINED, IS_BOOLEAN, IS_NUMBER, IS_STRING, IS_SYMBOL, IS_BIGINT, IS_FUNCTION, IS_OBJECT, KINDS };
 // The notes begin with the address of each function or piece of one, then have where the note of each is.
 typedef struct Parts {
@@ -599,14 +600,18 @@ static V part_get_column_at(V v, V site, V column, V, V, V) {
   TAIL part_get_at(v, site, 0, 0, 0, 0);
 }
 
+INLINE void fill_builtin_cell(V address) {
+  BuiltinCell* cell = (BuiltinCell*)address;
+  if (V holder = UNTYPED(V, R_P(cell->holder)); UNTYPED(V, cell) == HOLE && !is_hidden(cell->key) && dyn_state(holder) & BUILTIN)
+    if (Memo* m = find_memo(READS, body_of(V_P(holder)), cell->key); m && m->key == cell->key && is_own(m))
+      STORED(cell) = value_by(m, body_of(V_P(holder))), cell->next = std::exchange(builtin_cells, address);
+}
 // Reads a member of a built-in, and leaves it in the cell for the next time.
 static V part_get_builtin(V v, V address, SPARE) {
   BuiltinCell* cell = (BuiltinCell*)address;
   // Without a profile, a method that strings have too is taken for theirs.
   if (UNTYPED(V, cell) != HOLE || is_tagged(v, ARRAY_TAG, BYTES_TAG) || (is_tagged(v, OBJECT_TAG, OBJECT_TAG) && !(SHAPE((Body*)(v + 4))->flags & BUILTIN))) TAIL part_get(v, cell->key, 0, 0, 0, 0);
-  if (V holder = UNTYPED(V, R_P(cell->holder)); UNTYPED(V, cell) == HOLE && !is_hidden(cell->key) && dyn_state(holder) & BUILTIN)
-    if (Memo* m = find_memo(READS, body_of(V_P(holder)), cell->key); m && m->key == cell->key && is_own(m))
-      STORED(cell) = value_by(m, body_of(V_P(holder))), cell->next = std::exchange(builtin_cells, address);
+  fill_builtin_cell(address);
   TAIL part_get(v, cell->key, 0, 0, 0, 0);
 }
 
@@ -1061,10 +1066,18 @@ OUTLINE V call_on_many(V f, V self, V list, V target) {
 INLINE V call_on_list(V f, V self, V list, V target) {
   return UNLIKELY(LEN(list) >= 1024) ? call_on_many(f, self, list, target) : call_on(f, self, LEN(list), (V*)DATA(list), target);
 }
-ONLY_COUNTED(apply, V f, V self, V list, V is_new) {
+COUNTED(apply, V f, V self, V list, V is_new, V, V) {
   if (is_new ? !dyn_is_constructor(f) : !is_callable(f)) return complain(is_new ? NOT_A_CONSTRUCTOR : NOT_A_FUNCTION, f);
   if (is_stack_deep() && !is_new && may_loop(OWN_FRAME, f, self)) return loop_tail_call(OWN_FRAME, f, self, list);
   return call_on_list(f, is_new ? 0 : self, list, is_new ? self : 0);
+}
+static V part_apply(V f, V self, V list, V is_new, V, V) {
+  u64 count = LEN(list);
+  if (count > 4 || is_stack_deep()) TAIL counted<apply_counted>(f, self, list, is_new, 0ul, 0ul);
+  auto at = [=](u64 n) { return n < count ? +ELEMENT(list, n) : 0; };
+  state.call = count;
+  if (is_new) TAIL new_with<5>(f, self, at(0), at(1), at(2), at(3));
+  TAIL call_with<5>(f, self, at(0), at(1), at(2), at(3));
 }
 // A function that only reads or forwards its arguments leaves four of them in registers. It has their number or else their list.
 static V part_rest(SIX);

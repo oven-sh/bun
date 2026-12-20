@@ -101,7 +101,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, invoke0) Y(X, invoke1) Y(X, invoke2) Y(X, invoke3) Y(X, invoke4) Y(X, new0) Y(X, new1) Y(X, new2) Y(X, new3) Y(X, new4) Y(X, new) \
   Y(X, make1) Y(X, make2) Y(X, make3) Y(X, make4) Y(X, make5) Y(X, make6) Y(X, make) \
   Y(X, owned_make1) Y(X, owned_make2) Y(X, owned_make3) Y(X, owned_make4) Y(X, owned_make5) Y(X, owned_make6) Y(X, owned_make) Y(X, add_row) Y(X, row) Y(X, need_class) Y(X, stamp_record) Y(X, check_record) \
-  Y(X, rest) Y(X, rest0) Y(X, many) Y(X, many0) Y(X, listed) Y(X, argument_at) Y(X, spread_alone) \
+  Y(X, rest) Y(X, rest0) Y(X, many) Y(X, many0) Y(X, listed) Y(X, argument_at) Y(X, spread_alone) Y(X, walk1) Y(X, walk2) Y(X, lend_to_walk1) Y(X, lend_to_walk2) \
   Y(X, object0) Y(X, object1) Y(X, object2) Y(X, object3) Y(X, object4) Y(X, object) Y(X, array0) Y(X, array1) Y(X, array2) Y(X, array3) Y(X, array4) Y(X, array) \
   Y(X, closure0) Y(X, closure1) Y(X, closure2) Y(X, closure3) Y(X, closure4) Y(X, closure) Y(X, cell) Y(X, record) Y(X, arguments) Y(X, store) Y(X, push) OWNED_FUNCTIONS(Y, X) \
   FROM_FIVE(Y, X, object) FROM_FIVE(Y, X, closure) Y(X, array5) Y(X, roomy_object) \
@@ -158,6 +158,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, weak_map_get, "WeakMap#get") Y(X, map_size, "Map#__lookupGetter__('size')") Y(X, set_size, "Set#__lookupGetter__('size')") Y(X, map_keys, "Map#keys") \
   Y(X, map_values, "Map#values") Y(X, map_entries, "Map#entries") Y(X, map_clear, "Map#clear") Y(X, set_clear, "Set#clear") Y(X, new_generator, "newGenerator") \
   Y(X, generator_next, "Generator#next") Y(X, delegate_step, "delegateStep") Y(X, cursor_next, "EntrySteps#next") Y(X, set_cursor_next, "SetSteps#next") Y(X, same_object, "iteratorResult") \
+  Y(X, group_in_map, "Map.groupBy") Y(X, group_in_object, "Object.groupBy") \
   Y(X, get_store, "getStore") Y(X, new_promise, "newPromise") Y(X, resolve_promise, "resolvePromise") Y(X, promise_of, "Promise.resolve") Y(X, promise, "Promise") \
   Y(X, promise_catch, "Promise#catch") Y(X, async_new, "newAsyncGenerator") Y(X, async_adopt, "METHODS.adopt") Y(X, async_finish, "METHODS.finish") Y(X, async_iterate, "iterateAsync") \
   Y(X, then, "Promise#then") Y(X, async_next, "AsyncGenerator#next") Y(X, async_yield, "METHODS.yield") Y(X, async_sent, "METHODS.sent") \
@@ -209,6 +210,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(index_keys, "k$$list $$kind $$index") X(index_next, "pIndexSteps#next") X(data_view_keys, "k$$view") X(view_keys, "k$$buffer") X(array_buffer_keys, "k$$bytes") X(bound_name, "sbound") \
   X(map_set, "pMap#set") X(text_iterator, "pString.prototype[Symbol.iterator]") X(text_steps_prototype, "pTextSteps.prototype") X(text_next, "pTextSteps#next") X(text_steps_keys, "k$$subject $$to $$from") \
   X(index_prototype, "pIndexSteps.prototype") X(entries_text, "sentries") X(path_shape, "kroot dir base ext name") X(split_symbol, "pSymbol.split") X(spreadable_symbol, "pSymbol.isConcatSpreadable") X(regexp_split, "pRegExp.prototype[Symbol.split]") \
+  X(protocol_keys, "k$$iterator $$next $$last") X(protocol_prototype, "pProtocolSteps.prototype") X(done_key, "sdone") X(view_values, "pTypedArray#values") \
+  X(taker_keys, "k$$steps $$more") X(taker_prototype, "pTaker.prototype") \
   X(environment_handler, "pENVIRONMENT_HANDLER") X(shape_places, "T") \
   X(status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs") X(follower, "qfollower 3 0") X(arrival, "qarrival 3 0") \
   X(exact_status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs atimeNs mtimeNs ctimeNs birthtimeNs") \

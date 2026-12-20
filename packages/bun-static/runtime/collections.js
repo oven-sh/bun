@@ -172,6 +172,7 @@ implement(Iterator.prototype, {
   },
 });
 
+const { forEach: MAP_EACH, getOrInsertComputed: MAP_ENSURE } = Map.prototype;
 function grouped(items, f, keyOf, name) {
   if (items == null) throwTypeError(`${name}.groupBy requires that the first argument not be null or undefined`);
   if (typeof f !== "function") throwTypeError(`${name}.groupBy requires that the second argument must be a function`);
@@ -179,18 +180,21 @@ function grouped(items, f, keyOf, name) {
   const refusal = `${name}.groupBy requires that the property of the first argument, items[Symbol.iterator] be a function`;
   for (let steps = iterate(items, refusal), n = 0; steps.$$step(); n++) {
     const item = steps.$$current();
-    const list = groups.getOrInsertComputed(guarded(steps, keyOf, item, n), () => []);
+    const list = $call(MAP_ENSURE, groups, guarded(steps, keyOf, item, n), () => []);
     if ($is(list, "array")) $push(list, item);
   }
   return groups;
+}
+function nameOfGroup(x) {
+  const key = toKey(x, "string");
+  return typeof key === "symbol" ? key : `${key}`;
 }
 implement(Map, { groupBy: (items, f) => grouped(items, f, f, "Map") });
 implement(Object, {
   groupBy(items, f) {
     const out = Object.create(null);
-    const nameOf = key => (typeof key === "symbol" ? key : `${key}`);
-    for (const [key, list] of grouped(items, f, (item, n) => nameOf(toKey(f(item, n), "string")), "Object"))
-      $define(out, key, list);
+    const groups = grouped(items, f, (item, n) => nameOfGroup(f(item, n)), "Object");
+    $call(MAP_EACH, groups, (list, key) => $define(out, key, list));
     return out;
   },
 });

@@ -20,7 +20,7 @@ const all = positionals.length
 // prettier-ignore
 const MINUTES: Record<string, number> = {
   parts: 8, ropes: 7, checkers: 4, annotations: 3, language: 3.5, system: 6, serve: 2, static: 2.5, peaks: 2.5, modules: 2,
-  "found-memory": 2, "harden-own": 2, "harden-types": 2, ownership: 2, records: 1.5, solver: 1.5, pages: 1.5, prebuilt: 1.5,
+  "found-memory": 2, "harden-own": 2, "harden-types": 2, ownership: 2, records: 1.5, solver: 1.5, calls: 1.5, pages: 1.5, prebuilt: 1.5,
 };
 const minutesOf = (file: string) => MINUTES[file.split(".")[0]] ?? 0.6;
 // The longest that is left goes to the shard that has the least.

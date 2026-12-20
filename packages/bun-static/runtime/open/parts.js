@@ -504,6 +504,9 @@ const HELPERS = [
   rejectPromise,
   subscribe,
   follow,
+  stepsFrom,
+  iteratorResult,
+  nameOfGroup,
 ];
 
 // Sealed built-ins. See src/parts/sealed.ts.

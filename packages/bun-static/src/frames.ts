@@ -39,8 +39,9 @@ export type Frame = [owner: FrameOwner, place: number];
 
 const CALLS_PER_BLOCK = 32;
 /** As builtins.h marks them. */
-export const SHORTCUT_FRAMES = "forEach some every find findIndex findLast findLastIndex map filter reduce Promise"
-  .split(" ")
+export const SHORTCUT_FRAMES = `forEach some every find findIndex findLast findLastIndex map filter reduce Promise
+  from groupBy`
+  .split(/\s+/)
   .map((name): Frame => [
     { name, flags: BUILTIN | WRITTEN_IN_JS | (name === "Promise" ? CONSTRUCTS : 0), end: 0 },
     placeAt(0, CALLBACK),

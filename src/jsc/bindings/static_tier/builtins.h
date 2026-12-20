@@ -16,7 +16,7 @@
 #define FIELD(v, n) SLOT(BODY(v), n)
 
 // The shapes of the prelude's MODELS, or that its own stores lead to. The first four are by TableKind.
-static struct { R tables[4], cursor, generator, promise, async_generator, regexp, match, index, data_view, view, array_buffer, text_steps; } shapes;
+static struct { R tables[4], cursor, generator, promise, async_generator, regexp, match, index, data_view, view, array_buffer, text_steps, protocol, taker; } shapes;
 INLINE B has_shape(V v, R shape) { return check_alive(v), V_is_ref(v) && BODY(v)->shape == shape; }
 INLINE V set_field(V o, u64 n, V value) { return part_store(BODY(o)->slots + 8 * n, value); }
 INLINE V boolean(B x) { return 2 + x; }
@@ -32,9 +32,8 @@ INLINE B is_changeable(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && !list
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
 template<u32 count> INLINE V call(V f, V self, V a = 0, V b = 0, V c = 0, V d = 0) { return state.call = count, DIRECT(f)(f, self, a, b, c, d); }
 // The same for a shortcut that has a frame in stack traces. An instruction that does nothing has its place in SHORTCUT_FRAMES of src/frames.ts.
-enum { REDUCE_FRAME = 10, PROMISE_FRAME };
-template<u32 key, u32 count, typename... Values> INLINE V call_in_frame(Values... values) {
-  V result = call<count>(values...);
+enum { REDUCE_FRAME = 10, PROMISE_FRAME, FROM_FRAME, GROUP_FRAME };
+template<u32 key> INLINE V in_frame(V result) {
 #if CPU(X86_64)
   if constexpr (!!key) asm volatile(".byte 0x0f, 0x1f, 0x80; .long %c0" : : "i"((i32)(FRAME_MARK | key << 5)) : "memory");
 #else
@@ -42,6 +41,8 @@ template<u32 key, u32 count, typename... Values> INLINE V call_in_frame(Values..
 #endif
   return result;
 }
+template<u32 key, u32 count, typename... Values> INLINE V call_in_frame(Values... values) { return in_frame<key>(call<count>(values...)); }
+INLINE B is_of_part(V f) { return is_tagged(f, FUNCTION_TAG, FUNCTION_TAG) && is_in_part(INFO(f)->direct + 1); }
 INLINE B is_position(V v) { return !v || V_is_number(v); }
 INLINE i64 clamped(V v, i64 length, i64 absent) { return v ? std::clamp(num_clamp(V_f64(v)), 0l, length) : absent; }
 INLINE i64 relative(V v, i64 length, i64 absent) {
@@ -59,6 +60,22 @@ SHORTCUT(function_call) {
   V fifth = --state.call >= 4 ? UNTYPED(V, ++state.arguments + 3) : 0;
   TAIL DIRECT(self)(self, a, b, c, d, fifth);
 }
+// Where its direct entry leads. That is a veneer if the runtime is out of reach of a call.
+INLINE void* entry_behind(V f) {
+  u64 direct = INFO(f)->direct, count = std::size(state.functions), n = (direct - (parts.code - VENEER * count)) / VENEER;
+  return n < count ? state.functions[n] : (void*)direct;
+}
+template<f64 choose(f64, f64)> static V extreme(SIX);
+SHORTCUT(array_push);
+// Whether the elements of the list can stand for the arguments of that call, which reads them before anything can change them.
+INLINE B reads_at_once(V f, V self, V list) {
+  if (LIKELY(is_of_part(f)) || !is_tagged(f, FUNCTION_TAG, FUNCTION_TAG)) return is_of_part(f);
+  auto entry = (V (*)(SIX))entry_behind(f);
+  if (entry == part_array_push) return is_changeable(self) && self != list;
+  if (entry != extreme<f64_max> && entry != extreme<f64_min>) return false;
+  for (u32 n = 0; n < LEN(list); n++) if (!V_is_number(ELEMENT(list, n))) return false;
+  return true;
+}
 // A long list is rare, and so is a deep stack.
 template<B is_method, B is_rare = false> static V apply_to(SIX) {
   if (!is_rare && is_stack_deep()) TAIL apply_to<is_method, true>(f, self, a, b, c, d);
@@ -68,14 +85,13 @@ template<B is_method, B is_rare = false> static V apply_to(SIX) {
   if (is_rare && is_stack_deep() && (is_list ? LEN(list) < 1024 : is_method && list < 2) && may_loop(OWN_FRAME, callee, is_method ? a : b))
     TAIL counted<tail_apply_counted>(callee, is_method ? a : b, list, 0ul, 0ul, 0ul);
   NEED(is_list);
-  // Code of a part reads its arguments before anything can change them.
   if (LEN(list) > 4) {
     if constexpr (is_rare) {
       // The prelude would copy the list twice before it refuses.
       refuses_arguments(LEN(list));
       PROPAGATE;
     } else if (UNLIKELY(LEN(list) >= 1024)) TAIL apply_to<is_method, true>(f, self, a, b, c, d);
-    NEED(is_in_part(INFO(callee)->direct + 1) && !lacks_room_for(LEN(list)));
+    NEED(reads_at_once(callee, is_method ? a : b, list) && !lacks_room_for(LEN(list)));
     u64 holes = 0;
     for (u64 n = 0, length = LEN(list); n < length; n++) holes += ELEMENT(list, n) == HOLE;
     NEED(!holes);
@@ -186,7 +202,8 @@ SHORTCUT(array_push) {
   NEED(is_changeable(self));
   if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
   V args[] = { a, b, c, d };
-  for (u32 n = 0, count = state.call; n < count; n++) part_push(self, UNTYPED(V, (count > 4 ? state.arguments : args) + n));
+  array_reserve(V_P(self), (u64)LEN(self) + (u32)state.call, 8);
+  for (u32 n = 0, count = state.call; n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, (count > 4 ? state.arguments : args) + n);
   return f64_V(LEN(self));
 }
 SHORTCUT(array_pop) { NEED(is_changeable(self)); return LEN(self) ? element_or_undefined(self, --LEN(self)) : 0; }
@@ -460,8 +477,9 @@ constexpr auto part_for_each = array_walk<EACH>, part_some = array_walk<SOME>, p
   part_find_last = array_walk<FIND_LAST>, part_find_last_index = array_walk<FIND_LAST_INDEX>, part_map = array_walk<MAP>, part_filter = array_walk<FILTER>, part_flat_map = array_walk<FLAT_MAP>;
 constexpr auto part_owned_map = array_walk<MAP, IN_REGION>, part_owned_filter = array_walk<FILTER, IN_REGION>, part_owned_flat_map = array_walk<FLAT_MAP, IN_REGION>;
 SHORTCUT(reduce) {
-  NEED(state.call == 2 && is_regular(self) && can_call(a));
-  for (u32 n = 0, length = LEN(self); n < length; n++) {
+  NEED(is_regular(self) && can_call(a) && (state.call == 2 || (state.call == 1 && LEN(self) && ELEMENT(self, 0) != HOLE)));
+  if (state.call == 1) b = ELEMENT(self, 0);
+  for (u32 n = state.call == 1, length = LEN(self); n < length; n++) {
     V item = n < LEN(self) ? +ELEMENT(self, n) : HOLE;
     if (UNLIKELY(item == HOLE && !is_regular(self))) {
       if (dyn_has(self, f64_V(n), false)) item = dyn_get(self, f64_V(n));
@@ -1112,6 +1130,7 @@ constexpr auto part_replace = replace<false>, part_replace_all = replace<true>;
 #include "boxes.h"
 #include "steps.h"
 #include "sealed.h"
+#include "callbacks.h"
 #include "idioms.h"
 #include "evaluator.h"
 
@@ -1129,7 +1148,8 @@ static void start_builtins(void) {
   };
   shapes = { { reached(parts.map_keys), reached(parts.set_keys), reached(parts.weak_map_keys), reached(parts.weak_set_keys) },
     reached(parts.cursor_keys), parts.generator_keys, parts.promise_keys, reached(parts.async_generator_keys), reached(parts.regexp_keys), reached(parts.match_keys),
-    reached(parts.index_keys), reached(parts.data_view_keys), reached(parts.view_keys), reached(parts.array_buffer_keys), reached(parts.text_steps_keys) };
+    reached(parts.index_keys), reached(parts.data_view_keys), reached(parts.view_keys), reached(parts.array_buffer_keys), reached(parts.text_steps_keys),
+    reached(parts.protocol_keys), reached(parts.taker_keys) };
   environment_handler = parts.environment_handler;
   keys_of_object_prototype = shape_of(R_P(object_prototype))->count;
 }

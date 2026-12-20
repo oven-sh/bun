@@ -50,12 +50,8 @@ MAKER(generator_next) {
   return step_result<home>(value, is_done);
 }
 
-SHORTCUT(delegate_step) {
-  NEED((b == parts.generator_next && c == f64_V(0) && can_resume(a)) || (disown(a), false));
-  auto [value, is_done] = resume_generator(a, d);
-  PROPAGATE;
-  return lend_result(value, is_done);
-}
+// Built-in iterators
+
 INLINE V next_of_cursor(V cursor) { return ((Place*)&FIELD(cursor, CURSOR_PLACE))->width ? parts.cursor_next : parts.set_cursor_next; }
 MAKER(cursor_next) {
   NEED(has_shape(self, shapes.cursor) && f == next_of_cursor(self));
@@ -64,18 +60,51 @@ MAKER(cursor_next) {
 }
 constexpr auto part_set_cursor_next = part_cursor_next, part_owned_set_cursor_next = part_owned_cursor_next;
 SHORTCUT(own_iterator) { NEED(is_tagged(self, OBJECT_TAG, OBJECT_TAG)); return self; }
-MAKER(array_entries) { NEED(is_usual(self)); return new_object<home>(shapes.index, 3, with(self, (V)parts.entries_text, f64_V(-1)), parts.index_prototype); }
-SHORTCUT(array_values) { NEED(is_usual(self)); return new_object(shapes.index, 3, with(self, (V)parts.values_text, f64_V(-1)), parts.index_prototype); }
+// An IndexSteps, whose kind is "keys", "values" or "entries".
+enum { STEPS_LIST, STEPS_KIND, STEPS_INDEX };
+template<Home home = IN_HEAP> INLINE V new_index_steps(V list, V kind) { return new_object<home>(shapes.index, 3, with(list, kind, f64_V(-1)), parts.index_prototype); }
+// An empty one may be detached.
+INLINE B is_attached_view(V v) { return is_tagged(v, I8_TAG, BUFFER_TAG) && LEN(v); }
+INLINE B is_index_steps(V v) {
+  return has_shape(v, shapes.index) && BODY(v)->proto == parts.index_prototype && (is_regular(FIELD(v, STEPS_LIST)) || is_attached_view(FIELD(v, STEPS_LIST)));
+}
+// A hole at the end.
+INLINE V step_index(V steps) {
+  u64 list = FIELD(steps, STEPS_LIST), n = V_i64(FIELD(steps, STEPS_INDEX)) + 1, kind = *DATA(FIELD(steps, STEPS_KIND));
+  UNTYPED(V, &FIELD(steps, STEPS_INDEX)) = i64_V(n < LEN(list) ? n : 1ul << 32);
+  if (n >= LEN(list)) return HOLE;
+  V item = SHORT_TAG(list) == ARRAY_TAG ? element_or_undefined(list, n) : typed_get(V_P(list), n);
+  return kind == 'v' ? item : kind == 'k' ? i64_V(n) : array_of(i64_V(n), item);
+}
+MAKER(array_entries) { NEED(is_usual(self)); return new_index_steps<home>(self, parts.entries_text); }
+SHORTCUT(array_values) { NEED(is_usual(self)); return new_index_steps(self, parts.values_text); }
 SHORTCUT(index_next) {
-  NEED(has_shape(self, shapes.index) && BODY(self)->proto == parts.index_prototype && is_plain_list(FIELD(self, 0)) && *DATA(FIELD(self, 1)) == 'v');
-  u64 list = FIELD(self, 0), at = V_i64(FIELD(self, 2)) + 1;
-  UNTYPED(V, &FIELD(self, 2)) = i64_V(at < LEN(list) ? at : INT32_MAX);
-  return step_result(at < LEN(list) ? element_or_undefined(list, at) : 0, at >= LEN(list));
+  NEED(is_index_steps(self));
+  V value = step_index(self);
+  return step_result(value == HOLE ? 0 : value, value == HOLE);
+}
+// Of a `yield*`. It gets the iterator, its `next`, the mode and what was sent.
+SHORTCUT(delegate_step) {
+  if (c == f64_V(0) && b == parts.generator_next && can_resume(a)) {
+    auto [value, is_done] = resume_generator(a, d);
+    PROPAGATE;
+    return lend_result(value, is_done);
+  }
+  disown(a);
+  B is_cursor = has_shape(a, shapes.cursor) && b == next_of_cursor(a);
+  NEED(c == f64_V(0) && (is_cursor || (b == parts.index_next && is_index_steps(a))));
+  V value = is_cursor ? step_cursor(a) : step_index(a);
+  return lend_result(value == HOLE ? 0 : value, value == HOLE);
 }
 SHORTCUT(same_object) { NEED(is_tagged(a, OBJECT_TAG, BYTES_TAG)); return a; }
 
 // Iteration. A plain array stands for its own iterator.
 
+// Whether that is the `next` of a built-in iterator, whose steps then need no result objects.
+INLINE B is_own_next(V o, V next) {
+  R shape = BODY(o)->shape;
+  return shape == shapes.generator ? next == parts.generator_next : shape == shapes.cursor ? next == next_of_cursor(o) : shape == shapes.index && next == parts.index_next;
+}
 // Or 0. A new cursor is made at the given place, if there is one.
 static V plain_steps(V v, P at) {
   if (is_usual(v)) return v;
@@ -83,8 +112,7 @@ static V plain_steps(V v, P at) {
   if (is_sealed_cursor(v)) return v;
   B is_known = is_sealed_table(v, SET_TABLE) || is_sealed_table(v, MAP_TABLE);
   V shape = BODY(v)->shape, method = is_known ? HOLE : look(v, parts.iterator_symbol);
-  if (method == parts.own_iterator && shape == shapes.index) return look(v, parts.next_key) == parts.index_next ? v : 0;
-  if (method == parts.own_iterator) return (shape == shapes.cursor || shape == shapes.generator) && look(v, parts.next_key) == (shape == shapes.cursor ? next_of_cursor(v) : parts.generator_next) ? v : 0;
+  if (method == parts.own_iterator) return is_own_next(v, look(v, parts.next_key)) ? v : 0;
   B is_set = shape == shapes.tables[SET_TABLE];
   if ((!is_known && method != (is_set ? parts.set_iterator : parts.map_iterator)) || (!is_set && shape != shapes.tables[MAP_TABLE])) return 0;
   if (!is_known && look(is_set ? parts.set_cursor_prototype : parts.cursor_prototype, parts.next_key) != (is_set ? parts.set_cursor_next : parts.cursor_next)) return 0;
@@ -93,9 +121,34 @@ static V plain_steps(V v, P at) {
 enum { STEPS_TEXT, STEPS_TO, STEPS_FROM };
 INLINE B texts_iterate_plainly(void) { return look(parts.string_prototype, parts.iterator_symbol) == parts.text_iterator && look(parts.text_steps_prototype, parts.next_key) == parts.text_next; }
 INLINE B is_text_steps(V steps) { return has_shape(steps, shapes.text_steps) && BODY(steps)->proto == parts.text_steps_prototype && is_text(FIELD(steps, STEPS_TEXT)); }
+// A ProtocolSteps, which stands for any other iterator.
+enum { STEPS_ITERATOR, STEPS_NEXT };
+INLINE B is_protocol_steps(V steps) { return LAYOUT(steps + 4) == layout_of(shapes.protocol, parts.protocol_prototype); }
+// Its Symbol.iterator, if that is a method of the program. Otherwise 0.
+INLINE V own_iterator_method(V v) {
+  V method = is_tagged(v, OBJECT_TAG, OBJECT_TAG) ? look(v, parts.iterator_symbol) : 0;
+  return is_of_part(method) && !is_stack_low() ? method : 0;
+}
+OUTLINE V other_steps(V source) {
+  if (is_attached_view(source) && look(source, parts.iterator_symbol) == parts.view_values && look(parts.index_prototype, parts.next_key) == parts.index_next)
+    return new_index_steps(source, parts.values_text);
+  V method = own_iterator_method(source);
+  if (!method) return helper(ITERATE, source);
+  V iterator = (release_region(), call<0>(method, source));
+  if (*throwing) return 0;
+  V next = is_tagged(iterator, OBJECT_TAG, OBJECT_TAG) ? look(iterator, parts.next_key) : 0;
+  if (is_of_part(next)) return new_object(shapes.protocol, 3, with(iterator, next, 0ul), parts.protocol_prototype);
+  return next && is_own_next(iterator, next) ? iterator : helper(STEPS_OF, iterator);
+}
 COUNTED(iterate, V source) {
   if (is_text(source) && texts_iterate_plainly()) return new_object<IN_HEAP>(shapes.text_steps, 3, with(source, f64_V(0), f64_V(0)), parts.text_steps_prototype);
-  return plain_steps(source) ?: helper(ITERATE, source);
+  return plain_steps(source) ?: other_steps(source);
+}
+OUTLINE V steps_of(V source) { return iterate_counted(source); }
+// Whether that neither fails nor runs a getter.
+OUTLINE B is_surely_iterable(V v) {
+  if (is_text(v)) return texts_iterate_plainly();
+  return plain_steps(v, CursorRoom().bytes) || own_iterator_method(v) || (is_attached_view(v) && look(v, parts.iterator_symbol) == parts.view_values);
 }
 static V part_iterate(V source) {
   if (LIKELY(is_plain_list(source))) return source;
@@ -116,29 +169,53 @@ static V part_iterate_own(V g) {
   if (LIKELY(part_own_generator(g))) return g;
   TAIL counted<iterate_counted>(g);
 }
+// A Taker, for a pattern.
+enum { TAKER_STEPS, TAKER_HAS_MORE };
+COUNTED(take, V source) {
+  if (is_tagged(source, ARRAY_TAG, ARGUMENTS_TAG)) return enter_helper(TAKE, source);
+  V steps = steps_of(source);
+  return *throwing ? 0 : new_object(shapes.taker, 2, with(steps, boolean(true)), parts.taker_prototype);
+}
 static V part_take(V source) {
   if (LIKELY(is_usual(source))) return source;
-  TAIL counted<helped<TAKE, V>>(source);
+  TAIL counted<take_counted>(source);
+}
+INLINE V step_generator(V g, V) {
+  auto [value, is_done] = resume_generator(g, 0);
+  return is_done ? HOLE : value;
+}
+INLINE B can_call_next(V steps) { return is_protocol_steps(steps) && can_call(FIELD(steps, STEPS_NEXT)); }
+OUTLINE V call_next(V steps, V) {
+  V result = (release_region(), call<0>(FIELD(steps, STEPS_NEXT), FIELD(steps, STEPS_ITERATOR)));
+  if (UNLIKELY(*throwing)) return HOLE;
+  if (has_shape(result, parts.result_shape)) return is_true(FIELD(result, 1)) ? HOLE : +FIELD(result, 0);
+  if (UNLIKELY(!is_tagged(result, OBJECT_TAG, BYTES_TAG))) return helper(CHECK_RESULT, result);
+  auto read = [=](Key key) __attribute__((always_inline)) {
+    V found = look(result, key);
+    return LIKELY(found != HOLE) ? found : get_named(result, key, 0);
+  };
+  V is_done = read(parts.done_key);
+  return *throwing || is_true(is_done) ? HOLE : read(parts.value_key);
 }
 // A hole at the end, which the helper tells by returning its second argument.
 COUNTED(next, V steps, V n) {
-  if (SHORT_TAG(steps) == ARRAY_TAG) return (i64)n < dyn_length(V_P(steps)) ? dyn_get(steps, f64_V(n)) : HOLE;
+  if (SHORT_TAG(steps) == ARRAY_TAG) return n < LEN(steps) && ELEMENT(steps, n) != HOLE ? +ELEMENT(steps, n) : (i64)n < dyn_length(V_P(steps)) ? dyn_get(steps, f64_V(n)) : HOLE;
   if (has_shape(steps, shapes.cursor)) return step_cursor(steps);
-  if (can_resume(steps)) if (auto [value, is_done] = resume_generator(steps, 0); true) return is_done ? HOLE : value;
-  // An IndexSteps, whose kind is "keys", "values" or "entries".
-  if (has_shape(steps, shapes.index) && (is_plain_list(FIELD(steps, 0)) || is_tagged(FIELD(steps, 0), I8_TAG, BYTES_TAG)))
-    if (u64 n = V_i64(FIELD(steps, 2)) + 1, kind = *DATA(FIELD(steps, 1)); n < LEN(FIELD(steps, 0))) {
-      V list = FIELD(steps, 0), index = FIELD(steps, 2) = i64_V(n), item = SHORT_TAG(list) == ARRAY_TAG ? element_or_undefined(list, n) : typed_get(V_P(list), n);
-      return kind == 'k' ? index : kind == 'v' ? item : array_of(index, item);
-    }
-  if (is_text_steps(steps))
-    if (u64 s = FIELD(steps, STEPS_TEXT), at = V_i64(FIELD(steps, STEPS_TO)); at < LEN(s) && !is_pair(V_P(s), at)) return FIELD(steps, STEPS_TO) = i64_V(at + 1), P_V(str_unit(str_code(V_P(s), at)));
+  if (can_resume(steps)) return step_generator(steps, n);
+  if (is_index_steps(steps)) return step_index(steps);
+  if (is_text_steps(steps)) {
+    u64 s = FIELD(steps, STEPS_TEXT), at = V_i64(FIELD(steps, STEPS_TO));
+    if (at >= LEN(s)) return HOLE;
+    if (!is_pair(V_P(s), at)) return FIELD(steps, STEPS_TO) = i64_V(at + 1), P_V(str_unit(str_code(V_P(s), at)));
+  }
+  if (can_call_next(steps)) return call_next(steps, n);
   // A SegmentSteps, which has a fourth slot.
   if (begins_like(steps, shapes.index) && is_plain_list(FIELD(steps, 0)) && *DATA(FIELD(steps, 1)) == 'v')
     if (u64 n = V_i64(FIELD(steps, 2)) + 1; n < LEN(FIELD(steps, 0))) return FIELD(steps, 2) = i64_V(n), element_or_undefined(FIELD(steps, 0), n);
   V value = helper(NEXT, steps, parts.helpers[NEXT]);
   return value == parts.helpers[NEXT] ? HOLE : value;
 }
+OUTLINE V next_item(V steps, u64 n = 0) { return next_counted(steps, n); }
 // The next entry of a cursor, which moves on. Null if it has to skip one or to find its place, or is at the end.
 INLINE P next_entry(V cursor) {
   Place& place = *(Place*)&FIELD(cursor, CURSOR_PLACE);
@@ -169,6 +246,8 @@ static V part_next(V steps, V n) {
   if (LIKELY(SHORT_TAG(steps) == ARRAY_TAG && (n < LEN(steps) ? ELEMENT(steps, n) != HOLE : !is_sparse(V_P(steps))))) return n < LEN(steps) ? +ELEMENT(steps, n) : HOLE;
   if (BODY(steps)->shape == shapes.text_steps) TAIL next_of_text(steps, n);
   if (BODY(steps)->shape == shapes.index) TAIL next_of_view(steps, n);
+  if (can_resume(steps)) TAIL counted<step_generator>(steps, n);
+  if (can_call_next(steps)) TAIL counted<call_next>(steps, n);
   TAIL counted<next_counted>(steps, n);
 }
 // It is outside of the heap, and lasts until the next one. What is being iterated over holds the values.
@@ -195,12 +274,25 @@ static V part_next_pair(V steps, V n) {
   }
   TAIL part_next(steps, n);
 }
-COUNTED(taken, V taker, V) { return helper(TAKEN, taker); }
+COUNTED(taken, V taker, V) {
+  if (UNLIKELY(!has_shape(taker, shapes.taker))) return helper(TAKEN, taker);
+  if (FIELD(taker, TAKER_HAS_MORE) != boolean(true)) return 0;
+  // An iterator that throws is not closed.
+  FIELD(taker, TAKER_HAS_MORE) = boolean(false);
+  V value = next_item(FIELD(taker, TAKER_STEPS));
+  return *throwing || value == HOLE ? 0 : (FIELD(taker, TAKER_HAS_MORE) = boolean(true), value);
+}
 static V part_taken(V taker, V n) {
   if (LIKELY(SHORT_TAG(taker) == ARRAY_TAG)) return n < LEN(taker) ? element_or_undefined(taker, n) : 0;
   TAIL counted<taken_counted>(taker, n);
 }
 COUNTED(close, V steps) {
+  if (has_shape(steps, shapes.taker)) {
+    if (FIELD(steps, TAKER_HAS_MORE) != boolean(true)) return 0;
+    steps = FIELD(steps, TAKER_STEPS);
+  }
+  B is_builtin = has_shape(steps, shapes.cursor) || is_text_steps(steps) || is_index_steps(steps);
+  if (is_builtin ? !look(steps, parts.close_key) : is_protocol_steps(steps) && !look(FIELD(steps, STEPS_ITERATOR), parts.close_key)) return 0;
   if (can_resume(steps) && look(steps, parts.close_key) == parts.generator_return) return resume_generator(steps, 0, 1), 0;
   return disown(steps), helper(CLOSE, steps);
 }
@@ -222,6 +314,7 @@ OUTLINE B append_characters(V list, V s) {
 COUNTED(append, V list, V source) {
   CursorRoom room;
   V steps = is_plain_list(source) || SHORT_TAG(list) == ARGUMENTS_TAG ? source : plain_steps(source, room.bytes);
+  if (!steps && own_iterator_method(source) && (steps = other_steps(source), *throwing)) return 0;
   if (!steps) return is_text(source) && append_characters(list, source) ? list : helper(APPEND, list, source);
   if (has_shape(steps, shapes.cursor)) return drain_cursor(list, steps), list;
   if (SHORT_TAG(steps) != ARRAY_TAG) {
@@ -232,6 +325,7 @@ COUNTED(append, V list, V source) {
   for (u32 n = 0; n < LEN(source); n++) ELEMENT(list, LEN(list)++) = element_or_undefined(source, n);
   return list;
 }
+OUTLINE V append_items(V list, V source) { return append_counted(list, source); }
 // From an array or a set.
 static V part_append(V list, V source) {
   B is_list = is_plain_list(source);
@@ -247,25 +341,19 @@ static V part_append(V list, V source) {
   return note_stores(first, to - first), LEN(list) += (to - first) >> 3, list;
 }
 // The list of `f(...source)`. Up to four arguments are in registers before anything can change it.
-COUNTED(spread_alone, V source) {
+COUNTED(spread_alone, V source, V, V) {
   V list = new_list(4);
-  return append_counted(list, source), list;
+  return append_items(list, source), list;
 }
-static V part_spread_alone(V source) {
-  if (LIKELY(is_plain_list(source) && LEN(source) <= 4)) {
+static V part_spread_alone(V source, V f, V self) {
+  if (LIKELY(is_plain_list(source) && (LEN(source) <= 4 || reads_at_once(f, self, source)))) {
     u32 n = 0;
     while (n < LEN(source) && ELEMENT(source, n) != HOLE) n++;
     if (n == LEN(source)) return source;
   }
-  TAIL counted<spread_alone_counted>(source);
+  TAIL counted<spread_alone_counted>(source, f, self);
 }
 OUTLINE B has_plain_steps(V v) { return plain_steps(v, CursorRoom().bytes); }
-MAKER(array_from) {
-  NEED(self == parts.array_constructor && !b && has_plain_steps(a));
-  V list = append_counted(new_list<home>(home == IN_HEAP ? 4 : OWNED_ROOM), a);
-  PROPAGATE;
-  return list;
-}
 
 // Asynchronous context. This is the handle of the latest one, or the current one itself in a program that has runtime/system.
 

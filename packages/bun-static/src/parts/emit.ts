@@ -198,7 +198,7 @@ interface Body {
   owner?: { site: Site; takes: boolean };
 
   /** By the register of the method. Unless its read `isLeft` to the call, that has a hole for a standard receiver. */
-  methods: Map<Reg, { code: string; key: Value; isLeft: boolean }>;
+  methods: Map<Reg, { code: string; key: Value; isLeft: boolean; isGuess?: boolean }>;
   /** The operands are the callee, "this" and the arguments. The rest are labels and a variable. */
   call?: {
     outer: Body;
@@ -219,6 +219,15 @@ interface Taker {
   out?: Line;
   step?: number;
   scalars?: Scalars;
+}
+
+/** The function that a walk calls for each element. */
+interface Callback {
+  id: number;
+  /** How often one walk does. */
+  rounds: number;
+  /** If it is inlined. */
+  flow?: Flow;
 }
 
 /** The name of a function, by which a fuzzer sees that its checkers are alive. */
@@ -263,6 +272,8 @@ const seems = (v: Value, kinds: number) => {
 };
 /** The methods that become loops. */
 const LOOPS = [...WALKS, "reduce"];
+/** How long their arrays are taken to be, where no profile tells. */
+const USUAL_ROUNDS = 4;
 /** As in builtins.h. */
 const REDUCE_FRAME = 10;
 const AUDITS = !!process.env.BUN_STATIC_AUDIT && !sanitized;
@@ -1319,9 +1330,11 @@ export class PartEmitter {
     if (this.#count && isChaotic(id) && id & 8 && v.line !== undefined && !v.lent)
       this.#invoke(STUBS.get("expect")!.id, [v, this.#int(type)], false);
   }
+  #canHoldUnmade(r: Reg) {
+    return this.flow.sets[r] === 1 && !this.#block.scan && !this.flow.slots.has(r);
+  }
   #define(r: Reg, v: Value, isThrowing = false) {
-    if (v.unmade && this.flow.sets[r] === 1 && !this.#block.scan && !this.flow.slots.has(r))
-      return void (this.#body.unmade ??= new Map()).set(r, v);
+    if (v.unmade && this.#canHoldUnmade(r)) return void (this.#body.unmade ??= new Map()).set(r, v);
     v = this.#filled(v);
     // A direct call leaves out the parameters that are not used.
     if (!isThrowing && !this.#body.methods.has(r) && (this.#instr.op !== "param" || this.flow.uses[r]))
@@ -2764,12 +2777,9 @@ export class PartEmitter {
       const affix = this.#isWarm && /sWith$/.test(code) && args.length === 1 && args[0].constant;
       if (typeof affix === "string" && /^[\0-~]{1,8}$/.test(affix) && this.#fuses)
         return this.#either("i", need => this.#hasAffix(self, affix, key.constant === "endsWith", need), shortly);
-      const name: string | undefined = args[0]?.constant?.name;
-      const id = args[0]?.closes ?? (name?.[0] === "f" && +name.slice(1));
-      if (!id || !this.#count || !LOOPS.includes(key.constant)) return shortly();
-      const peak = args[0].closes && this.around.profile!.countsOf(id, 1, "peaks")?.[0];
-      if (!this.#isWarm && !(peak! >= HOT)) return shortly();
-      const walk = (need: Need) => this.#walk(key.constant, self, args, id, need);
+      const callback = this.#count && LOOPS.includes(key.constant) && this.#callbackOfLoop(args[0]);
+      if (!callback) return shortly();
+      const walk = (need: Need) => this.#walk(key.constant, self, args, callback, need);
       // No plan has thought of a result that goes on to the next round.
       return this.#either("i", args[1] ? need => this.#onHeap(() => walk(need)) : walk, shortly);
     };
@@ -2781,13 +2791,66 @@ export class PartEmitter {
       () => this.#stub(`call${args.length}`, f, self, ...args.map(v => (v.lent ? this.#stub("escaped", v) : v))),
     );
   }
+
+  // Walks over arrays
+
+  /** Whether a read is guessed to find that one of LOOPS, for a call with a function that is written there. */
+  #seemsWalk(read: RegInstr, name: string, position: number) {
+    const [{ flow }, { profile, records, without }] = [this, this.around];
+    if (flow.lowering.part.sealed || records || without.includes("walks") || flow.uses[read.dst] !== 1) return false;
+    if ((profile && !this.#count) || !this.#isCalledAtOnce(read, position)) return false;
+    const { args } = flow.usersOf(read.dst)[0];
+    if (args.length !== (name === "reduce" ? 4 : 3)) return false;
+    const next = this.#block.instrs;
+    if (!next.some(i => i.op === "closure" && i.dst === args[2]) && flow.constants[args[2]]?.x?.name?.[0] !== "f")
+      return false;
+    return !this.#count || !!BUILTINS.get(profile!.factsOf(read, name)?.callee!)?.includes(`Array.prototype.${name}`);
+  }
+  /**
+   * The call of such a method. The runtime makes the closure, in its own frame if the captures fit in registers.
+   * One in this frame would make that larger for each site, and keep its captures alive until the function returns.
+   */
+  #callWalk(name: string, self: Value, args: Value[]): Line {
+    this.#link(linkOf(name));
+    const cell = this.#address(`B${JSON.stringify(["Array.prototype", name])}`);
+    const builtin = this.#address(`pArray.prototype.${name}`);
+    const [f, ...initial] = args;
+    const shortly = () => {
+      const guess = this.#op("Add", this.#op("Shl", builtin, this.#word(32)), cell);
+      const pass = (made: Value) => this.#stub(`walk${args.length}`, guess, self, made, ...initial);
+      if (!f.unmade) return pass(f);
+      const [info, captures] = [this.#address(`i${f.lent}`), f.unmade.parts];
+      return args.length + captures.length <= 4
+        ? this.#stub(`lend_to_walk${args.length}`, guess, self, info, ...initial, ...captures)
+        : pass(this.#construct("closure", captures, [info]));
+    };
+    const callback = this.#callbackOfLoop(f);
+    if (!callback || (f.unmade && !callback.flow)) return shortly();
+    const walk = (need: Need) => (
+      need(this.#op("Equal", this.#load(cell, 0), builtin)),
+      this.#walk(name, self, args, callback, need)
+    );
+    return this.#either("i", walk, shortly);
+  }
+  /** If a walk with that callback is worth a loop of its own. */
+  #callbackOfLoop(f: Value): Callback | undefined {
+    const [{ profile }, name] = [this.around, f.constant?.name];
+    const id = f.closes ?? (name?.[0] === "f" && +name.slice(1));
+    if (!id) return;
+    if (!this.#count) {
+      const flow = !profile && this.#inlinable(id, 0, SMALL, -1);
+      return flow ? { id, rounds: USUAL_ROUNDS, flow } : undefined;
+    }
+    const peak = f.closes && profile!.countsOf(id, 1, "peaks")?.[0];
+    if (!this.#isWarm && !(peak! >= HOT)) return;
+    const total = profile!.countsOf(id, 1)?.[0] ?? 0;
+    const rounds = Math.min(total / (this.#body.totals![this.#block.id] || 1), f.closes ? Infinity : USUAL_ROUNDS);
+    return { id, rounds, flow: this.#inlinable(id, this.#count * rounds, f.closes ? 2 * MEDIUM : undefined, 0) };
+  }
   /** One of LOOPS. */
-  #walk(name: string, self: Value, [f, initial]: Value[], id: number, need: Need): Line {
+  #walk(name: string, self: Value, [f, initial]: Value[], { id, rounds, flow }: Callback, need: Need): Line {
     this.#needPlainList(self, need);
     const [list, finds, isReversed] = [this.#as(self, "V"), name.startsWith("find"), name.includes("Last")];
-    const total = this.around.profile!.countsOf(id, 1)?.[0] ?? 0;
-    const rounds = Math.min(total / (this.#body.totals![this.#block.id] || 1), f.closes ? Infinity : 4);
-    const flow = this.#inlinable(id, this.#count * rounds, f.closes ? 2 * MEDIUM : undefined, 0);
     if (!flow) f = this.#filled(f);
     const [head, step, end, done] = [0, 1, 2, 3].map(() => this.#nextBlock++);
     const [counter, result, length] = [this.#nextVariable++, this.#nextVariable++, this.#field(list, 4)];
@@ -2822,7 +2885,11 @@ export class PartEmitter {
     this.#line(`Block ${head}`);
     const n = this.#line(`Get i ${counter}`);
     const absent = () => {
-      const found = this.#stub("walk_item", list, n, this.#int(+finds));
+      const found = this.#cases(
+        "i",
+        need => (this.#needPlainList(self, need), this.#int(finds ? 0 : 4)),
+        () => this.#stub("walk_item", list, n, this.#int(+finds)),
+      );
       const [skip, next] = [this.#nextBlock++, this.#nextBlock++];
       this.lines.push(`Branch ${this.#is(found, 4)} ${skip} ${next}`, `Block ${skip}`);
       if (name === "map") this.#stub("push", out, found);
@@ -2879,16 +2946,19 @@ export class PartEmitter {
   /** On the stack, unless something may keep it. */
   #closure(i: RegInstr, captures: Value[], next: RegInstr): Value {
     const { flow } = this;
+    // The first value of `reduce` may come between.
+    if (!flow.lowering.part.sealed && this.#body.methods.size) next = flow.usersOf(i.dst)[0] ?? next;
     const method = next.op === "call" && next.args[2] === i.dst && this.#body.methods.get(next.args[0]);
     const isWalked = method && flow.uses[i.dst] === 1 && LOOPS.includes(method.key.constant);
+    const isGuess = isWalked && method.isGuess;
     const stays =
       this.#isWarm || isWalked
         ? flow.lowering.modestClosures.has(i.dst) &&
           (isWalked || isOnlyUsed(flow, i.dst, calls, this.around.otherFunction))
         : false;
-    if (!stays || captures.length > 12) {
+    if (!stays || captures.length > 12 || (isGuess && !this.#canHoldUnmade(i.dst))) {
       const made = this.#construct("closure", captures, [this.#address(`i${i.x}`)]);
-      return isWalked && this.#count && this.around.sourceOf(i.x)?.classNode === false
+      return isWalked && (this.#count || this.#isHot) && this.around.sourceOf(i.x)?.classNode === false
         ? { ...made, closes: i.x }
         : made;
     }
@@ -2899,7 +2969,7 @@ export class PartEmitter {
       captures.forEach((v, n) => this.#store(this.#as(v, "V"), slot, CAPTURES + 8 * n));
     };
     const made = { ...this.#made(slot), lent: i.x, closes: i.x, unmade: { parts: captures, fill } };
-    return this.#mayStayUnmade() ? made : this.#filled(made);
+    return isGuess || this.#mayStayUnmade() ? made : this.#filled(made);
   }
 
   /** One object does for all evaluations of a literal that has only constants and is only read. */
@@ -3173,7 +3243,11 @@ export class PartEmitter {
     // Nothing has run since a read that is left to the call.
     if (i.guards?.receiver && !this.#method && !this.#body.methods.get(i.args[0])?.isLeft)
       this.#guard(self, i.guards.receiver);
-    if (this.#body.methods.has(i.args[0])) return this.#made(this.#callSealed(i, self, args));
+    const method = this.#body.methods.get(i.args[0]);
+    if (method)
+      return this.#made(
+        method.isGuess ? this.#callWalk(method.key.constant, self, args) : this.#callSealed(i, self, args),
+      );
     if (this.#method) {
       const key = this.#value(this.#method.args[1]);
       const facts = this.#count >= WARM && this.around.profile!.factsOf(this.#method, key.constant);
@@ -3372,6 +3446,9 @@ export class PartEmitter {
     if (builtin.endsWith("codePointAt")) need(this.#op("Below", code, this.#word(0xd800)));
     return { type: INT, rep: "I", line: this.#op("ZExt32", code) };
   }
+  #calleeOfSpread(list: RegInstr, { op, args }: RegInstr) {
+    return op === "call" && args[2] === list.dst ? args.slice(0, 2).map(r => this.#value(r)) : [UNDEFINED, UNDEFINED];
+  }
   #needPlainList(v: Value, need: Need) {
     this.#needReference(v, need, [TAG.array, TAG.array]);
     need(this.#op("Equal", this.#load(this.#as(v, "V"), 16), this.#load(this.#state("plain_layout"), 0)));
@@ -3383,7 +3460,10 @@ export class PartEmitter {
     const stub = (name === "append" || name === "iterate") && this.#fuses ? "sealed_" + name : name;
     const [[a, b], slowly] = [args, () => this.#make(stub, ...args)];
     if (isPlainList(a?.known) && (name === "iterate" || name === "close")) return this.#as(a, "V");
-    if (!this.#isWarm || !/^(iterate|taken?|close)$/.test(name) || !seems(a, SEEN.list)) return slowly();
+    if (!this.#isWarm || !/^(iterate|taken?|close)$/.test(name)) return slowly();
+    // With nothing to go by, it is taken for an array.
+    const isGuess = !this.around.profile && !a.seen && a.type & OBJECT;
+    if (!isGuess && !seems(a, SEEN.list)) return slowly();
     const quickly = (need: Need) => {
       const list = this.#as(a, "V");
       if (name === "iterate" || name === "take") return (this.#needPlainList(a, need), list);
@@ -3732,6 +3812,13 @@ export class PartEmitter {
           this.#body.methods.set(i.dst, { code, key: b, isLeft });
           return isLeft ? undefined : this.#made(this.#getSealed(a, b, code));
         }
+        if (LOOPS.includes(b.constant) && this.#seemsWalk(i, b.constant, position)) {
+          const walk = { code: `Array.prototype.${b.constant}`, key: b, isLeft: true, isGuess: true };
+          // The error has the position of the read.
+          if (a.type & OTHER && !this.#isInvoked(i, position))
+            this.#refuse(this.#op("Below", this.#as(a, "V"), this.#int(2)), "get", a, b);
+          return void this.#body.methods.set(i.dst, walk);
+        }
         if ((nameIn(b) ?? "length") !== "length" && this.#isInvoked(i, position)) return void (this.#method = i);
         return this.#made(this.#get(i, a, b));
       }
@@ -3911,6 +3998,8 @@ export class PartEmitter {
       case "test":
         return this.#made(this.#test(i.x ?? i.op, ...args), "B");
       case "runtime":
+        // Whether the list has to be copied depends on the callee and on its receiver.
+        if (i.x === "spread_alone") args.push(...this.#calleeOfSpread(i, instrs[position + 1]));
         return this.#made(i.x === "pattern" ? this.#pattern(i, args, instrs[position + 1]) : this.#runtime(i.x, args));
       case "catch":
         return this.#made(

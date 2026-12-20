@@ -1,4 +1,4 @@
-// What node:tls needs of native code, for clients.
+// What node:tls needs of native code.
 
 const { VERSIONS, contextFor, defaults, ownBytes } = require("./contexts");
 
@@ -35,32 +35,45 @@ $provide("rare_data.bind.ts:setTLSDefaultCiphers", list => {
 $provide("SSLConfig.bind.ts:protocolVersionCode", name => VERSIONS[name] ?? 0);
 
 const realClass = () => $engineNative("SecureContext.bind.ts:SecureContext");
-/** A server gets one of the engine with the same options and changes. */
+/** The engine gets one of its own with the same options and changes. It also words the errors. */
 class SecureContext {
   #options;
   #isPrivate;
   #changes = [];
   #built;
   constructor(options, isPrivate) {
-    [this.#options, this.#isPrivate, this.#built] = [options, isPrivate, contextFor(options, isPrivate)];
+    [this.#options, this.#isPrivate, this.#built] = [options, isPrivate, contextFor(options, isPrivate, true)];
     $prelude.crossesAs(this, this.#makeReal);
     if (!this.#built) $prelude.engine("list", this);
   }
   #makeReal() {
-    const real = realClass().createPrivate(this.#options);
+    const real = realClass()[this.#isPrivate ? "createPrivate" : "intern"](this.#options);
     for (const [name, value] of this.#changes) real[name](value);
     return real;
   }
   #change(name, value, needsEngine) {
     if (needsEngine || $prelude.crossed(this)) return realClass().prototype[name].call(this, value);
+    if (name !== "addCACert") this.#changes = this.#changes.filter(other => other[0] !== name);
     this.#changes.push([name, value]);
   }
-  static intern = options => new SecureContext(options, false);
+  static intern(options) {
+    const made = new SecureContext(options, false);
+    return made.#built ? (made.#built.interned ??= made) : made;
+  }
   static createPrivate = options => new SecureContext(options, true);
-  static parsePkcs12 = (...args) => realClass().parsePkcs12(...args);
-  static builtOf = context => context.#built;
+  static parsePkcs12(pfx, passphrase) {
+    const isPlain = ArrayBuffer.isView(pfx) && typeof (passphrase ?? "") === "string";
+    const [key, cert, ca] = (isPlain && $sys.tlsParsePkcs12(ownBytes(pfx), passphrase)) || [];
+    return key ? { key, cert, ...(ca && { ca }) } : realClass().parsePkcs12(pfx, passphrase);
+  }
+  static idOf(context) {
+    if (context.#built) return context.#built.id;
+    throw new TypeError("Statically compiled code does not support these options of TLS");
+  }
+  static isUsable = context => !!context.#built;
+  static requestsCertificate = context => !!$optionOf(context.#options, "requestCert");
   addCACert(pem) {
-    if (!this.#isPrivate) [this.#isPrivate, this.#built] = [true, contextFor(this.#options, true)];
+    if (!this.#isPrivate) return this.#change("addCACert", pem, true);
     this.#change(
       "addCACert",
       pem,
@@ -68,86 +81,288 @@ class SecureContext {
     );
   }
   setSessionIdContext(text) {
-    this.#change("setSessionIdContext", text, true);
+    const isDone = this.#isPrivate && typeof text === "string" && $sys.tlsNameSessions(this.#built?.id, text);
+    this.#change("setSessionIdContext", text, !isDone);
   }
   setTicketKeys(keys) {
-    this.#change("setTicketKeys", keys, true);
+    const isPlain = this.#isPrivate && ArrayBuffer.isView(keys) && keys.byteLength;
+    const copy = isPlain && $sys.tlsTicketKeys(this.#built?.id, ownBytes(keys));
+    this.#change("setTicketKeys", copy || keys, !copy);
   }
   getTicketKeys() {
-    return this.#change("getTicketKeys", undefined, true);
+    const keys = $sys.tlsTicketKeys(SecureContext.idOf(this));
+    if (this.#isPrivate) this.#change("setTicketKeys", Buffer.from(keys), false);
+    return keys;
+  }
+  get _external() {
+    return void this.#built;
   }
 }
+const { idOf } = SecureContext;
+$likeNativeClass(SecureContext);
+Object.defineProperty(SecureContext.prototype, "constructor", {
+  value: SecureContext,
+  writable: true,
+  configurable: true,
+});
+$isSecureContext = o =>
+  o instanceof SecureContext || Object.getOwnPropertyDescriptor(o, "context")?.value instanceof SecureContext;
 $provide("SecureContext.bind.ts:SecureContext", SecureContext);
 function makeSecureContext() {
   return Object.assign($inEngine("node:tls.createSecureContext")(), this);
 }
 
+const releaser = id => () => $sys.serverNamesFree(id);
+/** What addContext() has been given. */
+class ServerNames {
+  #id = $sys.serverNames();
+  #token = $prelude.whenUnused(releaser(this.#id));
+  #numbers = new Map();
+  #values = [undefined];
+  add(pattern, value) {
+    const number = this.#numbers.get(pattern) ?? this.#values.length;
+    (this.#numbers.set(pattern, number), (this.#values[number] = value));
+    $sys.serverNamesAdd(this.#id, pattern, number);
+  }
+  find(name) {
+    return this.#values[$sys.serverNamesFind(this.#id, Buffer.from(name, "latin1"))];
+  }
+  static select(map, name) {
+    if (!(map instanceof Map) || typeof name !== "string") return;
+    const names = new ServerNames();
+    map.forEach((value, pattern) => names.add(pattern, value));
+    const found = names.find(name);
+    return (names.#token.release(), (names.#token.release = undefined), found);
+  }
+}
+$provide("NodeTLS.cpp:selectServerName", ServerNames.select);
+/** The options of each connection that it accepts. */
+function optionsOfListener(given, isOfHttp) {
+  const options = $optionsIn(given);
+  const secureContext = options.secureContext ?? SecureContext.createPrivate(given);
+  if (!isOfHttp && options.requestCert && !SecureContext.requestsCertificate(secureContext)) {
+    const message = "TLSOptions.requestCert needs a secureContext that was created with requestCert";
+    throw require("./errors").codedError(TypeError, "ERR_INVALID_ARG_VALUE", message);
+  }
+  const rejectUnauthorized = !!options.requestCert && !!options.rejectUnauthorized;
+  const ALPNProtocols = options.ALPNProtocols && Buffer.from(bytesOf(options.ALPNProtocols));
+  return (idOf(secureContext), { __proto__: null, secureContext, rejectUnauthorized, ALPNProtocols, names: undefined });
+}
+function addServerName({ tls }, pattern, context) {
+  if (tls) (idOf(context), (tls.names ??= new ServerNames()).add(pattern, context));
+}
+$provide("Listener.bind.ts:addServerName", addServerName);
+$provide("Listener.bind.ts:setSecureContext", ({ tls }, context) => {
+  if (tls) (idOf(context), (tls.secureContext = context));
+});
+$provide("socket_body.bind.ts:usePsk", (handle, hint) => handle.usePresharedKey?.(hint) ?? true);
+
+const { Handle, bytesOf } = require("./handles");
+/** The questions of StaticTLSServers.h, and the answers to the first that are not contexts. */
+const [SERVER_NAME, PROTOCOL] = [0, 1];
+const [DEFAULT_CONTEXT, PENDING, REFUSED] = [0, -1, -2];
+const DISCONNECTED = "Client network socket disconnected before secure TLS connection was established";
 // prettier-ignore
 const GROUPS = { "X25519": ["X25519", 253], "P-256": ["prime256v1", 256], "P-384": ["secp384r1", 384], "P-521": ["secp521r1", 521] };
-class SecureHandle extends require("./handles").Handle {
+class SecureHandle extends Handle {
   /** The plain handle whose channel this has taken over. */
   raw = undefined;
   checksName = false;
   #options;
   #name;
   #session;
+  /** The channel, even if a connection of node:http stands in between. */
+  #tls;
+  #isServer = false;
+  #rejects = false;
+  #usesPresharedKey = false;
+  #hasOwnCertificate = false;
   #isDeciding = false;
-  wrap(below, options) {
-    [this.#options, this.#name] = [options, options.serverName];
-    this.channel = new (require("./channels").SecureChannel)(below, this);
+  #isDecided = false;
+  #pausesWhenDecided = false;
+  /** How many handshakes are asking the program something. */
+  static answers = 0;
+  /** What waits while the handshake asks something. */
+  #afterAnswer;
+  wrap(below, options, pauses) {
+    [this.#isDecided, this.#pausesWhenDecided] = [false, !!pauses];
+    [this.#options, this.#name, this.#rejects] = [options, options.serverName, !!options.rejectUnauthorized];
+    this.channel = this.#tls = new (require("./channels").SecureChannel)(below, this);
+  }
+  /** Makes it the server's side. */
+  accept() {
+    const { secureContext, ALPNProtocols } = this.#options;
+    const { alpnCallback } = $optionsIn(this.handlers);
+    const protocols = ALPNProtocols && bytesOf(ALPNProtocols);
+    this.#isServer = true;
+    this.#tls.adopt($sys.tlsAccept(idOf(secureContext), protocols, !!alpnCallback));
+    this.#tls.answer = this.#answer.bind(this);
+    this.#rejects ||= this.#ask("needs certificate");
+  }
+  #connect() {
+    const { secureContext, ALPNProtocols } = this.#options;
+    const [name, session] = [this.#name, this.#session];
+    const protocols = ALPNProtocols && bytesOf(ALPNProtocols);
+    const checked = this.checksName ? name : "";
+    this.#session = undefined;
+    this.#tls.adopt($sys.tlsOpen(idOf(secureContext), name, protocols, session, this.#rejects, checked, true));
+    if (this.#usesPresharedKey) this.usePresharedKey("");
   }
   onOpen() {
-    super.onOpen();
-    const { secureContext, ALPNProtocols, rejectUnauthorized } = this.#options;
-    const [built, session] = [SecureContext.builtOf(secureContext), this.#session];
-    if (!built)
-      return this.onFailure(new TypeError("Statically compiled code does not support these options of a TLS client"));
-    this.#session = undefined;
-    this.channel?.start(
-      built.id,
-      this.#name,
-      ALPNProtocols && ownBytes(ALPNProtocols),
-      session,
-      !!rejectUnauthorized,
-      this.checksName ? this.#name : "",
-      true,
-    );
+    try {
+      super.onOpen();
+      if (this.channel && !this.#isServer) this.#connect();
+    } catch (error) {
+      return (this.onFailure(error), this.close());
+    }
+    this.#tls.goOn();
+  }
+  usePresharedKey(hint) {
+    this.#usesPresharedKey = true;
+    this.#tls.answer ??= this.#answer.bind(this);
+    return $sys.tlsUsePresharedKey(this.#tls.id, hint);
+  }
+  setVerifyMode(requests, rejects) {
+    this.#rejects = rejects && (requests || !this.#isServer);
+    $sys.tlsSetVerification(this.#tls?.id, requests, rejects);
+  }
+  setKeyCert(context) {
+    if (!this.channel) return;
+    if (!(context instanceof SecureContext)) throw new Error("setKeyCert requires a SecureContext");
+    if (!$sys.tlsSetKeyAndCertificate(this.#tls.id, idOf(context))) throw new Error("SetKeyCert");
+    this.#hasOwnCertificate = true;
+  }
+  #answer(question, name, offer) {
+    ((this.#afterAnswer = []), SecureHandle.answers++);
+    try {
+      if (question === SERVER_NAME) return this.#chooseContext(name);
+      return question === PROTOCOL ? this.#chooseProtocol(name, offer) : this.#choosePresharedKey(name);
+    } finally {
+      SecureHandle.answers--;
+      const waiting = this.#afterAnswer;
+      if ((waiting.length || (question !== SERVER_NAME && this.#tls.isInEvent)) && this.fd >= 0) $prelude.runJobs();
+      this.#afterAnswer = undefined;
+      for (const f of waiting) f();
+    }
+  }
+  close(_, resets) {
+    this.#afterAnswer ? this.#afterAnswer.push(() => this.close(_, resets)) : super.close(_, resets);
+  }
+  #chooseContext(name) {
+    const { serverName } = $optionsIn(this.handlers);
+    this.#name = name;
+    if (!serverName) return this.#listedContext();
+    const chosen = serverName($optionsIn(this).listener?.data ?? this.data, name, this);
+    if (chosen === true) return PENDING;
+    return chosen == null || chosen instanceof SecureContext ? this.#idOfChoice(chosen) : REFUSED;
+  }
+  #listedContext() {
+    const found = $optionsIn(this.#options).names?.find(this.#name);
+    return found ? idOf(found) : DEFAULT_CONTEXT;
+  }
+  #idOfChoice(context) {
+    if (context && !SecureContext.isUsable(context)) return REFUSED;
+    return context ? idOf(context) : this.#hasOwnCertificate ? DEFAULT_CONTEXT : this.#listedContext();
+  }
+  resumeSNI(context, refuses) {
+    const id = this.#idOfChoice(context);
+    if (!$sys.tlsResolveName(this.#tls.id, Math.max(id, DEFAULT_CONTEXT), !!refuses || id === REFUSED)) return;
+    this.#tls.wantsEnd && !this.#tls.waiting ? this.#tls.onClose(0) : this.#tls.goOn();
+  }
+  #chooseProtocol(name, offer) {
+    const chosen = this.handlers.alpnCallback(this, name, offer);
+    if (typeof chosen !== "string") return chosen === false;
+    const bytes = Buffer.from(`\0${chosen}`);
+    bytes[0] = bytes.length - 1;
+    return ($sys.tlsSetProtocols(this.#tls.id, bytes), bytes.length > 1 && bytes.length <= 256);
+  }
+  #choosePresharedKey(peerName) {
+    try {
+      const { psk, identity } = $optionsIn(this.handlers.pskCallback(this, peerName ?? null) ?? {});
+      return psk ? $sys.tlsAnswerPresharedKey(this.#tls.id, ownBytes(psk), identity) : 0;
+    } catch (error) {
+      this.onFailure(error);
+      // node:net closes it in a job, and the peer then gets no alert.
+      if (this.fd >= 0) $prelude.runJobs();
+      return 0;
+    }
+  }
+  /** One read may have several events, and each is followed by its jobs. */
+  #finishEvent() {
+    if (this.#tls.isInEvent) $prelude.runJobs();
+  }
+  onRecords(size) {
+    if (this.raw) this.raw.bytesRead += size;
+  }
+  abandon() {
+    const { raw } = this;
+    if (this.#afterAnswer || !super.abandon()) return false;
+    if (raw) raw.channel = raw.above = this.raw = undefined;
+    return true;
   }
   onHandshake(isComplete, error) {
-    const isRefused = !isComplete || (!!error && this.#options.rejectUnauthorized);
-    this.#isDeciding = !isRefused;
-    this.handlers.handshake(this, isComplete, error);
+    const tls = this.#tls;
+    const isRefused = !isComplete || (!!error && this.#rejects);
+    [this.#isDeciding, this.#isDecided] = [!isRefused, true];
+    if (this.#pausesWhenDecided) this.pause();
+    this.handlers.handshake(this, isComplete, error && Object.assign(error, { errno: 0 }));
+    if (!this.#isServer || isRefused) this.#finishEvent();
     this.#isDeciding = false;
     // node:net has not accepted the server if checkServerIdentity has thrown.
-    if (isRefused || this.data.secureConnecting) this.close();
+    if (tls === this.#tls && (isRefused || this.data.secureConnecting)) this.close();
+  }
+  onEstablished() {
+    // Any other stream is in the middle of an event.
+    if (this.#isServer && this.fd >= 0) $prelude.runJobs();
   }
   onEvent(isSession, x) {
-    if (isSession) this.handlers.session(this, Buffer.from((this.#session = x)));
+    if (isSession) ((this.#session = x), this.#isServer || this.handlers.session(this, Buffer.from(x)));
     else this.handlers.keylog(this, Buffer.from(`${x}\n`));
+    if (isSession && !this.#isServer) this.#finishEvent();
   }
   onFailure(error) {
     this.handlers.error(this, error);
   }
+  #owesFailure(errno) {
+    // The program has ended the socket below, and the peer has only answered that.
+    const hasLeft = this.raw && !errno && this.#tls.below.wantsEnd && !this.#tls.wantsEnd;
+    return this.#isServer && !this.#isDecided && !hasLeft;
+  }
+  #failAsDisconnected() {
+    this.#isDecided = true;
+    this.handlers.handshake(this, false, require("./channels").codedError("ECONNRESET", DISCONNECTED));
+  }
+  /** The socket is still open for this, so that a listener finds the address of the peer. */
+  onEarlyEnd() {
+    if (this.fd >= 0 && this.#owesFailure(0)) (this.#failAsDisconnected(), $prelude.runJobs());
+  }
   onClose(errno) {
+    if (this.#owesFailure(errno)) ((this.channel = undefined), this.#failAsDisconnected());
     super.onClose(errno);
     this.raw?.onClose(0);
   }
+  /** Once node:net has accepted the peer, output need not wait for the end of that event. */
+  #releaseOutput() {
+    if (this.#isDeciding && !this.data.secureConnecting && !this.#tls.isClosed) this.#tls.isEstablished = true;
+  }
   writeBuffered(chunk, encoding) {
-    if (this.#isDeciding && !this.data.secureConnecting && this.channel) this.channel.isEstablished = true;
-    return super.writeBuffered(chunk, encoding);
+    return (this.#releaseOutput(), super.writeBuffered(chunk, encoding));
+  }
+  shutdown() {
+    (this.#releaseOutput(), super.shutdown());
   }
   pause() {
-    if (this.#isDeciding || this.channel?.isEstablished) super.pause();
+    if (this.#isDeciding || this.#tls?.isEstablished) super.pause();
   }
 
   #ask(...question) {
-    return $sys.tlsAsk(this.channel?.id, ...question);
+    return $sys.tlsAsk(this.#tls?.id, ...question);
   }
   get alpnProtocol() {
     return this.#ask("protocol") || false;
   }
   getServername() {
-    return this.#name || undefined;
+    return (this.#isServer && this.#ask("name")) || this.#name || undefined;
   }
   setServername(name) {
     if (name && this.channel?.isEstablished) throw new Error("Already started.");
@@ -174,6 +389,7 @@ class SecureHandle extends require("./handles").Handle {
     return this.channel && { name, standardName, version };
   }
   getEphemeralKeyInfo() {
+    if (this.#isServer) return null;
     const name = (!this.isSessionReused() || this.getTLSVersion() === "TLSv1.3") && this.#ask("group");
     if (!name) return this.channel ? {} : null;
     return GROUPS[name] ? { type: "ECDH", name: GROUPS[name][0], size: GROUPS[name][1] } : { type: "TLSGroup", name };
@@ -199,7 +415,7 @@ class SecureHandle extends require("./handles").Handle {
     this.#ask("no renegotiation");
   }
   getPeerCertificate(isAbbreviated = true) {
-    return require("./certificates").peerCertificate(this.channel?.id, !isAbbreviated);
+    return require("./certificates").peerCertificate(this.#tls?.id, !isAbbreviated);
   }
   getCertificate() {
     const der = this.#ask("certificate");
@@ -210,5 +426,6 @@ class SecureHandle extends require("./handles").Handle {
     return der && new (require("node:crypto").X509Certificate)(der);
   }
 }
+$hidesFields(SecureHandle, "TLSSocket");
 
-module.exports = { SecureHandle, makeSecureContext };
+module.exports = { SecureHandle, addServerName, makeSecureContext, optionsOfListener };

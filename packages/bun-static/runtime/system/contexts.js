@@ -1,4 +1,4 @@
-// The contexts of TLS clients, and the defaults that node:tls can change.
+// The contexts of TLS, and the defaults that node:tls can change.
 
 /** In the order of tlsContext. */
 const LISTS = ["ca", "key", "cert", "crl"];
@@ -6,21 +6,31 @@ const TEXTS = ["passphrase", "ciphers", "sigalgs", "ecdhCurve", "keyFile", "cert
 // prettier-ignore
 const NUMBERS = ["secureOptions", "minVersion", "maxVersion", "sessionTimeout", "clientRenegotiationLimit", "clientRenegotiationWindow"];
 const FLAGS = ["allowPartialTrustChain", "lowMemoryMode"];
+/** With their defaults. */
+const DEMANDS = Object.entries({ requestCert: false, rejectUnauthorized: true });
 const VERSIONS = { __proto__: null, "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 };
 const MAX_RECENT = 8;
 
 const defaults = { __proto__: null, ca: undefined, ciphers: undefined };
 /** Native code cannot see the bytes of a DataView, or of an object of the engine. */
 function ownBytes(x) {
-  if (x instanceof Uint8Array) return $prelude.isHost(x) ? Buffer.concat([x]) : x;
+  if (x instanceof Uint8Array) {
+    if ($prelude.isHost(x)) return Buffer.concat([x]);
+    // Framing goes by the real length.
+    return Object.hasOwn(x, "length") ? new Uint8Array(x) : ($prelude.engineLeads() && $steadyBytes(x)) || x;
+  }
   return ownBytes(ArrayBuffer.isView(x) ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x));
 }
 function textOfItem(x) {
   if (typeof x === "string") return x;
   if (ArrayBuffer.isView(x) || x instanceof ArrayBuffer) return Buffer.concat([ownBytes(x)]).toString("latin1");
-  if (x instanceof Blob && !(x instanceof File) && x.name) return require("node:fs").readFileSync(x.name, "latin1");
+  if (!$inheritsBlob(x)) return;
+  const part = $hasBlobBrand?.(x) ? require("./blobs").storedPartOf(x) : require("./enginebodies").partOfBlob(x);
+  // As in Bun, all of the file counts, even for a slice.
+  const file = part?.range?.store.target;
+  if (file !== undefined) return require("node:fs").readFileSync(file, "latin1");
 }
-function settingsOf(options) {
+function settingsOf(options, mayServe) {
   const out = [];
   const hasDefaultCA = options.ca == null && options.caFile == null;
   for (const name of LISTS) {
@@ -30,17 +40,23 @@ function settingsOf(options) {
     out.push(name === "ca" ? (hasDefaultCA ? defaults.ca : list) : list?.length ? list : undefined);
   }
   for (const name of TEXTS) {
-    const text = options[name] ?? defaults[name];
+    let text = options[name] ?? defaults[name];
+    if (name === "passphrase" && typeof text === "string") [text] = text.split("\0", 1);
     if (text !== undefined && (typeof text !== "string" || text.includes("\0"))) return;
     out.push(name === "ecdhCurve" && text === "auto" ? undefined : text);
   }
   for (const name of NUMBERS) {
     const given = options[name] ?? 0;
-    const number = typeof given === "string" && name.endsWith("Version") ? VERSIONS[given] : given;
+    const isName = typeof given === "string" && name.endsWith("Version");
+    const number = isName ? VERSIONS[given] : typeof given === "bigint" ? Number(given) : given;
     if (typeof number !== "number" || number >>> 0 !== number) return;
-    out.push(number);
+    // An empty list of ciphers for TLS 1.2 would leave the built-in one in effect.
+    const hasNoCiphers = name === "minVersion" && options.ciphers == null && defaults.ciphers === "";
+    out.push(hasNoCiphers ? Math.max(number, VERSIONS["TLSv1.3"]) : number);
   }
   for (const name of FLAGS) if (typeof out[out.push(options[name] ?? false) - 1] !== "boolean") return;
+  for (const [name, usual] of DEMANDS)
+    if (typeof out[out.push(mayServe ? (options[name] ?? usual) : usual) - 1] !== "boolean") return;
   return (out.push(hasDefaultCA && !!defaults.ca), out);
 }
 const isSame = (a, b) =>
@@ -55,13 +71,18 @@ const releaser = id => () => $sys.tlsFreeContext(id);
 
 /** Most are made once for each connection. */
 const recent = [];
-/** For Bun's "tls" options. The same ones give the same object. Undefined if the engine has to say what is wrong with them. */
-function contextFor(options, isPrivate) {
-  const settings = settingsOf($optionsIn(options));
+/**
+ * For Bun's "tls" options. The same ones give the same object. Undefined if the engine has to say what is wrong with them.
+ * Only with "mayServe" does it heed what they demand of a client. A private one is new, unless one "inUse" is the same.
+ */
+function contextFor(options, isPrivate, mayServe, inUse = []) {
+  const settings = settingsOf($optionsIn(options), mayServe);
   if (!settings) return;
-  const known = !isPrivate && recent.find(other => isSame(other.settings, settings));
-  if (known) return known;
   const count = LISTS.length + TEXTS.length;
+  // A file may change.
+  const hasFiles = settings.slice(count - 4, count).some(Boolean);
+  const known = !hasFiles && (isPrivate ? inUse : recent).find(other => isSame(other.settings, settings));
+  if (known) return known;
   // A list of authorities takes most of the time.
   const model =
     !isPrivate &&
@@ -72,8 +93,6 @@ function contextFor(options, isPrivate) {
   if (!id) return;
   if (model) $sys.tlsShareAuthorities(model.id, id);
   const context = { id, settings, token: $prelude.whenUnused(releaser(id)) };
-  // A file may change.
-  const hasFiles = settings.slice(count - 4, count).some(Boolean);
   if (!isPrivate && !hasFiles && recent.unshift(context) > MAX_RECENT) recent.pop();
   return context;
 }

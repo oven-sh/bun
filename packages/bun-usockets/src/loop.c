@@ -292,6 +292,17 @@ static long long us_internal_next_wakeup_ns(struct us_loop_t *loop, const struct
     return us_internal_sooner(wait, deadline > *now ? deadline - *now : 0);
 }
 
+long long us_loop_next_tick_ns(struct us_loop_t *loop) {
+    const struct us_internal_loop_data_t *data = &loop->data;
+    if (data->low_prio_head || data->closed_head) return 0;
+
+    /* Idle sweeps count too: a timeout that is set between two ticks starts at sweep_tick. */
+    long long deadline = data->sweep_timer_count ? data->sweep_next_tick_ns : -1;
+    if (data->scratch_trim_ns) deadline = us_internal_sooner(deadline, data->scratch_trim_ns);
+    if (data->accept_retry_ns) deadline = us_internal_sooner(deadline, data->accept_retry_ns);
+    return us_internal_loop_has_polls(loop) ? deadline : -1;
+}
+
 static void us_internal_sweep_if_due(struct us_loop_t *loop, uint32_t idle_sweeps) {
 #ifdef LIBUS_USE_EPOLL
     if (UNLIKELY(loop->data.accept_retry_ns)) {

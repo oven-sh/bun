@@ -1,21 +1,19 @@
 // Servers of node:http. Bun's module takes its usual path, over connections.js and responses.js in the place of uWS.
 
-const MEMBERS = ["_connectionListener", "Server", "ServerResponse", "IncomingMessage", "OutgoingMessage"];
-let ours;
-/** Frameworks put the prototypes of the module under each request. So whichever side's classes the program meets first are the ones that it keeps. */
-function serverClass(http, messages, options) {
-  const isUnread = key => Object.getOwnPropertyDescriptor(http, key)?.get;
-  if (!ours && MEMBERS.every(isUnread) && !needsEngine(options)) {
-    ours = { ...require("node/_http_server"), ...messages };
-    for (const key of MEMBERS) http[key] = key[0] === "_" ? ours[key] : $standsFor(ours[key], `node:http.${key}`);
-  }
-  return ours?.Server ?? $inEngine("node:http.Server");
-}
+const extendsEngine = C => typeof C === "function" && ($prelude.isHost(C) || extendsEngine(Object.getPrototypeOf(C)));
 const needsEngine = options =>
-  process.env.NODE_UNIQUE_ID ||
-  ["pfx", "cert", "key", "ca"].some(key => options?.[key]) ||
-  ["IncomingMessage", "ServerResponse"].some(key => options?.[key] && $prelude.comesFromHost(options[key]));
+  $isClusterWorker() ||
+  ($sharesObjects() && ["pfx", "cert", "key", "ca"].some(key => options?.[key])) ||
+  extendsEngine(options?.IncomingMessage) ||
+  extendsEngine(options?.ServerResponse);
 
+const members = { __proto__: null };
+function memberOfHttp(key) {
+  return (members[key] ??= $classOfServers(`node:http.${key}`, require("node/_http_server")[key]));
+}
+const serverClass = options => ($sharesObjects() && $leavesHttpClasses(!needsEngine(options)), memberOfHttp("Server"));
+
+const [IPPROTO_TCP, TCP_DEFER_ACCEPT] = [6, 9];
 /** What the module needs of the result of Bun.serve. */
 class Listening {
   #listener;
@@ -31,20 +29,27 @@ class Listening {
   static configure(server, changes) {
     Object.assign(server.#shared, changes);
   }
-  constructor({ tls, onNodeHTTPRequest, ...place }) {
-    if (tls) throw new TypeError(`The static tier does not support the option "tls" of listen(). Use node:https`);
+  constructor({ onNodeHTTPRequest, ...place }) {
     const shared = Object.assign(this.#shared, { onRequest: onNodeHTTPRequest });
-    const open = handle => {
-      [handle.handlers, handle.data] = [shared.handlers, shared.data];
-      this.#connections.add(new (require("./connections").NodeHTTPServerSocket)(shared, handle));
-      (handle.setNoDelay(true), handle.onOpen());
-    };
     try {
-      this.#listener = require("./handles").listen({ ...place, exclusive: !place.reusePort, socket: { open } });
+      const hostname = place.hostname && `${place.hostname}`.replace(/^\[(.*:.*)\]$/, "$1");
+      this.#listener = require("./handles").listen({ ...place, hostname, exclusive: !place.reusePort });
+      // As in uWS, a connection only counts once it has sent something, or after a second.
+      if (!place.unix) $sys.socketOption(this.#listener.fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, 1);
     } catch (error) {
       throw error.syscall === "listen" ? Object.assign(error, { address: place.hostname }) : error;
     }
+    this.#listener.prepare = handle => {
+      [handle.handlers, handle.data] = [shared.handlers, shared.data];
+      this.#connections.add(new (require("./connections").NodeHTTPServerSocket)(shared, handle, !!place.tls));
+    };
     [this.hostname, this.port] = [place.hostname, this.address?.port];
+  }
+  hasAccepted(handle) {
+    return handle?.listener === this.#listener;
+  }
+  get tls() {
+    return this.#listener.tls;
   }
   get address() {
     const [address, family, port] = $sys.socketName(this.#listener.fd, false) ?? [];
@@ -83,14 +88,10 @@ $provide("node_http_binding.bind.ts:setServerCustomOptions", (server, leniency, 
 $provide("node_http_binding.bind.ts:setServerMaxHeadersCount", (server, maxHeadersCount) =>
   configure(server, { maxHeadersCount }),
 );
-$provide("node_http_binding.bind.ts:setBunServerSocketHandlers", (server, handlers, _, data) =>
-  configure(server, { handlers, data }),
-);
+$provide("node_http_binding.bind.ts:setBunServerSocketHandlers", (server, handlers, protocols, data) => {
+  configure(server, { handlers, data });
+  if (server.tls) server.tls.ALPNProtocols = Buffer.from(protocols);
+});
 $provide("Timer.bind.ts:timerClockMs", () => Math.floor($prelude.clock(1)));
 
-const GRAMMAR_OF_BUN = 4;
-/** Bun.serve takes other requests than node:http, and closes its connections with more care. */
-const markAsOfBun = server =>
-  configure(server[require("internal/http").serverSymbol], { isOfBun: true, leniency: GRAMMAR_OF_BUN });
-
-module.exports = { markAsOfBun, serverClass, needsEngine, Listening };
+module.exports = { serverClass, memberOfHttp, needsEngine, Listening };

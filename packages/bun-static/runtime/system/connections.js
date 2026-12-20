@@ -13,24 +13,16 @@ const ASKS_FOR_UPGRADE = 6;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 2 ** 20, 10e3];
 const latin1 = text => Buffer.from(text, "latin1");
 
-const connections = new Set();
-$prelude.hooks.uncork = () => connections.forEach(connection => connection.uncork());
-
-const [LINGER_TIME, LINGER_BYTES] = [10e3, 8 * 2 ** 20];
-/** As us_socket_close_lingering. A close with unread input is a reset, which drops what the peer has yet to read. */
-function linger(channel) {
-  let size = 0;
-  const close = () => (clearTimeout(timer), channel.close());
-  const timer = setTimeout(close, LINGER_TIME).unref();
-  const onData = bytes => channel.pause((size += bytes.length) > LINGER_BYTES);
-  channel.owner = { onData, onEnd: close, onClose: close };
-  (channel.end(), channel.pause(false));
-}
+/** What may have output that waits. */
+const corkable = new Set();
+$prelude.hooks.uncork = () => corkable.forEach(connection => connection.uncork());
 
 class NodeHTTPServerSocket {
   #server;
   #handle;
   #channel;
+  /** The same, or the one below its TLS. */
+  #socket;
   #parser;
   #duplex = null;
   #onclose;
@@ -80,13 +72,30 @@ class NodeHTTPServerSocket {
   #closesWhenIdle = false;
   #shutsDownAfterDrain = false;
 
-  constructor(server, handle) {
+  constructor(server, handle, isSecure) {
     const { channel } = handle;
+    [this.#socket, this.#isIdle] = isSecure ? [channel.below, false] : [channel, true];
     [this.#server, this.#handle, this.#channel] = [server, handle, channel];
     handle.channel = channel.owner = this;
-    [channel.watch.context, channel.watchesInPause] = [undefined, true];
+    [this.#socket.watch.context, this.#socket.drainsOnReset] = [undefined, false];
     this.#parser = $sys.requestParser(require("./http").defaultHeaderSize());
-    (channel.hold(false), this.updateHold(), connections.add(this));
+    (channel.hold(false), this.updateHold(), corkable.add(this));
+  }
+
+  // TLS
+
+  onHandshake(isComplete, error) {
+    [this.#isIdle, this.#since] = [true, $prelude.clock(1)];
+    this.#handle.onHandshake(isComplete, error);
+  }
+  onEstablished() {
+    this.#handle.onEstablished();
+  }
+  onEvent(isSession, x) {
+    this.#handle.onEvent(isSession, x);
+  }
+  onFailure(error) {
+    this.#handle.onFailure(error);
   }
 
   // Input
@@ -159,6 +168,7 @@ class NodeHTTPServerSocket {
   /** Returns whether it has taken everything, or else what follows the body of an upgrade. */
   #parse(input) {
     const server = this.#server;
+    const channel = this.#channel;
     for (let from = 0; from < input.length;) {
       const list = $sys.requestParserRead(
         this.#parser,
@@ -178,7 +188,11 @@ class NodeHTTPServerSocket {
             : event === BODY
               ? this.#onBody(facts, input)
               : this.#onMessageEnd(facts);
-        if (!goesOn) return false;
+        if (goesOn) continue;
+        // A listener of the body's end has taken the connection, and what follows belongs to it.
+        const rest = leaves && channel.owner !== this && list[at] === DONE && input.subarray(list[at + 2]);
+        if (rest.length && channel.fd >= 0) channel.owner.onData(Buffer.from(rest));
+        return false;
       }
       [from, this.#parseError, this.#hasPartialHead, this.#hasPartialBody, this.#bodyEndsWithInput] = list.slice(
         at + 2,
@@ -332,16 +346,15 @@ class NodeHTTPServerSocket {
   #release() {
     const responses = [...(this.#current ? [this.#current] : []), ...this.#waiting];
     [this.#channel, this.#waiting, this.#corked, this.#lost] = [undefined, [], "", 0];
-    ($sys.requestParserFree(this.#parser), clearTimeout(this.#timer), connections.delete(this));
+    ($sys.requestParserFree(this.#parser), clearTimeout(this.#timer), corkable.delete(this));
     for (const response of responses) response.onClosed();
     return (this.updateHold(), this.#server.forget(this), responses);
   }
   #finish(errno, resets) {
-    if (this.#leavesAfterBody && !this.closed) ((this.#leavesAfterBody = false), this.#endBody());
+    if (this.#leavesAfterBody && !this.closed)
+      ((this.#leavesAfterBody = false), this.#endBody(), errno && $prelude.runJobs());
     if (this.closed) return;
-    const hasMoreInput = !errno && !this.#peerEnded && (this.#hasPartialBody || this.#parseError);
-    const hasAnswered = !resets && !this.unsent && (!this.#isResponding || this.#parseError);
-    this.#server.isOfBun && hasMoreInput && hasAnswered ? linger(this.#channel) : this.#channel.close(resets);
+    this.#channel.close(resets);
     this.#closeError = errno;
     this.#closing = this.#release();
     $prelude.soon(() => this.#reportClose());
@@ -472,7 +485,7 @@ class NodeHTTPServerSocket {
     if (this.closed || !this.#isIdle) return false;
     const hasRefused = !this.#since && this.#isStopped && !this.#parseError;
     if (!hasRefused && ((this.#since && this.#reader) || this.#hasPartialBody || this.#hasPartialHead)) return false;
-    if ((this.#since || this.#server.isOfBun) && this.unsent) return ((this.#closesWhenIdle = true), false);
+    if (this.#since && this.unsent) return ((this.#closesWhenIdle = true), false);
     return (this.uncork(), this.#finish(0), true);
   }
   copyAccessors(to, from) {
@@ -514,11 +527,11 @@ class NodeHTTPServerSocket {
     const [handle, channel] = [this.#handle, this.#channel];
     if ((this.uncork(), this.closed || this.#hasEnded)) return false;
     for (const response of this.#release()) response.release();
-    [handle.channel, channel.owner, channel.watchesInPause] = [channel, handle, false];
+    [handle.channel, channel.owner, this.#socket.drainsOnReset] = [channel, handle, true];
     (channel.pause(false), channel.pause(!!(this.#pauses & FOR_SOCKET)), channel.hold(handle.isHeld));
     this.#duplex = this.#current = this.#reader = null;
     return true;
   }
 }
 
-module.exports = { NodeHTTPServerSocket };
+module.exports = { NodeHTTPServerSocket, corkable };

@@ -1,6 +1,8 @@
 // The native sockets and listeners that node:net expects, over channels.js.
 
-const [EBADF, EAGAIN, EINVAL, EPIPE, ENAMETOOLONG, ECONNABORTED, ECANCELED] = [-9, -11, -22, -32, -36, -103, -125];
+const { Acceptor, flagsOf } = require("./acceptors");
+
+const [EBADF, EINVAL, EPIPE, ENAMETOOLONG, ECANCELED] = [-9, -22, -32, -36, -125];
 const channels = () => require("./channels");
 const bytesOf = (x, encoding) =>
   typeof x === "string" ? Buffer.from(x, encoding === "buffer" ? "utf8" : encoding) : require("./contexts").ownBytes(x);
@@ -14,34 +16,56 @@ class Handle {
   isHeld = true;
   isOpen = false;
   isWriting = false;
+  isWriteOnly = false;
   /** The handle of TLS that has taken over the channel. */
   above = undefined;
+  /** The session of HTTP/2 that takes the input in the place of the handlers. */
+  reader = undefined;
 
   onOpen() {
     this.isOpen = true;
+    this.#updateHold();
     this.handlers.open(this);
   }
   onData(bytes) {
     this.bytesRead += bytes.length;
-    this.handlers.data(this, bytes);
+    this.reader ? this.reader.onData(bytes) : this.handlers.data(this, bytes);
   }
   onEnd() {
-    this.handlers.end(this);
+    try {
+      this.handlers.end(this);
+    } catch (error) {
+      this.handlers.error(this, error);
+    }
   }
   onDrain(errno) {
     if (this.isWriting) ((this.isWriting = false), this.handlers.writeComplete(this, errno));
+    this.reader?.onDrain(errno);
   }
   onClose(errno) {
-    const { isOpen } = this;
+    const { isOpen, channel } = this;
     [this.channel, this.isOpen] = [undefined, false];
-    if (!isOpen) return errno && this.handlers.connectError(this, { errno });
+    this.reader?.onClose();
+    if (!isOpen) return (errno || channel) && this.handlers.connectError(this, { errno: errno || ECANCELED });
+    this.#cancelWrite();
     this.handlers.close(this, errno ? require("./errors").systemError(errno, "read") : undefined);
-    // The end of the input may give the socket a better reason.
-    if (this.data?.destroyed)
-      this.isWriting && this.data.encrypted
-        ? process.nextTick(() => process.nextTick(() => this.onDrain(ECANCELED)))
-        : this.onDrain(ECANCELED);
-    else if (this.isWriting) $prelude.soon(() => this.onDrain(ECANCELED));
+  }
+  #cancelWrite() {
+    const { handlers } = this;
+    if (this.isWriting) ((this.isWriting = false), $prelude.post(() => handlers.writeComplete(this, ECANCELED)));
+  }
+  /** Gives it a descriptor. A connection that is under way keeps the process alive in any case. */
+  attach(fd, isConnecting) {
+    const channel = (this.channel = new (channels().Channel)(fd, this, isConnecting));
+    return ((channel.watchesInPause = channel.drainsOnReset = true), channel);
+  }
+  /** Closes its connection without an event, so that it can make another. Returns false if the connection is not its own. */
+  abandon() {
+    const { channel } = this;
+    if (channel.isHttp || channel.isBorrowed || channel.fd < 0 || this.above || this.isWriteOnly) return false;
+    (channel.close(true), this.reader?.onClose(), this.#cancelWrite());
+    [this.channel, this.isOpen, this.bytesRead] = [undefined, false, 0];
+    return true;
   }
 
   writeBuffered(chunk, encoding) {
@@ -65,17 +89,32 @@ class Handle {
   terminate() {
     this.close(undefined, true);
   }
+  /** For a server. */
+  upgradeTLS(options) {
+    if (this.channel && !this.isOpen)
+      throw require("./errors").codedError(
+        TypeError,
+        "ERR_INVALID_ARG_TYPE",
+        "upgradeTLS requires an established socket",
+      );
+    const pair = takeOver(this, options);
+    if (pair) (pair[1].onOpen(), options.initialData && pair[1].channel?.onData(bytesOf(options.initialData)));
+    return pair;
+  }
   pause() {
     this.above || this.channel?.pause(true);
   }
   resume() {
-    this.above || this.channel?.pause(false);
+    this.above || this.isWriteOnly || this.channel?.pause(false);
+  }
+  #updateHold() {
+    if (this.isOpen && !this.above) this.channel?.hold(this.isHeld);
   }
   ref() {
-    ((this.isHeld = true), this.above || this.channel?.hold(true));
+    ((this.isHeld = true), this.#updateHold());
   }
   unref() {
-    ((this.isHeld = false), this.above || this.channel?.hold(false));
+    ((this.isHeld = false), this.#updateHold());
   }
   setNoDelay(isOn) {
     return $sys.socketOption(this.fd, 6, 1, +isOn) >= 0;
@@ -94,10 +133,14 @@ class Handle {
   get fd() {
     return this.channel?.fd ?? -1;
   }
+  get readyState() {
+    return !this.channel ? -1 : this.isOpen ? 1 : 2;
+  }
   get writeQueueSize() {
     return this.channel?.unsent ?? 0;
   }
 }
+$hidesFields(Handle, "TCPSocket");
 for (const [ofPeer, side] of ["local", "remote"].entries())
   for (const [n, part] of ["Address", "Family", "Port"].entries())
     Object.defineProperty(Handle.prototype, side + part, {
@@ -110,6 +153,7 @@ for (const [ofPeer, side] of ["local", "remote"].entries())
 class StreamChannel {
   fd = -1;
   unsent = 0;
+  #waits = true;
   constructor(stream) {
     this.stream = stream;
   }
@@ -118,14 +162,19 @@ class StreamChannel {
   }
   write(bytes) {
     if (!this.#isWritable) return EPIPE;
-    this.unsent += bytes.length;
-    const finish = error => (this.unsent -= bytes.length) || this.owner.onDrain(error ? EPIPE : 0);
+    if (this.#waits) this.unsent += bytes.length;
+    const finish = error => !this.#waits || (this.unsent -= bytes.length) || this.owner.onDrain(error ? EPIPE : 0);
     try {
       this.stream.write(bytes, error => process.nextTick(finish, error));
     } catch (error) {
       this.owner.owner.onFailure(error);
     }
-    return false;
+    return !this.#waits;
+  }
+  /** A stream whose input has ended may end its output in a tick, so it has to get what is still queued above. */
+  stopWaiting() {
+    [this.#waits, this.unsent] = [false, 0];
+    this.owner.onDrain(0);
   }
   end() {
     if (this.#isWritable) this.stream.end();
@@ -140,24 +189,38 @@ class StreamChannel {
     this.stream.destroySoon && !this.stream.destroyed ? this.stream.destroySoon() : this.end();
   }
 }
-function secure(below, { data, socket, tls }) {
+function secure(below, { data, socket, tls, isServer }) {
   const handle = new (require("./tls").SecureHandle)();
   [handle.data, handle.handlers, handle.isOpen] = [data, socket, true];
   handle.wrap(below, tls);
-  return (process.nextTick(() => handle.channel && handle.onOpen()), handle);
+  if (isServer) (handle.accept(), handle.setVerifyMode(!!tls.requestCert, !!tls.rejectUnauthorized));
+  return handle;
 }
-$provide("socket_body.bind.ts:upgradeDuplexToTLS", (stream, options) => {
-  const handle = secure(new StreamChannel(stream), options);
-  return [
-    handle,
-    [bytes => handle.channel?.onData(bytesOf(bytes)), () => handle.channel?.onEnd(), () => handle.channel?.onClose(0)],
-  ];
-});
-$provide("socket_body.bind.ts:upgradeTLSDeferred", (raw, options) => {
+function takeOver(raw, options) {
+  if (raw.channel?.isHttp && options.isServer) raw.channel.leaveHttp();
   if (!raw.channel || raw.above) return;
   raw.channel.hold(true);
   (raw.above = secure(raw.channel, options)).raw = raw;
   return [raw, raw.above];
+}
+function openSoon(handle) {
+  const open = () => handle.channel && handle.onOpen();
+  // A tick would then come in the middle of that other handshake.
+  require("./tls").SecureHandle.answers ? $prelude.soon(open) : process.nextTick(open);
+}
+$provide("socket_body.bind.ts:upgradeDuplexToTLS", (stream, options, staysHalfOpen) => {
+  const handle = secure(new StreamChannel(stream), options);
+  const { channel } = handle;
+  channel.staysHalfOpen = staysHalfOpen;
+  openSoon(handle);
+  const onData = bytes => handle.channel?.onData(bytesOf(bytes));
+  const onEnd = () =>
+    handle.channel && (channel.feeds > 1 ? queueMicrotask(onEnd) : (channel.below.stopWaiting(), handle.onEnd()));
+  return [handle, [onData, onEnd, () => handle.channel?.onClose(0)]];
+});
+$provide("socket_body.bind.ts:upgradeTLSDeferred", (raw, options) => {
+  const pair = takeOver(raw, options);
+  return (pair && openSoon(pair[1]), pair);
 });
 // That makes node:net treat a socket of the engine as any other stream.
 $provide("socket_body.bind.ts:isNamedPipeSocket", handle => !(handle instanceof Handle));
@@ -176,7 +239,7 @@ $provide(
 );
 const STARTED = { catch: nothing };
 $provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
-  if (handle.channel) return;
+  if (handle.channel && !handle.abandon()) return;
   const options = $optionsIn(given);
   [handle.data, handle.handlers] = [options.data, options.socket];
   const isNew = options.fd === undefined;
@@ -184,62 +247,52 @@ $provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
     ? $sys.socketConnect(options.hostname, options.unix ? -1 : options.port, options.localAddress, options.localPort)
     : $sys.socketAdopt(options.fd);
   if (fd < 0) return (handle.onClose(fd === ENAMETOOLONG ? EINVAL : fd), STARTED);
-  const channel = (handle.channel = new (channels().Channel)(fd, handle, isNew));
-  channel.hold(handle.isHeld);
-  if (options.tls) handle.wrap(channel, options.tls);
+  const channel = handle.attach(fd, isNew);
+  if (options.fdIsWriteOnly) ((handle.isWriteOnly = true), (channel.watchesInPause = channel.drainsOnReset = false));
+  if (options.tls) handle.wrap(channel, options.tls, options.pauseOnConnect);
   else if (options.pauseOnConnect || options.fdIsWriteOnly) channel.pause(true);
-  if (options.fdIsWriteOnly) handle.resume = nothing;
   return (isNew || handle.onOpen(), STARTED);
 });
 
-class Listener {
-  #watch;
-  constructor(fd, { unix, data, socket, pauseOnConnect }) {
-    const { Watch, READABLE } = require("./loop");
-    [this.fd, this.unix] = [fd, unix];
-    this.#watch = new Watch(fd, () => {
-      const accepted = $sys.socketAccept(fd);
-      if (accepted === EAGAIN || accepted === ECONNABORTED) return;
-      // Without a descriptor to spare, it would stay readable.
-      if (accepted < 0) return (this.#watch.want(0), setTimeout(() => this.#watch?.want(READABLE), 100));
-      const handle = Object.assign(new Handle(), { data, handlers: socket, listener: this });
-      (handle.channel = new (channels().Channel)(accepted, handle, false)).pause(!!pauseOnConnect);
-      handle.onOpen();
-    });
-    this.#watch.want(READABLE);
+class Listener extends Acceptor {
+  #handlers;
+  #pauses;
+  constructor(fd, { unix, data, socket, pauseOnConnect }, tls) {
+    super(fd, unix);
+    [this.data, this.tls, this.#handlers, this.#pauses] = [data, tls, socket, !!pauseOnConnect];
   }
-  getsockname(out) {
-    const name = $sys.socketName(this.fd, false);
-    if (name) [out.family, out.address, out.port] = [name[1], name[0], name[2]];
+  onAccept(fd) {
+    const { tls } = this;
+    const handle = tls ? new (require("./tls").SecureHandle)() : new Handle();
+    [handle.data, handle.handlers, handle.listener] = [this.data, this.#handlers, this];
+    const channel = handle.attach(fd, false);
+    tls ? handle.wrap(channel, tls) : channel.pause(this.#pauses);
+    this.prepare(handle);
+    if (tls) handle.accept();
+    handle.onOpen();
   }
-  ref() {
-    this.#watch?.hold(true);
-  }
-  unref() {
-    this.#watch?.hold(false);
-  }
-  stop() {
-    if (!this.#watch) return;
-    if (this.unix?.charCodeAt(0)) $sys.socketUnlink(this.unix);
-    (this.#watch.want(0), $sys.closeDescriptor(this.fd));
-    [this.#watch, this.fd] = [undefined, -1];
-  }
+  /** A server of node:http replaces this. */
+  prepare() {}
 }
+$hidesFields(Listener, "Listener");
+/** As is_valid_hostname, for what is not an address. */
+const HOSTNAME = /^(?=.{1,253}\.?$)(?:[-\w/*\x80-\uffff]{1,63}(?:\.|$))+$/;
+const EAI_NONAME = -2;
 function listen(given) {
   const options = $optionsIn(given);
-  const { unix, port, hostname } = options;
-  // As socket_flags of Handlers.rs.
-  const flags = (options.exclusive ? 1 : options.reusePort ? 20 : 0) | (options.ipv6Only ? 8 : 0);
+  const { unix, port } = options;
+  const hostname = `${options.hostname}`;
+  const tls = options.tls && require("./tls").optionsOfListener(options.tls, !options.socket);
   const fd =
     options.fd !== undefined
       ? $sys.socketAdopt(options.fd, true)
-      : !unix && (typeof hostname !== "string" || hostname.includes("\0"))
-        ? EINVAL
-        : $sys.socketListen(unix ?? hostname, unix ? -1 : port, flags);
+      : !unix && !$sys.addressBytes(hostname.replace(/%[^\0]*$/, "")) && !HOSTNAME.test(hostname)
+        ? [EAI_NONAME]
+        : $sys.socketListen(unix ?? hostname, unix ? -1 : port, flagsOf(options));
   if (fd.length)
     throw new (require("internal/dns").DNSException)(require("./addresses").nameError(fd[0]), "getaddrinfo", hostname);
   if (fd < 0) throw require("./errors").systemError(fd, "listen");
-  return new Listener(fd, options);
+  return new Listener(fd, options, tls);
 }
 
 // As `serialize` of Ipc.ts, which calls these. Undefined refuses the handle, and null sends the message without it.
@@ -270,4 +323,4 @@ function endPlainText(socket, wrap) {
   return made;
 }
 
-module.exports = { Handle, endPlainText, listen, sendServer, sendSocket };
+module.exports = { Handle, bytesOf, endPlainText, listen, sendServer, sendSocket };

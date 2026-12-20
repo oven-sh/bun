@@ -176,7 +176,8 @@ impl Connection for &mut Recorder<'_> {
             request.has_transfer_encoding().into(),
             request.after_head().len(),
         ];
-        let mut texts = vec![request.method(), request.target()];
+        let mut texts = Vec::with_capacity(32);
+        texts.extend([request.method(), request.target()]);
         texts.extend(request.fields().flat_map(|field| [field.name, field.value]));
         self.event(RequestEvent::Head, &numbers, &texts);
         Some(self)
@@ -217,11 +218,10 @@ unsafe extern "C" fn Bun__StaticHTTP__readForServer(
 ) {
     // SAFETY: the caller's contract.
     let input = unsafe { core::slice::from_raw_parts(input, length) };
-    let is_of_bun = leniency & 4 != 0;
     let options = RequestOptions {
         max_header_size: max_header_size.into(),
         max_headers_count,
-        requires_host: is_of_bun,
+        requires_host: false,
         has_lenient_values: leniency & 1 != 0,
         has_lenient_transfer_encoding: leniency & 2 != 0,
     };
@@ -233,11 +233,7 @@ unsafe extern "C" fn Bun__StaticHTTP__readForServer(
         add,
     };
     let unread = input.get(start..).unwrap_or_default();
-    let outcome = match is_of_bun {
-        true => read::<false>(&mut recorder, unread, &options),
-        false => read::<true>(&mut recorder, unread, &options),
-    };
-    let (end, error) = match outcome {
+    let (end, error) = match read::<true>(&mut recorder, unread, &options) {
         Outcome::Consumed => (length, 0),
         Outcome::Stopped { consumed } | Outcome::Parked { consumed } => (start + consumed, 0),
         Outcome::Failed(error) => (length, error as usize),

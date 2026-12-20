@@ -1,17 +1,40 @@
-/** Reading one of these gets the engine's. Where there is a compiled class too, its objects pass for the engine's. */
-function $membersOfEngine(exports, module, members) {
-  for (const [key, Ours] of Object.entries(members)) {
-    const set = value => Object.defineProperty(exports, key, { value, writable: true });
-    const get = () => {
-      const [Real, test] = [$inEngine(`${module}.${key}`), Function.prototype[Symbol.hasInstance]];
-      function value(o) {
-        return test.call(this, o) || (this === Real && o instanceof Ours);
-      }
-      if (Ours) Object.defineProperty(Real, Symbol.hasInstance, { value, configurable: true });
-      return (set(Real), Real);
-    };
-    Object.defineProperty(exports, key, { get, set });
+/** Makes members of a module that get their values when they are first read. */
+function $lazyMembers(exports, keys, valueOf) {
+  for (const key of keys) {
+    function set(value) {
+      Reflect.defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true });
+      return value;
+    }
+    Object.defineProperty(exports, key, { get: () => set.call(exports, valueOf(key)), set });
   }
+}
+/** Its servers are the engine's, which has the channel to the primary. */
+function $isClusterWorker() {
+  return !!process.env.NODE_UNIQUE_ID;
+}
+/** See sharing.js. */
+function $sharesObjects() {
+  return !!$optional("./sharing");
+}
+function $leavesTlsServers() {
+  return $isClusterWorker() || $sharesObjects();
+}
+/** The first call decides. */
+function $leavesHttpClasses(makesPlainServer = false) {
+  const sharing = $optional("./sharing");
+  return $isClusterWorker() || (!!sharing && !(sharing.ownsHttpClasses ??= makesPlainServer));
+}
+function $isInModuleGraph() {
+  return !!$optional("./module-graphs")?.isInside();
+}
+/** Frameworks put the prototypes of a module under each request, so they have to see the classes that their servers use. */
+function $classOfServers(key, Ours) {
+  if (!(key.startsWith("node:http.") ? $leavesHttpClasses() : $leavesTlsServers())) return $standsFor(Ours, key);
+  const [Real, test] = [$inEngine(key), Function.prototype[Symbol.hasInstance]];
+  function value(o) {
+    return test.call(this, o) || (this === Real && o instanceof Ours);
+  }
+  return Object.defineProperty(Real, Symbol.hasInstance, { value, configurable: true });
 }
 /** What a constructor returns for arguments that only the engine's takes. The members of subclasses are copied. */
 function $madeByEngine(key, args, target, Ours) {
@@ -21,18 +44,26 @@ function $madeByEngine(key, args, target, Ours) {
       if (!Object.hasOwn(made, name)) Object.defineProperty(made, name, Object.getOwnPropertyDescriptor(o, name));
   return made;
 }
-/** node:diagnostics_channel is the engine's, so nothing has subscribed before that runs. */
-function $channelOfEngine(name) {
-  let channel;
-  return {
-    get channel() {
-      if ($prelude.engineLeads()) return (channel ??= $inEngine("node:diagnostics_channel").channel(name));
-    },
-    get hasSubscribers() {
-      return !!this.channel?.hasSubscribers;
-    },
-    publish(message) {
-      this.channel?.publish(message);
-    },
-  };
+/** Gives a prototype the order and the attributes of those that Bun generates for a class without a constructor. */
+function $likeNativeClass({ prototype, name }, ...hidden) {
+  delete prototype.constructor;
+  for (const key of Object.getOwnPropertyNames(prototype).sort((a, b) =>
+    a.toLowerCase() < b.toLowerCase() ? -1 : 1,
+  )) {
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
+    delete prototype[key];
+    Object.defineProperty(prototype, key, { ...descriptor, enumerable: !hidden.includes(key), configurable: false });
+  }
+  Object.defineProperty(prototype, Symbol.toStringTag, { value: name, configurable: true });
 }
+/** An error that native code makes for a handler, with nothing of the program below it, has no stack. */
+function $withoutStack(error) {
+  return (error.line === undefined && delete error.stack, error);
+}
+/** Keeps the fields of a class that stands for a native one out of logs and JSON. They also have cycles. */
+function $hidesFields({ prototype }, name) {
+  const members = { toJSON: () => ({}), [Symbol.for("nodejs.util.inspect.custom")]: () => name + " {}" };
+  for (const key of Reflect.ownKeys(members)) Object.defineProperty(prototype, key, { value: members[key] });
+}
+/** Once node:tls is loaded: whether it is a native SecureContext or the object around one. They print as any object does. */
+var $isSecureContext;

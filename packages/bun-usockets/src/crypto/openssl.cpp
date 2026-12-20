@@ -240,6 +240,8 @@ struct us_ssl_rare_t : us_allocated_t {
   /* us_ssl_set_identity_check: the name check of an SSLWrapper's owner. */
   int (*identity_check)(void *owner, SSL *ssl);
   void *identity_owner;
+  /* us_ssl_set_dispatch. */
+  const struct us_ssl_dispatch_t *dispatch;
   /* Non-NULL exactly while us_socket_t::ssl_spilled is set. */
   us_unique_ptr<struct us_ssl_spill_t, us_free> spill;
   /* The accepting listen socket's names. */
@@ -500,6 +502,10 @@ void us_ssl_set_identity_check(SSL *ssl, int (*check)(void *owner, SSL *ssl), vo
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
   rare->identity_check = check;
   rare->identity_owner = owner;
+}
+
+void us_ssl_set_dispatch(SSL *ssl, const struct us_ssl_dispatch_t *dispatch) {
+  us_ssl_rare_ensure(ssl)->dispatch = dispatch;
 }
 
 void us_ssl_set_bun_socket(SSL *ssl, void *bun_socket) {
@@ -3358,6 +3364,7 @@ static int us_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char 
   (void)arg;
   struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
   struct us_server_names_t *names = rare ? rare->server_names.get() : NULL;
+  if (rare && rare->dispatch) return rare->dispatch->alpn_select(ssl, out, outlen, in, inlen);
   if (!names || !names->alpn) return us_dispatch_alpn_select(ssl, out, outlen, in, inlen);
   if (SSL_select_next_proto((unsigned char **)out, outlen, names->alpn.get(), names->alpn_length, in, inlen) == OPENSSL_NPN_NEGOTIATED) {
     return SSL_TLSEXT_ERR_OK;
@@ -3542,7 +3549,8 @@ static enum ssl_select_cert_result_t us_select_cert_sni(const SSL_CLIENT_HELLO *
   void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
   us_internal_ssl_loop_state_save(ssl, saved_loop_state);
   int abort_handshake = 0;
-  us_ssl_ctx_ptr dyn{us_dispatch_server_name(rare->bun_socket, hostname, &abort_handshake)};
+  us_ssl_ctx_ptr dyn{rare->dispatch ? rare->dispatch->server_name(ssl, hostname, &abort_handshake)
+                                    : us_dispatch_server_name(rare->bun_socket, hostname, &abort_handshake)};
   us_internal_ssl_loop_state_restore(saved_loop_state);
 
   if (abort_handshake == 1) {
@@ -3593,7 +3601,7 @@ static int us_select_cert_alpn(const SSL_CLIENT_HELLO *hello, struct us_ssl_rare
   while (CBS_len(&names) > 0) {
     if (!CBS_get_u8_length_prefixed(&names, &name) || CBS_len(&name) == 0) return 1;
   }
-  return us_dispatch_alpn_offer(hello->ssl, CBS_data(&list), (unsigned int)CBS_len(&list));
+  return (rare->dispatch ? rare->dispatch->alpn_offer : us_dispatch_alpn_offer)(hello->ssl, CBS_data(&list), (unsigned int)CBS_len(&list));
 }
 
 static void ssl_bind_sessions_to_server_name(const SSL_CLIENT_HELLO *hello) {
@@ -3732,7 +3740,8 @@ static unsigned int us_psk_ask(SSL *ssl, const char *peer_name, char *identity, 
                                uint8_t *psk, unsigned int psk_size) {
   void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
   us_internal_ssl_loop_state_save(ssl, saved_loop_state);
-  unsigned int length = us_dispatch_psk(ssl, peer_name, identity, identity_size, psk, psk_size);
+  const struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  unsigned int length = (rare && rare->dispatch ? rare->dispatch->psk : us_dispatch_psk)(ssl, peer_name, identity, identity_size, psk, psk_size);
   us_internal_ssl_loop_state_restore(saved_loop_state);
   return length;
 }

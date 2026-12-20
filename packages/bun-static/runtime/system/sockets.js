@@ -51,6 +51,8 @@ function inOrder(addresses) {
 }
 
 class Connection {
+  /** How much was unsent when it closed. */
+  lost;
   channel = undefined;
   #attempts = new Set();
   #timer;
@@ -125,7 +127,7 @@ class Connection {
       return !$sys.tlsHasName(id, this.#name) && codedError("ERR_TLS_CERT_ALTNAME_INVALID", "the name does not match");
     let cause;
     try {
-      if (!(cause = check(this.#name, require("./certificates").peerCertificate(id, true)))) return;
+      if (!(cause = check(this.#name, require("./certificates").peerCertificate(id, false)))) return;
     } catch (error) {
       cause = error;
     }
@@ -179,6 +181,7 @@ class Connection {
     this.#isHeld = isHeld;
   }
   close(resets) {
+    this.lost ??= this.channel?.unsent;
     this.#isClosed = true;
     (this.#giveUp(), this.channel?.close(resets));
   }

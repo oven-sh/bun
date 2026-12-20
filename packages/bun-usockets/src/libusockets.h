@@ -593,6 +593,14 @@ void us_ssl_flush_pending_events(struct ssl_st *ssl);
 struct ssl_session_st *us_ssl_latest_session(const struct ssl_st *ssl);
 /* For a client SSL that no us_socket_t drives: `check(owner, ssl)` gives the US_IDENTITY_* verdict of the verify step. `owner` must outlive `ssl`. */
 void us_ssl_set_identity_check(struct ssl_st *ssl, int (*check)(void *owner, struct ssl_st *ssl), void *owner);
+/* For an SSL that no Bun socket owns: these are asked in place of the us_dispatch_* functions of the same names. `dispatch` must outlive `ssl`. */
+struct us_ssl_dispatch_t {
+  struct ssl_ctx_st *(*server_name)(struct ssl_st *ssl, const char *hostname, int *abort_handshake);
+  int (*alpn_offer)(struct ssl_st *ssl, const unsigned char *protocols, unsigned int length);
+  int (*alpn_select)(struct ssl_st *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen);
+  unsigned int (*psk)(struct ssl_st *ssl, const char *peer_name, char *identity, unsigned int identity_size, unsigned char *psk, unsigned int psk_size);
+};
+void us_ssl_set_dispatch(struct ssl_st *ssl, const struct us_ssl_dispatch_t *dispatch);
 /* `on_session(sink, session)` runs inside SSL_read/SSL_do_handshake, so it must not run JS. `on_free(sink)` runs once, on SSL_free. */
 struct ssl_session_st;
 void us_socket_set_session_sink(us_socket_r s, void *sink, void (*on_session)(void *, struct ssl_session_st *), void (*on_free)(void *));
@@ -618,6 +626,9 @@ void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
 void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
 int us_loop_watch_guest(int fd);
+/* For a loop of TCP servers that never waits itself, because another loop watches its descriptor:
+ * the monotonic time at which it needs a tick even without an event. 0 is now, and -1 is never. */
+long long us_loop_next_tick_ns(struct us_loop_t *loop);
 
 /* Public interfaces for polls */
 

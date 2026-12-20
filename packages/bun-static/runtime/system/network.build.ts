@@ -1,8 +1,9 @@
 import { STATUS_CODES } from "node:http";
 import type { Area } from "../../src/system";
 
-// Servers of TLS and sockets with a pre-shared key are the engine's. So are the modules named node:_http_*, as the program sees them.
+// The servers of a worker of node:cluster are the engine's. So is node:_http_common, as the program sees it.
 export const compiles = ["node:net", "node:tls", "node:http", "node:https", "node:dns", "node:dns/promises"];
+export const unshared = ["node:http2", "node:ws", "node:dgram"];
 
 const { HTTPParser, methods, allMethods } = (process as any).binding("http_parser");
 export const data = {
@@ -16,6 +17,11 @@ const atEnd = (code: string): Patch => [/$/, `${code.replaceAll("$", "$$$$")}\n`
 const noTracing: Patch = [/require\("internal\/trace_events"\)/g, "{ isCategoryGroupEnabled() {} }"];
 const ownParts: Patch = [/require\("node:(_http_\w+)"\)/g, `require("node/$1")`];
 const settlers: Patch = [/\$(resolve|reject)PromiseWithFirstResolvingFunctionCallCheck\(promise, /g, "promise.$1("];
+const withResolvers: Patch[] = [
+  settlers,
+  [/\$newPromise\(\)/g, "Promise.withResolvers()"],
+  [/return promise;/g, "return promise.promise;"],
+];
 const standsFor = (module: string, names: string) =>
   atEnd(names.replace(/\w+/g, name => `$standsFor(${name}, "node:${module}.${name}");`));
 /** Bun's own ws and IPC are the engine's, and look for these. */
@@ -24,18 +30,24 @@ const forEngine = (name: string, key: string, value: string) =>
 /** The engine's node:http2 and ws connect through these, and a program may replace them to restrict that. */
 const mirrors = (module: string, ...keys: string[]) =>
   atEnd(`$prelude.mirror(module.exports, "node:${module}", ${JSON.stringify(keys)});`);
+const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
+  /^function Server\(.*/m,
+  `$& if (${condition}) return $madeByEngine("node:${module}.Server", arguments, new.target, Server);`,
+];
 
 export const patches: Area["patches"] = {
-  "internal/shared": [["new BuiltinChannel", "$channelOfEngine(name)"]],
+  "thirdparty/ws": [
+    [/Bun\.SHA1\.hash\((.*?) \+ GUID, "base64"\)/g, "$sys.framesAcceptValue($1)"],
+    [/globalThis\.(?=(set|clear)Timeout)/g, ""],
+    [/error\.\$detail/g, `require("./frames").detailOf(error)`],
+    ["Buffer.from(crypto.getRandomValues(new Uint8Array(16)).buffer)", `require("node:crypto").randomBytes(16)`],
+  ],
   "node:net": [
     noTracing,
     [/const setImmediate = .*/, ""],
     [`require("internal/cluster/isPrimary")`, "{ isPrimary: true }"],
     [`require("node:cluster")`, "undefined"],
-    [
-      /^function Server\(.*/m,
-      `$& if (process.env.NODE_UNIQUE_ID) return $madeByEngine("node:net.Server", arguments, new.target, Server);`,
-    ],
+    serverOfEngine("net"),
     [/\$putByIdDirectPrivate\((\w+), "(\w+)", /g, "($1.$2 = "],
     ["socket.$write(", "socket.writeBuffered("],
     ["Bun.listen(", `require("./handles").listen(`],
@@ -48,46 +60,47 @@ export const patches: Area["patches"] = {
   "node:tls": [
     // Bun's process.env has this as its own even when it is not set.
     ["process.env.NODE_TLS_REJECT_UNAUTHORIZED", "$$optionsIn(process.env).NODE_TLS_REJECT_UNAUTHORIZED"],
-    [/^function (Server|SNICallback|defaultSessionIdContext)\([^]*?^\}/gm, ""],
-    [/^\$toClass\(Server,[^]*?(?=^function createServer)/m, "let Server;"],
-    ["new Server(", `new ($inEngine("node:tls.Server"))(`],
+    [/Bun\.CryptoHasher\.hash\(("sha1"), (.*), ("hex")\)/, `$$sys.digestOf($$sys.digestNamed($1), $2).toString($3)`],
+    serverOfEngine("tls", "$leavesTlsServers()"),
+    // Only the engine can take over a socket that it has accepted.
     [
       /^function TLSSocket\(.*/m,
-      `$& const asked = options ?? (socket && !hasStreamMethods(socket) && socket); if (asked?.isServer || asked?.pskCallback) return require("./handles").endPlainText(socket, () => $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket));`,
-    ],
-    [
-      "let normal = normalizeConnectArgs(args);",
-      `$& if (normal[0].pskCallback) return require("./handles").endPlainText(normal[0].socket, () => $inEngine("node:tls.connect")(...args));`,
+      `$& if (options?.isServer && $prelude.isHost(socket) && socket._handle) return $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket); if ($sharesObjects() && options?.isServer) return require("./handles").endPlainText(socket, () => $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket));`,
     ],
     [/this\.context = newNativeSecureContext.*/, `$& $prelude.crossesAs(this, require("./tls").makeSecureContext);`],
-    [/\$ERR_TLS_CERT_ALTNAME_INVALID\(.*\)/, "Object.assign($&, { reason, host: hostname, cert })"],
     [/RegExpPrototypeSymbolReplace\.\$call\((\/.*?\/g?), ([\w()]+), /g, "$2.replace($1, "],
     [/set (DEFAULT_(?:M.._VERSION|ECDH_CURVE))\(value\) \{/g, `$& $prelude.setLater("node:tls", "$1", value);`],
+    [/^function newNativeSecureContext\(.*/m, `$& $optional("./external")?.followDefaults(tlsExports);`],
     standsFor("tls", "TLSSocket"),
-    atEnd(`$membersOfEngine(tlsExports, "node:tls", { Server });`),
+    atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
     mirrors("tls", "connect", "createSecureContext"),
   ],
   "node:http": [
     [`require("node:_http_server")`, "{}"],
     ownParts,
-    [
-      "new Server(",
-      `new (require("./servers").serverClass(http_exports, { IncomingMessage, OutgoingMessage }, options))(`,
-    ],
+    ["new Server(", `new (require("./servers").serverClass(options))(`],
     forEngine("Agent", "Agents", `() => [Agent, require("node:https").Agent]`),
     [/^  (WebSocket|CloseEvent|MessageEvent)\b/gm, "get $1() { return globalThis.$1; }"],
     atEnd(
-      `$membersOfEngine(http_exports, "node:http", { _connectionListener, Server, ServerResponse, IncomingMessage, OutgoingMessage });`,
+      `const messages = { IncomingMessage, OutgoingMessage };
+      $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
+      $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
   ],
   "node:https": [
     ownParts,
+    serverOfEngine("https", `require("./servers").needsEngine(options)`),
+    // A client does not load the servers.
     [
       /^function Server\([^]*?(?=^function createServer)/m,
-      "let Server, serverClassLinked, linkServerClass, materializeServerExport;",
+      `let made; function makeServer() { require("node/_http_server");\n$&return (linkServerClass(), Server); }\n`,
     ],
-    ["new Server(", `new ($inEngine("node:https.Server"))(`],
-    atEnd(`$membersOfEngine(https, "node:https", { Server });`),
+    ["new Server(options, requestListener);\n}", "new (serverClass())(options, requestListener);\n}"],
+    [/^  get Server\(\)[^]*?(?=^  createServer)/m, "Server: undefined,\n"],
+    atEnd(
+      `const serverClass = () => (made ??= $classOfServers("node:https.Server", makeServer()));
+      $lazyMembers(https, ["Server"], serverClass);`,
+    ),
   ],
   "node/_http_server": [
     noTracing,
@@ -95,10 +108,7 @@ export const patches: Area["patches"] = {
     [`process.binding("http_parser")`, `require("./http")`],
     [`require("internal/cluster/isPrimary")`, "{ isPrimary: true }"],
     [`require("node:cluster")`, "undefined"],
-    [
-      /^function Server\(.*/m,
-      `$& if (require("./servers").needsEngine(options)) return $madeByEngine("node:http.Server", arguments, new.target, Server);`,
-    ],
+    serverOfEngine("http", `require("./servers").needsEngine(options)`),
     ["Bun.serve(", `new (require("./servers").Listening)(`],
     [/\$(HPE_\w+)\((".*")\)/g, `Object.assign(new Error($2), { code: "$1" })`],
     ["pendingPromise = $newPromise()", "pendingPromise = handle"],
@@ -106,6 +116,14 @@ export const patches: Area["patches"] = {
     [/\$newArrayWithSize\(/g, "new Array("],
     [/\$putByValDirect\((\w+), (\w+), /g, "($1[$2] = "],
     forEngine("Server", "LeaveHttp", "Server.prototype[kLeaveHttp]"),
+  ],
+  "node/http2": [
+    ownParts,
+    [/^const \{ \$data \} = .*\n.*/m, ""],
+    // Without a descriptor it only makes an error that nobody sees.
+    [/^function tryClose\(fd\) \{/m, "$& if (fd === undefined) return;"],
+    // It is a number by then.
+    ["fd instanceof FileHandle", "false"],
   ],
   "node/_http_client": [noTracing, ownParts],
   "node/_http_common": [ownParts, [`process.binding("http_parser")`, `require("./http")`]],
@@ -118,13 +136,30 @@ export const patches: Area["patches"] = {
   "internal/dns": [
     settlers,
     ["Bun.dns", "{ ADDRCONFIG: 32, ALL: 16, V4MAPPED: 8 }"],
+    // Any connection needs this module, but not its queries.
+    [
+      /\$bindgen\("(dns_internals.bind.ts)", "(ChannelWrap|globalChannel|getnameinfo)"\)/g,
+      `function (...args) {
+        const f = $$optional("./resolvers")?.$2 ?? $$engineNative("$1:$2");
+        return new.target ? new f(...args) : f(...args);
+      }`,
+    ],
     [/\$bindgen\("node_util_binding.*\)/, `errno => require("./errors").errnoName(errno)`],
     [`require("internal/util/inspect")`, `require("node:util")`],
   ],
-  "node:dns": [mirrors("dns", "lookup")],
-  "node:dns/promises": [
-    settlers,
-    [/\$newPromise\(\)/g, "Promise.withResolvers()"],
-    [/return promise;/g, "return promise.promise;"],
+  "node/dgram": [
+    ...withResolvers,
+    [`require("internal/cluster/isPrimary")`, "{ isPrimary: true }"],
+    [/\$putByIdDirectPrivate\(udpOptions.*/, ";"],
+    [/\$bindgen\(.*"ecanceledErrorCode"\)/, "-125"],
+    ["Bun.udpSocket(", `require("./datagrams").udpSocket(`],
+    standsFor("dgram", "Socket"),
+    forEngine(
+      "Socket",
+      "Send",
+      `function () { return require("./datagrams").send(this[kStateSymbol].handle, this.type); }`,
+    ),
   ],
+  "node:dns": [mirrors("dns", "lookup")],
+  "node:dns/promises": withResolvers,
 };

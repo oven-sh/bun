@@ -108,7 +108,7 @@ log(tls.getCACertificates());
 tls.setDefaultCACertificates([other + root, Buffer.from(root)]);
 checkpoint();
 log(tls.getCACertificates(), await ask("/seen", {}), await ask("/", { ca: [] }));
-const inEngine = () => new Function("class A {}; return process.getBuiltinModule('node:tls').getCACertificates()")();
+const inEngine = () => new Function("/* bun:jsc */ return process.getBuiltinModule('node:tls').getCACertificates()")();
 log(+process.env.ENGINE_AT ? inEngine() : tls.getCACertificates());
 
 const certificates = [leaf, middle, root].map(pem => new X509Certificate(pem));
@@ -174,3 +174,4 @@ if (process.env.ENGINE_AT) {
   }
 }
 peer.kill();
+log({ ...tls.checkServerIdentity("one", { subject: { CN: "other" } }) });

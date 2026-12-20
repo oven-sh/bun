@@ -6,10 +6,10 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, describeWithContainer } from "harness";
 import type { Socket } from "node:net";
 import {
+  outputAround,
   pgBindComplete,
   pgCloseComplete,
   pgCommandComplete,
-  outputAround,
   pgDataRow,
   pgErrorResponse,
   pgMockServer,

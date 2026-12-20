@@ -694,6 +694,22 @@ fn fix_as_oxlint<'a>(
     state: &State<'a>,
 ) -> Option<Fix> {
     let var = var_keyword(statement)?;
+    // Only a `var` can have the name of another `var`, a parameter or a function of its scope, or of a `catch` parameter.
+    let scope = Node::Stmt(statement).scope();
+    let is_value = |it: &Declaration<'a>| {
+        !matches!(
+            it.kind(),
+            Some(DeclarationKind::Type | DeclarationKind::TsModuleName)
+        )
+    };
+    let is_declared_again = |variable: &Symbol<'a>| {
+        variable.declarations().filter(is_value).nth(1).is_some()
+            || scope.resolve_name(variable.name()) != Some(*variable)
+    };
+    let variables = Node::Stmt(statement).declared_symbols();
+    if variables.iter().any(is_declared_again) {
+        return None;
+    }
     // A variable can't escape the file. A parameter's default value is outside the function's body.
     let enclosing_span = match statement.parent() {
         _ if statement.is_exported() => Some(statement.span()),

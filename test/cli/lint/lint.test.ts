@@ -8355,7 +8355,7 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
     });
 
     // This also matches oxlint 1.87.0. oxlint treats a parameter and a `var` with the same name as one variable, and
-    // the function body as the scope of the declaration. In the last three rows it writes code that doesn't parse.
+    // the function body as the scope of the declaration.
     test("no-var with an .oxlintrc.json: doesn't fix a `var` that a parameter's default value refers to", async () => {
       const rows: [code: string, written: string | null][] = [
         ["function f(a = 1, g = () => a) { var a; return [a, g()]; }", null],
@@ -8375,11 +8375,38 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           "function f(a = 1, g = () => a) { function h() { var a; return a; } return [h, g]; }",
           "function f(a = 1, g = () => a) { function h() { let a; return a; } return [h, g]; }",
         ],
-        ["function f(a) { var a; return a; }", "function f(a) { let a; return a; }"],
-        ["function f(a = 1) { var a; return a; }", "function f(a = 1) { let a; return a; }"],
-        ["function f(a) { var a = 1; return a; }", "function f(a) { const a = 1; return a; }"],
       ];
       const names = rows.map((_, at) => `r${at}.cjs`);
+      const files = {
+        ".oxlintrc.json": JSON.stringify({ categories: { correctness: "off" }, rules: { "no-var": "error" } }),
+        ...Object.fromEntries(rows.map(([code], at) => [names[at], code + "\n"])),
+      };
+      const fixed = await lint(files, ["--fix"], { reads: names });
+      expect(names.map(name => fixed.files[name])).toEqual(rows.map(([code, written]) => (written ?? code) + "\n"));
+    });
+
+    // oxlint 1.89.0 writes the same, but leaves the last two as they are.
+    test("no-var with an .oxlintrc.json: doesn't fix a `var` whose name is declared twice", async () => {
+      const rows: [code: string, written: string | null][] = [
+        ["var a = 1; var a = 2;", null],
+        ["var a = 1, a = 2;", null],
+        ["var a; var a; a = 1;", null],
+        ["{ var a = 1; var a = 2; }", null],
+        ["var [a] = [1], { b } = { b: 1 }; var { b } = { b: 2 };", null],
+        ["switch (1) { case 1: var a = 1; var a = 2; }", null],
+        ["function f(a) { var a; return a; }", null],
+        ["function f(a = 1) { var a; return a; }", null],
+        ["function f(a) { var a = 1; return a; }", null],
+        ["function f() { var a = 1; var a = 2; return a; }", null],
+        ["function a() {} var a = 1;", null],
+        ["var a = 1; function a() {}", null],
+        ["try {} catch (a) { var a = 1; }", null],
+        ["(function a() { var a = 1; return a; })();", "(function a() { const a = 1; return a; })();"],
+        ["{ var a = 1; } { var b = 2; }", "{ const a = 1; } { const b = 2; }"],
+        ["interface A { a: 1 } var A = 1;", "interface A { a: 1 } const A = 1;"],
+        ["type A = 1; var A = 1;", "type A = 1; const A = 1;"],
+      ];
+      const names = rows.map((_, at) => `r${at}.ts`);
       const files = {
         ".oxlintrc.json": JSON.stringify({ categories: { correctness: "off" }, rules: { "no-var": "error" } }),
         ...Object.fromEntries(rows.map(([code], at) => [names[at], code + "\n"])),

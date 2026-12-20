@@ -13,12 +13,14 @@ const reasonOf = signal =>
     ? (signal.$$abortReason = newException("The operation was aborted.", "AbortError"))
     : signal.$$abortReason;
 let signalClock = 0;
-const isStaticSignal = o => isStaticTarget(o) && $hasOwn(o, "$$aborted") && (o.$$sources && askSources(o), true);
+const isStaticSignal = o =>
+  isStaticTarget(o) && $hasOwn(o, "$$aborted") && (o.$$sources ? askSources(o) : o.$$deadline && askDeadline(o), true);
+const isAbortedBefore = (a, b) => (a.$$abortedAfter - b.$$abortedAfter || a.$$abortedAt - b.$$abortedAt) < 0;
 function askSources(signal) {
   "use shared";
   let first;
   for (const source of listOnly(signal.$$sources))
-    if (source.$$aborted && !(first?.$$abortedAt < source.$$abortedAt)) first = source;
+    if ((askDeadline(source), source.$$aborted && (!first || isAbortedBefore(source, first)))) first = source;
   if (!first) return;
   [signal.$$aborted, signal.$$abortReason] = [true, reasonOf(first)];
   first.$$followers?.push(signal);
@@ -27,19 +29,23 @@ function askSources(signal) {
 }
 function listenersChanged(target) {
   "use shared";
+  if (target?.$$deadline) return awaitDeadline(target);
   if (!target?.$$sources) return;
   const isWanted = !target.$$aborted && (target.$$listeners.length || target.$$onAbort?.size);
   if (isWanted && !target.$$real && (askSources(target), target.$$aborted)) return;
-  for (const source of listOnly(target.$$sources))
+  for (const source of listOnly(target.$$sources)) {
     isWanted && !target.$$real
       ? (source.$$dependents ??= $any(new Set())).add(target)
       : source.$$dependents?.delete(target);
+    if (source.$$deadline) awaitDeadline(source);
+  }
 }
 function abortSignal(signal, reason) {
   "use shared";
   if (signal.$$aborted) return;
   [signal.$$aborted, signal.$$abortReason, signal.$$abortedAt] = [true, reason, ++signalClock];
   if (!signal.$$isSource) return void (signal.$$real || announceAbort(signal));
+  signal.$$abortedAfter = lastDeadline;
   // Any listener may add the first ones to a dependent, which then joins these.
   const followers = (signal.$$followers = $any([]));
   if (signal.$$dependents?.size) for (const dependent of signal.$$dependents) askSources(dependent);
@@ -79,17 +85,6 @@ HOST["AbortSignal.any"] = function any(given) {
   [signal.$$sources, signal.$$madeAt] = [sources, ++signalClock];
   return signal;
 };
-HOST["AbortSignal.timeout"] = function timeout(delay) {
-  if (($runtimeOnly(), typeof delay !== "number" || !(delay >= 0 && delay < 2 ** 31)))
-    return forward(timeout, this, delay);
-  const signal = newSignal(false, undefined);
-  function expire() {
-    $c_dyn_enter(undefined);
-    const reason = newException("The operation timed out.", "TimeoutError");
-    signal.$$real ? signal.$$controller.abort(reason) : abortSignal(signal, reason);
-  }
-  return (newTimer(expire, $max(delay | 0, 1), false).$$hold(false), signal);
-};
 const signalOnly = o => ($is(o, "object") && !$is(o, "host") && $hasOwn(o, "$$aborted") ? o : undefined);
 function callAbortHandler(event) {
   const result = typeof this.$$abortHandler === "function" ? $call(this.$$abortHandler, this, event) : undefined;
@@ -106,6 +101,92 @@ addMembers("AbortSignal.prototype", {
       : this.removeEventListener("abort", callAbortHandler);
   },
 });
+
+// Timeouts
+//
+// Most signals are dropped long before they are due. So the loop only has the time of each, and the signal asks whether that has passed.
+
+/** A binary heap of times, less `lostTime`. One timer waits for the first. */
+const deadlines = [];
+let deadlineTimer;
+/** The latest that has had its turn among the timers. */
+let lastDeadline = -Infinity;
+/** Lists of the signals that have to be told, by their deadline. */
+const awaitedSignals = new Map();
+function addDeadline(time) {
+  "use shared";
+  let at = deadlines.length;
+  for ($push(deadlines, time); at > 0 && time < $at(deadlines, (at - 1) >> 1); at = (at - 1) >> 1)
+    $put(deadlines, at, $at(deadlines, (at - 1) >> 1));
+  $put(deadlines, at, time);
+  if (!at) (deadlineTimer?.$$cancel(), startDeadlineTimer(time));
+}
+function dropFirstDeadline() {
+  "use shared";
+  const time = $pop(deadlines);
+  if (!deadlines.length) return void (deadlineTimer = undefined);
+  let at = 0;
+  for (let child; (child = (2 * at + 1) | 0) < deadlines.length; at = child) {
+    if (child + 1 < deadlines.length && $at(deadlines, child + 1) < $at(deadlines, child)) child++;
+    if (time <= $at(deadlines, child)) break;
+    $put(deadlines, at, $at(deadlines, child));
+  }
+  ($put(deadlines, at, time), startDeadlineTimer($at(deadlines, 0)));
+}
+function startDeadlineTimer(time) {
+  "use shared";
+  function run(timer) {
+    if (timer === deadlineTimer) dropFirstDeadline();
+    lastDeadline = $max(lastDeadline, time);
+    const signal = awaitedSignals.get(time)?.[0];
+    if (!signal) return;
+    runReporting(() => {
+      $c_dyn_enter(signal.$$timeoutContext);
+      const reason = ((signal.$$timeoutContext = undefined), newTimeoutReason());
+      signal.$$real ? signal.$$controller.abort(reason) : abortSignal(signal, reason);
+    });
+    // Not sooner, since the engine may run code that asks the signal before it tells any listener.
+    setAwaited(signal, false);
+  }
+  const timer = (deadlineTimer = new Timeout(run, 0, false));
+  timer.$$due = time + lostTime;
+  (timer.$$change(true, false), $push(timeouts, timer), placeTimeout(timer, timeouts.length - 1));
+}
+/** The engine takes over all timers that are due, and more deadlines than the first may be. */
+function nextTimeout() {
+  const timer = $at(timeouts, 0);
+  return (removeTimeout(timer), timer === deadlineTimer && dropFirstDeadline(), timer);
+}
+const newTimeoutReason = () => newException("The operation timed out.", "TimeoutError");
+function askDeadline(signal) {
+  "use shared";
+  if (!signal.$$deadline || signal.$$deadline > lastDeadline || signal.$$aborted || signal.$$isAwaited) return;
+  [signal.$$abortReason, signal.$$aborted, signal.$$timeoutContext] = [newTimeoutReason(), true, undefined];
+  [signal.$$abortedAt, signal.$$abortedAfter] = [0, signal.$$deadline];
+}
+function awaitDeadline(signal) {
+  "use shared";
+  askDeadline(signal);
+  const isWanted = signal.$$listeners.length || signal.$$onAbort?.size || signal.$$dependents?.size || signal.$$real;
+  setAwaited(signal, !signal.$$aborted && !!isWanted);
+}
+function setAwaited(signal, isAwaited) {
+  "use shared";
+  if (signal.$$isAwaited === isAwaited) return;
+  const time = numberOnly(signal.$$deadline);
+  const signals = listOnly(awaitedSignals.get(time) ?? $any([]));
+  if ((signal.$$isAwaited = isAwaited)) return void ($push(signals, signal), awaitedSignals.set(time, signals));
+  const last = $pop(signals);
+  for (let n = 0; n < signals.length; n++) if ($at(signals, n) === signal) $put(signals, n, last);
+  if (!signals.length) awaitedSignals.delete(time);
+}
+HOST["AbortSignal.timeout"] = function timeout(delay) {
+  if (($runtimeOnly(), typeof delay !== "number" || !(delay >= 0 && delay < 2 ** 31)))
+    return forward(timeout, this, delay);
+  const [signal, time] = [newSignal(false, undefined), dueIn($max(delay | 0, 1)) - lostTime];
+  [signal.$$deadline, signal.$$timeoutContext, signal.$$isAwaited] = [time, $c_dyn_context(), false];
+  return (addDeadline(time), signal);
+};
 
 // The classes of the web
 

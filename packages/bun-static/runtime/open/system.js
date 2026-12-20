@@ -443,13 +443,14 @@ function beforeSwitch() {
 /** The reasons are those of Guest::Turn. */
 const takeTurn = reason => void (reason === 0 ? pollForEngine() : fireForEngine());
 const joinEngine = () => engine("joinLoop", reason => takeTurn(reason), !!SYSTEM_HOOKS.poll);
+let lostTime = 0;
 function afterHandOver(began) {
   beforeQuestion();
   for (let n = tasks.length; n > 0; n -= 3) newTimer(runTask, -1, false);
   joinEngine();
   // AOT would not have lost that time.
-  const lost = $c_sys_clock(1) - began;
-  for (let n = 0; n < timeouts.length; n++) $at(timeouts, n).$$due += lost;
+  lostTime = $c_sys_clock(1) - began;
+  for (let n = 0; n < timeouts.length; n++) $at(timeouts, n).$$due += lostTime;
   SYSTEM_HOOKS.handOver?.();
 }
 

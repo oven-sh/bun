@@ -954,6 +954,7 @@ A wrapper that an addon has tied something to stays as long as its object (`anch
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
 
 Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and immediate. Timeouts stay in the static heap, and the engine only knows when the first is due.
+With the system library, `AbortSignal.timeout` only leaves its time with the loop, and the signal asks whether that has had its turn. The loop keeps the signal itself while something listens to it or once the engine has it.
 While it has no other microtasks, static jobs run one after another without a switch.
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.

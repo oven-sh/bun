@@ -892,7 +892,9 @@ const MOST_BUFFERED = 4096;
 const MOST_AT_ONCE = 512;
 function withBuffered(out, begin, at, s, from, to, piece) {
   "use shared";
-  return out + ($c_text_end(begin, at) ?? throwTooLong()) + $c_str_slice(s, from, to) + piece;
+  return (
+    $c_str_add_up(out, $c_text_end(begin, at) ?? throwTooLong(), $c_str_slice(s, from, to), piece) ?? throwTooLong()
+  );
 }
 function withLastMatch(out, begin, at, s, from, start, end, piece) {
   "use shared";

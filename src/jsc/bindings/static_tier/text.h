@@ -840,7 +840,31 @@ INLINE P without_owner(P s) {
   P out = str_new(length, IS_WIDE(s));
   return str_copy(out, 0, s), out;
 }
-// With "piece" in place of a range. Null if that is too long.
+// Whether a long sum might not fit, with a spare half and a flattened operand.
+INLINE B is_tight_sum(u64 length, auto... parts) { return UNLIKELY(length > HUGE_TEXT / 16) && (lacks_pages_for(4 * length << (IS_WIDE(parts) | ...)) || (STRESSING && stress.seed > 1 && stress.below(2))); }
+// It makes no rope, which could not be refused later, and no more spare room than there is. Null if it does not fit.
+RARE P tight_sum(P first, P second, P third, P fourth = EMPTY) {
+  u64 length = (u64)LEN(first) + LEN(second) + LEN(third) + LEN(fourth), wide = IS_WIDE(first) | IS_WIDE(second) | IS_WIDE(third) | IS_WIDE(fourth);
+  if (LEN(first) == length) return unowned(first);
+  if (!LEN(first)) return tight_sum(second, third, fourth);
+  Growth sum { is_rope(first) ? EMPTY : first, 0, LEN(first), length, wide };
+  if (!sum.claims_room()) {
+    u64 most = sum.after < length / 8 ? std::min<u64>(2 * length, MAX_LENGTH - 1) : length, room = most - length;
+    auto size = [&](u64 room) { return ((length + room) << wide) + (1 << 20); };
+    if (!has_room(size(room / 16))) return 0;
+    while (lacks_pages_for(size(room))) room /= 2;
+    sum.buffer = str_new(length + room, wide), sum.data = DATA(sum.buffer);
+    EXTRA(sum.buffer) |= (length + room) << 3 | BUFFER, LEN(sum.buffer) = length, str_copy(sum.buffer, 0, first);
+  }
+  for (u64 at = sum.middle; P part : { second, third, fourth }) copy_range(sum.data + (at << wide), wide, part, 0, LEN(part)), at += LEN(part);
+  return keep(P_V(first)), str_view(sum.buffer, sum.data, length);
+}
+// For a built-in that adds up its result. Null if that is too long, or does not fit.
+static P str_add_up(P a, P b, P c, P d) {
+  u64 length = (u64)LEN(a) + LEN(b) + LEN(c) + LEN(d), wide = IS_WIDE(a) | IS_WIDE(b) | IS_WIDE(c) | IS_WIDE(d);
+  return length >= MAX_LENGTH ? 0 : is_tight_sum(length, a, b, c, d) ? tight_sum(a, b, c, d) : concat_quickly(4, std::array { a, b, c, d }.data(), length | wide * ANY_WIDE);
+}
+// With "piece" in place of a range. Null if that is too long, or does not fit.
 static P str_splice(P s, u64 from, u64 to, P piece) {
   if (from > to || to > LEN(s)) return 0;
   u64 more = LEN(piece), rest = LEN(s) - to, length = from + more + rest;
@@ -849,7 +873,10 @@ static P str_splice(P s, u64 from, u64 to, P piece) {
   if (!from && !more && rest > 1024 + to) return str_slice(s, to, LEN(s));
   if (!more && (!from || !rest)) return without_owner(from ? str_slice(s, 0, from) : str_slice(s, to, LEN(s)));
   if (!from && !rest) return without_owner(unowned(piece));
-  if (length > MAX_COPIED || IS_WIDE(s) | IS_WIDE(piece) || is_rope(s)) return str_add(str_add(str_slice(s, 0, from), piece), str_slice(s, to, LEN(s)));
+  if (length > MAX_COPIED || IS_WIDE(s) | IS_WIDE(piece) || is_rope(s)) {
+    if (is_tight_sum(length, s, piece)) return tight_sum(str_slice(s, 0, from), piece, str_slice(s, to, LEN(s)));
+    return str_add(str_add(str_slice(s, 0, from), piece), str_slice(s, to, LEN(s)));
+  }
   P out = str_in(roomy_bin(length), length);
   return copy_chunks(out + 16, DATA(s), from), copy_chunks(out + 16 + from, DATA(piece), more), copy_chunks(out + 16 + from + more, DATA(s) + to, rest), out;
 }
@@ -1018,8 +1045,10 @@ static P str_unescape_uri(P s, B keeps_reserved) {
   // As in "replaceMatches", what is long is added up. The result is shorter than the text.
   auto add_up = [&](i64 to) {
     P buffered = text_end(start, at);
-    if (buffered) out = str_add(out, buffered), out = str_add(out, str_excerpt(s, std::exchange(from, to), to));
-    return start = at = text_begin(), !!buffered;
+    if (!buffered) out = 0;
+    else if (is_tight_sum(LEN(out) + to - from, out, buffered, s)) out = tight_sum(out, buffered, str_excerpt(s, from, to));
+    else out = str_add(out, buffered), out = str_add(out, str_excerpt(s, from, to));
+    return from = to, start = at = text_begin(), !!out;
   };
   for (i64 end; sign >= 0; sign = next_sign(end)) {
     i32 c = byte_at(sign);

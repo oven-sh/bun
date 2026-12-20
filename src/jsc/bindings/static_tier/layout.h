@@ -320,7 +320,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(array_rotate, writes) X(array_sink, writes) X(typed_move, writes) X(typed_repeat, writes) X(str_repeat, writes) X(str_find_last, reads) X(str_digits, reads) \
   X(num_precision, writes) X(num_digits, writes) X(str_escape_uri, writes) X(bytes_digits, writes) X(str_undigits, writes) X(host_byte, writes) X(date_field, none) X(date_parse, writes) \
   X(math_asinh, none) X(math_acosh, none) X(math_atanh, none) X(math_hypot3, none) X(str_concat_onto, writes) X(str_piece, writes) X(str_count, reads) X(str_split, writes) X(re_skip, reads) X(re_seek, reads) X(re_adopt, writes) \
-  X(re_expand, writes) X(text_replace, writes) X(str_splice, writes) X(json_leaf, writes) X(json_key, writes) X(json_take, writes) X(text_number, writes) X(text_unit, writes) X(text_key, writes) \
+  X(re_expand, writes) X(text_replace, writes) X(str_splice, writes) X(str_add_up, writes) X(json_leaf, writes) X(json_key, writes) X(json_take, writes) X(text_number, writes) X(text_unit, writes) X(text_key, writes) \
   X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_is_plain, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
   X(str_append, writes) X(str_extend, writes) X(str_extend_all, writes) X(str_rehash, writes) X(str_case, writes) X(str_integer, writes) X(str_float, writes) \
   X(num_fixed, writes) X(num_exponential, writes) X(text_begin, writes) X(text_reset, writes) X(text_copy, writes) X(text_end, writes) \

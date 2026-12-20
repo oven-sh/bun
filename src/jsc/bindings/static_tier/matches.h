@@ -47,10 +47,14 @@ template<u32 frame> INLINE V replacement_by(V replacer, V s, const GroupNames& n
   if (UNLIKELY(*throwing) || LIKELY(is_text(result))) return result;
   return is_simple(result) ? P_V(to_string(result)) : in_frame<frame>(helper(TO_STRING, result));
 }
-// What is done, what is buffered, a range of the subject and a replacement. 0 if that is too long.
+// What is done, what is buffered, a range of the subject and a replacement. 0 if that is too long, or does not fit.
 OUTLINE V with_buffered(V out, i64 begin, i64 at, V s, i64 from, i64 to, V piece) {
   P buffered = text_end(begin, at);
-  if (!buffered || (u64)LEN(out) + LEN(buffered) + (to - from) + LEN(piece) >= MAX_LENGTH) return 0;
+  if (!buffered) return 0;
+  if (u64 length = (u64)LEN(out) + LEN(buffered) + (to - from) + LEN(piece); UNLIKELY(length > HUGE_TEXT / 16)) {
+    if (length >= MAX_LENGTH) return 0;
+    if (is_tight_sum(length, out, buffered, s, piece)) return P_V(tight_sum(V_P(out), buffered, str_slice_any(V_P(s), from, to), V_P(piece)));
+  }
   return add_texts(add_texts(add_texts(out, P_V(buffered)), slice_of(s, from, to)), piece);
 }
 // As replaceMatches of runtime/regexp.js, from the latest match on. The replacer may use the buffer too, behind what is there.

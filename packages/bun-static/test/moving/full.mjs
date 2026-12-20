@@ -83,6 +83,22 @@ const cases = {
         for (;;) text += text;
       });
   },
+  "replacing without room"() {
+    const text = Buffer.alloc(96 * MB, "abcdefghijklmnopqrstuvwxyz012%20").toString();
+    const start = text.slice(0, 12 * MB);
+    const expected = start.split("b").join("xy");
+    Bun.gc(true);
+    leave(32);
+    assert(start.replace(/b/g, "xy") === expected);
+    refuses(
+      () => text.replace(/b/g, "xy"),
+      () => text.replace(/b/g, found => found + "字"),
+      () => text.replaceAll("b", "$&$&"),
+      () => decodeURIComponent(text),
+    );
+    ballast.fill(null);
+    assert.equal(text.replace(/b/g, "xy").length + decodeURIComponent(text).length, 189 * MB);
+  },
   "long lengths of arrays"() {
     leave(128);
     const lists = [[], [1, 2]];

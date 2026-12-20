@@ -461,6 +461,17 @@ fn new_epoll() -> sys::Result<sys::File> {
     }
 }
 
+/// When the other side of a terminal closes, read() fails with EIO on Linux: on one side from then on, on the other one for a moment,
+/// before it returns 0. A process in the background gets EIO too, from a terminal that is still there.
+#[cfg(not(windows))]
+pub fn is_end_of_terminal(fd: Fd, err: &sys::Error) -> bool {
+    if err.get_errno() != E::EIO || bun_core::is_readable(fd) != bun_core::Pollable::Hup {
+        return false;
+    }
+    // ENOTTY: another device, such as one that was unplugged. EIO: a terminal that has no settings any more.
+    (sys::posix::tcgetattr(fd.native())).map_or_else(|err| err.get_errno() == E::EIO, |_| true)
+}
+
 /// `false` for what is always ready, such as /dev/urandom or a disk: epoll refuses it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn can_be_polled(fd: Fd) -> bool {

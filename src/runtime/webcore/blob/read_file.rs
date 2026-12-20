@@ -235,18 +235,6 @@ impl ReadFile {
     }
 }
 
-/// When the other side of a terminal closes, read() fails with EIO on Linux: on one side from then on, on the other one for a moment,
-/// before it returns 0. A process in the background gets EIO too, from a terminal that is still there.
-#[cfg(not(windows))]
-fn is_end_of_terminal(fd: Fd, err: &bun_sys::Error) -> bool {
-    if err.get_errno() != bun_sys::E::EIO || bun_core::is_readable(fd) != bun_core::Pollable::Hup {
-        return false;
-    }
-    // ENOTTY: another device, such as one that was unplugged. EIO: a terminal that has no settings any more.
-    (bun_sys::posix::tcgetattr(fd.native()))
-        .map_or_else(|err| err.get_errno() == bun_sys::E::EIO, |_| true)
-}
-
 #[cfg(not(windows))]
 impl FdOp for ReadFile {
     const INTEREST: Interest = Interest::Readable;
@@ -315,7 +303,7 @@ impl FdOp for ReadFile {
             }
             match self.read_some(fd, max, &mut stack_buffer) {
                 Ok(0) => break,
-                Err(err) if is_end_of_terminal(fd, &err) => break,
+                Err(err) if bun_io::fd_wait::is_end_of_terminal(fd, &err) => break,
                 // It may never end.
                 Ok(_) if self.could_block => return Ok(Step::Again),
                 Ok(_) => {}

@@ -277,6 +277,29 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     }
   });
 
+  // Both sides are open without O_NONBLOCK, as the terminal of a program is.
+  test.each(["program", "terminal emulator"])("ends a stream of the side that the %s has", async side => {
+    const terminal = openTerminal();
+    const [fd, other] = side === "program" ? [terminal.fd, terminal.master] : [terminal.master, terminal.fd];
+    using _ = { [Symbol.dispose]: () => closeSync(fd) };
+    const reader = Bun.file(fd).stream().getReader();
+    const first = reader.read();
+    // A read() that waits would keep the timer from firing.
+    await Bun.sleep(1);
+    writeSync(other, "first\n");
+    expect(new TextDecoder().decode((await first).value).trim()).toBe("first");
+    const end = reader.read();
+    closeSync(other);
+    expect(await end).toEqual({ value: undefined, done: true });
+  });
+
+  test("gives a slice of its input as a stream", async () => {
+    using terminal = openTerminal();
+    writeSync(terminal.master, "typed\n");
+    expect(await new Response(Bun.file(terminal.fd).slice(0, 3).stream()).text()).toBe("typ");
+    closeSync(terminal.master);
+  });
+
   /** Closes `fd` once: when the test does, or else at the end of its scope. */
   function owned(fd: number) {
     let open = true;
@@ -344,6 +367,21 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "rejected: read EIO\n", stderr: "", exitCode: 0 });
   });
+});
+
+// Devices that never make a read() wait.
+test.skipIf(isWindows).each([
+  ["/dev/null", 0],
+  ["/dev/zero", 200_000],
+  ["/dev/urandom", 200_000],
+])("a stream of a descriptor of %s gives %d bytes", async (path, size) => {
+  const fd = openSync(path, "r");
+  try {
+    const stream = Bun.file(fd).slice(0, 200_000).stream();
+    expect((await new Response(stream).bytes()).length).toBe(size);
+  } finally {
+    closeSync(fd);
+  }
 });
 
 // epoll keeps the entry while the pipe is open elsewhere, and only the closed number could remove it.

@@ -1,0 +1,128 @@
+// Runs a test with its own processes, network and /tmp, and with limits. Some tests start themselves without end.
+
+import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TESTS } from "./prepare";
+
+const MAX_TASKS = 1000;
+const MAX_BYTES = 3e9;
+const MAX_OUTPUT = 4e6;
+/** What a test takes for Bun. */
+export const BUN = "/tmp/.run/bin/bun";
+
+export class Slots {
+  #waiting: (() => void)[] = [];
+  constructor(private free: number) {}
+  async take() {
+    if (--this.free < 0) await new Promise<void>(resolve => this.#waiting.push(resolve));
+    return { [Symbol.dispose]: () => void (this.free++, this.#waiting.shift()?.()) };
+  }
+}
+// Most tests wait for much of their time.
+const slots = new Slots(2 * navigator.hardwareConcurrency);
+
+/** What stops each sandbox, by its process. No limit of the kernel's would let Bun reserve its address space. */
+const running = new Map<number, (reason: string) => void>();
+setInterval(() => {
+  const [parents, sizes] = [new Map<number, number>(), new Map<number, number>()];
+  for (const pid of readdirSync("/proc").map(Number).filter(Boolean))
+    try {
+      const fields = readFileSync(`/proc/${pid}/stat`, "latin1").replace(/.*\) /s, "").split(" ");
+      parents.set(pid, +fields[1]);
+      sizes.set(pid, +fields[21] * 4096);
+    } catch {}
+  const totals = new Map<number, number>();
+  for (let [pid, size] of sizes) {
+    while (pid && !running.has(pid)) pid = parents.get(pid)!;
+    totals.set(pid, (size += totals.get(pid) ?? 0));
+    if (size > MAX_BYTES) running.get(pid)?.("too much memory");
+  }
+}, 250).unref();
+
+/** What stand-ins/start.cjs is told. */
+export interface Order {
+  key: string;
+  argv: string[];
+  /** The place of the test in each suite around it. Without one, the tests are listed. */
+  test?: string;
+  /** Let the process end by itself after the test. */
+  drains?: boolean;
+  startsEngine?: boolean;
+}
+export interface Launch {
+  command: string[];
+  order: Order;
+  /** The plain Bun for children. */
+  bun: string;
+  /** A directory with a script for each child that has been compiled. With one, children are also recorded. */
+  children?: string;
+  limit: number;
+  stats?: string;
+}
+
+export async function launch({ command, order, bun, children, limit, stats = "1" }: Launch) {
+  using _ = await slots.take();
+  const directory = mkdtempSync(join(tmpdir(), "conformance-"));
+  const [log, started] = [join(directory, "log"), join(directory, "started")];
+  mkdirSync(started);
+  const mounts = children
+    ? [
+        ["--ro-bind", join(import.meta.dir, "bun.sh"), BUN],
+        ["--ro-bind", join(import.meta.dir, "child.ts"), "/tmp/.run/child.ts"],
+        ["--ro-bind", bun, "/tmp/.run/plain"],
+        ["--ro-bind", children, "/tmp/.run/children"],
+        ["--bind", started, "/tmp/.run/started"],
+      ].flat()
+    : ["--ro-bind", bun, BUN];
+  const fd = openSync(log, "a");
+  const start = performance.now();
+  const proc = Bun.spawn({
+    cmd: [
+      [Bun.which("bwrap")!, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/"],
+      ["--proc", "/proc", "--dev", "/dev", "--size", `${MAX_BYTES}`, "--tmpfs", "/tmp", ...mounts],
+      ["--overlay-src", TESTS, "--tmp-overlay", TESTS, "--dir", "/tmp/home", "--chdir", "/tmp/home"],
+      ["prlimit", `--nproc=${MAX_TASKS}`, `--fsize=${2 * MAX_BYTES}`, "--core=0"],
+      [...command, "--order", JSON.stringify(order)],
+    ].flat(),
+    env: {
+      PATH: "/tmp/.run/bin:/usr/local/bin:/usr/bin:/bin",
+      HOME: "/tmp/home",
+      NODE_TEST_DIR: "/tmp/home",
+      TZ: "Etc/UTC",
+      NO_COLOR: "1",
+      NODE_ENV: "test",
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+      BUN_STATIC_STATS: stats,
+    },
+    stdio: ["ignore", fd, fd],
+  });
+  closeSync(fd);
+  let killed: string | undefined;
+  function kill(reason: string) {
+    killed = reason;
+    proc.kill("SIGKILL");
+  }
+  running.set(proc.pid, kill);
+  const timer = setTimeout(kill, limit, "timed out");
+  const exitCode = await proc.exited;
+  const ms = Math.round(performance.now() - start);
+  clearTimeout(timer);
+  running.delete(proc.pid);
+
+  const file = Bun.file(log);
+  let output = await file.slice(0, MAX_OUTPUT).text();
+  if (file.size > MAX_OUTPUT) output += await file.slice(Math.max(MAX_OUTPUT, file.size - MAX_OUTPUT)).text();
+  const scripts: Record<string, [path: string, text: string]> = {};
+  if (!exitCode)
+    for (const key of readdirSync(started))
+      // The test may have ended while a child was starting.
+      await Bun.file(join(started, key))
+        .json()
+        .then(
+          script => (scripts[key] = script),
+          () => {},
+        );
+  rmSync(directory, { recursive: true, force: true });
+  return { exitCode, killed, ms, output, scripts };
+}

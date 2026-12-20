@@ -421,7 +421,8 @@ export function resolve(program: Node, prelude: boolean, open = false, topLevel?
   function visit(n: Node, scope: Scope): unknown {
     if (isClass(n)) return (classDepth++, visitClass(n, scope), classDepth--);
     if (isFunction(n)) {
-      if (n.type === "FunctionDeclaration") {
+      // A default export may have no name.
+      if (n.type === "FunctionDeclaration" && n.id) {
         bind(n.id, scope, "function", -1)[0].value = n;
         scope.functions.push(n);
       }

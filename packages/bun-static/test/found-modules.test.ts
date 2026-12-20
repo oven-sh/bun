@@ -226,6 +226,13 @@ describe.skipIf(!hasTier)("found in modules and scopes", () => {
     "node_modules/pkg/module.mjs": `const load = name => require("./lib/" + name); export { load as require }; console.log(load("a.js"));`,
     "node_modules/pkg/lib/a.js": `module.exports = 5;`,
   });
+  agrees("a default function that has no name and uses its path", {
+    "main.mjs": `import where from "./where.js"; import load from "./load.mjs";
+      console.log(where.name, where(), load.name, (await load(process.argv[9] ?? "a")).value);`,
+    "where.js": `export default function () { return typeof __dirname + typeof import.meta.url; }`,
+    "load.mjs": `export default async function (name) { return import("./lib/" + name + ".mjs"); }`,
+    "lib/a.mjs": `export const value = 1;`,
+  });
   agrees("import.meta in CommonJS", {
     "main.cjs": `require(process.argv[9] ?? "./other.js");`,
     "other.js": `const meta = import.meta; __dirname = 1; console.log(typeof meta.url);`,

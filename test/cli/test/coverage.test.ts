@@ -941,6 +941,46 @@ test("calls second", () => {
   expect(exitCode).toBe(0);
 });
 
+// In what a test file loads that imports "vitest", the globals come from another module, so the text that JSC compiles is another one.
+describe.concurrent.each([["--isolate"], ["--parallel=1"], ["--parallel=2"]])(
+  "a helper with test globals, used by a test file that imports vitest and by others: %s",
+  flag => {
+    const helper = `export function one() {
+  expect(1).toBe(1);
+}
+export function two() {
+  expect(2).toBe(2);
+}
+export const unused = [() => 1, () => 2];
+`;
+    test.each([
+      ["vitest", "bun:test"],
+      ["bun:test", "vitest"],
+      ["vitest", "@jest/globals"],
+    ])("%s, then %s", async (first, second) => {
+      using dir = tempDir("cov-globals-of-vitest", {
+        "helper.ts": helper,
+        "a.test.ts": `import { it } from "${first}";\nimport { one } from "./helper";\nit("one", one);\n`,
+        "b.test.ts": `import { it } from "${second}";\nimport { two } from "./helper";\nit("two", two);\n`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=lcov", flag, "./a.test.ts", "./b.test.ts"],
+        env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 2 pass");
+      const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
+      const record = lcov.split("end_of_record").find(it => it.includes("SF:helper.ts"));
+      expect(record).toMatch(/FNF:4\nFNH:2\n/);
+      expect(record).toMatch(/LF:5\nLH:5\n/);
+      expect(exitCode).toBe(0);
+    });
+  },
+);
+
 // JSC records coverage per SourceProvider, and a file has one for each time
 // it is loaded. Each case has a subject file of its own. Where a case loads
 // its subject twice, one load runs the `if` branch and the other runs the

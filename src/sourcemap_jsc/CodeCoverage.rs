@@ -1004,9 +1004,15 @@ impl ByteRangeMapping {
         }
 
         let mut mapped_offsets: Vec<u32> = Vec::new();
+        // All of the mappings, to look the functions up in: each lookup in the source map decodes a part of it.
+        let mut places_of_mappings: Vec<(u32, u64)> = Vec::new();
         if let Some(source_map) = source_map.as_deref() {
             let mut previous_original = None;
             source_map.for_each_mapping(|mapping| {
+                if let Some(offset) = self.offset_in_line_of(mapping.generated) {
+                    let place = place(mapping.original.lines, mapping.original.columns);
+                    places_of_mappings.push((offset, place));
+                }
                 // The printer repeats a mapping at column 0 of a line that starts without one.
                 let original = (
                     mapping.original.lines.zero_based(),
@@ -1037,24 +1043,30 @@ impl ByteRangeMapping {
             }
         }
 
+        // The last mapping in the line of `offset` that isn't behind it, as `find_mapping` gives it.
+        let mapped_place_of = |offset: u32| {
+            let (_, column) = self.line_and_column_of(offset);
+            let start_of_line = offset - u32::try_from(column.zero_based()).expect("int cast");
+            let after = places_of_mappings.partition_point(|&(at, _)| at <= offset);
+            let &(at, place) = places_of_mappings[..after].last()?;
+            (at >= start_of_line).then_some(place)
+        };
+
         // A function the source does not have, such as the CommonJS wrapper or what stands in for a
         // decorated `#private` member, is a range of JSC's like any function.
-        if let Some(source_map) = source_map.as_deref() {
+        if source_map.is_some() {
             functions.retain(|function| {
-                let (line, column) = self.line_and_column_of(function.range.start);
                 let first = mapped_offsets.partition_point(|&at| at < function.range.start);
                 (mapped_offsets.get(first)).is_some_and(|&at| at < function.range.end)
-                    && source_map.find_mapping(line, column).is_some()
+                    && mapped_place_of(function.range.start).is_some()
             });
         }
 
         let place_of = |offset: u32| {
-            let (line, column) = self.line_and_column_of(offset);
-            let mapping = (source_map.as_deref()).and_then(|map| map.find_mapping(line, column));
-            match mapping {
-                Some(mapping) => place(mapping.original.lines, mapping.original.columns),
-                None => place(line, column),
-            }
+            mapped_place_of(offset).unwrap_or_else(|| {
+                let (line, column) = self.line_and_column_of(offset);
+                place(line, column)
+            })
         };
         let mut placed_functions: Vec<PlacedRange> = Vec::new();
         // Nothing is printed of them, so they aren't looked up in the source map: there are many more than functions.
@@ -1135,6 +1147,17 @@ impl ByteRangeMapping {
         let column = u32::try_from(position.columns.zero_based()).ok()?;
         let offset = self.line_starts.get(line)?.checked_add(column)?;
         ((offset as usize) < self.executable_units.bit_length()).then_some(offset)
+    }
+
+    /// Also at the end of the text. `None` if the line ends before the position.
+    fn offset_in_line_of(&self, position: bun_sourcemap::LineColumnOffset) -> Option<u32> {
+        let line = usize::try_from(position.lines.zero_based()).ok()?;
+        let column = u32::try_from(position.columns.zero_based()).ok()?;
+        let offset = self.line_starts.get(line)?.checked_add(column)?;
+        let next_line = self.line_starts.get(line + 1);
+        next_line
+            .is_none_or(|&start| offset < start)
+            .then_some(offset)
     }
 
     fn line_and_column_of(&self, offset: u32) -> (Ordinal, Ordinal) {

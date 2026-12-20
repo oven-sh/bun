@@ -1361,6 +1361,162 @@ describe.concurrent("the original of a mocked module", () => {
       },
     );
 
+    describe("and leaves out names that aren't enumerable", () => {
+      const files = {
+        "hidden.cjs": `
+          globalThis.reads = 0;
+          exports.name = "real";
+          Object.defineProperty(exports, "hidden", { get() { globalThis.reads++; return "hidden"; } });
+        `,
+        "reads.cjs": `exports.crypto = () => require("node:crypto"); exports.zlib = () => require("node:zlib"); exports.file = () => require("./hidden.cjs");`,
+      };
+
+      test.each(["mock.module", "vi.doMock"])(
+        "require() returns the object of %s() with those names",
+        async mockModule => {
+          await expectFixturesToPass(
+            {
+              ...files,
+              "names.test.ts": `
+              import { expect, mock, test, vi } from "bun:test";
+              import crypto from "node:crypto";
+              import zlib from "node:zlib";
+              import cluster from "node:cluster";
+              const flush = zlib.Z_SYNC_FLUSH;
+              ${mockModule}("node:crypto", () => ({ __esModule: true, ...crypto, default: crypto, randomUUID: () => "mocked" }));
+              ${mockModule}("node:zlib", () => ({ __esModule: true, ...zlib, default: zlib, gzipSync: () => "mocked" }));
+              ${mockModule}("node:cluster", () => ({ __esModule: true, ...cluster, default: cluster, fork: () => "mocked" }));
+              const { crypto: requireCrypto, zlib: requireZlib } = require("./reads.cjs");
+
+              test("node:crypto", () => {
+                expect(requireCrypto().randomUUID()).toBe("mocked");
+                expect(typeof requireCrypto().pseudoRandomBytes).toBe("function");
+                const descriptor = Object.getOwnPropertyDescriptor(requireCrypto(), "fips");
+                expect(descriptor).toEqual(Object.getOwnPropertyDescriptor(crypto, "fips"));
+                expect(requireCrypto().fips).toBe(crypto.fips);
+              });
+              test("node:zlib", async () => {
+                expect(requireZlib().gzipSync()).toBe("mocked");
+                expect(flush).toBeNumber();
+                expect(requireZlib().Z_SYNC_FLUSH).toBe(flush);
+                expect(requireZlib()).toBe(requireZlib());
+                expect(Object.keys(await import("node:zlib"))).not.toContain("Z_SYNC_FLUSH");
+              });
+              test("the original where a method is inherited", () => {
+                expect(require("node:cluster").on).toBe(cluster.on);
+              });
+            `,
+            },
+            3,
+          );
+        },
+      );
+
+      test("a getter is not called, and nothing that prints or compares the object shows them", async () => {
+        await expectFixturesToPass(
+          {
+            ...files,
+            "shows.test.ts": `
+              import { expect, test, vi } from "bun:test";
+              import { inspect } from "node:util";
+              import original from "./hidden.cjs";
+              const made = () => ({ __esModule: true, ...original, default: original, name: "mocked" });
+              vi.doMock("./hidden.cjs", made);
+              const mocked = require("./reads.cjs").file();
+
+              test("the object", async () => {
+                expect(mocked.name).toBe("mocked");
+                expect(globalThis.reads).toBe(0);
+                expect(mocked).toStrictEqual(made());
+                expect(inspect(mocked)).toBe(inspect(made()));
+                expect(Object.keys(mocked)).toEqual(["__esModule", "name", "default"]);
+                expect(Object.keys(await import("./hidden.cjs"))).not.toContain("hidden");
+                expect({ ...mocked, default: undefined }).toMatchInlineSnapshot(\`
+                  {
+                    "__esModule": true,
+                    "default": undefined,
+                    "name": "mocked",
+                  }
+                \`);
+                expect(globalThis.reads).toBe(0);
+                expect(mocked.hidden).toBe("hidden");
+                expect(globalThis.reads).toBe(1);
+              });
+            `,
+          },
+          1,
+        );
+      });
+
+      test("an object that can't take them, or has those of another module, is left as it is", async () => {
+        await expectFixturesToPass(
+          {
+            ...files,
+            "left.test.ts": `
+              import { expect, test, vi } from "bun:test";
+              import crypto from "node:crypto";
+              import zlib from "node:zlib";
+              const hiddenNames = object =>
+                Object.getOwnPropertyNames(object).filter(name => !Object.prototype.propertyIsEnumerable.call(object, name));
+              const copyOfCrypto = () => ({ __esModule: true, ...crypto, default: crypto, randomUUID: () => "mocked" });
+
+              test.each([
+                ["frozen", Object.freeze],
+                ["sealed", Object.seal],
+                ["not extensible", Object.preventExtensions],
+                ["a Proxy", object => new Proxy(object, { defineProperty: () => false })],
+              ])("%s", (_, change) => {
+                const result = change(copyOfCrypto());
+                vi.doMock("node:crypto", () => result);
+                expect(require("node:crypto")).toBe(crypto);
+                expect(hiddenNames(result)).toEqual([]);
+              });
+              test("one object for two modules, at the same time and one after the other", () => {
+                const shared = copyOfCrypto();
+                vi.doMock("node:crypto", () => shared);
+                vi.doMock("node:zlib", () => shared);
+                expect(require("node:crypto").randomUUID()).toBe("mocked");
+                const names = hiddenNames(shared);
+                expect(names).toContain("prng");
+                require("node:zlib");
+                expect(hiddenNames(shared)).toEqual(names);
+
+                Object.assign(shared, zlib, { default: zlib });
+                vi.doMock("node:zlib", () => shared);
+                expect(require("node:zlib")).toBe(zlib);
+                expect(hiddenNames(shared)).toEqual(names);
+              });
+            `,
+          },
+          5,
+        );
+      });
+
+      test.each(["vi.doMock", "jest.doMock", "mock.module"])("%s() with an async factory", async mockModule => {
+        await expectFixturesToPass(
+          {
+            ...files,
+            "async.test.ts": `
+              import { expect, jest, mock, test, vi } from "bun:test";
+              import zlib from "node:zlib";
+              const flush = zlib.Z_SYNC_FLUSH;
+              ${mockModule}("node:zlib", async () => {
+                const { default: original } = await vi.importActual("node:zlib");
+                return { __esModule: true, ...original, default: original, gzipSync: () => "mocked" };
+              });
+              test("node:zlib", async () => {
+                expect((await import("node:zlib")).gzipSync()).toBe("mocked");
+                const required = require("./reads.cjs").zlib();
+                expect(required.gzipSync()).toBe("mocked");
+                expect(required.Z_SYNC_FLUSH).toBe(flush);
+              });
+            `,
+          },
+          1,
+        );
+      });
+    });
+
     test("require() returns the factory's object if it has all of a built-in module, a package or a file", async () => {
       await expectFixturesToPass(
         {

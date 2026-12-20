@@ -484,6 +484,8 @@ bool isModuleMockInUse(Zig::GlobalObject*, JSC::JSObject* moduleMock);
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock);
 // Whether `defaultValue`, from the factory's object, is the `default` of the module itself, which the factory has loaded.
 bool hasDefaultOfOriginal(Zig::GlobalObject*, JSC::JSObject* moduleMock, JSC::JSValue defaultValue);
+// `{ ...require("node:zlib"), name: mock }` lacks `Z_SYNC_FLUSH`, which isn't enumerable. Gives such names to the factory's object, not enumerable either.
+void addHiddenNamesOfDefault(Zig::GlobalObject*, JSC::JSObject* factoryResult, JSC::JSValue defaultValue);
 // The factory is an async function that is running, or that nothing has called. require() can't wait for it, and calling it
 // from there would make the test file the file of a running factory, whose own import of the module gets the original.
 bool hasModuleMockUnsettledAsyncFactory(JSC::JSObject* moduleMock);

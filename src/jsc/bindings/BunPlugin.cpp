@@ -3347,9 +3347,40 @@ bool JSModuleMock::defineOwnProperty(JSObject* object, JSC::JSGlobalObject* glob
     return exports && exports->methodTable()->defineOwnProperty(exports, globalObject, propertyName, descriptor, shouldThrow);
 }
 
+// Not if `result` is frozen, or has hidden names already that `defaultObject` lacks: those are from another module that had this object as its mock.
+static bool canTakeHiddenNamesOf(Zig::GlobalObject* globalObject, JSObject* result, JSObject* defaultObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (result->type() == JSC::ProxyObjectType)
+        return false;
+    bool isExtensible = result->isExtensible(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!isExtensible)
+        return false;
+    JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    result->methodTable()->getOwnPropertyNames(result, globalObject, names, DontEnumPropertiesMode::Include);
+    RETURN_IF_EXCEPTION(scope, false);
+    for (auto& name : names) {
+        if (name == vm.propertyNames->__esModule)
+            continue;
+        JSC::PropertyDescriptor descriptor;
+        bool isOwn = result->getOwnPropertyDescriptor(globalObject, name, descriptor);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isOwn || descriptor.enumerable())
+            continue;
+        bool isInDefault = defaultObject->hasProperty(globalObject, name);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isInDefault)
+            return false;
+    }
+    return true;
+}
+
 // Whether `defaultValue`, from the factory's object, is the `default` of the module itself, as in `{ ...require("./module"), name: mock }`. Loads nothing:
 // a factory that has the original's `default` has loaded it. False if `module.exports` is a function, as its callers need a function and the object isn't one,
-// and if the object lacks something that `default` has, as in `{ __esModule: true, default: fs, existsSync: mock }`.
+// and if the object lacks something that `default` has, as in `{ __esModule: true, default: fs, existsSync: mock }`. What a spread leaves out because
+// it isn't enumerable doesn't count: see addHiddenNamesOfDefault().
 __attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSValue defaultValue)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -3376,10 +3407,23 @@ __attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* glo
         JSC::PropertyNameArrayBuilder namesOfDefault(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
         defaultObject->getPropertyNames(globalObject, namesOfDefault, DontEnumPropertiesMode::Include);
         RETURN_IF_EXCEPTION(scope, false);
+        bool lacksHiddenNames = false;
         for (auto& name : namesOfDefault) {
             bool isInResult = name == vm.propertyNames->__esModule || result->hasProperty(globalObject, name);
             RETURN_IF_EXCEPTION(scope, false);
-            if (!isInResult)
+            if (isInResult)
+                continue;
+            JSC::PropertyDescriptor descriptor;
+            bool isOwn = defaultObject->getOwnPropertyDescriptor(globalObject, name, descriptor);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!isOwn || descriptor.enumerable())
+                return false;
+            lacksHiddenNames = true;
+        }
+        if (lacksHiddenNames) {
+            bool takesHiddenNames = canTakeHiddenNamesOf(globalObject, result, defaultObject);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!takesHiddenNames)
                 return false;
         }
     }
@@ -10167,6 +10211,31 @@ bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSC::JSObject* module
 {
     auto* mock = dynamicDowncast<Zig::JSModuleMock>(moduleMock);
     return mock && Zig::hasDefaultOfOriginal(globalObject, mock, defaultValue);
+}
+
+void addHiddenNamesOfDefault(Zig::GlobalObject* globalObject, JSC::JSObject* factoryResult, JSC::JSValue defaultValue)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSObject* defaultObject = defaultValue.getObject();
+    if (!defaultObject || defaultObject->isCallable())
+        return;
+    JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    defaultObject->methodTable()->getOwnPropertyNames(defaultObject, globalObject, names, DontEnumPropertiesMode::Include);
+    RETURN_IF_EXCEPTION(scope, );
+    for (auto& name : names) {
+        bool isInResult = name == vm.propertyNames->__esModule || factoryResult->hasProperty(globalObject, name);
+        RETURN_IF_EXCEPTION(scope, );
+        if (isInResult)
+            continue;
+        JSC::PropertyDescriptor descriptor;
+        bool isOwn = defaultObject->getOwnPropertyDescriptor(globalObject, name, descriptor);
+        RETURN_IF_EXCEPTION(scope, );
+        if (!isOwn)
+            continue;
+        factoryResult->methodTable()->defineOwnProperty(factoryResult, globalObject, name, descriptor, false);
+        RETURN_IF_EXCEPTION(scope, );
+    }
 }
 
 static bool hasUncalledAsyncFactory(Zig::JSModuleMock* mock)

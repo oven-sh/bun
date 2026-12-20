@@ -459,6 +459,8 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
             RETURN_IF_EXCEPTION(scope, {});
             if (!isOfOriginal)
                 return defaultValue;
+            Bun::addHiddenNamesOfDefault(globalObject, object, defaultValue);
+            RETURN_IF_EXCEPTION(scope, {});
         }
     }
     return moduleMock ? object : JSValue();

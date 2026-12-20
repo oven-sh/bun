@@ -23,7 +23,7 @@ const MODES = {
 
 describe.concurrent.skipIf(!hasTier)("keys", () => {
   for (const [mode, flags] of Object.entries(MODES))
-    test.each(["objects", "loops", "tables", "names", "memos", "evaluated", "deletes"])(
+    test.each(["objects", "loops", "tables", "names", "memos", "evaluated", "deletes", "instances"])(
       `%s, ${mode}`,
       async name => {
         using directory = tempDir("bun-static-keys", {});
@@ -40,6 +40,20 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
       },
       300_000,
     );
+
+  test.skipIf(isASAN)(
+    "instanceof gets its memos back",
+    async () => {
+      using directory = tempDir("bun-static-keys", {});
+      const exe = `${directory}/main`;
+      await build("recovery", exe, MODES.parts);
+      const { stdout, ...rest } = await run([exe]);
+      expect(rest).toEqual({ stderr: "", exitCode: 0 });
+      // About 1. Through the prelude, it would be 6.
+      expect(parseFloat(stdout)).toBeLessThan(3);
+    },
+    300_000,
+  );
 
   test.skipIf(isASAN)(
     "take little memory",

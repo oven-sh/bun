@@ -1052,7 +1052,15 @@ static V part_delete(V v, V name) {
       return SLOT(b, known.position) = 0, set_shape(b, known.to), 0;
   TAIL through<delete_counted>(v, name);
 }
-COUNTED(instanceof, V v, V f) { return dyn_instanceof(v, f); }
+COUNTED(instanceof, V v, V f) {
+  // The prelude reads both keys through sites of its own, so it would never replace a memo that has been pushed out.
+  if (Body* b = (Body*)(f + 4); is_tagged(f, FUNCTION_TAG, FUNCTION_TAG)) {
+    if (!find_memo(READS, b, REALM->has_instance_key)) look_up(f, REALM->has_instance_key);
+    if (!find_memo(READS, b, REALM->prototype_key))
+      if (i64 n = shape_find(SHAPE(b), REALM->prototype_key); n >= 0 && !(PROPERTIES(SHAPE(b))[n].flags & LAZY)) look_up(f, REALM->prototype_key);
+  }
+  return dyn_instanceof(v, f);
+}
 // Or a hole. Only the last of a chain can be exotic.
 INLINE V has_above(V v, V wanted) {
   if (!is_tagged(v, OBJECT_TAG, BYTES_TAG)) return false;

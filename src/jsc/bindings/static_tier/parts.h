@@ -1096,8 +1096,16 @@ INLINE V call_on(V f, V self, u64 count, const V* args, V target) {
   B is_plain = UNLIKELY(target) && INFO(f)->kind()->constructs == TAKES_THIS;
   return (is_plain ? construct_plainly : DIRECT(f))(f, is_plain ? target : self, at(0), at(1), at(2), at(3));
 }
+// A function may allocate before it reads state.arguments, which is no root, and its caller may be done with the list.
+OUTLINE V call_and_keep(V f, V self, u64 count, const V* args, V target) {
+  V result = call_on(f, self, count, args, target);
+  return keep((V)args), result;
+}
 // The entry of every function of a part.
-static V part_enter(V f, V self, u64 count, const V* args, V target) { return release_region(), call_on(f, self, count, args, target); }
+static V part_enter(V f, V self, u64 count, const V* args, V target) {
+  if (release_region(); UNLIKELY(count > 4)) TAIL call_and_keep(f, self, count, args, target);
+  return call_on(f, self, count, args, target);
+}
 // The direct code of every other function.
 OUTLINE V part_call_counted(SIX) {
   // See sealed.h.

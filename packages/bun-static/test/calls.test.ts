@@ -47,6 +47,22 @@ test.concurrent.skipIf(!hasTier)("a callback keeps nothing after its walk", asyn
     }
 });
 
+test.concurrent.skipIf(!hasTier)("a list of arguments lasts as long as its call", async () => {
+  using directory = scratch();
+  await build("lists", directory.file("exe"), ["--check"]);
+  for (const seed of ["1", "2", "3"]) {
+    const found = await run([directory.file("exe"), "read"], { BUN_STATIC_STRESS: seed }, 300);
+    expect({ seed, ...found }).toEqual({ seed, out: "true\n", errors: "", code: 0 });
+  }
+});
+
+test.concurrent.skipIf(!hasTier)("a list of arguments keeps nothing after its call", async () => {
+  using directory = scratch();
+  await build("lists", directory.file("exe"), []);
+  const found = await run([directory.file("exe"), "dropped"], { BUN_STATIC_STRESS: "" });
+  expect(found).toEqual({ out: "true\n", errors: "", code: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("walks take no room in the frame of their function", async () => {
   using directory = scratch();
   const callbacks = ["x => x + a", "x => visit(x, a, list) + n", "(...args) => visit(...args, a)"];

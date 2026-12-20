@@ -65,11 +65,17 @@ function configOf(given) {
 
 // What is rare goes through a socket of the engine.
 
-function socketOfEngine(fd, handlers, data) {
+function socketOfEngine(fd, handlers, data, allowHalfOpen) {
   let real;
   const socket = { ...handlers, open: opened => void (real = opened) };
-  return ($leaveToEngine("Bun.connect", { fd, data, socket }), real);
+  return ($leaveToEngine("Bun.connect", { fd, data, socket, allowHalfOpen }), real);
 }
+/** That does not know the host, and would check the certificate against "localhost". */
+const withServerName = (tls, name) =>
+  new Proxy(
+    {},
+    { __proto__: null, has: () => true, get: (_, key) => (key === "serverName" ? name : $optionOf(tls, key)) },
+  );
 /** Calls back with a socket of the engine, and the descriptor of its peer. */
 function withScratchSocket(f) {
   const [near, far] = $engineNative("socket_body.bind.ts:createSocketPair")();
@@ -354,21 +360,30 @@ class TCPSocket {
   }
   upgradeTLS(options) {
     this.#requireEstablished();
+    const { acceptor, hostname, allowHalfOpen } = this.#config;
+    let name;
     if ($isObject(options)) {
-      const { isServer = !!this.#config.acceptor, initialData: given } = $optionsIn(options);
+      const { isServer = !!acceptor, initialData: given } = $optionsIn(options);
       const initialData = ArrayBuffer.isView(given) ? Buffer.from(require("./contexts").ownBytes(given)) : given;
       const { socket, tls, secureContext, data } = $optionsIn(options);
       options = { isServer, initialData, socket, tls, secureContext, data };
+      const isValid = $isObject(tls) ? !Array.isArray(tls) : typeof tls === "boolean" || (!tls && secureContext);
+      if (isValid && hostname && !acceptor && !isServer) {
+        const settings = $isObject(tls) ? tls : {};
+        if ((name = $optionOf(settings, "serverName")) === undefined) name = $optionOf(settings, "servername");
+        options.tls = withServerName(settings, name ?? hostname);
+      }
       // A getter may have closed or upgraded it.
       this.#requireEstablished();
     }
     if (this.#tail) throw invalid("upgradeTLS requires a socket that has not ended");
-    const { handlers, acceptor } = this.#config;
-    const real = socketOfEngine($sys.socketDuplicate(this.#fd), handlers, this.#data);
+    const real = socketOfEngine($sys.socketDuplicate(this.#fd), this.#config.handlers, this.#data, allowHalfOpen);
     let pair;
     try {
       (real.timeout(this.#timeout), this.#isHeld || real.unref());
       pair = real.upgradeTLS(options);
+      // The hello has been sent without a name, so this is only for the check.
+      if (name === "") pair[1].setServername(hostname);
       if (this.#fd < 0) (pair[1].terminate(), this.#requireEstablished());
     } finally {
       if (!pair) real.close();

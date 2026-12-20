@@ -117,6 +117,13 @@ test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
 # With --aot, require() of a mock still returns its default, also where that is the default of the module itself.
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > also behind a second mock, vi.resetModules(), and a module that was loaded before
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > a getter is not called, and nothing that prints or compares the object shows them
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > an object that can't take them, or has those of another module, is left as it is
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > jest.doMock() with an async factory
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > mock.module() with an async factory
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > require() returns the object of mock.module() with those names
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > require() returns the object of vi.doMock() with those names
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > vi.doMock() with an async factory
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the factory's object if it has all of a built-in module, a package or a file
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.doMock()
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.mock()

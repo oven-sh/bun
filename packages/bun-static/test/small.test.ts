@@ -11,15 +11,19 @@ async function run(cmd: string[], env = {}) {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
-/** It has to print what it does in Bun, without the engine. */
-async function compare(source: string, ...flags: string[]) {
+/** It has to print what it does in Bun. Returns its statistics. */
+async function compareOutput(source: string, ...flags: string[]) {
   using directory = tempDir("bun-static-small", { "main.mjs": source });
   const [main, exe] = [join(`${directory}`, "main.mjs"), join(`${directory}`, "main")];
   const cli = join(import.meta.dir, "../cli.ts");
   expect(await run([process.execPath, cli, main, "-o", exe, "--check", ...flags])).toMatchObject({ exitCode: 0 });
   const [expected, actual] = await Promise.all([run([process.execPath, main]), run([exe], { BUN_STATIC_STATS: "1" })]);
-  expect(actual.stderr).not.toContain("starting the engine");
   expect(actual).toMatchObject({ stdout: expected.stdout, exitCode: 0 });
+  return actual.stderr;
+}
+/** The same, without the engine. */
+async function compare(source: string, ...flags: string[]) {
+  expect(await compareOutput(source, ...flags)).not.toContain("starting the engine");
 }
 
 describe.skipIf(!hasTier)("small programs", () => {
@@ -154,6 +158,19 @@ describe.skipIf(!hasTier)("small programs", () => {
       );
     },
   );
+
+  test.concurrent("a member of the system library that the prelude reads", async () => {
+    await compareOutput(
+      `import { EventEmitter } from "node:events";
+      for (const context of [{ a: 1 }, [process.argv.length]])
+        try {
+          new EventEmitter().emit("error", context);
+        } catch (error) {
+          console.log(error.code, error.message, error.context === context);
+        }`,
+      "--without=inference",
+    );
+  });
 
   test.concurrent("members that the system library supplies when they are first used", async () => {
     await compare(

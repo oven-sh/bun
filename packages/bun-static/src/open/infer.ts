@@ -533,6 +533,8 @@ export class OpenInference extends Inference {
         (fn.prelude && !hasDirective(fn, "use visible")) || isHidden(key) || (d?.writable === false && !d.configurable);
       if ((!this.#isBuiltin(o) && !isHidden(key)) || (!isFixed && this.mayChange(o, key)))
         return (arm && this.fail("a changed built-in", arm), []);
+      // A direct call would not tell the shared code which accessor it is.
+      if (arm && snapshot.sharedCode.has(d?.get)) return (this.fail("a member of the system library", arm), []);
       if (!isFixed && !fn.prelude) this.folded.get(o)?.add(key) ?? this.folded.set(o, new Set([key]));
       if (d) return ["value" in d ? { value: d.value } : { accessor: d }];
     }

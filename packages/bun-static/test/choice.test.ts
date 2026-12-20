@@ -327,6 +327,13 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       });
       process.kill(process.pid, "SIGUSR2");`,
     ],
+    [
+      "import() converts its argument",
+      "main.mjs",
+      `console.log(typeof (await import({ toString: () => "node:os" })).homedir);
+      console.log((await import(new URL("node:path"))).sep);
+      await import({ toString() { throw n; } }).catch(console.log);`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

@@ -83,6 +83,11 @@ __native(__module, name => {
 /** The compiler lists the library's modules that a statement imports. Any other exports what it has at its first `import()`. */
 const IS_IMPORTED = Object.create(null);
 function importModule(name, options) {
+  try {
+    name = `${name}`;
+  } catch (error) {
+    return Promise.reject(error);
+  }
   const module = knownModule(name);
   if (!module) return engine("import", name, options);
   const id = SYSTEM_MODULES[name];

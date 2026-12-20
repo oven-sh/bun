@@ -3643,6 +3643,28 @@ describe("bundler", () => {
           );
       },
     });
+
+    itBundled(`css/${backend}/CSSTargetColorInCustomProperty`, {
+      backend,
+      cssTarget: "chrome88,firefox78,safari14",
+      files: {
+        "/entry.css": /* css */ `
+          .b { --mix: color-mix(in oklch, red 40%, blue) }
+          .c { --scheme: light-dark(oklch(50% 0.2 30), red) }
+        `,
+      },
+      outfile: "/out.css",
+      minifyWhitespace: true,
+      onAfterBundle(api) {
+        api.expectFile("/out.css").toBe(
+          ".b{--mix:#9f00d2}" +
+            "@supports (color:color(display-p3 0 0 0)){.b{--mix:color(display-p3 .579512 -.1015 .819713)}}" +
+            "@supports (color:lab(0% 0 0)){.b{--mix:lab(38.9937% 81.4698 -74.3675)}}" +
+            // Each browser that has light-dark() has oklch().
+            ".c{--scheme:light-dark(oklch(50% .2 30),red)}\n",
+        );
+      },
+    });
   }
 
   test.concurrent.each([

@@ -1,11 +1,14 @@
 use crate as css;
 use crate::css_rules::{CssRuleList, Location, StyleContext};
 use crate::css_values::ident::{CustomIdent, CustomIdentFns};
+use crate::generics::CssEql as _;
 use crate::media_query::{
     self, MediaFeatureType, Operator, QueryCondition, QueryFeature, ToCss, negation_to_css,
     operation_to_css,
 };
 use crate::properties::Property;
+use crate::properties::custom::{CustomProperty, CustomPropertyName, TokenList};
+use crate::values::color::ColorFallbackKind;
 use crate::{PrintErr, Printer};
 
 /// A [`<container-name>`](https://drafts.csswg.org/css-contain-3/#typedef-container-name).
@@ -166,6 +169,82 @@ impl<'bump> StyleQuery<'bump> {
     }
 }
 
+impl<'bump> StyleQuery<'bump> {
+    fn add_lowered_custom_colors(&mut self, bump: &'bump bun_alloc::Arena, targets: &css::Targets) {
+        let widest = match self {
+            Self::Feature(feature) => Self::widest_fallback(feature, bump, targets),
+            Self::Not(condition) => return condition.add_lowered_custom_colors(bump, targets),
+            Self::Operation {
+                operator,
+                conditions,
+            } => {
+                for index in 0..conditions.len() {
+                    match &conditions[index] {
+                        Self::Feature(feature) if *operator == Operator::Or => {
+                            if let Some(widest) = Self::widest_fallback(feature, bump, targets)
+                                && !conditions
+                                    .iter()
+                                    .any(|other| other.is_printed(&widest, bump, targets))
+                            {
+                                conditions.push(Self::Feature(Box::new(Property::Custom(widest))));
+                            }
+                        }
+                        _ => conditions[index].add_lowered_custom_colors(bump, targets),
+                    }
+                }
+                return;
+            }
+        };
+        if let Some(widest) = widest {
+            let or = |conditions| Self::Operation {
+                operator: Operator::Or,
+                conditions,
+            };
+            let written = core::mem::replace(self, or(Vec::new()));
+            let widest = Self::Feature(Box::new(Property::Custom(widest)));
+            *self = or(vec![written, widest]);
+        }
+    }
+
+    fn widest_fallback(
+        feature: &Property<'bump>,
+        bump: &'bump bun_alloc::Arena,
+        targets: &css::Targets,
+    ) -> Option<CustomProperty<'bump>> {
+        let Property::Custom(CustomProperty {
+            name: name @ CustomPropertyName::Custom(_),
+            value,
+        }) = feature
+        else {
+            return None;
+        };
+        Some(CustomProperty {
+            name: *name,
+            value: value.widest_fallback(bump, targets)?,
+        })
+    }
+
+    /// Whether this is `fallback` from output that is minified again. Printing rounded its
+    /// colors, so the two are compared in sRGB.
+    fn is_printed(
+        &self,
+        fallback: &CustomProperty<'bump>,
+        bump: &'bump bun_alloc::Arena,
+        targets: &css::Targets,
+    ) -> bool {
+        let Self::Feature(feature) = self else {
+            return false;
+        };
+        let Property::Custom(custom) = &**feature else {
+            return false;
+        };
+        let rgb = |value: &TokenList<'bump>| value.get_fallback(bump, ColorFallbackKind::RGB);
+        custom.name.eql(&fallback.name)
+            && custom.value.widest_fallback(bump, targets).is_none()
+            && rgb(&custom.value).eql(&rgb(&fallback.value))
+    }
+}
+
 pub enum ContainerCondition<'bump> {
     /// A size container feature, implicitly parenthesized.
     Feature(Box<ContainerSizeFeature<'bump>>),
@@ -257,6 +336,28 @@ impl<'bump> ContainerCondition<'bump> {
             },
             Self::Style(q) => Self::Style(q.deep_clone(bump)),
             Self::Unknown(raw) => Self::Unknown(raw),
+        }
+    }
+}
+
+impl<'bump> ContainerCondition<'bump> {
+    /// A browser that evaluates `style(--name: value)` reads the last `@supports` fallback of a
+    /// lowered `--name` declaration. A declaration that is not lowered keeps the value as
+    /// written, so the query tests for either.
+    pub(crate) fn add_lowered_custom_colors(
+        &mut self,
+        bump: &'bump bun_alloc::Arena,
+        targets: &css::Targets,
+    ) {
+        match self {
+            Self::Style(query) => query.add_lowered_custom_colors(bump, targets),
+            Self::Not(condition) => condition.add_lowered_custom_colors(bump, targets),
+            Self::Operation { conditions, .. } => {
+                for condition in conditions {
+                    condition.add_lowered_custom_colors(bump, targets);
+                }
+            }
+            Self::Feature(_) | Self::Unknown(_) => {}
         }
     }
 }

@@ -467,6 +467,13 @@ impl<'bump, R> CssRuleList<'bump, R> {
                         }
                     }
                     CssRule::Container(cont) => {
+                        if context.handler_context.lowers_custom_colors
+                            && let Some(condition) = &mut cont.condition
+                        {
+                            // Not the targets of the handler context: an enclosing `@supports`
+                            // says nothing about where the property is declared.
+                            condition.add_lowered_custom_colors(context.arena, context.targets);
+                        }
                         // The condition-merge/dedup port is still pending, but the
                         // nested rules must be minified so the nesting-away
                         // selector expansion stays bounded by

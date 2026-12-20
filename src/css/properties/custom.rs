@@ -650,6 +650,43 @@ impl<'bump> TokenList<'bump> {
         fallbacks
     }
 
+    /// What a browser with every color function reads after `get_fallbacks`: the last
+    /// `@supports` copy, or the lowered value if there is none. `None` if that is `self`.
+    pub(crate) fn widest_fallback(
+        &self,
+        bump: &'bump Arena,
+        targets: &css::targets::Targets,
+    ) -> Option<Self> {
+        if self.get_necessary_fallbacks(targets).is_empty() || self.keeps_light_dark(targets) {
+            return None;
+        }
+        let mut lowest = self.deep_clone(bump);
+        let fallbacks = lowest.get_fallbacks(bump, targets);
+        let widest = fallbacks
+            .into_iter()
+            .flatten()
+            .next_back()
+            .unwrap_or(lowest);
+        (!widest.eql(self)).then_some(widest)
+    }
+
+    /// Whether the value has a `light-dark()` that is printed as written. Every browser that
+    /// reads it has `lab()`, `oklab()` and `color()`.
+    pub(crate) fn keeps_light_dark(&self, targets: &css::targets::Targets) -> bool {
+        !targets.should_compile_same(css::compat::Feature::LightDark) && self.has_light_dark()
+    }
+
+    fn has_light_dark(&self) -> bool {
+        self.v.iter().any(|token_or_value| match token_or_value {
+            TokenOrValue::Color(CssColor::LightDark { .. })
+            | TokenOrValue::UnresolvedColor(UnresolvedColor::LightDark { .. }) => true,
+            TokenOrValue::Function(f) => f.arguments.has_light_dark(),
+            TokenOrValue::Var(v) => v.fallback.as_ref().is_some_and(Self::has_light_dark),
+            TokenOrValue::Env(v) => v.fallback.as_ref().is_some_and(Self::has_light_dark),
+            _ => false,
+        })
+    }
+
     pub(crate) fn is_any_keyword(&self, keywords: &[&[u8]]) -> bool {
         matches!(
             self.v.as_slice(),

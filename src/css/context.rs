@@ -2,7 +2,9 @@ use crate::css_parser as css;
 
 use css::css_rules::media::MediaRule;
 
-use css::css_properties::custom::{ColorFallbacks, UnparsedProperty};
+use css::css_properties::custom::{
+    ColorFallbacks, CustomProperty, CustomPropertyName, TokenList, UnparsedProperty,
+};
 use css::css_properties::longhands::Longhands;
 use css::css_values::color::ColorFallbackKind;
 use css::media_query::{MediaCondition, MediaFeature, MediaFeatureId, MediaList, MediaQuery};
@@ -64,6 +66,10 @@ pub struct PropertyHandlerContext<'a, 'bump> {
     pub(crate) supports: Vec<SupportsEntry<'bump>>,
     /// By importance, then by the index of the declaration in the block being minified.
     color_fallbacks: [Vec<ColorFallbacks<'bump>>; 2],
+    /// Whether a target cannot parse `lab()`, `oklab()` or `color()`. Only then are the colors of
+    /// a custom property lowered. `compat::Feature::P3Colors` lists Safari alone, so it would
+    /// lower `color(display-p3 ..)` under the default targets, which all parse it.
+    pub(crate) lowers_custom_colors: bool,
     pub(crate) ltr: StagedDeclarations<'bump>,
     pub(crate) rtl: StagedDeclarations<'bump>,
     pub(crate) dark: StagedDeclarations<'bump>,
@@ -83,6 +89,13 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
             is_important: false,
             supports: Vec::new(),
             color_fallbacks: Default::default(),
+            lowers_custom_colors: [
+                css::compat::Feature::LabColors,
+                css::compat::Feature::OklabColors,
+                css::compat::Feature::ColorFunction,
+            ]
+            .into_iter()
+            .any(|feature| !targets.is_compatible(feature)),
             ltr: StagedDeclarations::default(),
             rtl: StagedDeclarations::default(),
             dark: StagedDeclarations::default(),
@@ -98,6 +111,7 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
             is_important: false,
             supports: Vec::new(),
             color_fallbacks: Default::default(),
+            lowers_custom_colors: self.lowers_custom_colors,
             ltr: StagedDeclarations::default(),
             rtl: StagedDeclarations::default(),
             dark: StagedDeclarations::default(),
@@ -328,13 +342,33 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
         unparsed: &mut UnparsedProperty<'bump>,
         index: usize,
     ) {
+        self.add_token_list_fallbacks(bump, &mut unparsed.value, index);
+    }
+
+    /// `index` is where the custom property with `value` goes in the list of declarations.
+    pub(crate) fn add_custom_property_fallbacks(
+        &mut self,
+        value: &mut TokenList<'bump>,
+        index: usize,
+    ) {
+        if !value.keeps_light_dark(&self.targets) {
+            self.add_token_list_fallbacks(self.arena, value, index);
+        }
+    }
+
+    fn add_token_list_fallbacks(
+        &mut self,
+        bump: &'bump bun_alloc::Arena,
+        value: &mut TokenList<'bump>,
+        index: usize,
+    ) {
         if self.context != DeclarationContext::StyleRule
             && self.context != DeclarationContext::StyleAttribute
         {
             return;
         }
 
-        let fallbacks = unparsed.value.get_fallbacks(bump, &self.targets);
+        let fallbacks = value.get_fallbacks(bump, &self.targets);
         if self.context == DeclarationContext::StyleRule && fallbacks.iter().any(Option::is_some) {
             let list = &mut self.color_fallbacks[usize::from(self.is_important)];
             list.resize_with(list.len().max(index + 1), Default::default);
@@ -369,11 +403,23 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
         let lists = [&block.declarations, &block.important_declarations];
 
         for (list, fallbacks) in lists.into_iter().zip(&mut color_fallbacks) {
+            if fallbacks.is_empty() {
+                continue;
+            }
             let mut overridden = Longhands::default();
+            // `all` does not reset a custom property. Only a later declaration of its name does.
+            let mut overridden_custom = ArrayHashMap::<&[u8], ()>::new();
             for (index, declaration) in list.iter().enumerate().rev() {
-                if overridden.contains(Longhands::of(declaration.property_id()))
-                    && let Some(fallbacks) = fallbacks.get_mut(index)
-                {
+                let is_overridden = match declaration {
+                    css::Property::Custom(CustomProperty {
+                        name: CustomPropertyName::Custom(name),
+                        ..
+                    }) if self.lowers_custom_colors => {
+                        overridden_custom.insert(name.v, ()).is_some()
+                    }
+                    _ => overridden.contains(Longhands::of(declaration.property_id())),
+                };
+                if is_overridden && let Some(fallbacks) = fallbacks.get_mut(index) {
                     *fallbacks = Default::default();
                 }
                 overridden.insert(Longhands::always_set_by(declaration));
@@ -421,13 +467,21 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
 
             staged_longhands.insert(longhands);
             // No browser has `lab()` without P3.
-            staged.push(match fallbacks.iter().flatten().next_back() {
-                Some(value) => css::Property::Unparsed(UnparsedProperty {
-                    property_id,
-                    value: value.deep_clone(self.arena),
-                }),
-                None => declaration.deep_clone(self.arena),
-            });
+            staged.push(
+                match (fallbacks.iter().flatten().next_back(), declaration) {
+                    (Some(value), css::Property::Custom(custom)) => {
+                        css::Property::Custom(CustomProperty {
+                            name: custom.name,
+                            value: value.deep_clone(self.arena),
+                        })
+                    }
+                    (Some(value), _) => css::Property::Unparsed(UnparsedProperty {
+                        property_id,
+                        value: value.deep_clone(self.arena),
+                    }),
+                    (None, _) => declaration.deep_clone(self.arena),
+                },
+            );
         }
         staged
     }

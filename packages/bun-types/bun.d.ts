@@ -3472,14 +3472,19 @@ declare module "bun" {
     target?: Target; // default: "browser"
 
     /**
-     * The oldest browsers to compile CSS for. Bun rewrites the CSS features
+     * The oldest browsers to compile CSS for. Bun lowers the CSS features
      * that one of them lacks (nesting, `oklch()`, media query ranges, ...) and
-     * keeps the others as written. It has no effect on JavaScript.
+     * does not lower the others. It has no effect on JavaScript.
      *
      * Each entry is `chrome`, `edge`, `firefox`, `ie`, `ios`, `opera` or
      * `safari` followed by a version, `es2015` to `es2023`, or `esnext`. A
      * string can hold several entries, separated by commas. `esnext` names no
-     * browser, so on its own it turns the rewriting off. Any other entry throws.
+     * browser, so on its own it turns syntax lowering off. Any other entry
+     * throws.
+     *
+     * Syntax lowering is all that this option controls. With every target,
+     * Bun prints values in a short form (`blue` becomes `#00f`), reorders
+     * declarations, and merges adjacent rules that have equal declarations.
      *
      * CLI: `--css-target`
      *

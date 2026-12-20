@@ -861,7 +861,7 @@ BINDING(weaken) {
   if (u32 id = ARGUMENT(0).asNumber(); BRIDGE.hosts[id]) BRIDGE.weakened.append({ id, ARGUMENT(1).isTrue(), nullptr, {} });
   return JSC::jsUndefined();
 }
-// Takes whether it has to look at old objects too, and the edges of `mirror` if any. In the first case, it returns the size of the heap.
+// Takes whether it has to look at old objects too, the edges of `mirror` if any, and whether sweeping can wait. In the first case, it returns the size of the heap.
 BINDING(collect) {
   auto& vm = realm->vm();
   if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
@@ -869,8 +869,10 @@ BINDING(collect) {
   for (auto& [id, is_isolated, address, object] : weakened) object = JSC::Weak(address = BRIDGE.hosts[id].get()), BRIDGE.hosts[id].clear();
   auto loosened = std::exchange(BRIDGE.loosened, {});
   for (u64 key : loosened) BRIDGE.anchored.remove(key);
+  if (!ARGUMENT(0).isTrue()) vm.heap.collectSync();
+  else if (ARGUMENT(2).isTrue()) vm.heap.collectSync(JSC::CollectionScope::Full);
   // A native object lets go of what it holds when it is swept.
-  ARGUMENT(0).isTrue() ? vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full) : vm.heap.collectSync();
+  else vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
   u64 left_out = 0;
   for (auto& [id, is_isolated, address, object] : weakened) object ? left_out += is_isolated, BRIDGE.hosts[id].set(vm, address) : forget_host(address, id);
   for (u64 key : loosened) if (auto found = BRIDGE.wrappers.find(key); found != BRIDGE.wrappers.end() && found->value.object) anchor_wrapper(found->value.object.get());
@@ -879,13 +881,20 @@ BINDING(collect) {
   // Those take time to trace too, though they have no nodes.
   return JSC::jsNumber(ARGUMENT(0).isTrue() ? vm.heap.size() + 256 * left_out : 0);
 }
+// Otherwise dead objects keep what they own until others of their kind are made, which may be never.
+BINDING(sweep) {
+  auto& heap = realm->vm().heap;
+  JSC::DeferGCForAWhile deferred(realm->vm());
+  if (!heap.objectSpace().isMarking()) heap.sweepSynchronously();
+  return JSC::jsUndefined();
+}
 }
 template<auto f> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES bound(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) { return JSValue::encode(f(realm, frame)); }
 static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   auto& vm = realm->vm();
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
-  X(connect) X(run) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect)
+  X(connect) X(run) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(ageTickQueue) X(loosen) X(wasmMemory)
   X(apply) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X

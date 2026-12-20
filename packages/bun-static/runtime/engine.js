@@ -389,7 +389,7 @@ function bridge(roots, units, open) {
     const [edges, linked] = [new WeakMap(), []];
     // A copy, since the original has a weight.
     const words = open && new Int32Array(request(Op.TRACE));
-    const visited = (open ? mirror(words, edges, linked) : 0) + collect(true, edges);
+    const visited = (open ? mirror(words, edges, linked) : 0) + collect(true, edges, !atOnce);
     const loose = open ? survivingBytes(words) : 0;
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
     request(Op.SWEEP, atOnce);
@@ -429,26 +429,39 @@ function bridge(roots, units, open) {
   const SMALL_HEAPS = 64 << 20;
   let reliefLimit = ALLOWANCE;
   let lastWait = 0;
+  /** The last young collection has left enough for a full one. */
+  let isFullNext = false;
+  /** The last full collection has not swept the engine's heap. */
+  let isSweepNext = false;
   /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
   function pace(hasHeapGrown, sizeOfHeaps) {
+    if (isSweepNext) {
+      ((isSweepNext = false), binding.sweep());
+      if (!hasHeapGrown) return lastingWeight + EARLY_ALLOWANCE;
+    }
     const mayBeEarly = open && !hasRealms && sizeOfHeaps < SMALL_HEAPS;
     const start = nanoseconds();
-    if (mayBeEarly && !hasHeapGrown && start > paidAt) {
+    if (mayBeEarly && !hasHeapGrown && (isFullNext || start > paidAt)) {
       // Without cycles, this is enough.
-      collect(false);
-      // Even that reads each weak table of the engine, and all of an array or a Map that has changed. Half a millisecond is usual.
-      const wait = 16 * (nanoseconds() - start - 5e5);
-      // A single slow one, such as the first, must not raise the peak.
-      paidAt = start + (wait < lastWait ? wait : lastWait);
-      lastWait = wait < 1e8 ? wait : 1e8;
-      request(Op.SWEEP);
+      if (!isFullNext) {
+        collect(false);
+        // Even that reads each weak table of the engine, and all of an array or a Map that has changed. Half a millisecond is usual.
+        const wait = 16 * (nanoseconds() - start - 5e5);
+        // A single slow one, such as the first, must not raise the peak.
+        paidAt = start + (wait < lastWait ? wait : lastWait);
+        lastWait = wait < 1e8 ? wait : 1e8;
+        request(Op.SWEEP);
+      }
       const [before, growth] = [weight(), weight() - lastingWeight];
-      if (growth > (EARLY_ALLOWANCE / 2) * 2 ** misses || before > fullLimit) {
-        collectBoth(false);
+      const isDue = growth > (EARLY_ALLOWANCE / 2) * 2 ** misses || before > fullLimit;
+      // The program goes on a little between the steps, so that nobody waits for all of them. That must not make the heaps large.
+      isFullNext = isDue && !isFullNext && sizeOfHeaps < SMALL_HEAPS / 2;
+      if (isDue && !isFullNext) {
+        (collectBoth(false), (isSweepNext = true));
         misses = before - weight() < growth / 4 ? misses + 1 : 0;
       }
       reliefLimit = 1.25 * weight() + ALLOWANCE;
-      return weight() + EARLY_ALLOWANCE;
+      return weight() + EARLY_ALLOWANCE / (isFullNext || isSweepNext ? 8 : 1);
     }
     if (hasHeapGrown || weight() > reliefLimit) reliefLimit = relieve(hasHeapGrown);
     const next = weight() + EARLY_ALLOWANCE / 4;

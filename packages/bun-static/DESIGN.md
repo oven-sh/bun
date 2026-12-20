@@ -1092,6 +1092,7 @@ A handle is released when only the table still has it. In a closed program, a cy
 In an open one, the forced collection first asks which static objects only the tables hold (`dyn_trace`), and copies the edges among them into the engine's heap. Its collector then decides for both.
 Those objects may be most of the program's state, so the graph is first reduced to the paths among what is in the tables (`LooseGraph`): a cycle becomes one node, and so does all that only one node leads to, and dead ends are left out.
 While the heaps are small, this happens much sooner, if a young collection leaves much in the tables. The size of what survives puts off the next one, so that tracing takes about a tenth of the elapsed time at most. After one that has freed little, the tables have to grow twice as much (`pace` in `runtime/engine.js`).
+A busy server gets several such pauses a second, so they are kept short: the program goes on a little between the young collection, the full one, and the engine's sweep.
 A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`), so a closed program frees neither.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
 

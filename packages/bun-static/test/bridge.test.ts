@@ -80,6 +80,10 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(kept).toBeLessThan(dead / 100);
   });
 
+  test.each(["open", "parts"] as const)("an early trace is a pause of its own, %s", async mode => {
+    expect(await resultOf("pauses.js", mode)).toBeLessThan(10);
+  });
+
   test("the lists that tracing makes keep no cycles alive", async () => {
     expect(await resultOf("first.js", "open")).toBeLessThan(100);
   });

@@ -693,7 +693,7 @@ fn spawn_maybe_sync(
                 }
             }
 
-            if cfg!(windows) || flavor == Flavor::Sync {
+            if cfg!(windows) || flavor == Flavor::Sync || lazy {
                 is_node_child_process = args
                     .fast_get(cx.global(), bun_jsc::BuiltinName::internal)?
                     .is_some();
@@ -1420,6 +1420,10 @@ fn spawn_maybe_sync(
         pipe.start(flavor == Flavor::Async && lazy);
         if flavor == Flavor::Async && !lazy {
             pipe.read_all();
+        }
+        // On Windows every read of a pipe completes in the event loop.
+        if cfg!(unix) && lazy && is_node_child_process {
+            pipe.spawn_turn.set(Some(event_loop.callback_turn()));
         }
     }
 

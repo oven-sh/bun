@@ -673,6 +673,7 @@ impl ReadableStream {
     pub(crate) fn from_pipe(
         cx: &bun_jsc::JsThread<'_>,
         buffered_reader: &bun_io::BufferedReader,
+        spawn_turn: Option<u64>,
     ) -> JsResult<JSValue> {
         let source = NewSource::new(
             cx.global(),
@@ -685,6 +686,7 @@ impl ReadableStream {
         );
         source.set_reader_owner();
         source.context.reader.from(buffered_reader);
+        source.context.spawn_turn.set(spawn_turn);
 
         let source = NewSource::wrap(source, cx);
         let stream = ReadableStream::from_native(cx.global(), source.to_js())?;

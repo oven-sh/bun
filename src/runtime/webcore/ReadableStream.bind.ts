@@ -62,9 +62,12 @@ export const FileInternalReadableStreamSource = b.class({
   proto: {
     cancel: members.cancel,
     drain: members.drain,
+    endSpawnTurn: {},
     getFd: { returns: b.i32 },
+    hasEarlyOutput: { returns: b.bool },
     isClosed: members.isClosed,
     pull: members.pull,
+    readEarlyOutput: { capability: "js" },
     setFlowing: { args: { flag: b.any }, capability: "js", rustName: "set_flowing_from_js" },
     start: members.start,
     updateRef: members.updateRef,

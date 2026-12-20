@@ -160,6 +160,11 @@ function install(process: NodeJS.Process, marker: unknown, start: () => void, pr
   return processNextTick;
 }
 
+// False where process.nextTick was assigned before anything read it: there is no queue then.
+function isNextTickReplaced(): boolean {
+  return process.nextTick !== installedNextTick && nextTickQueue !== undefined;
+}
+
 // What follows is for nextTick alone. It stands behind the functions that run without ahead-of-time compilation too, whose lines a stack names.
 
 // What nextTick queues a tick with while an `init` hook is enabled. node:async_hooks puts it here with the first hook, where it is compiled with the program.
@@ -173,6 +178,7 @@ export default {
   nextTick,
   ticksAreUnseen,
   ticksAreUnhooked,
+  isNextTickReplaced,
   enqueueTick1,
   queueTick1,
   queueTick2,

@@ -106,6 +106,8 @@ pub struct EventLoop {
     /// How many times `tasks` was drained. One uws loop iteration drains it several times, so a
     /// `fetch` can start and finish within one iteration. Atomic because a Worker may read it.
     task_drains: AtomicU64,
+    /// How many checkpoints ran to their end with no script on the stack.
+    finished_checkpoints: Cell<u64>,
     pub(crate) concurrent_ref: AtomicI32,
     /// The children of this loop that another thread waits for, until their exit arrives here.
     awaited_exits: Cell<i32>,
@@ -147,6 +149,7 @@ impl EventLoop {
             uws_loop,
             entered_event_loop_count: Cell::new(0),
             task_drains: AtomicU64::new(0),
+            finished_checkpoints: Cell::new(0),
             concurrent_ref: AtomicI32::new(0),
             awaited_exits: Cell::new(0),
             imminent_gc_timer: AtomicPtr::new(core::ptr::null_mut()),
@@ -195,9 +198,11 @@ impl JSGlobalObject {
     pub fn drain_microtasks_and_next_ticks(&self) -> Result<(), Stopped> {
         jsc::mark_binding();
         match JSC__JSGlobalObject__drainMicrotasks(self) {
-            drain_result::SUCCESS | drain_result::PENDING_EXCEPTION | drain_result::INTERRUPTED => {
+            drain_result::SUCCESS => {
+                self.bun_vm().event_loop().count_checkpoint(self.vm());
                 Ok(())
             }
+            drain_result::PENDING_EXCEPTION | drain_result::INTERRUPTED => Ok(()),
             drain_result::STOPPED => Err(Stopped),
             _ => unreachable!(),
         }
@@ -541,6 +546,7 @@ impl EventLoop {
             drain_result::PENDING_EXCEPTION => return Ok(false),
             _ => unreachable!(),
         }
+        self.count_checkpoint(jsc_vm);
 
         {
             let _inside = vm.is_inside_deferred_task_queue.raise_for_scope();
@@ -724,6 +730,18 @@ impl EventLoop {
     /// See [`EventLoop::task_drains`].
     pub fn task_drains(&self) -> u64 {
         self.task_drains.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn count_checkpoint(&self, jsc_vm: &jsc::VM) {
+        if !jsc_vm.is_entered() {
+            self.finished_checkpoints.update(|count| count + 1);
+        }
+    }
+
+    /// The same in a callback and in its ticks and microtasks. Higher once those are done, or the loop has gone on without them.
+    pub fn callback_turn(&self) -> u64 {
+        self.as_handle().iteration_number() + self.finished_checkpoints.get()
     }
 
     fn tick_concurrent(&self) {

@@ -45,6 +45,8 @@ pub struct FileReader {
     /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
     pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
+    /// For a pipe of `node:child_process` while its child runs: the `callback_turn()` of the spawn.
+    pub(crate) spawn_turn: Cell<Option<u64>>,
     /// Held while a read can complete from the event loop, until the reader is done.
     pub(crate) io_ref: Cell<Option<NativeRef<FileReader>>>,
     pub(crate) event_loop: Cell<EventLoopHandle>,
@@ -74,6 +76,7 @@ impl Default for FileReader {
             is_file_slice: false,
             bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
+            spawn_turn: Cell::new(None),
             io_ref: Cell::new(None),
             // Sentinel only; never dispatched (callers must overwrite before use).
             event_loop: Cell::new(EventLoopHandle::init(core::ptr::null_mut())),
@@ -263,6 +266,12 @@ impl FileReader {
         unsafe { self.reader.set_owner(owner) };
     }
 
+    fn is_in_spawn_turn(self: &Source) -> bool {
+        self.spawn_turn
+            .get()
+            .is_some_and(|turn| turn == self.global_this().bun_vm().event_loop().callback_turn())
+    }
+
     fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {
         self.event_loop.get().as_event_loop_ctx()
     }
@@ -280,6 +289,7 @@ impl FileReader {
     /// Does now what the armed poll would do later: the exit of the child can be ahead of it. Returns whether it read.
     #[cfg(unix)]
     pub(crate) fn read_before_exit(self: &Source) -> bool {
+        self.spawn_turn.set(None);
         if self.flow.get() == Flow::NotStarted
             || self.reader.is_done()
             || !self.reader.has_pending_read()
@@ -439,6 +449,10 @@ impl FileReader {
             if !self.buffered.is_empty() {
                 return streams::Start::OwnedAndDone(self.buffered.replace(Vec::new()));
             }
+        } else if self.is_in_spawn_turn() {
+            // Node has no output before it polls, so every reader added in this turn gets all of it. Later it has read ahead.
+            self.on_read_result(self.reader.unpause());
+            self.on_read_result(self.reader.watch(self.event_loop_ctx()));
         } else {
             #[cfg(unix)]
             {
@@ -1004,6 +1018,25 @@ impl Source {
             }
         }
         -1
+    }
+
+    pub fn end_spawn_turn(&self) {
+        self.spawn_turn.set(None);
+    }
+
+    /// Whether a start in the turn of the spawn left something in the pipe.
+    pub fn has_early_output(&self) -> bool {
+        #[cfg(unix)]
+        if self.is_in_spawn_turn() && self.reader.has_pending_read() {
+            let state = bun_core::is_readable(self.reader.get_fd());
+            return !matches!(state, bun_core::Pollable::NotReady);
+        }
+        false
+    }
+
+    pub fn read_early_output(&self, _: &mut JsScope<'_>) {
+        #[cfg(unix)]
+        self.read_before_exit();
     }
 
     pub fn set_flowing_from_js(&self, _: &mut JsScope<'_>, flag: JsLocal<'_>) {

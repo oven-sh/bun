@@ -23,6 +23,8 @@ const kHasResized = Symbol("hasResized");
 const kRemainingChunk = Symbol("remainingChunk");
 const kFirstChunkSize = Symbol("firstChunkSize");
 const kOnListenerThrow = Symbol("onListenerThrow");
+const kPushChunk = Symbol("pushChunk");
+const kQueueEof = Symbol("queueEof");
 
 const MIN_BUFFER_SIZE = 512;
 let dynamicallyAdjustChunkSize = (_?) => (
@@ -44,6 +46,10 @@ interface NativeReadable extends $Node.Readable {
   [kFirstChunkSize]: number;
   /** Takes what a listener throws at a chunk that was waited for. Without it that is a rejection, as in Node's fromWeb(). */
   [kOnListenerThrow]?: (error: unknown) => void;
+  /** In place of push(). */
+  [kPushChunk]?: (chunk: Buffer | ArrayBufferView) => boolean;
+  /** In place of process.nextTick(). */
+  [kQueueEof]?: (callback: typeof pushEof, stream: NativeReadable) => void;
   debugId: number;
 }
 
@@ -204,7 +210,7 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer | undef
     handleNumberResult(stream, result, chunk, isClosed);
   } else if (typeof result === "boolean") {
     $debug(`[${stream.debugId}] handleResult(${result})`, chunk, isClosed);
-    process.nextTick(pushEof, stream);
+    queueEof(stream);
   } else if ($isTypedArrayView(result)) {
     if (result.byteLength >= stream[kHighWaterMark] && !stream[kHasResized] && !isClosed) {
       adjustHighWaterMark(stream);
@@ -213,6 +219,11 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer | undef
   } else {
     $assert(false, "Invalid result from pull");
   }
+}
+
+function queueEof(stream: NativeReadable) {
+  if (stream[kQueueEof]) stream[kQueueEof](pushEof, stream);
+  else process.nextTick(pushEof, stream);
 }
 
 // EOF is pushed a tick after the last chunk. After a destroy() in between, Node emits 'close' without 'end'.
@@ -224,7 +235,8 @@ function pushEof(stream: NativeReadable) {
 // the consumer paused); stop the native reader so kernel backpressure reaches
 // the writer (readStop, like net.Socket). The next `_read()` re-enables it.
 function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
-  if (!stream.push(chunk)) {
+  const wantsMore = stream[kPushChunk] ? stream[kPushChunk](chunk) : stream.push(chunk);
+  if (!wantsMore) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);
   }
@@ -241,7 +253,7 @@ function handleNumberResult(stream: NativeReadable, result: number, chunk: Buffe
   }
 
   if (isClosed) {
-    process.nextTick(pushEof, stream);
+    queueEof(stream);
   }
 }
 
@@ -251,7 +263,7 @@ function handleArrayBufferViewResult(stream: NativeReadable, result: ArrayBuffer
   }
 
   if (isClosed) {
-    process.nextTick(pushEof, stream);
+    queueEof(stream);
   }
 }
 
@@ -302,4 +314,11 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow };
+export default {
+  constructNativeReadable,
+  tryConstructNativeReadable,
+  kOnListenerThrow,
+  kPendingRead,
+  kPushChunk,
+  kQueueEof,
+};

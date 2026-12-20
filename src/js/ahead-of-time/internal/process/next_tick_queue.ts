@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/next_tick_queue.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6bfa15a49147ccbe51dbb47cec2c272d31f177c679c57e8c929c49ab78d6b56b.
+// Written against that file with the SHA-256 ff1cb35a3ab6ce1d885dd415609741cdada4864f82cef50c1f4f9ef4de0a6308.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // process.nextTick, and what a built-in module calls in its place.
@@ -175,6 +175,11 @@ function install(process: NodeJS.Process, marker: unknown, start: () => void, pr
   return processNextTick;
 }
 
+// False where process.nextTick was assigned before anything read it: there is no queue then.
+function isNextTickReplaced(): boolean {
+  return process.nextTick !== installedNextTick && nextTickQueue !== undefined;
+}
+
 // What follows is for nextTick alone. It stands behind the functions that run without ahead-of-time compilation too, whose lines a stack names.
 
 // What nextTick queues a tick with while an `init` hook is enabled. node:async_hooks puts it here with the first hook, where it is compiled with the program.
@@ -194,6 +199,7 @@ export default {
   nextTick,
   ticksAreUnseen,
   ticksAreUnhooked,
+  isNextTickReplaced,
   enqueueTick1,
   queueTick1,
   queueTick2,
